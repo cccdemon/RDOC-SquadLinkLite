@@ -787,6 +787,8 @@ pub fn encode_loop(
 const DECODER_IDLE: Duration = Duration::from_secs(30);
 
 /// Decode incoming Opus frames (per peer) → push i16 @48k into the mix map.
+/// An empty payload is a lost frame and is concealed (see
+/// `decode_loop_with_idle`).
 pub fn decode_loop(rx: UnboundedReceiver<(String, Bytes)>, mix: MixMap) {
     decode_loop_with_idle(rx, mix, DECODER_IDLE)
 }
@@ -797,11 +799,22 @@ pub fn decode_loop_with_idle(mut rx: UnboundedReceiver<(String, Bytes)>, mix: Mi
     let mut last_gc = Instant::now();
     while let Some((peer, payload)) = rx.blocking_recv() {
         let now = Instant::now();
-        let (dec, seen) = decoders.entry(peer.clone()).or_insert_with(|| {
-            (Decoder::new(SampleRate::Hz48000, Channels::Mono).expect("opus decoder"), now)
-        });
-        *seen = now;
-        if let Ok(n) = dec.decode(Some(&payload[..]), &mut out[..], false) {
+        // A zero-length payload marks a lost frame: conceal one frame from the
+        // peer's decoder state. With no decoder yet there is nothing to
+        // extrapolate from, so it is ignored (and creates no state).
+        let decoded = if payload.is_empty() {
+            decoders.get_mut(&peer).map(|(dec, seen)| {
+                *seen = now;
+                dec.decode(None::<&[u8]>, &mut out[..], false)
+            })
+        } else {
+            let (dec, seen) = decoders.entry(peer.clone()).or_insert_with(|| {
+                (Decoder::new(SampleRate::Hz48000, Channels::Mono).expect("opus decoder"), now)
+            });
+            *seen = now;
+            Some(dec.decode(Some(&payload[..]), &mut out[..], false))
+        };
+        if let Some(Ok(n)) = decoded {
             let mut m = mix.lock().unwrap();
             let b = m.entry(peer).or_default();
             for s in &out[..n] {
@@ -1073,6 +1086,37 @@ mod decode_gc_tests {
         std::thread::sleep(Duration::from_millis(30));
         drop(tx);
         t.join().unwrap();
+    }
+
+    /// A zero-length payload is the "lost frame" marker: a peer with a live
+    /// decoder gets one frame of Opus packet-loss concealment.
+    #[test]
+    fn an_empty_payload_conceals_one_frame_for_a_known_peer() {
+        let (tx, rx) = unbounded_channel::<(String, Bytes)>();
+        let mix: MixMap = Arc::new(Mutex::new(HashMap::new()));
+        let m2 = mix.clone();
+        let t = std::thread::spawn(move || decode_loop(rx, m2));
+
+        tx.send(("p".into(), opus_silence())).unwrap();
+        tx.send(("p".into(), Bytes::new())).unwrap();
+        drop(tx);
+        t.join().unwrap();
+        assert_eq!(mix.lock().unwrap().get("p").map(|b| b.len()), Some(2 * FRAME));
+    }
+
+    /// Concealment needs a decoder state to extrapolate from: a lost-frame
+    /// marker for a peer never heard creates nothing.
+    #[test]
+    fn an_empty_payload_for_an_unknown_peer_is_ignored() {
+        let (tx, rx) = unbounded_channel::<(String, Bytes)>();
+        let mix: MixMap = Arc::new(Mutex::new(HashMap::new()));
+        let m2 = mix.clone();
+        let t = std::thread::spawn(move || decode_loop(rx, m2));
+
+        tx.send(("q".into(), Bytes::new())).unwrap();
+        drop(tx);
+        t.join().unwrap();
+        assert!(!mix.lock().unwrap().contains_key("q"));
     }
 }
 
