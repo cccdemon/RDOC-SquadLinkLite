@@ -13,11 +13,14 @@ use companion_core::{start, Engine, EngineConfig, Sink, UiEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod control;
+mod funk;
 mod singularity;
 
 struct AppState {
     engine: Mutex<Option<Engine>>,
     serverless: Mutex<Option<Arc<Serverless>>>,
+    /// Server voice (Singularity Funk); excludes `engine` and `serverless`.
+    funk: Mutex<Option<funk::Funk>>,
     /// Local control API (Stream Deck etc.); None until the server is up.
     control: Mutex<Option<Arc<control::ControlServer>>>,
 }
@@ -1114,6 +1117,7 @@ async fn connect(
     output_device: Option<String>,
     relay_enabled: Option<bool>,
 ) -> Result<(), String> {
+    funk::may_start_mesh(&funk::busy(&state))?;
     // ── Rust-side validation (never trust the webview) ──────────────────────
     let relay_enabled = relay_enabled.unwrap_or(false);
     let server = server.trim().to_string();
@@ -1157,6 +1161,7 @@ async fn connect(
 // ── Serverless 1:1 (copy-paste SDP) ───────────────────────────────────────
 #[tauri::command]
 async fn serverless_offer(app: AppHandle, state: State<'_, AppState>, name: String) -> Result<String, String> {
+    funk::may_start_mesh(&funk::busy(&state))?;
     let name = name.trim().to_string();
     if !valid_name(&name) {
         return Err("invalid name (1–64 chars, no control chars)".into());
@@ -1168,6 +1173,7 @@ async fn serverless_offer(app: AppHandle, state: State<'_, AppState>, name: Stri
 
 #[tauri::command]
 async fn serverless_accept_offer(app: AppHandle, state: State<'_, AppState>, name: String, code: String) -> Result<String, String> {
+    funk::may_start_mesh(&funk::busy(&state))?;
     let name = name.trim().to_string();
     if !valid_name(&name) {
         return Err("invalid name (1–64 chars, no control chars)".into());
@@ -1198,9 +1204,7 @@ fn toggle_transmit(state: State<AppState>) {
         s.toggle_transmit();
         return;
     }
-    if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.toggle_transmit();
-    }
+    route_audio(&state, |e| e.toggle_transmit(), |f| f.toggle_transmit());
 }
 
 #[tauri::command]
@@ -1209,8 +1213,18 @@ fn set_transmit(state: State<AppState>, on: bool) {
         s.set_transmit(on);
         return;
     }
+    route_audio(&state, |e| e.set_transmit(on), |f| f.set_transmit(on));
+}
+
+/// Audio controls go to the mesh engine when one runs, else to the Funk rig
+/// (the two never coexist). Each slot is locked on its own, never nested.
+fn route_audio(state: &AppState, mesh: impl FnOnce(&Engine), funk: impl FnOnce(&funk::Funk)) {
     if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.set_transmit(on);
+        mesh(e);
+        return;
+    }
+    if let Some(f) = state.funk.lock().unwrap().as_ref() {
+        funk(f);
     }
 }
 
@@ -1238,9 +1252,8 @@ fn clamp_vol(v: f32) -> f32 {
 
 #[tauri::command]
 fn set_master_volume(state: State<AppState>, volume: f32) {
-    if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.set_master_volume(clamp_vol(volume));
-    }
+    let v = clamp_vol(volume);
+    route_audio(&state, |e| e.set_master_volume(v), |f| f.set_master_volume(v));
 }
 
 #[tauri::command]
@@ -1248,9 +1261,9 @@ fn set_peer_volume(state: State<AppState>, user_id: String, volume: f32) -> Resu
     if !valid_user_id(&user_id, 64) {
         return Err("invalid user_id".into());
     }
-    if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.set_peer_volume(&user_id, clamp_vol(volume));
-    }
+    let v = clamp_vol(volume);
+    // In Funk the key is the member's Singularity user id (the speaker id).
+    route_audio(&state, |e| e.set_peer_volume(&user_id, v), |f| f.set_peer_volume(&user_id, v));
     Ok(())
 }
 
@@ -1304,9 +1317,7 @@ fn remove_channel(state: State<AppState>, name: String) -> Result<(), String> {
 #[tauri::command]
 fn set_dsp(state: State<AppState>, cfg: companion_core::audio::DspConfig) {
     let cfg = normalize_dsp(cfg);
-    if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.set_dsp(cfg);
-    }
+    route_audio(&state, |e| e.set_dsp(cfg), |f| f.set_dsp(cfg));
 }
 
 /// Receive-bus radio effect ("Funk-Effekt"): band-limit + saturation +
@@ -1314,9 +1325,7 @@ fn set_dsp(state: State<AppState>, cfg: companion_core::audio::DspConfig) {
 #[tauri::command]
 fn set_radio_fx(state: State<AppState>, cfg: companion_core::audio::RadioCfg) {
     let cfg = normalize_radio(cfg);
-    if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.set_radio(cfg);
-    }
+    route_audio(&state, |e| e.set_radio(cfg), |f| f.set_radio(cfg));
 }
 
 /// The webview reports its control-relevant state (connected, transmitting,
@@ -1335,33 +1344,26 @@ fn control_state(state: State<AppState>, snapshot: serde_json::Value) {
 
 #[tauri::command]
 fn set_monitor(state: State<AppState>, on: bool) {
-    if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.set_monitor(on);
-    }
+    route_audio(&state, |e| e.set_monitor(on), |f| f.set_monitor(on));
 }
 
 /// Toggle the local "Funk-Klick" earcon played at the start of incoming transmissions.
 #[tauri::command]
 fn set_earcon(state: State<AppState>, on: bool) {
-    if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.set_earcon(on);
-    }
+    route_audio(&state, |e| e.set_earcon(on), |f| f.set_earcon(on));
 }
 
 /// Volume of the local "Funk-Klick" earcon (0.0 mute … 1.0 normal … 2.0 +6 dB).
 #[tauri::command]
 fn set_earcon_volume(state: State<AppState>, volume: f32) {
-    if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.set_earcon_volume(clamp_vol(volume));
-    }
+    let v = clamp_vol(volume);
+    route_audio(&state, |e| e.set_earcon_volume(v), |f| f.set_earcon_volume(v));
 }
 
 /// Local confirmation tone for latched ("hands-free") push-to-talk.
 #[tauri::command]
 fn ptt_latch_cue(state: State<AppState>, on: bool) {
-    if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.ptt_latch_cue(on);
-    }
+    route_audio(&state, |e| e.ptt_latch_cue(on), |f| f.ptt_latch_cue(on));
 }
 
 #[tauri::command]
@@ -1376,17 +1378,15 @@ fn set_low_bandwidth(state: State<AppState>, on: bool) {
 #[tauri::command]
 fn set_input_device(state: State<AppState>, name: Option<String>) {
     let name = live_device(name);
-    if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.set_input_device(name);
-    }
+    let (a, b) = (name.clone(), name); // one per closure; only one of them runs
+    route_audio(&state, |e| e.set_input_device(a), |f| f.set_input_device(b));
 }
 
 #[tauri::command]
 fn set_output_device(state: State<AppState>, name: Option<String>) {
     let name = live_device(name);
-    if let Some(e) = state.engine.lock().unwrap().as_ref() {
-        e.set_output_device(name);
-    }
+    let (a, b) = (name.clone(), name);
+    route_audio(&state, |e| e.set_output_device(a), |f| f.set_output_device(b));
 }
 
 /// Leave the session: drop the engine (stops mesh + audio threads) → the engine
@@ -1563,11 +1563,20 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    // Funk ends first: its rig stops and transmit is cleared.
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        funk::end_funk(&state);
+                    }
                     window.app_handle().exit(0);
                 }
             }
         })
-        .manage(AppState { engine: Mutex::new(None), serverless: Mutex::new(None), control: Mutex::new(None) })
+        .manage(AppState {
+            engine: Mutex::new(None),
+            serverless: Mutex::new(None),
+            funk: Mutex::new(None),
+            control: Mutex::new(None),
+        })
         .setup(|app| {
             let _ = APP_HANDLE.set(app.handle().clone());
             start_raw_input();
