@@ -86,6 +86,10 @@ describe("parseServerLink", () => {
       invite: "k7Qm-2a",
       certSha256: "ab".repeat(32),
     }));
+  it("accepts the port bounds", () => {
+    expect(parseServerLink("subraum://s/a.example:1/abc")?.url).toBe("wss://a.example:1/ws");
+    expect(parseServerLink("subraum://s/a.example:65535/abc")?.url).toBe("wss://a.example:65535/ws");
+  });
   it("has no fingerprint by default", () => expect(parseServerLink("SUBRAUM://s/a.example/abc")?.certSha256).toBeNull());
   it("keeps the port", () => expect(parseServerLink("subraum://s/a.example:8443/abc")?.url).toBe("wss://a.example:8443/ws"));
   it("uses ws for loopback only", () => {
@@ -107,6 +111,16 @@ describe("parseServerLink", () => {
       "subraum://s/a.example/abc/extra",
       "subraum://s/a.example/" + "x".repeat(65),
       "subraum://s/user@a.example/abc",
+      "subraum://s/good.example@evil.example/inv",
+      "subraum://s/a%2eexample/abc",
+      "subraum://s/a\\b.example/abc",
+      "subraum://s/a.example./abc",
+      "subraum://s/a..example/abc",
+      "subraum://s/a.example:0/abc",
+      "subraum://s/a.example:65536/abc",
+      "subraum://s/a.example:99999/abc",
+      "subraum://s/a.example/abc?fp=" + "ab".repeat(32) + "&x=1",
+      "subraum://s/" + "a".repeat(300) + ".example/abc",
     ])
       expect(parseServerLink(s), s).toBeNull();
   });
@@ -196,14 +210,17 @@ describe("applyDelta / reduce", () => {
 
     views = reduce(views, { t: "delta", server_id: "sid", msg: { t: "server_renamed", name: "X" } });
     expect(views.sid.snapshot?.server_name).toBe("X");
-    expect(views.sid.server_name).toBe("Srv");
+    expect(views.sid.server_name).toBe("X");
 
     const unchanged = reduce(views, { t: "delta", server_id: "nope", msg: { t: "server_renamed", name: "Y" } });
     expect(unchanged).toBe(views);
 
-    // a view without a snapshot ignores deltas
+    // a view without a snapshot still takes the new server name, other deltas leave it alone
     const bare: Views = { sid: view(null) };
-    expect(reduce(bare, { t: "delta", server_id: "sid", msg: { t: "server_renamed", name: "Y" } })).toBe(bare);
+    const renamed = reduce(bare, { t: "delta", server_id: "sid", msg: { t: "server_renamed", name: "Y" } });
+    expect(renamed.sid.server_name).toBe("Y");
+    expect(renamed.sid.snapshot).toBeNull();
+    expect(reduce(bare, { t: "delta", server_id: "sid", msg: { t: "member_left", user_id: "b" } })).toBe(bare);
 
     views = reduce(views, { t: "removed", server_id: "sid" });
     expect("sid" in views).toBe(false);
@@ -290,6 +307,11 @@ describe("errorText", () => {
   it("busy reads as try again", () => {
     expect(errorText("busy")).toMatch(/gleich|Moment/);
     expect(errorText("busy")).not.toMatch(/fehl/i);
+  });
+  it("invalid-fingerprint is true for malformed and mismatching values", () => {
+    expect(errorText("invalid-fingerprint")).toBe(
+      "Dieser Zertifikat-Fingerabdruck ist ungültig oder gehört nicht zum aktuellen Zertifikat des Servers.",
+    );
   });
 });
 

@@ -154,7 +154,9 @@ export type ClientEvent =
 
 // ------------------------------------------------------------------- constants
 
-/** Permission bitfield. Persisted on the server — never renumber. */
+/** Permission bitfield. Persisted on the server — never renumber.
+ *  Note: Rust holds these in a u64; JS `|` works on 32-bit ints, so combining
+ *  with `|` is only safe below bit 31 (today the highest bit is 14). */
 export const PERM = {
   SEE_CHANNEL: 1,
   JOIN: 2,
@@ -234,10 +236,12 @@ export function reduce(views: Views, ev: ClientEvent): Views {
       return { ...views, [ev.view.server_id]: ev.view };
     case "delta": {
       const v = views[ev.server_id];
-      if (!v || !v.snapshot) return views;
-      const snapshot = applyDelta(v.snapshot, ev.msg);
-      if (snapshot === v.snapshot) return views;
-      return { ...views, [ev.server_id]: { ...v, snapshot } };
+      if (!v) return views;
+      // Rust updates the view's own server_name on a rename, snapshot or not.
+      const server_name = ev.msg.t === "server_renamed" ? ev.msg.name : v.server_name;
+      const snapshot = v.snapshot ? applyDelta(v.snapshot, ev.msg) : v.snapshot;
+      if (snapshot === v.snapshot && server_name === v.server_name) return views;
+      return { ...views, [ev.server_id]: { ...v, snapshot, server_name } };
     }
     case "removed": {
       if (!(ev.server_id in views)) return views;
@@ -313,7 +317,10 @@ export function tabMark(v: ServerView): "" | "…" | "OFFLINE" | "GESTOPPT" | "Z
 // ----------------------------------------------------------------------- names
 
 /** Same rules as clean_name in Rust: trimmed, 1..=NAME_MAX code points, no
- *  control characters, no bidi override/isolate characters. */
+ *  control characters, no bidi override/isolate characters.
+ *  JS and Rust `trim` differ on two characters: JS strips U+FEFF (Rust keeps
+ *  it) and Rust strips U+0085 (JS keeps it, but `\p{Cc}` then rejects it, so
+ *  TS is stricter there). The server re-validates every name anyway. */
 export function cleanName(raw: string): string | null {
   const t = raw.trim();
   const n = [...t].length;
@@ -330,18 +337,25 @@ export interface ServerLink {
   certSha256: string | null;
 }
 
-const HOST_RE = /^(?:\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::\d{1,5})?$/;
+// Dot-separated non-empty labels (no trailing dot), or a bracketed IPv6 literal.
+const HOST_RE = /^(?:\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)(?::(\d{1,5}))?$/;
+/** The shell refuses URLs longer than this, so the parser never accepts one. */
+const LINK_MAX = 300;
 const LINK_RE = /^subraum:\/\/s\/([^/?#\s]+)\/([^/?#\s]+)(?:\?fp=([^\s]*))?$/i;
 
 /** `subraum://s/<host[:port]>/<invite>[?fp=<64 hex>]` -> ws(s) url + invite.
  *  Only `subraum:` (not `squadlink:`). Loopback hosts get `ws://`, everything
  *  else `wss://`. Any deviation yields null for the whole link. */
 export function parseServerLink(raw: string): ServerLink | null {
-  const m = LINK_RE.exec(raw.trim());
+  const t = raw.trim();
+  if (t.length > LINK_MAX) return null;
+  const m = LINK_RE.exec(t);
   if (!m) return null;
   const host = m[1].toLowerCase();
   const invite = m[2];
-  if (!HOST_RE.test(host) || !/^[A-Za-z0-9-]{1,64}$/.test(invite)) return null;
+  const hm = HOST_RE.exec(host);
+  if (!hm || !/^[A-Za-z0-9-]{1,64}$/.test(invite)) return null;
+  if (hm[1] !== undefined && (Number(hm[1]) < 1 || Number(hm[1]) > 65535)) return null;
   let certSha256: string | null = null;
   if (m[3] !== undefined) {
     if (!/^[0-9a-f]{64}$/i.test(m[3])) return null;
@@ -384,9 +398,9 @@ const ERROR_TEXTS: Record<string, string> = {
   timeout: "Der Server antwortet nicht.",
   "server-id-changed": "Unter dieser Adresse läuft jetzt ein anderer Server. Aus Sicherheitsgründen wird nicht verbunden.",
   "join-expired": "Der Beitritt ist abgelaufen. Starte ihn bitte neu.",
-  unavailable: "Singularity ist nicht verfügbar, es konnte beim Start nicht eingerichtet werden.",
+  unavailable: "Singularity ist nicht verfügbar: Es konnte beim Start nicht eingerichtet werden.",
   busy: "Es läuft gerade noch ein anderer Vorgang. Versuche es gleich noch einmal.",
-  "invalid-fingerprint": "Der Zertifikat-Fingerabdruck passt nicht.",
+  "invalid-fingerprint": "Dieser Zertifikat-Fingerabdruck ist ungültig oder gehört nicht zum aktuellen Zertifikat des Servers.",
   "invalid-passphrase": "Die Passphrase ist ungültig (mindestens 8 Zeichen).",
   "invalid-url": "Die Serveradresse ist ungültig.",
   "invalid-invite": "Der Einladungscode ist ungültig.",
