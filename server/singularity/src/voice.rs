@@ -32,6 +32,9 @@ pub const ROTATION_TICK: Duration = Duration::from_secs(1);
 /// `VoiceEnded.reason` values.
 pub const ENDED_SUPERSEDED: &str = "superseded";
 pub const ENDED_CHANNEL_DELETED: &str = "channel-deleted";
+/// The channel's secret generation is exhausted: everyone was taken out of
+/// voice, the next join starts a fresh room.
+pub const ENDED_RESET: &str = "reset";
 
 /// A 32-byte key, wiped on drop.
 pub type Key = Zeroizing<[u8; 32]>;
@@ -91,6 +94,15 @@ pub struct JoinOutcome {
     pub left: Option<LeaveOutcome>,
 }
 
+/// What a secret renewal (rotation, or E2E turned off) did to a room.
+pub enum Renewal {
+    /// A fresh secret one generation up, for these occupants.
+    Secret { secret: VoiceSecretInfo, occupants: Vec<Id> },
+    /// The generation could not advance: the room was dropped and these
+    /// users are out of voice. An epoch is never reused with another secret.
+    Reset { removed: Vec<Id> },
+}
+
 pub struct LeaveOutcome {
     pub channel_id: Id,
     pub remaining: Vec<Id>,
@@ -116,17 +128,26 @@ impl Room {
     fn new(e2e: bool) -> Self {
         let mut r = Room { e2e, seats: BTreeMap::new(), gen: 0, secret: None, rotate_at: None };
         if !e2e {
-            r.renew();
+            let renewed = r.renew();
+            debug_assert!(renewed, "generation 0 -> 1");
         }
         r
     }
 
-    /// A fresh secret one generation up. Saturates at `u16::MAX`: that takes
-    /// 65535 bursts of leaves in one uninterrupted occupancy.
-    fn renew(&mut self) {
-        self.gen = self.gen.saturating_add(1);
+    /// A fresh secret one generation up. False (and nothing changed) when
+    /// the generation is at `u16::MAX`: the caller must drop the room rather
+    /// than reuse an epoch with another secret.
+    #[must_use]
+    fn renew(&mut self) -> bool {
+        let Some(gen) = self.gen.checked_add(1) else { return false };
+        self.gen = gen;
         self.secret = Some(random_key());
         self.rotate_at = None;
+        true
+    }
+
+    fn rotation_due(&self, now: Instant) -> bool {
+        !self.e2e && self.rotate_at.is_some_and(|t| t <= now)
     }
 
     fn secret_info(&self) -> Option<VoiceSecretInfo> {
@@ -169,6 +190,29 @@ impl Inner {
             }
         }
         Some(LeaveOutcome { channel_id: seat.channel_id, remaining })
+    }
+
+    /// Removes the room and everyone in it; returns who was in it.
+    fn drop_room(&mut self, channel_id: &str) -> Vec<Id> {
+        let Some(room) = self.rooms.remove(channel_id) else { return Vec::new() };
+        let users: Vec<Id> = room.seats.into_values().collect();
+        for u in &users {
+            if let Some(seat) = self.seats.remove(u) {
+                self.sids.remove(&seat.occ.sid);
+            }
+        }
+        users
+    }
+
+    /// Renews the room's secret, or drops the room when its generation is exhausted.
+    fn renew(&mut self, channel_id: &str) -> Option<Renewal> {
+        let room = self.rooms.get_mut(channel_id)?;
+        if room.renew() {
+            let secret = room.secret_info()?;
+            Some(Renewal::Secret { secret, occupants: room.seats.values().cloned().collect() })
+        } else {
+            Some(Renewal::Reset { removed: self.drop_room(channel_id) })
+        }
     }
 
     fn state_of(&self, seat: &Seat) -> VoiceStateInfo {
@@ -304,10 +348,9 @@ impl VoiceHub {
     }
 
     /// The channel's mode changed. Turning E2E on drops the secret and any
-    /// pending rotation; turning it off issues a fresh secret one generation
-    /// up and returns it. None as well when nobody is in the channel or the
-    /// mode did not change.
-    pub fn mode_changed(&self, channel_id: &str, e2e: bool) -> Option<VoiceSecretInfo> {
+    /// pending rotation (None); turning it off renews the secret. None as
+    /// well when nobody is in the channel or the mode did not change.
+    pub fn mode_changed(&self, channel_id: &str, e2e: bool) -> Option<Renewal> {
         let mut g = self.lock();
         let room = g.rooms.get_mut(channel_id)?;
         if room.e2e == e2e {
@@ -319,39 +362,33 @@ impl VoiceHub {
             room.rotate_at = None;
             None
         } else {
-            room.renew();
-            room.secret_info()
+            g.renew(channel_id)
         }
     }
 
     /// Removes everyone from the channel (it was deleted); returns who was in it.
     pub fn drop_channel(&self, channel_id: &str) -> Vec<Id> {
-        let mut g = self.lock();
-        let Some(room) = g.rooms.remove(channel_id) else { return Vec::new() };
-        let users: Vec<Id> = room.seats.into_values().collect();
-        for u in &users {
-            if let Some(seat) = g.seats.remove(u) {
-                g.sids.remove(&seat.occ.sid);
-            }
-        }
-        users
+        self.lock().drop_room(channel_id)
     }
 
-    /// Rotates every standard-mode secret whose rotation is due; returns
-    /// (channel, new secret, occupants) for each.
-    pub fn rotate_due(&self, now: Instant) -> Vec<(Id, VoiceSecretInfo, Vec<Id>)> {
+    /// Whether any rotation is due; lets the driver skip the global lock.
+    pub fn any_rotation_due(&self, now: Instant) -> bool {
+        self.lock().rooms.values().any(|r| r.rotation_due(now))
+    }
+
+    /// Renews every standard-mode secret whose rotation is due.
+    pub fn rotate_due(&self, now: Instant) -> Vec<(Id, Renewal)> {
         let mut g = self.lock();
-        let mut out = Vec::new();
-        for (id, room) in g.rooms.iter_mut() {
-            if room.e2e || !room.rotate_at.is_some_and(|t| t <= now) {
-                continue;
-            }
-            room.renew();
-            if let Some(secret) = room.secret_info() {
-                out.push((id.clone(), secret, room.seats.values().cloned().collect()));
-            }
+        let due: Vec<Id> = g.rooms.iter().filter(|(_, r)| r.rotation_due(now)).map(|(id, _)| id.clone()).collect();
+        due.into_iter().filter_map(|id| g.renew(&id).map(|r| (id, r))).collect()
+    }
+
+    /// Test only: puts the room's secret generation at `gen`.
+    #[cfg(test)]
+    pub(crate) fn set_gen(&self, channel_id: &str, gen: u16) {
+        if let Some(room) = self.lock().rooms.get_mut(channel_id) {
+            room.gen = gen;
         }
-        out
     }
 
     /// The voice session with this id.
@@ -394,6 +431,14 @@ mod tests {
 
     fn join(hub: &VoiceHub, user: &str, ch: &Channel, s: u8) -> JoinOutcome {
         hub.join(user, ch, true, sid(s), "kem".into(), "sig".into()).unwrap()
+    }
+
+    fn secret_of(r: Option<Renewal>) -> (VoiceSecretInfo, Vec<Id>) {
+        match r {
+            Some(Renewal::Secret { secret, occupants }) => (secret, occupants),
+            Some(Renewal::Reset { .. }) => panic!("unexpected reset"),
+            None => panic!("no renewal"),
+        }
     }
 
     #[test]
@@ -440,15 +485,19 @@ mod tests {
         let t0 = Instant::now();
         hub.leave("b").unwrap();
         hub.leave("c").unwrap();
+        assert!(!hub.any_rotation_due(t0));
         assert!(hub.rotate_due(t0).is_empty(), "not before the debounce");
         let later = t0 + ROTATE_AFTER_LEAVE + Duration::from_millis(500);
-        let rotated = hub.rotate_due(later);
+        assert!(hub.any_rotation_due(later));
+        let mut rotated = hub.rotate_due(later);
         assert_eq!(rotated.len(), 1, "one rotation for the burst");
-        let (id, secret, occupants) = &rotated[0];
+        let (id, renewal) = rotated.remove(0);
         assert_eq!(id, "h");
+        let (secret, occupants) = secret_of(Some(renewal));
         assert_eq!(secret.epoch, epoch(2, 0));
         assert_ne!(secret.secret, first.secret);
-        assert_eq!(occupants, &vec!["a".to_string(), "d".to_string()]);
+        assert_eq!(occupants, vec!["a".to_string(), "d".to_string()]);
+        assert!(!hub.any_rotation_due(later + Duration::from_secs(10)));
         assert!(hub.rotate_due(later + Duration::from_secs(10)).is_empty(), "and only one");
     }
 
@@ -461,13 +510,53 @@ mod tests {
         hub.leave("b").unwrap();
         assert!(hub.rotate_due(Instant::now() + Duration::from_secs(60)).is_empty());
         // Turning e2e off issues a secret; turning it on again drops it.
-        let s = hub.mode_changed("h", false).unwrap();
+        assert!(!hub.any_rotation_due(Instant::now() + Duration::from_secs(60)));
+        let (s, occupants) = secret_of(hub.mode_changed("h", false));
         assert_eq!(s.epoch, epoch(1, 0));
+        assert_eq!(occupants, vec!["a".to_string()]);
         assert!(hub.mode_changed("h", false).is_none(), "no change, no secret");
         assert!(hub.mode_changed("h", true).is_none());
         assert!(join(&hub, "c", &ch, 3).secret.is_none());
-        let s2 = hub.mode_changed("h", false).unwrap();
+        let (s2, _) = secret_of(hub.mode_changed("h", false));
         assert!(s2.epoch > s.epoch, "generations never go back while the room lives");
+    }
+
+    #[test]
+    fn an_exhausted_generation_resets_the_room_instead_of_reusing_an_epoch() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        join(&hub, "a", &ch, 1);
+        join(&hub, "b", &ch, 2);
+        join(&hub, "c", &ch, 3);
+        // One step below the limit: the rotation still works.
+        hub.set_gen("h", u16::MAX - 1);
+        hub.leave("c").unwrap();
+        let later = Instant::now() + ROTATE_AFTER_LEAVE + Duration::from_secs(1);
+        let mut rotated = hub.rotate_due(later);
+        let (secret, _) = secret_of(Some(rotated.remove(0).1));
+        assert_eq!(secret.epoch, epoch(u16::MAX, 0));
+        // At the limit: everyone is taken out and the room is gone.
+        hub.leave("b").unwrap();
+        let mut rotated = hub.rotate_due(later + Duration::from_secs(10));
+        assert_eq!(rotated.len(), 1);
+        match rotated.remove(0) {
+            (id, Renewal::Reset { removed }) => {
+                assert_eq!(id, "h");
+                assert_eq!(removed, vec!["a".to_string()]);
+            }
+            _ => panic!("expected a reset"),
+        }
+        assert!(hub.channel_of("a").is_none());
+        assert!(hub.session(&sid(1)).is_none());
+        assert!(hub.states().is_empty());
+        // The next join starts a fresh room at generation 1.
+        assert_eq!(join(&hub, "a", &ch, 4).secret.unwrap().epoch, epoch(1, 0));
+        // Turning e2e off at the limit resets as well.
+        let e = chan("e", true);
+        join(&hub, "x", &e, 5);
+        hub.set_gen("e", u16::MAX);
+        assert!(matches!(hub.mode_changed("e", false), Some(Renewal::Reset { removed }) if removed == vec!["x".to_string()]));
+        assert!(hub.channel_of("x").is_none());
     }
 
     #[test]

@@ -37,6 +37,9 @@ pub const ERR_NOT_EMPTY: &str = "not-empty";
 pub const ERR_LAST_OWNER: &str = "last-owner";
 pub const ERR_CHANNEL_FULL: &str = "channel-full";
 pub const ERR_NOT_IN_VOICE: &str = "not-in-voice";
+/// A `VoiceJoin` whose session KEM key signature does not verify. Unlike
+/// `bad-signature` (login/register) it is an ordinary request error.
+pub const ERR_BAD_KEM_SIGNATURE: &str = "bad-kem-signature";
 
 /// True for error codes after which the server closes the socket (after
 /// sending the error). It does not by itself mean "stop for good": the client
@@ -506,7 +509,20 @@ mod tests {
         for c in [ERR_PROTOCOL_MISMATCH, ERR_BAD_SIGNATURE, ERR_UNKNOWN_USER, ERR_SUPERSEDED, ERR_LEFT, ERR_TOO_MANY_ATTEMPTS] {
             assert!(is_terminal(c));
         }
-        for c in [ERR_BAD_INVITE, ERR_BAD_PASSWORD, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LIMIT, ERR_NOT_FOUND, ERR_NOT_EMPTY, ERR_LAST_OWNER] {
+        for c in [
+            ERR_BAD_INVITE,
+            ERR_BAD_PASSWORD,
+            ERR_BAD_OWNER_CODE,
+            ERR_FORBIDDEN,
+            ERR_INVALID,
+            ERR_LIMIT,
+            ERR_NOT_FOUND,
+            ERR_NOT_EMPTY,
+            ERR_LAST_OWNER,
+            ERR_CHANNEL_FULL,
+            ERR_NOT_IN_VOICE,
+            ERR_BAD_KEM_SIGNATURE,
+        ] {
             assert!(!is_terminal(c));
         }
     }

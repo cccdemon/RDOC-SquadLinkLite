@@ -25,7 +25,7 @@ use rand::RngCore;
 use singularity_protocol::voice::{kem_sig_payload, parse_sid, KEM_CT_LEN, WRAPPED_KEY_LEN};
 use singularity_protocol::{
     is_terminal, login_payload, perm, register_payload, Category, Channel, ChannelKind, ClientFrame, ClientMsg, Member, ServerMsg,
-    VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_NOT_IN_VOICE,
+    VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_NOT_IN_VOICE,
     ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER, KEM_PUB_LEN, NONCE_LEN, SIGN_PUB_LEN,
     SINGULARITY_PROTOCOL_VERSION,
 };
@@ -36,7 +36,7 @@ use crate::db::Db;
 use crate::hub::{ConnId, Hub};
 use crate::store::{self, ServerMeta, StoreError};
 use crate::throttle::{Throttle, CONN_MAX_FAILURES};
-use crate::voice::{LeaveOutcome, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_SUPERSEDED};
+use crate::voice::{LeaveOutcome, Renewal, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
 use crate::{unix_now, Limits};
 
 /// Set as BOTH max_message_size and max_frame_size on the upgrade, so an
@@ -685,11 +685,8 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|v| *v).await;
 }
 
-/// Whether sending `msg` ends the connection. `bad-signature` as the reply to
-/// a request after Welcome only refuses a `VoiceJoin` (its session KEM
-/// signature); the login signature was checked before Welcome.
 fn is_terminal_error(msg: &ServerMsg) -> bool {
-    matches!(msg, ServerMsg::Error { code, req, .. } if is_terminal(code) && !(code == ERR_BAD_SIGNATURE && req.is_some()))
+    matches!(msg, ServerMsg::Error { code, .. } if is_terminal(code))
 }
 
 /// The authenticated loop. Returns when the socket should be closed.
@@ -849,10 +846,7 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             match structure(st, ClientMsg::DeleteChannel { id }).await {
                 Ok(events) => {
                     s.reply(ServerMsg::Ok { req });
-                    for user_id in st.voice.drop_channel(&gone) {
-                        st.hub.send_to(&user_id, ServerMsg::VoiceEnded { reason: ENDED_CHANNEL_DELETED.into() });
-                        st.hub.broadcast(&ServerMsg::VoiceState { user_id, state: None });
-                    }
+                    voice_ended(st, st.voice.drop_channel(&gone), ENDED_CHANNEL_DELETED);
                     for e in &events {
                         st.hub.broadcast(e);
                     }
@@ -1031,6 +1025,28 @@ fn voice_left(st: &AppState, user_id: &str, out: &LeaveOutcome) {
     st.hub.broadcast(&ServerMsg::VoiceState { user_id: user_id.to_string(), state: None });
 }
 
+/// The server took `users` out of voice together (their room is gone, so
+/// there is nobody left to send `VoicePeerLeft` to): `VoiceEnded` to each,
+/// `VoiceState{None}` to everyone. Caller holds `st.mutate`.
+fn voice_ended(st: &AppState, users: Vec<String>, reason: &str) {
+    for user_id in users {
+        st.hub.send_to(&user_id, ServerMsg::VoiceEnded { reason: reason.into() });
+        st.hub.broadcast(&ServerMsg::VoiceState { user_id, state: None });
+    }
+}
+
+/// Sends what a secret renewal produced. Caller holds `st.mutate`.
+fn send_renewal(st: &AppState, renewal: Renewal) {
+    match renewal {
+        Renewal::Secret { secret, occupants } => {
+            for u in &occupants {
+                st.hub.send_to(u, ServerMsg::VoiceSecret { secret: secret.clone() });
+            }
+        }
+        Renewal::Reset { removed } => voice_ended(st, removed, ENDED_RESET),
+    }
+}
+
 /// The socket ended: its voice session ends too, unless the connection was
 /// superseded or the user left the server (those paths ended it already, and
 /// the user's voice may belong to a successor by now).
@@ -1089,7 +1105,7 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
         return s.reply(error(Some(req), ERR_INVALID, "not a voice channel"));
     }
     if !verify(&sign_pub, &kem_sig_payload(&channel.id, &sid, &kem), &kem_sig) {
-        return s.reply(error(Some(req), ERR_BAD_SIGNATURE, "session key signature does not verify"));
+        return s.reply(error(Some(req), ERR_BAD_KEM_SIGNATURE, "session key signature does not verify"));
     }
     // A superseded connection must not (re)enter voice: its successor's
     // cleanup may have run already.
@@ -1124,10 +1140,13 @@ fn plausible_b64(s: &str, len: usize) -> bool {
 }
 
 /// Relays sender keys inside an E2E channel. The entries are checked for
-/// shape only (bounding what a member can push through the server); their
-/// content is the clients' business. No DB, no global lock.
+/// shape only, and each recipient may appear once (bounding what a member
+/// can push through the server); their content is the clients' business.
+/// No DB, no global lock.
 fn voice_keys(st: &AppState, s: &Session, req: u32, keys: Vec<VoiceKeyOut>) {
+    let mut seen = std::collections::HashSet::new();
     let shaped = keys.len() <= MAX_VOICE_KEYS
+        && keys.iter().all(|k| seen.insert(k.to.as_str()))
         && keys.iter().all(|k| {
             plausible_b64(&k.wrapped, WRAPPED_KEY_LEN)
                 && plausible_b64(&k.sig, SIG_LEN)
@@ -1165,17 +1184,16 @@ async fn set_voice_encryption(st: &AppState, s: &Session, req: u32, channel_id: 
         Err(e) => return s.fail(req, e),
     };
     s.reply(ServerMsg::Ok { req });
-    let secret = st.voice.mode_changed(&channel_id, on);
+    // Read before the renewal: a reset empties the room.
     let occupants = st.voice.occupant_ids(&channel_id);
+    let renewal = st.voice.mode_changed(&channel_id, on);
     st.hub.broadcast(&ServerMsg::ChannelUpserted { channel });
     let changed = ServerMsg::VoiceModeChanged { channel_id, e2e: on, by: s.user_id.clone() };
     for u in &occupants {
         st.hub.send_to(u, changed.clone());
     }
-    if let Some(secret) = secret {
-        for u in &occupants {
-            st.hub.send_to(u, ServerMsg::VoiceSecret { secret: secret.clone() });
-        }
+    if let Some(renewal) = renewal {
+        send_renewal(st, renewal);
     }
 }
 
@@ -1183,11 +1201,14 @@ async fn set_voice_encryption(st: &AppState, s: &Session, req: u32, channel_id: 
 /// occupants. Under `mutate`, so a rotation cannot overtake a `VoiceJoined`
 /// that carried the previous secret.
 pub(crate) async fn rotate_secrets(st: &AppState) {
+    // Cheap check first, so the global lock is only taken when needed. A
+    // rotation that becomes due right after is caught on the next tick.
+    if !st.voice.any_rotation_due(Instant::now()) {
+        return;
+    }
     let _order = st.mutate.lock().await;
-    for (_, secret, occupants) in st.voice.rotate_due(Instant::now()) {
-        for u in &occupants {
-            st.hub.send_to(u, ServerMsg::VoiceSecret { secret: secret.clone() });
-        }
+    for (_, renewal) in st.voice.rotate_due(Instant::now()) {
+        send_renewal(st, renewal);
     }
 }
 
@@ -2709,7 +2730,7 @@ mod tests {
         let ch = w.v1.id.clone();
         let a = &mut w.m[0].0;
         let other = SigningKey::from_bytes(&[5u8; 32]);
-        assert_eq!(code(&voice_join_as(a, &ch, new_sid(), &other).await), ERR_BAD_SIGNATURE);
+        assert_eq!(code(&voice_join_as(a, &ch, new_sid(), &other).await), ERR_BAD_KEM_SIGNATURE);
         let req = a.send(ClientMsg::Ping).await;
         assert_eq!(a.next().await, ServerMsg::Pong { req }, "the connection stays usable");
         // A signature over another channel does not count either.
@@ -2720,7 +2741,9 @@ mod tests {
             *channel_id = ch.clone();
         }
         let req = a.send(msg).await;
-        assert_eq!(err_code(&a.next().await, req), ERR_BAD_SIGNATURE);
+        assert_eq!(err_code(&a.next().await, req), ERR_BAD_KEM_SIGNATURE);
+        let req = a.send(ClientMsg::Ping).await;
+        assert_eq!(a.next().await, ServerMsg::Pong { req }, "still usable");
         // Malformed sid or KEM key: invalid.
         for (sid, kem) in [("XYZ".to_string(), B64.encode([0u8; KEM_PUB_LEN])), (hex::encode(new_sid()).to_uppercase(), B64.encode([0u8; KEM_PUB_LEN])), (hex::encode(new_sid()), B64.encode([0u8; 32]))] {
             let req = a.send(ClientMsg::VoiceJoin { channel_id: ch.clone(), sid, kem_pub: kem, kem_sig: B64.encode([0u8; 64]) }).await;
@@ -2979,11 +3002,11 @@ mod tests {
         bad_kem.kem = Some(B64.encode([1u8; 1088]));
         let mut bad_sig = key_out(&b_id, false);
         bad_sig.sig = "not base64!".into();
-        for k in [short, bad_kem, bad_sig] {
+        for k in [short, bad_kem, bad_sig, key_out(&b_id, false)] {
             let req = a.send(ClientMsg::VoiceKeys { keys: vec![key_out(&b_id, false), k] }).await;
             assert_eq!(err_code(&a.next().await, req), ERR_INVALID);
         }
-        assert!(w.m[1].0.quiet(200).await, "a refused message relays nothing, not even its valid entries");
+        assert!(w.m[1].0.quiet(200).await, "a refused message relays nothing, not even its valid entries (also: one entry per recipient)");
 
         // Standard mode: no key messages.
         set_e2e(&mut w.o, &ch2, false).await;
