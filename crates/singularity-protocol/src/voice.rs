@@ -23,6 +23,10 @@ pub const SID_LEN: usize = 8;
 /// sid + ctr + AEAD tag.
 pub const OUTER_OVERHEAD: usize = 8 + 8 + 16;
 pub const TARGET_CHANNEL: u8 = 0;
+/// X25519 ephemeral public key ‖ ML-KEM-768 ciphertext.
+pub const KEM_CT_LEN: usize = 32 + 1088;
+/// Wrapped 32-byte sender key plus its AEAD tag.
+pub const WRAPPED_KEY_LEN: usize = 32 + 16;
 
 const TAG_LEN: usize = 16;
 const INNER_HEADER: usize = 1 + 4 + 4;
@@ -201,17 +205,22 @@ pub fn bundle_entries(bundle: &[u8]) -> impl Iterator<Item = (u16, Inner<'_>)> {
 
 /// Packs `(speaker, inner bytes)` into as few bodies as possible, each ≤
 /// `max_body` bytes. Frames are kept in order. An entry that cannot fit even
-/// alone in a body (or whose length does not fit 16 bits) is dropped; valid
-/// inner frames are far below that size.
+/// alone in a body (or whose length does not fit 16 bits) is a caller bug:
+/// it trips a debug assertion and is dropped in release builds. Valid inner
+/// frames are far below that size.
 pub fn pack_bundles<'a>(frames: impl Iterator<Item = (u16, &'a [u8])>, max_body: usize) -> Vec<Vec<u8>> {
     let mut bodies = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
     for (speaker, inner) in frames {
-        let Ok(len) = u16::try_from(inner.len()) else { continue };
         let entry = ENTRY_HEADER + inner.len();
-        if 1 + entry > max_body {
-            continue;
-        }
+        let len = match u16::try_from(inner.len()) {
+            // The body also needs its kind byte.
+            Ok(len) if entry < max_body => len,
+            _ => {
+                debug_assert!(false, "bundle entry of {entry} bytes cannot fit in {max_body}");
+                continue;
+            }
+        };
         if !cur.is_empty() && cur.len() + entry > max_body {
             bodies.push(std::mem::take(&mut cur));
         }
@@ -326,6 +335,9 @@ impl ReplayWindow {
 }
 
 /// `b"subraum-singularity-voice-kem-v1" ‖ channel_id ‖ 0 ‖ sid ‖ kem_pub`
+///
+/// `channel_id` must not contain a 0 byte (ids are server-generated
+/// UUIDs / hex), or the separator becomes ambiguous.
 pub fn kem_sig_payload(channel_id: &str, sid: &[u8; 8], kem_pub: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(KEM_SIG_LABEL.len() + channel_id.len() + 1 + SID_LEN + kem_pub.len());
     v.extend_from_slice(KEM_SIG_LABEL);
@@ -338,17 +350,31 @@ pub fn kem_sig_payload(channel_id: &str, sid: &[u8; 8], kem_pub: &[u8]) -> Vec<u
 
 /// `b"subraum-singularity-voice-key-v1" ‖ channel_id ‖ 0 ‖ from_sid ‖ to_sid ‖ epoch ‖ len16(kem) ‖ kem ‖ wrapped`
 ///
-/// # Panics
-/// If `kem` is longer than 65535 bytes (a KEM ciphertext never is).
+/// `kem: None` encodes as a zero length and no bytes. Its inputs may come
+/// from the network (signature verification), so the builder is total:
+/// `None` if a present `kem` is not `KEM_CT_LEN` bytes or `wrapped` is not
+/// `WRAPPED_KEY_LEN` bytes. With a fixed non-zero `kem` length, `None` and
+/// `Some` never yield the same bytes.
+///
+/// `channel_id` must not contain a 0 byte (ids are server-generated
+/// UUIDs / hex), or the separator becomes ambiguous.
 pub fn key_sig_payload(
     channel_id: &str,
     from_sid: &[u8; 8],
     to_sid: &[u8; 8],
     epoch: u32,
-    kem: &[u8],
+    kem: Option<&[u8]>,
     wrapped: &[u8],
-) -> Vec<u8> {
-    let kem_len = u16::try_from(kem.len()).expect("KEM ciphertext fits 16 bits");
+) -> Option<Vec<u8>> {
+    let kem = match kem {
+        Some(k) if k.len() == KEM_CT_LEN => k,
+        Some(_) => return None,
+        None => &[],
+    };
+    if wrapped.len() != WRAPPED_KEY_LEN {
+        return None;
+    }
+    let kem_len = u16::try_from(kem.len()).ok()?;
     let mut v = Vec::new();
     v.extend_from_slice(KEY_SIG_LABEL);
     v.extend_from_slice(channel_id.as_bytes());
@@ -359,10 +385,13 @@ pub fn key_sig_payload(
     v.extend_from_slice(&kem_len.to_be_bytes());
     v.extend_from_slice(kem);
     v.extend_from_slice(wrapped);
-    v
+    Some(v)
 }
 
 /// `channel_id ‖ 0 ‖ sender_user_id ‖ 0 ‖ sender_sid ‖ flags ‖ epoch`
+///
+/// Neither id may contain a 0 byte (ids are server-generated UUIDs / hex),
+/// or the separators become ambiguous.
 pub fn frame_aad(channel_id: &str, sender: &str, sender_sid: &[u8; 8], e2e: bool, epoch: u32) -> Vec<u8> {
     let mut v = Vec::with_capacity(channel_id.len() + sender.len() + 2 + SID_LEN + 1 + 4);
     v.extend_from_slice(channel_id.as_bytes());
@@ -591,28 +620,59 @@ mod tests {
 
     #[test]
     fn key_sig_payload_layout() {
-        let base = key_sig_payload("ch", &[1; 8], &[2; 8], 0x0102_0304, &[5, 6], &[7]);
+        let (kem, wrapped) = ([5u8; KEM_CT_LEN], [7u8; WRAPPED_KEY_LEN]);
+        let (kem2, wrapped2) = ([6u8; KEM_CT_LEN], [8u8; WRAPPED_KEY_LEN]);
+        let build = |ch: &str, from: u8, to: u8, ep: u32, kem: Option<&[u8]>, wrapped: &[u8]| {
+            key_sig_payload(ch, &[from; 8], &[to; 8], ep, kem, wrapped).unwrap()
+        };
+        let base = build("ch", 1, 2, 0x0102_0304, Some(&kem), &wrapped);
         let mut want = b"subraum-singularity-voice-key-v1".to_vec();
         want.extend(b"ch\0");
         want.extend([1; 8]);
         want.extend([2; 8]);
         want.extend([1, 2, 3, 4]);
-        want.extend([0, 2, 5, 6]);
-        want.extend([7]);
+        want.extend((KEM_CT_LEN as u16).to_be_bytes());
+        want.extend(kem);
+        want.extend(wrapped);
         assert_eq!(base, want);
         assert_each_field_matters(
             &base,
             &[
-                key_sig_payload("cx", &[1; 8], &[2; 8], 0x0102_0304, &[5, 6], &[7]),
-                key_sig_payload("ch", &[9; 8], &[2; 8], 0x0102_0304, &[5, 6], &[7]),
-                key_sig_payload("ch", &[1; 8], &[9; 8], 0x0102_0304, &[5, 6], &[7]),
-                key_sig_payload("ch", &[1; 8], &[2; 8], 0x0102_0305, &[5, 6], &[7]),
-                key_sig_payload("ch", &[1; 8], &[2; 8], 0x0102_0304, &[5, 9], &[7]),
-                key_sig_payload("ch", &[1; 8], &[2; 8], 0x0102_0304, &[5, 6], &[8]),
-                // Moving a byte from kem to wrapped must change it (length prefix).
-                key_sig_payload("ch", &[1; 8], &[2; 8], 0x0102_0304, &[5], &[6, 7]),
+                build("cx", 1, 2, 0x0102_0304, Some(&kem), &wrapped),
+                build("ch", 9, 2, 0x0102_0304, Some(&kem), &wrapped),
+                build("ch", 1, 9, 0x0102_0304, Some(&kem), &wrapped),
+                build("ch", 1, 2, 0x0102_0305, Some(&kem), &wrapped),
+                build("ch", 1, 2, 0x0102_0304, Some(&kem2), &wrapped),
+                build("ch", 1, 2, 0x0102_0304, Some(&kem), &wrapped2),
+                build("ch", 1, 2, 0x0102_0304, None, &wrapped),
             ],
         );
+        // An absent kem is a zero length prefix and no bytes.
+        let none = build("ch", 1, 2, 0x0102_0304, None, &wrapped);
+        let mut want_none = want[..want.len() - 2 - KEM_CT_LEN - WRAPPED_KEY_LEN].to_vec();
+        want_none.extend([0, 0]);
+        want_none.extend(wrapped);
+        assert_eq!(none, want_none);
+    }
+
+    #[test]
+    fn key_sig_payload_rejects_wrong_lengths_without_panicking() {
+        let wrapped = [7u8; WRAPPED_KEY_LEN];
+        let huge = vec![0u8; 70_000];
+        assert!(key_sig_payload("ch", &[1; 8], &[2; 8], 1, Some(&huge), &wrapped).is_none());
+        assert!(key_sig_payload("ch", &[1; 8], &[2; 8], 1, Some(&[0u8; KEM_CT_LEN - 1]), &wrapped).is_none());
+        assert!(key_sig_payload("ch", &[1; 8], &[2; 8], 1, Some(&[]), &wrapped).is_none());
+        assert!(key_sig_payload("ch", &[1; 8], &[2; 8], 1, None, &wrapped[1..]).is_none());
+        assert!(key_sig_payload("ch", &[1; 8], &[2; 8], 1, None, &huge).is_none());
+        assert!(key_sig_payload("ch", &[1; 8], &[2; 8], 1, None, &[]).is_none());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "cannot fit")]
+    fn pack_bundles_flags_an_entry_that_cannot_fit_in_debug_builds() {
+        let inner = [0u8; 200];
+        let _ = pack_bundles(std::iter::once((1u16, &inner[..])), 100);
     }
 
     #[test]
