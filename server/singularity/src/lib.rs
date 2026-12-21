@@ -360,9 +360,25 @@ pub(crate) mod test_util {
             }
         }
 
+        /// Reads until the stream has ended (bounded), which also flushes
+        /// tungstenite's reply to a server Close.
+        pub async fn drain(&mut self) {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async { while let Some(Ok(_)) = self.ws.next().await {} }).await;
+        }
+
         /// True if nothing arrives within `ms`.
         pub async fn quiet(&mut self, ms: u64) -> bool {
             tokio::time::timeout(Duration::from_millis(ms), self.ws.next()).await.is_err()
+        }
+    }
+
+    /// Waits (up to 3 s) until the Gate holds exactly `n` sockets: a client
+    /// can see its close or Welcome before the server task releases the slot.
+    pub async fn wait_unauth(run: &Running, n: usize) {
+        let t = std::time::Instant::now();
+        while run.unauth_count() != n {
+            assert!(t.elapsed() < Duration::from_secs(3), "unauth_count stuck at {}, want {n}", run.unauth_count());
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 

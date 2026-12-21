@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::codes::password_matches;
 use crate::db::Db;
-use crate::hub::Hub;
+use crate::hub::{ConnId, Hub};
 use crate::store::{self, ServerMeta, StoreError};
 use crate::throttle::{Throttle, CONN_MAX_FAILURES};
 use crate::{unix_now, Limits};
@@ -202,26 +202,36 @@ async fn close(sink: &mut Sink, stream: &mut Stream) {
     let _ = tokio::time::timeout(CLOSE_LINGER, async { while recv_text(stream).await.is_some() {} }).await;
 }
 
+/// A socket in the unauthenticated phase. Every read and write — including a
+/// refusal and its close handshake — ends by `deadline` (the handshake
+/// timeout), so the Gate slot is released by then. Only DB calls are not
+/// cancelled: they are short, and cutting one off mid-way could leave a
+/// registration done whose Welcome never went out.
 struct Conn {
     sink: Sink,
     stream: Stream,
+    deadline: tokio::time::Instant,
 }
 
 impl Conn {
     async fn send(&mut self, msg: &ServerMsg) -> bool {
-        send(&mut self.sink, msg).await
+        tokio::time::timeout_at(self.deadline, send(&mut self.sink, msg)).await.unwrap_or(false)
     }
 
-    /// Next text frame before `deadline`; None on close or timeout.
-    async fn recv_by(&mut self, deadline: tokio::time::Instant) -> Option<String> {
-        tokio::time::timeout_at(deadline, recv_text(&mut self.stream)).await.ok().flatten()
+    /// Next text frame before the deadline; None on close or timeout.
+    async fn recv(&mut self) -> Option<String> {
+        tokio::time::timeout_at(self.deadline, recv_text(&mut self.stream)).await.ok().flatten()
     }
 
-    /// Sends the error and closes.
+    /// Sends the error and closes, all by the deadline.
     async fn refuse(&mut self, req: Option<u32>, code: &str, text: &str) {
-        if self.send(&error(req, code, text)).await {
-            close(&mut self.sink, &mut self.stream).await;
-        }
+        let Conn { sink, stream, deadline } = self;
+        let _ = tokio::time::timeout_at(*deadline, async {
+            if send(sink, &error(req, code, text)).await {
+                close(sink, stream).await;
+            }
+        })
+        .await;
     }
 }
 
@@ -232,11 +242,11 @@ enum Joined {
 
 async fn handle_socket(socket: WebSocket, st: Arc<AppState>, ip: String, guard: GateGuard) {
     let (sink, stream) = socket.split();
-    let mut conn = Conn { sink, stream };
-    let mut stop = st.shutdown.clone();
     let deadline = tokio::time::Instant::now() + st.limits.handshake_timeout;
+    let mut conn = Conn { sink, stream, deadline };
+    let mut stop = st.shutdown.clone();
     let joined = tokio::select! {
-        j = handshake(&mut conn, &st, &ip, deadline) => j,
+        j = handshake(&mut conn, &st, &ip) => j,
         _ = stopped(&mut stop) => None,
     };
     // A timed-out or refused socket is simply dropped here.
@@ -247,12 +257,12 @@ async fn handle_socket(socket: WebSocket, st: Arc<AppState>, ip: String, guard: 
 
 /// Steps 1–3: Hello, Challenge, Register/Login. Refusals are sent and the
 /// socket closed in here; None means "drop it".
-async fn handshake(conn: &mut Conn, st: &AppState, ip: &str, deadline: tokio::time::Instant) -> Option<Joined> {
+async fn handshake(conn: &mut Conn, st: &AppState, ip: &str) -> Option<Joined> {
     if st.throttle.blocked(ip, Instant::now()) {
         conn.refuse(None, ERR_TOO_MANY_ATTEMPTS, "too many failed attempts").await;
         return None;
     }
-    let first = conn.recv_by(deadline).await?;
+    let first = conn.recv().await?;
     match serde_json::from_str::<ClientFrame>(&first) {
         Ok(ClientFrame { msg: ClientMsg::Hello { proto }, .. }) if proto == SINGULARITY_PROTOCOL_VERSION => {}
         Ok(ClientFrame { req, msg: ClientMsg::Hello { .. } }) => {
@@ -294,7 +304,7 @@ async fn handshake(conn: &mut Conn, st: &AppState, ip: &str, deadline: tokio::ti
 
     let mut failures = 0u32;
     loop {
-        let text = conn.recv_by(deadline).await?;
+        let text = conn.recv().await?;
         let Ok(frame) = serde_json::from_str::<ClientFrame>(&text) else {
             conn.refuse(None, ERR_INVALID, "malformed frame").await;
             return None;
@@ -449,54 +459,68 @@ pub(crate) enum Flow {
 
 /// Step 4–6: attach, Welcome, announce, then the authenticated loop until the
 /// socket ends; then detach and, if the user went offline, announce that.
-async fn session(conn: Conn, st: &AppState, joined: Joined, guard: GateGuard) {
-    let Conn { mut sink, mut stream } = conn;
+async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard) {
     let user_id = match &joined {
         Joined::Registered(m) => m.user_id.clone(),
         Joined::LoggedIn(id) => id.clone(),
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (conn_id, old) = st.hub.attach(&user_id, tx.clone());
-    let superseded = old.is_some();
     if let Some(old) = old {
         let _ = old.send(error(None, ERR_SUPERSEDED, "signed in from another connection"));
     }
 
     // Events pushed after `attach` wait in `rx` until Welcome is written, so
     // Welcome is always first; re-applying one already in the snapshot is idempotent.
+    // The Welcome write is still part of the handshake, so it is bounded by its deadline.
     let hub = st.hub.clone();
     let uid = user_id.clone();
     let snap = st.db.call(move |c| Ok(store::snapshot(c, &uid, &|id| hub.is_online(id))?)).await;
     let welcomed = match snap {
-        Ok(snapshot) => send(&mut sink, &ServerMsg::Welcome { user_id: user_id.clone(), snapshot }).await,
+        Ok(snapshot) => conn.send(&ServerMsg::Welcome { user_id: user_id.clone(), snapshot }).await,
         Err(e) => {
             tracing::warn!("snapshot: {e:#}");
-            let _ = send(&mut sink, &error(None, ERR_INVALID, "internal error")).await;
+            conn.refuse(None, ERR_INVALID, "internal error").await;
             false
         }
     };
+    let Conn { mut sink, mut stream, .. } = conn;
     if welcomed {
         guard.promote();
-        match joined {
-            Joined::Registered(mut member) => {
-                member.online = true;
-                st.hub.broadcast_except(&user_id, &ServerMsg::MemberUpserted { member });
-            }
-            // A supersede is not a presence change: the user never went offline.
-            Joined::LoggedIn(_) if !superseded => {
-                st.hub.broadcast_except(&user_id, &ServerMsg::Presence { user_id: user_id.clone(), online: true });
-            }
-            Joined::LoggedIn(_) => {}
-        }
+        announce(&st.hub, &user_id, conn_id, joined);
         let mut s = Session { user_id: user_id.clone(), tx };
         run(st, &mut s, &mut sink, &mut stream, &mut rx).await;
+        close(&mut sink, &mut stream).await;
+    } else {
+        drop(guard);
     }
 
-    close(&mut sink, &mut stream).await;
     if st.hub.detach_offline(&user_id, conn_id) {
         let uid = user_id.clone();
         if let Err(e) = st.db.call(move |c| Ok(store::touch_last_seen(c, &uid, unix_now())?)).await {
             tracing::warn!("touch_last_seen: {e:#}");
+        }
+    }
+}
+
+/// Tells the others about this connection, after its Welcome. The hub decides
+/// atomically whether the user's arrival still has to be announced: a
+/// supersede before the predecessor announced hands that duty to this
+/// connection, and a supersede after it is no presence change at all.
+fn announce(hub: &Hub, user_id: &str, conn_id: ConnId, joined: Joined) {
+    match joined {
+        Joined::Registered(mut member) => {
+            member.online = true;
+            let msg = ServerMsg::MemberUpserted { member: member.clone() };
+            if !hub.announce(user_id, conn_id, &msg) {
+                // Already superseded: the successor announces presence, but
+                // the others still need to learn the member exists.
+                member.online = hub.is_online(user_id);
+                hub.broadcast_except(user_id, &ServerMsg::MemberUpserted { member });
+            }
+        }
+        Joined::LoggedIn(_) => {
+            hub.announce(user_id, conn_id, &ServerMsg::Presence { user_id: user_id.to_string(), online: true });
         }
     }
 }
@@ -571,7 +595,7 @@ mod tests {
     use singularity_protocol::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{client_ip, Gate, GateGuard, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS, MAX_UNAUTH_CONNS_PER_IP};
+    use super::{client_ip, Gate, GateGuard, CLOSE_LINGER, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS, MAX_UNAUTH_CONNS_PER_IP};
     use crate::test_util::*;
     use crate::{start, Limits};
 
@@ -770,10 +794,25 @@ mod tests {
             other => panic!("expected superseded, got {other:?}"),
         }
         c1.expect_closed().await;
+        // Keep polling so the client's Close reply goes out and the old task
+        // runs its (stale) cleanup now rather than after the close linger.
+        c1.drain().await;
 
-        assert!(w.quiet(300).await, "the watcher must see no presence change");
+        // Longer than CLOSE_LINGER: the stale cleanup has run inside this window either way.
+        assert!(w.quiet(CLOSE_LINGER.as_millis() as u64 + 500).await, "the watcher must see no presence change");
         let req = c2.send(ClientMsg::Ping).await;
         assert_eq!(c2.next().await, ServerMsg::Pong { req });
+
+        // The hub still has A: a newcomer's snapshot lists A as online.
+        let code = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        match n.register(&ch, &code, None, "Newcomer").await {
+            ServerMsg::Welcome { snapshot, .. } => {
+                let a = snapshot.members.iter().find(|m| m.user_id == a_id).expect("A is a member");
+                assert!(a.online, "A must still be online after the stale cleanup");
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -878,7 +917,7 @@ mod tests {
 
         let (mut c, _) = hello(&run).await;
         c.expect_closed().await;
-        assert_eq!(run.unauth_count(), 0);
+        wait_unauth(&run, 0).await;
     }
 
     #[tokio::test]
@@ -923,7 +962,7 @@ mod tests {
         for i in 0..MAX_UNAUTH_CONNS_PER_IP + 1 {
             members.push(member(&run, &format!("M{i}")).await.0);
         }
-        assert_eq!(run.unauth_count(), 0);
+        wait_unauth(&run, 0).await;
         for m in &mut members {
             let req = m.send(ClientMsg::Ping).await;
             // Skip the MemberUpserted/presence events of later members.
