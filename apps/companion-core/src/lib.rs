@@ -52,6 +52,9 @@ pub struct Participant {
     /// no audio, no chat and no channel announces reach them — the UI must say
     /// so rather than showing a member who is silently mute.
     pub linked: bool,
+    /// How this member's audio currently reaches us ("home" | "channel" |
+    /// "all"); None while they are silent and always on our own row.
+    pub heard: Option<target::Heard>,
 }
 
 /// Events the engine pushes to the frontend.
@@ -115,6 +118,8 @@ pub(crate) enum MeshEvent {
     /// are the authority — it's how a late-joining authority learns the live
     /// generation instead of restarting the counter at 1.
     RoomGen { from: String, gen: u32 },
+    /// How a peer's audio is currently played (None: gone silent).
+    Heard { peer: String, kind: Option<target::Heard> },
 }
 
 /// Default channel (frequency) every client starts on.
@@ -823,6 +828,14 @@ struct Member {
     last_relink: Option<std::time::Instant>,
     /// Whether the user has already been told about this dead link.
     link_warned: bool,
+    /// How this peer's audio is currently played; None while silent.
+    heard: Option<target::Heard>,
+}
+
+/// The radio click marks the moment audio becomes audible, not the server's
+/// PTT message: only the silent-to-heard transition clicks.
+fn click_on_heard(old: Option<target::Heard>, new: Option<target::Heard>) -> bool {
+    old.is_none() && new.is_some()
 }
 
 impl Member {
@@ -838,6 +851,7 @@ impl Member {
             down_since: Some(std::time::Instant::now()),
             last_relink: None,
             link_warned: false,
+            heard: None,
         }
     }
 }
@@ -860,6 +874,7 @@ fn emit_roster(
         secure: true, // our own row: we always hold the crypto
         fingerprint: None,
         linked: true,
+        heard: None,
     }];
     let mut others: Vec<Participant> = members
         .iter()
@@ -873,6 +888,7 @@ fn emit_roster(
             secure: m.secure,
             fingerprint: m.fingerprint.clone().filter(|_| m.secure),
             linked: m.linked,
+            heard: m.heard,
         })
         .collect();
     others.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1219,11 +1235,10 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                         ServerMsg::Answer { from, sdp } => { let _ = mesh.on_answer(&from, sdp).await; }
                         ServerMsg::Ice { from, candidate } => { mesh.on_ice(&from, candidate).await; }
                         ServerMsg::Ptt { user_id, active } => {
-                            let was = members.get(&user_id).map(|m| m.speaking).unwrap_or(false);
                             if let Some(m) = members.get_mut(&user_id) { m.speaking = active; }
-                            // Onset of an incoming transmission → local "Funk-Klick",
-                            // but only for peers on MY channel (off-channel is muted).
-                            if active && !was && chan.hears(&user_id) { earcon_loop.click(); }
+                            // The click now fires on audible onset (MeshEvent::Heard).
+                            // End of transmission clears the marker at once.
+                            if !active { if let Some(m) = members.get_mut(&user_id) { m.heard = None; } }
                             emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                         }
                         ServerMsg::Rekey { by } => {
@@ -1278,6 +1293,13 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                         Some(MeshEvent::Badge { peer, badge }) => {
                             if let Some(m) = members.get_mut(&peer) { m.badge = Some(badge); }
                             emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
+                        }
+                        Some(MeshEvent::Heard { peer, kind }) => {
+                            if let Some(m) = members.get_mut(&peer) {
+                                if click_on_heard(m.heard, kind) { earcon_loop.click(); }
+                                m.heard = kind;
+                                emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
+                            }
                         }
                         Some(MeshEvent::Link { peer, up }) => {
                             if let Some(m) = members.get_mut(&peer) {
@@ -2433,5 +2455,46 @@ mod coordinator_tests {
             KeyAction::SendGen { peer: "b".into(), gen: 1 },
         ])
         .await;
+    }
+}
+
+#[cfg(test)]
+mod heard_signal_tests {
+    use super::*;
+
+    fn row(heard: Option<target::Heard>) -> Participant {
+        Participant {
+            user_id: "u".into(),
+            name: "n".into(),
+            you: false,
+            badge: None,
+            speaking: false,
+            channel: "Funk 1".into(),
+            secure: true,
+            fingerprint: None,
+            linked: true,
+            heard,
+        }
+    }
+
+    #[test]
+    fn participant_serializes_heard_lowercase() {
+        let j = serde_json::to_value(row(Some(target::Heard::Channel))).unwrap();
+        assert_eq!(j["heard"], "channel");
+        let j = serde_json::to_value(row(Some(target::Heard::All))).unwrap();
+        assert_eq!(j["heard"], "all");
+        let j = serde_json::to_value(row(Some(target::Heard::Home))).unwrap();
+        assert_eq!(j["heard"], "home");
+        let j = serde_json::to_value(row(None)).unwrap();
+        assert!(j["heard"].is_null());
+    }
+
+    #[test]
+    fn click_only_on_audible_onset() {
+        use target::Heard::*;
+        assert!(click_on_heard(None, Some(Home)));
+        assert!(!click_on_heard(Some(Home), Some(All)));
+        assert!(!click_on_heard(Some(All), None));
+        assert!(!click_on_heard(None, None));
     }
 }

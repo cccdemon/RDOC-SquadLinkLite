@@ -407,13 +407,15 @@ impl Mesh {
         let pid = peer.to_string();
         let chan_rt = self.chan.clone();
         let room_rt = self.room.clone();
+        let heard_tx = self.events.clone();
         pc.on_track(Box::new(move |track: Arc<TrackRemote>, _, _| {
             let dtx = dtx.clone();
             let pid = pid.clone();
             let chan_rt = chan_rt.clone();
             let room_rt = room_rt.clone();
+            let heard_tx = heard_tx.clone();
             Box::pin(async move {
-                tokio::spawn(read_track(track, pid, dtx, chan_rt, room_rt));
+                tokio::spawn(read_track(track, pid, dtx, chan_rt, room_rt, heard_tx));
             })
         }));
 
@@ -777,20 +779,76 @@ pub(crate) fn admit_payload(
     Some((heard, Bytes::copy_from_slice(opus)))
 }
 
+/// Silence on the played path after which a peer stops counting as heard.
+pub(crate) const HEARD_IDLE: Duration = Duration::from_millis(1500);
+
+/// Per-track state machine behind the roster's "heard" marker: remembers how
+/// the last played packet was addressed and reports only changes.
+#[derive(Default)]
+pub(crate) struct HeardTracker {
+    last: Option<Heard>,
+}
+
+impl HeardTracker {
+    /// A packet was played. Returns the event to send when the kind changed.
+    pub(crate) fn played(&mut self, kind: Heard) -> Option<Option<Heard>> {
+        if self.last == Some(kind) {
+            return None;
+        }
+        self.last = Some(kind);
+        Some(Some(kind))
+    }
+
+    /// `HEARD_IDLE` passed without a played packet.
+    pub(crate) fn idle(&mut self) -> Option<Option<Heard>> {
+        self.last.take().map(|_| None)
+    }
+
+    pub(crate) fn is_holding(&self) -> bool {
+        self.last.is_some()
+    }
+}
+
 async fn read_track(
     track: Arc<TrackRemote>,
     peer: String,
     dtx: DecodeTx,
     chan: Arc<ChanState>,
     room: Arc<RoomAudio>,
+    events: UnboundedSender<MeshEvent>,
 ) {
-    while let Ok((pkt, _)) = track.read_rtp().await {
+    let mut tracker = HeardTracker::default();
+    let send = |kind: Option<Heard>| {
+        let _ = events.send(MeshEvent::Heard { peer: peer.clone(), kind });
+    };
+    loop {
+        // While a kind is held, silence ends it; otherwise wait indefinitely.
+        let read = if tracker.is_holding() {
+            match tokio::time::timeout(HEARD_IDLE, track.read_rtp()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    if let Some(ev) = tracker.idle() {
+                        send(ev);
+                    }
+                    continue;
+                }
+            }
+        } else {
+            track.read_rtp().await
+        };
+        let Ok((pkt, _)) = read else { break };
         if pkt.payload.is_empty() {
             continue;
         }
-        if let Some((_heard, opus)) = admit_payload(&chan, &room, &peer, &pkt.payload) {
+        if let Some((heard, opus)) = admit_payload(&chan, &room, &peer, &pkt.payload) {
+            if let Some(ev) = tracker.played(heard) {
+                send(ev);
+            }
             let _ = dtx.send((peer.clone(), opus));
         }
+    }
+    if let Some(ev) = tracker.idle() {
+        send(ev);
     }
 }
 
@@ -1579,5 +1637,30 @@ mod gate_tests {
         let (heard, opus) = admit_payload(&chan_on("Bravo"), &rx_room, "p", &wire).unwrap();
         assert_eq!(heard, Heard::Channel);
         assert_eq!(&opus[..], b"opus", "header stripped before the decoder");
+    }
+}
+
+#[cfg(test)]
+mod heard_tests {
+    use super::*;
+
+    #[test]
+    fn tracker_reports_changes_only() {
+        let mut t = HeardTracker::default();
+        assert_eq!(t.played(Heard::All), Some(Some(Heard::All)));
+        assert_eq!(t.played(Heard::All), None);
+        assert_eq!(t.played(Heard::Home), Some(Some(Heard::Home)));
+        assert_eq!(t.idle(), Some(None));
+        assert_eq!(t.idle(), None);
+    }
+
+    #[test]
+    fn tracker_holds_a_kind_only_after_a_played_packet() {
+        let mut t = HeardTracker::default();
+        assert!(!t.is_holding());
+        t.played(Heard::Channel);
+        assert!(t.is_holding());
+        t.idle();
+        assert!(!t.is_holding());
     }
 }

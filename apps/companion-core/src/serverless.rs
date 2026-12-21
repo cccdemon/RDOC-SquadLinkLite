@@ -171,6 +171,7 @@ async fn build_pc(
                                 fingerprint: None,
                                 secure: true,
                                 linked: true,
+                                heard: None,
                             },
                             Participant {
                                 user_id: "peer".into(),
@@ -185,6 +186,7 @@ async fn build_pc(
                                 secure: false,
                                 // This roster is only emitted on Connected.
                                 linked: true,
+                                heard: None,
                             },
                         ],
                     });
