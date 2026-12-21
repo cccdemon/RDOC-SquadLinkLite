@@ -1,0 +1,56 @@
+# Singularity hinter Caddy: Caddy holt das Zertifikat (Let's Encrypt) und
+# beendet TLS, der Server spricht intern nur Klartext (PLAIN_HTTP=1).
+#
+# Alle Clients kommen beim Server mit der Adresse von Caddy an. Damit die
+# Begrenzung "pro IP" (8 offene Verbindungen, 10 Fehlversuche) nicht alle
+# Mitglieder gemeinsam trifft, vertraut der Server dem X-Forwarded-For von
+# Caddy: TRUSTED_PROXIES muss das Docker-Netz enthalten (unten fest auf
+# 172.30.0.0/24 gesetzt, damit die Zahl hier und im Netz übereinstimmt).
+#
+# Start:  cp .env.example .env        # DATA_KEY setzen
+#         export SINGULARITY_HOST=voice.example.org
+#         docker compose -f docker-compose.proxy.yml up -d --build
+# Der Host muss auf diesen Rechner zeigen; Ports 80 und 443 müssen frei sein.
+
+services:
+  singularity:
+    build:
+      context: ../..
+      dockerfile: server/singularity/Dockerfile
+    image: subraum-singularity
+    env_file: .env
+    environment:
+      - PLAIN_HTTP=1
+      - TRUSTED_PROXIES=172.30.0.0/24
+    expose:
+      - "8443"
+    volumes:
+      - singularity-data:/data
+    networks:
+      - edge
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    command: caddy reverse-proxy --from ${SINGULARITY_HOST:?SINGULARITY_HOST setzen} --to singularity:8443
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy-data:/data
+    networks:
+      - edge
+    depends_on:
+      - singularity
+    restart: unless-stopped
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  singularity-data:
+  caddy-data:

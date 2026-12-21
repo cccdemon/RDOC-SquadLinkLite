@@ -2724,6 +2724,7 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "hex",
+ "ipnet",
  "rand",
  "rcgen",
  "rusqlite",
@@ -2737,6 +2738,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

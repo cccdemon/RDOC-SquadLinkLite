@@ -1,8 +1,10 @@
 //! Server configuration from environment variables.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Result};
+use ipnet::IpNet;
 
 const MIN_DATA_KEY_LEN: usize = 16;
 
@@ -19,6 +21,8 @@ pub struct Config {
     pub tls: TlsMode,
     pub server_password: Option<String>,
     pub data_key: Option<String>,
+    /// Reverse proxies whose `X-Forwarded-For` is believed, besides loopback.
+    pub trusted_proxies: Vec<IpNet>,
 }
 
 /// The raw environment values, so the rules can be tested without touching
@@ -34,6 +38,7 @@ pub struct RawEnv<'a> {
     pub server_password: Option<&'a str>,
     pub data_key: Option<&'a str>,
     pub allow_plaintext_data: Option<&'a str>,
+    pub trusted_proxies: Option<&'a str>,
 }
 
 /// A value counts as set only when non-empty after trimming.
@@ -43,6 +48,21 @@ fn set(v: Option<&str>) -> Option<&str> {
 
 fn flag(v: Option<&str>) -> bool {
     v == Some("1")
+}
+
+/// `TRUSTED_PROXIES`: comma-separated IPs and CIDRs, IPv4 and IPv6. A bare
+/// address means that single host. Anything else is an error naming the entry.
+pub fn parse_trusted_proxies(v: Option<&str>) -> Result<Vec<IpNet>> {
+    let Some(list) = set(v) else { return Ok(Vec::new()) };
+    list.split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            e.parse::<IpNet>()
+                .or_else(|_| e.parse::<IpAddr>().map(IpNet::from))
+                .map_err(|_| anyhow!("TRUSTED_PROXIES: {e:?} is not an IP address or CIDR"))
+        })
+        .collect()
 }
 
 fn port(name: &str, v: Option<&str>) -> Result<u16> {
@@ -59,6 +79,7 @@ impl Config {
         let (tls_cert, tls_key, tls_san) = (get("TLS_CERT"), get("TLS_KEY"), get("TLS_SAN"));
         let (plain_http, server_password) = (get("PLAIN_HTTP"), get("SERVER_PASSWORD"));
         let (data_key, allow_plaintext_data) = (get("DATA_KEY"), get("ALLOW_PLAINTEXT_DATA"));
+        let trusted_proxies = get("TRUSTED_PROXIES");
         Self::from_values(RawEnv {
             data_dir: data_dir.as_deref(),
             port: port.as_deref(),
@@ -70,6 +91,7 @@ impl Config {
             server_password: server_password.as_deref(),
             data_key: data_key.as_deref(),
             allow_plaintext_data: allow_plaintext_data.as_deref(),
+            trusted_proxies: trusted_proxies.as_deref(),
         })
     }
 
@@ -113,6 +135,7 @@ Set DATA_KEY=<at least 16 characters>, or ALLOW_PLAINTEXT_DATA=1 for local dev o
             tls,
             server_password: set(raw.server_password).map(String::from),
             data_key,
+            trusted_proxies: parse_trusted_proxies(raw.trusted_proxies)?,
         })
     }
 }
@@ -133,6 +156,7 @@ mod tests {
             server_password: None,
             data_key: Some("0123456789abcdef"),
             allow_plaintext_data: None,
+            trusted_proxies: None,
         }
     }
 
@@ -203,5 +227,30 @@ mod tests {
     fn empty_server_password_means_none() {
         let c = Config::from_values(RawEnv { server_password: Some(""), ..raw() }).unwrap();
         assert!(c.server_password.is_none());
+    }
+
+    #[test]
+    fn trusted_proxies_default_to_none() {
+        assert!(Config::from_values(raw()).unwrap().trusted_proxies.is_empty());
+        assert!(Config::from_values(RawEnv { trusted_proxies: Some("  "), ..raw() }).unwrap().trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn trusted_proxies_accept_ips_and_cidrs_of_both_families() {
+        let c = Config::from_values(RawEnv {
+            trusted_proxies: Some(" 172.18.0.0/16 , 10.0.0.5, ,fd00::/8, ::1 "),
+            ..raw()
+        })
+        .unwrap();
+        let want: Vec<IpNet> = ["172.18.0.0/16", "10.0.0.5/32", "fd00::/8", "::1/128"].iter().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(c.trusted_proxies, want);
+    }
+
+    #[test]
+    fn invalid_trusted_proxy_entry_is_a_startup_error_naming_the_variable() {
+        for bad in ["nonsense", "10.0.0.0/33", "1.2.3.4, 999.1.1.1", "10.0.0.0/8/9", "caddy"] {
+            let e = Config::from_values(RawEnv { trusted_proxies: Some(bad), ..raw() }).err().unwrap_or_else(|| panic!("{bad:?} must fail")).to_string();
+            assert!(e.contains("TRUSTED_PROXIES"), "{bad:?}: {e}");
+        }
     }
 }

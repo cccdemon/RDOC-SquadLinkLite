@@ -36,7 +36,7 @@ impl Default for Limits {
     }
 }
 
-pub(crate) fn unix_now() -> i64 {
+pub fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
@@ -44,6 +44,8 @@ pub(crate) fn unix_now() -> i64 {
 pub struct Running {
     /// The bound address (`0.0.0.0:<port>`); connect via [`Running::local_url`].
     pub addr: SocketAddr,
+    /// This server's identity (`Challenge.server_id`), for the startup log.
+    pub server_id: String,
     /// Set when the server had no owner at start: the fresh one-time code.
     pub owner_code: Option<String>,
     /// SHA-256 of the served certificate (lower hex) in the two TLS modes.
@@ -117,6 +119,7 @@ pub async fn start_with(cfg: Config, limits: Limits) -> Result<Running> {
 }
 
 async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
+    let server_id = db.call(|c| Ok(store::server_meta(c)?.server_id)).await?;
     let owner_code = db
         .call(|c| {
             if store::has_owner(c)? {
@@ -160,6 +163,8 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         throttle: Throttle::new(IP_MAX_FAILURES, IP_WINDOW),
         gate: gate.clone(),
         password: cfg.server_password.clone(),
+        trusted_proxies: cfg.trusted_proxies.clone(),
+        mutate: tokio::sync::Mutex::new(()),
         limits,
         shutdown: stop_rx,
         _alive: alive_tx,
@@ -172,6 +177,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     };
     Ok(Running {
         addr,
+        server_id,
         owner_code,
         cert_sha256: tls.map(|t| t.fingerprint),
         tls: matches!(cfg.tls, TlsMode::SelfSigned { .. } | TlsMode::Provided { .. }),
@@ -215,6 +221,7 @@ pub(crate) mod test_util {
             tls: TlsMode::Plain,
             server_password: password.map(String::from),
             data_key: Some("0123456789abcdef".into()),
+            trusted_proxies: Vec::new(),
         }
     }
 

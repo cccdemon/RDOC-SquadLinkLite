@@ -117,11 +117,14 @@ impl Hub {
     }
 
     /// Removes it only if `id` is still the current connection. Returns true if the user went offline.
+    /// Tests only: it never announces, so a production caller would drop an
+    /// announced user silently. Production code uses [`Hub::detach_offline`].
+    #[cfg(test)]
     pub fn detach(&self, user_id: &str, id: ConnId) -> bool {
         Self::remove(&mut self.inner.lock().unwrap(), user_id, id).is_some()
     }
 
-    /// [`Hub::detach`], and if the user went offline after having been
+    /// Removes the entry like a plain detach, and if the user went offline after having been
     /// announced, broadcasts `Presence{online: false}` to everyone else under
     /// the same lock, so it can never overtake a reconnect's online event.
     pub fn detach_offline(&self, user_id: &str, id: ConnId) -> bool {

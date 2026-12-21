@@ -4,17 +4,21 @@
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ed25519_dalek::SigningKey;
 use rand::RngCore;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use singularity_protocol::server_id_of;
 
 pub const SCHEMA_VERSION: i64 = 1;
 
 const DB_FILE: &str = "singularity.db";
+/// How long a connection waits for another writer (the CLI opens a second
+/// connection to the same file while the server runs).
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const WRONG_KEY: &str = "DATA_KEY does not match the existing database \
 (wrong key, or the database is encrypted/unencrypted the other way round); refusing to touch it";
 
@@ -114,6 +118,7 @@ fn prepare(path: &Path, data_key: Option<&str>) -> Result<Connection> {
     if let Some(key) = data_key {
         conn.pragma_update(None, "key", key).context("applying DATA_KEY")?;
     }
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     match conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)) {
         Ok(_) => {}
         Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::NotADatabase => {
@@ -124,7 +129,7 @@ fn prepare(path: &Path, data_key: Option<&str>) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     migrate(&mut conn)?;
-    ensure_identity(&conn)?;
+    ensure_identity(&mut conn)?;
     Ok(conn)
 }
 
@@ -147,7 +152,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current > SCHEMA_VERSION {
         bail!("database schema {current} is newer than this server supports ({SCHEMA_VERSION})");
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v > current) {
         tx.execute_batch(sql).with_context(|| format!("migration {version}"))?;
         tx.execute(
@@ -170,8 +175,8 @@ fn meta_put(conn: &Connection, key: &str, value: &str) -> Result<()> {
 }
 
 /// Generates the server's Ed25519 identity once; later opens keep it.
-fn ensure_identity(conn: &Connection) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+fn ensure_identity(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let conn = &*tx;
     if meta_get(conn, "server_sk")?.is_none() {
         let mut seed = [0u8; 32];
@@ -187,6 +192,13 @@ fn ensure_identity(conn: &Connection) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+/// A second keyed connection to the database in `dir`, as another process
+/// (the CLI) would open it while the server runs.
+#[cfg(test)]
+pub(crate) fn test_conn_in(dir: &Path) -> Connection {
+    prepare(&dir.join(DB_FILE), Some("0123456789abcdef")).unwrap()
 }
 
 /// A keyed, migrated connection in a temp dir, built through the same path as

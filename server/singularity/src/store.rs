@@ -5,7 +5,7 @@
 use std::fmt;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use singularity_protocol::{
     clean_name, Category, Channel, ChannelKind, Invite, Member, Role, Snapshot, ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_INVALID,
     ERR_LAST_OWNER, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND, KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, ROLE_MEMBER, ROLE_OWNER,
@@ -65,6 +65,15 @@ impl From<rusqlite::Error> for StoreError {
 
 type R<T> = Result<T, StoreError>;
 
+/// Every transaction here reads before it writes, so it takes the write lock
+/// up front (`BEGIN IMMEDIATE`): a deferred one would try to upgrade its read
+/// snapshot later and fail at once with "database is locked" if another
+/// connection (the CLI) committed in between, which `busy_timeout` cannot
+/// retry. Now it simply waits for the other writer.
+fn begin(c: &mut Connection) -> R<Transaction<'_>> {
+    Ok(c.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerMeta {
     pub server_id: String,
@@ -104,13 +113,14 @@ pub fn server_meta(c: &Connection) -> R<ServerMeta> {
     Ok(ServerMeta { server_id: get("server_id")?, server_pub, server_name: get("server_name")? })
 }
 
-pub fn set_server_name(c: &mut Connection, name: &str) -> R<()> {
+/// Returns the stored (cleaned) name.
+pub fn set_server_name(c: &mut Connection, name: &str) -> R<String> {
     let name = name_of(name)?;
     c.execute(
         "INSERT INTO meta (key, value) VALUES ('server_name', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![name],
     )?;
-    Ok(())
+    Ok(name)
 }
 
 // ---------------------------------------------------------------- members
@@ -176,7 +186,7 @@ pub fn register_user(c: &mut Connection, invite_code: &str, name: &str, sign_pub
     if sign_pub.len() != SIGN_PUB_LEN || kem_pub.len() != KEM_PUB_LEN {
         return Err(StoreError::Invalid);
     }
-    let tx = c.transaction()?;
+    let tx = begin(c)?;
     let row: Option<InviteState> = tx
         .query_row(
             "SELECT id, expires_at, max_uses, uses, revoked FROM invites WHERE code_hash = ?1",
@@ -211,7 +221,7 @@ pub fn user_for_login(c: &Connection, user_id: &str) -> R<LoginUser> {
 
 pub fn set_user_name(c: &mut Connection, user_id: &str, name: &str) -> R<Member> {
     let name = name_of(name)?;
-    let tx = c.transaction()?;
+    let tx = begin(c)?;
     if tx.execute("UPDATE users SET name = ?2 WHERE id = ?1", params![user_id, name])? == 0 {
         return Err(StoreError::NotFound);
     }
@@ -235,7 +245,7 @@ fn live_owner_count(c: &Connection) -> R<i64> {
 }
 
 pub fn leave(c: &mut Connection, user_id: &str, now: i64) -> R<()> {
-    let tx = c.transaction()?;
+    let tx = begin(c)?;
     let left_at: Option<Option<i64>> =
         tx.query_row("SELECT left_at FROM users WHERE id = ?1", params![user_id], |r| r.get(0)).optional()?;
     match left_at {
@@ -282,7 +292,7 @@ pub fn has_owner(c: &Connection) -> R<bool> {
 }
 
 pub fn claim_owner(c: &mut Connection, user_id: &str, code: &str) -> R<Member> {
-    let tx = c.transaction()?;
+    let tx = begin(c)?;
     let stored = meta_get(&tx, OWNER_CODE_KEY)?.ok_or(StoreError::BadOwnerCode)?;
     if !password_matches(&stored, &hash_code(code)) {
         return Err(StoreError::BadOwnerCode);
@@ -444,7 +454,7 @@ fn categories_in(c: &Connection, ids: &[String]) -> R<Vec<Category>> {
 
 pub fn create_category(c: &mut Connection, name: &str) -> R<Category> {
     let name = name_of(name)?;
-    let tx = c.transaction()?;
+    let tx = begin(c)?;
     let n: i64 = tx.query_row("SELECT count(*) FROM categories", [], |r| r.get(0))?;
     if n as usize >= MAX_CATEGORIES {
         return Err(StoreError::Limit);
@@ -465,7 +475,7 @@ pub fn rename_category(c: &mut Connection, id: &str, name: &str) -> R<Category> 
 
 /// Returns every category whose position changed.
 pub fn move_category(c: &mut Connection, id: &str, position: u32) -> R<Vec<Category>> {
-    let tx = c.transaction()?;
+    let tx = begin(c)?;
     let mut order = category_order(&tx)?;
     let from = order.iter().position(|x| x == id).ok_or(StoreError::NotFound)?;
     let moved = order.remove(from);
@@ -479,7 +489,7 @@ pub fn move_category(c: &mut Connection, id: &str, position: u32) -> R<Vec<Categ
 /// Refused with `NotEmpty` while it has channels. Returns the categories
 /// whose position changed by the renumbering.
 pub fn delete_category(c: &mut Connection, id: &str) -> R<Vec<Category>> {
-    let tx = c.transaction()?;
+    let tx = begin(c)?;
     get_category(&tx, id)?;
     let channels: i64 = tx.query_row("SELECT count(*) FROM channels WHERE category_id = ?1", params![id], |r| r.get(0))?;
     if channels > 0 {
@@ -495,7 +505,7 @@ pub fn delete_category(c: &mut Connection, id: &str) -> R<Vec<Category>> {
 
 pub fn create_channel(c: &mut Connection, category_id: &str, kind: ChannelKind, name: &str) -> R<Channel> {
     let name = name_of(name)?;
-    let tx = c.transaction()?;
+    let tx = begin(c)?;
     get_category(&tx, category_id)?;
     let total: i64 = tx.query_row("SELECT count(*) FROM channels", [], |r| r.get(0))?;
     if total as usize >= MAX_CHANNELS {
@@ -521,7 +531,7 @@ pub fn rename_channel(c: &mut Connection, id: &str, name: &str) -> R<Channel> {
 
 /// Returns every channel that changed category or position, in both categories.
 pub fn move_channel(c: &mut Connection, id: &str, category_id: &str, position: u32) -> R<Vec<Channel>> {
-    let tx = c.transaction()?;
+    let tx = begin(c)?;
     let cur = get_channel(&tx, id)?;
     get_category(&tx, category_id)?;
     let mut changed = Vec::new();
@@ -550,7 +560,7 @@ pub fn move_channel(c: &mut Connection, id: &str, category_id: &str, position: u
 
 /// Returns the channels of its category whose position changed.
 pub fn delete_channel(c: &mut Connection, id: &str) -> R<Vec<Channel>> {
-    let tx = c.transaction()?;
+    let tx = begin(c)?;
     let cur = get_channel(&tx, id)?;
     tx.execute("DELETE FROM channels WHERE id = ?1", params![id])?;
     let order = channel_order(&tx, &cur.category_id)?;
@@ -842,6 +852,39 @@ mod tests {
         assert_eq!(StoreError::BadOwnerCode.code(), ERR_BAD_OWNER_CODE);
         assert_eq!(StoreError::LastOwner.code(), ERR_LAST_OWNER);
         assert_eq!(StoreError::Db(rusqlite::Error::QueryReturnedNoRows).code(), ERR_INVALID);
+    }
+
+    /// The CLI (`owner-code`, `invite`) opens a second connection from another
+    /// process while the server writes. Neither side may see "database is locked".
+    #[test]
+    fn writes_from_a_second_connection_do_not_lock_each_other_out() {
+        let (dir, mut c1) = db();
+        let mut c2 = crate::db::test_conn_in(dir.path());
+        let a = user(&mut c1, "A");
+        let writer = std::thread::spawn(move || {
+            let mut made = 0;
+            for i in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                let (_, code) = create_invite(&mut c2, None, None, None, 0).expect("second connection: create_invite");
+                register_user(&mut c2, &code, &format!("T{i}"), &sp(), &kp(), 1).expect("second connection: register_user");
+                set_owner_code(&mut c2, &new_owner_code()).expect("second connection: set_owner_code");
+                made += 1;
+            }
+            made
+        });
+        for i in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            let code = invite(&mut c1);
+            register_user(&mut c1, &code, &format!("M{i}"), &sp(), &kp(), 1).expect("first connection: register_user");
+            set_user_name(&mut c1, &a.user_id, &format!("A{i}")).expect("first connection: set_user_name");
+            let cat = create_category(&mut c1, &format!("k{i}"));
+            if let Ok(cat) = cat {
+                move_category(&mut c1, &cat.id, 0).expect("first connection: move_category");
+                delete_category(&mut c1, &cat.id).expect("first connection: delete_category");
+            }
+        }
+        assert_eq!(writer.join().unwrap(), 40);
+        assert_eq!(count(&c1, "users"), 1 + 40 + 40);
     }
 
     #[test]

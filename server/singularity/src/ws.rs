@@ -20,10 +20,11 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ed25519_dalek::{Signature, VerifyingKey};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
+use ipnet::IpNet;
 use rand::RngCore;
 use singularity_protocol::{
-    is_terminal, login_payload, register_payload, ClientFrame, ClientMsg, Member, ServerMsg, ERR_BAD_INVITE, ERR_BAD_PASSWORD,
-    ERR_BAD_SIGNATURE, ERR_INVALID, ERR_LEFT, ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER,
+    is_terminal, login_payload, perm, register_payload, Category, Channel, ClientFrame, ClientMsg, Member, ServerMsg, ERR_BAD_INVITE,
+    ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER,
     KEM_PUB_LEN, NONCE_LEN, SIGN_PUB_LEN, SINGULARITY_PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, watch};
@@ -124,6 +125,11 @@ pub(crate) struct AppState {
     pub throttle: Throttle,
     pub gate: Gate,
     pub password: Option<String>,
+    /// Peers (besides loopback) whose `X-Forwarded-For` is believed.
+    pub trusted_proxies: Vec<IpNet>,
+    /// Held across "write to the DB, then broadcast" of every mutating
+    /// command, so events reach everyone in the order they were committed.
+    pub mutate: tokio::sync::Mutex<()>,
     pub limits: Limits,
     /// Flips to true on shutdown; every socket task watches it.
     pub shutdown: watch::Receiver<bool>,
@@ -136,20 +142,23 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
     Router::new().route("/ws", get(ws_handler)).route("/healthz", get(|| async { "ok" })).with_state(state)
 }
 
-/// Real client IP (copied from `server/init`). X-Forwarded-For is trusted only
-/// from a loopback peer (our reverse proxy), and then its LAST hop: that is
-/// what the proxy saw, while earlier hops are client-controlled.
-pub(crate) fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
-    if peer.ip().is_loopback() {
-        if let Some(last) = headers
+/// Real client IP. X-Forwarded-For is trusted only when the socket peer is
+/// loopback or listed in `TRUSTED_PROXIES` (our reverse proxy), and then its
+/// LAST hop: that is what the proxy saw, while earlier hops are
+/// client-controlled. A hop that is not an IP address is ignored.
+pub(crate) fn client_ip(headers: &HeaderMap, peer: SocketAddr, trusted: &[IpNet]) -> String {
+    let peer_ip = peer.ip().to_canonical();
+    if peer_ip.is_loopback() || trusted.iter().any(|n| n.contains(&peer_ip)) {
+        let hop = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.split(',').map(str::trim).rfind(|s| !s.is_empty()))
-        {
-            return last.to_string();
+            .and_then(|s| s.parse::<std::net::IpAddr>().ok());
+        if let Some(ip) = hop {
+            return ip.to_canonical().to_string();
         }
     }
-    peer.ip().to_string()
+    peer_ip.to_string()
 }
 
 async fn ws_handler(
@@ -158,7 +167,7 @@ async fn ws_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let ip = client_ip(&headers, peer);
+    let ip = client_ip(&headers, peer, &st.trusted_proxies);
     let Some(guard) = st.gate.enter(&ip) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -251,7 +260,7 @@ async fn handle_socket(socket: WebSocket, st: Arc<AppState>, ip: String, guard: 
     };
     // A timed-out or refused socket is simply dropped here.
     if let Some(joined) = joined {
-        session(conn, &st, joined, guard).await;
+        session(conn, &st, joined, guard, &ip).await;
     }
 }
 
@@ -439,6 +448,10 @@ async fn register(st: &AppState, meta: &ServerMeta, nonce: &[u8], r: Registratio
 /// Per-connection context handed to [`dispatch`].
 pub(crate) struct Session {
     pub user_id: String,
+    /// The client address the throttle counts against.
+    pub ip: String,
+    /// Failed `ClaimOwner` attempts on this connection.
+    pub failures: u32,
     /// This socket's outbound channel: replies go here so they keep their
     /// order relative to events the hub pushes.
     pub tx: mpsc::UnboundedSender<ServerMsg>,
@@ -447,6 +460,36 @@ pub(crate) struct Session {
 impl Session {
     fn reply(&self, msg: ServerMsg) {
         let _ = self.tx.send(msg);
+    }
+
+    /// The error reply for a failed store call. A database failure is logged
+    /// and reported as an opaque "internal error".
+    fn fail(&self, req: u32, e: StoreError) {
+        let text = match &e {
+            StoreError::Db(cause) => {
+                tracing::warn!(user = %self.user_id, "store: {cause}");
+                "internal error".to_string()
+            }
+            other => other.to_string(),
+        };
+        self.reply(error(Some(req), e.code(), &text));
+    }
+
+    /// True if the user holds `needed` right now (read from the DB); otherwise
+    /// the `forbidden` reply is already queued.
+    async fn allowed(&self, st: &AppState, req: u32, needed: u64) -> bool {
+        let uid = self.user_id.clone();
+        match store_call(st, move |c| store::perms_of(c, &uid)).await {
+            Ok(have) if have & needed == needed => true,
+            Ok(_) | Err(StoreError::NotFound) => {
+                self.reply(error(Some(req), ERR_FORBIDDEN, "not allowed"));
+                false
+            }
+            Err(e) => {
+                self.fail(req, e);
+                false
+            }
+        }
     }
 }
 
@@ -459,7 +502,7 @@ pub(crate) enum Flow {
 
 /// Step 4–6: attach, Welcome, announce, then the authenticated loop until the
 /// socket ends; then detach and, if the user went offline, announce that.
-async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard) {
+async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard, ip: &str) {
     let user_id = match &joined {
         Joined::Registered(m) => m.user_id.clone(),
         Joined::LoggedIn(id) => id.clone(),
@@ -494,7 +537,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     if welcomed {
         guard.promote();
         announce(&st.hub, &user_id, conn_id, joined);
-        let mut s = Session { user_id: user_id.clone(), tx };
+        let mut s = Session { user_id: user_id.clone(), ip: ip.to_string(), failures: 0, tx };
         run(st, &mut s, &mut sink, &mut stream, &mut rx).await;
         close(&mut sink, &mut stream).await;
     } else {
@@ -580,18 +623,197 @@ async fn run(st: &AppState, s: &mut Session, sink: &mut Sink, stream: &mut Strea
     }
 }
 
-/// One authenticated command. Replies (and, later, broadcasts) are queued on
-/// `s.tx`; Task 5 adds the management commands here.
-pub(crate) async fn dispatch(_st: &AppState, s: &mut Session, frame: ClientFrame) -> Flow {
+/// One authenticated command. The reply is queued on `s.tx` first, then the
+/// broadcast goes through the hub, so the sender sees its reply before the
+/// event. Permission is read from the DB on every command: roles can change
+/// under a live connection.
+pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame) -> Flow {
     let req = frame.req;
     match frame.msg {
         ClientMsg::Ping => s.reply(ServerMsg::Pong { req }),
-        _ => {
-            tracing::debug!(user = %s.user_id, req, "unsupported command");
-            s.reply(error(Some(req), ERR_INVALID, "not supported"))
+        ClientMsg::Hello { .. } | ClientMsg::Register { .. } | ClientMsg::Login { .. } => {
+            s.reply(error(Some(req), ERR_INVALID, "already signed in"));
         }
+        ClientMsg::ClaimOwner { code } => return claim_owner(st, s, req, code).await,
+        ClientMsg::Leave => return leave(st, s, req).await,
+        ClientMsg::SetName { name } => {
+            let _order = st.mutate.lock().await;
+            let uid = s.user_id.clone();
+            match store_call(st, move |c| store::set_user_name(c, &uid, &name)).await {
+                Ok(m) => {
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast(&ServerMsg::MemberUpserted { member: Member { online: true, ..m } });
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::ListInvites => {
+            if s.allowed(st, req, perm::MANAGE_INVITES).await {
+                match store_call(st, |c| store::list_invites(c)).await {
+                    Ok(invites) => s.reply(ServerMsg::Invites { req, invites }),
+                    Err(e) => s.fail(req, e),
+                }
+            }
+        }
+        msg => mutate(st, s, req, msg).await,
     }
     Flow::Continue
+}
+
+/// The commands that change shared state: one at a time, DB write and
+/// broadcast together, so every client sees the events in commit order.
+async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
+    let _order = st.mutate.lock().await;
+    let events: Result<Vec<ServerMsg>, StoreError> = match msg {
+        ClientMsg::SetServerName { name } => {
+            if !s.allowed(st, req, perm::MANAGE_SERVER).await {
+                return;
+            }
+            store_call(st, move |c| store::set_server_name(c, &name)).await.map(|name| vec![ServerMsg::ServerRenamed { name }])
+        }
+        ClientMsg::CreateInvite { expires_in_secs, max_uses } => {
+            if !s.allowed(st, req, perm::MANAGE_INVITES).await {
+                return;
+            }
+            let by = s.user_id.clone();
+            let made = store_call(st, move |c| {
+                let now = unix_now();
+                let expires_at = store::invite_expiry(now, expires_in_secs)?;
+                store::create_invite(c, Some(&by), expires_at, max_uses, now)
+            })
+            .await;
+            // Invites are private: the reply only, no broadcast.
+            match made {
+                Ok((invite, code)) => s.reply(ServerMsg::InviteCreated { req, invite, code }),
+                Err(e) => s.fail(req, e),
+            }
+            return;
+        }
+        ClientMsg::RevokeInvite { id } => {
+            if !s.allowed(st, req, perm::MANAGE_INVITES).await {
+                return;
+            }
+            store_call(st, move |c| store::revoke_invite(c, &id)).await.map(|()| Vec::new())
+        }
+        msg => {
+            if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
+                return;
+            }
+            structure(st, msg).await
+        }
+    };
+    match events {
+        Ok(events) => {
+            s.reply(ServerMsg::Ok { req });
+            for e in &events {
+                st.hub.broadcast(e);
+            }
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// The category and channel commands (permission already checked) and the
+/// events they produce, in the order they are sent.
+async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, StoreError> {
+    let cat_up = |cs: Vec<Category>| cs.into_iter().map(|category| ServerMsg::CategoryUpserted { category }).collect::<Vec<_>>();
+    let chan_up = |cs: Vec<Channel>| cs.into_iter().map(|channel| ServerMsg::ChannelUpserted { channel }).collect::<Vec<_>>();
+    Ok(match msg {
+        ClientMsg::CreateCategory { name } => cat_up(vec![store_call(st, move |c| store::create_category(c, &name)).await?]),
+        ClientMsg::RenameCategory { id, name } => cat_up(vec![store_call(st, move |c| store::rename_category(c, &id, &name)).await?]),
+        ClientMsg::MoveCategory { id, position } => cat_up(store_call(st, move |c| store::move_category(c, &id, position)).await?),
+        ClientMsg::DeleteCategory { id } => {
+            let gone = id.clone();
+            let renumbered = store_call(st, move |c| store::delete_category(c, &id)).await?;
+            let mut ev = vec![ServerMsg::CategoryDeleted { id: gone }];
+            ev.extend(cat_up(renumbered));
+            ev
+        }
+        ClientMsg::CreateChannel { category_id, kind, name } => {
+            chan_up(vec![store_call(st, move |c| store::create_channel(c, &category_id, kind, &name)).await?])
+        }
+        ClientMsg::RenameChannel { id, name } => chan_up(vec![store_call(st, move |c| store::rename_channel(c, &id, &name)).await?]),
+        ClientMsg::MoveChannel { id, category_id, position } => {
+            chan_up(store_call(st, move |c| store::move_channel(c, &id, &category_id, position)).await?)
+        }
+        ClientMsg::DeleteChannel { id } => {
+            let gone = id.clone();
+            let renumbered = store_call(st, move |c| store::delete_channel(c, &id)).await?;
+            let mut ev = vec![ServerMsg::ChannelDeleted { id: gone }];
+            ev.extend(chan_up(renumbered));
+            ev
+        }
+        // `dispatch` routes only the commands above here.
+        _ => return Err(StoreError::Invalid),
+    })
+}
+
+/// `ClaimOwner`: failures count toward the connection (3 strikes) and the IP.
+async fn claim_owner(st: &AppState, s: &mut Session, req: u32, code: String) -> Flow {
+    let too_many = |s: &Session| {
+        s.reply(error(Some(req), ERR_TOO_MANY_ATTEMPTS, "too many failed attempts"));
+        Flow::Close
+    };
+    if st.throttle.blocked(&s.ip, Instant::now()) {
+        return too_many(s);
+    }
+    let _order = st.mutate.lock().await;
+    let uid = s.user_id.clone();
+    match store_call(st, move |c| store::claim_owner(c, &uid, &code)).await {
+        Ok(member) => {
+            s.reply(ServerMsg::Ok { req });
+            st.hub.broadcast(&ServerMsg::MemberUpserted { member: Member { online: true, ..member } });
+            Flow::Continue
+        }
+        Err(StoreError::BadOwnerCode) => {
+            let now = Instant::now();
+            s.failures += 1;
+            st.throttle.fail(&s.ip, now);
+            if s.failures >= CONN_MAX_FAILURES || st.throttle.blocked(&s.ip, now) {
+                return too_many(s);
+            }
+            s.fail(req, StoreError::BadOwnerCode);
+            Flow::Continue
+        }
+        Err(e) => {
+            s.fail(req, e);
+            Flow::Continue
+        }
+    }
+}
+
+/// `Leave`: the reply, then the close. The others hear `MemberLeft` (the
+/// leaver is on its way out and gets no event about itself).
+async fn leave(st: &AppState, s: &mut Session, req: u32) -> Flow {
+    let _order = st.mutate.lock().await;
+    let uid = s.user_id.clone();
+    match store_call(st, move |c| store::leave(c, &uid, unix_now())).await {
+        Ok(()) => {
+            s.reply(ServerMsg::Ok { req });
+            st.hub.broadcast_except(&s.user_id, &ServerMsg::MemberLeft { user_id: s.user_id.clone() });
+            Flow::Close
+        }
+        Err(e) => {
+            s.fail(req, e);
+            Flow::Continue
+        }
+    }
+}
+
+/// Runs a store function on the DB thread. A dead DB thread is reported like
+/// a database error.
+async fn store_call<T, F>(st: &AppState, f: F) -> Result<T, StoreError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut rusqlite::Connection) -> Result<T, StoreError> + Send + 'static,
+{
+    match st.db.call(move |c| Ok(f(c))).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("db call: {e:#}");
+            Err(StoreError::Db(rusqlite::Error::InvalidQuery))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -605,7 +827,7 @@ mod tests {
 
     use super::{client_ip, Gate, GateGuard, CLOSE_LINGER, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS, MAX_UNAUTH_CONNS_PER_IP};
     use crate::test_util::*;
-    use crate::{start, Limits};
+    use crate::{start, Limits, Running};
 
     #[tokio::test]
     async fn healthz_is_ok() {
@@ -868,22 +1090,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_commands_are_invalid_for_now() {
-        let (run, _d) = spawn(None).await;
-        let (mut a, _) = member(&run, "A").await;
-        let req = a.send(ClientMsg::CreateCategory { name: "x".into() }).await;
-        match a.next().await {
-            ServerMsg::Error { req: r, code, .. } => {
-                assert_eq!(r, Some(req));
-                assert_eq!(code, ERR_INVALID);
-            }
-            other => panic!("expected invalid, got {other:?}"),
-        }
-        let req = a.send(ClientMsg::Ping).await;
-        assert_eq!(a.next().await, ServerMsg::Pong { req }, "the socket stays open");
-    }
-
-    #[tokio::test]
     async fn non_auth_message_in_the_handshake_is_invalid() {
         let (run, _d) = spawn(None).await;
         let (mut c, _) = hello(&run).await;
@@ -1061,14 +1267,723 @@ mod tests {
         assert!(gate.enter("1.1.1.1").is_some());
     }
 
-    #[test]
-    fn client_ip_trusts_forwarded_for_only_from_loopback() {
+    fn hdr(xff: Option<&str>) -> axum::http::HeaderMap {
         let mut h = axum::http::HeaderMap::new();
-        h.insert("x-forwarded-for", "6.6.6.6, 9.9.9.9".parse().unwrap());
-        let local: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        let remote: std::net::SocketAddr = "8.8.8.8:5000".parse().unwrap();
-        assert_eq!(client_ip(&h, local), "9.9.9.9");
-        assert_eq!(client_ip(&h, remote), "8.8.8.8");
-        assert_eq!(client_ip(&axum::http::HeaderMap::new(), local), "127.0.0.1");
+        if let Some(v) = xff {
+            h.insert("x-forwarded-for", v.parse().unwrap());
+        }
+        h
+    }
+
+    fn nets(list: &[&str]) -> Vec<ipnet::IpNet> {
+        list.iter().map(|s| s.parse().unwrap_or_else(|_| ipnet::IpNet::from(s.parse::<std::net::IpAddr>().unwrap()))).collect()
+    }
+
+    fn ip_for(xff: Option<&str>, peer: &str, trusted: &[&str]) -> String {
+        client_ip(&hdr(xff), peer.parse().unwrap(), &nets(trusted))
+    }
+
+    #[test]
+    fn client_ip_trusts_forwarded_for_only_from_loopback_by_default() {
+        let xff = Some("6.6.6.6, 9.9.9.9");
+        assert_eq!(ip_for(xff, "127.0.0.1:5000", &[]), "9.9.9.9");
+        assert_eq!(ip_for(xff, "[::1]:5000", &[]), "9.9.9.9");
+        assert_eq!(ip_for(xff, "8.8.8.8:5000", &[]), "8.8.8.8");
+        assert_eq!(ip_for(None, "127.0.0.1:5000", &[]), "127.0.0.1");
+    }
+
+    #[test]
+    fn client_ip_uses_the_last_hop_from_a_listed_proxy() {
+        let trusted = ["172.18.0.0/16"];
+        assert_eq!(ip_for(Some("6.6.6.6, 9.9.9.9"), "172.18.0.2:5000", &trusted), "9.9.9.9");
+        assert_eq!(ip_for(Some("9.9.9.9"), "172.18.0.2:5000", &trusted), "9.9.9.9");
+        assert_eq!(ip_for(None, "172.18.0.2:5000", &trusted), "172.18.0.2", "no header: the peer");
+    }
+
+    #[test]
+    fn client_ip_ignores_forwarded_for_from_an_unlisted_peer() {
+        let trusted = ["172.18.0.0/16", "10.0.0.7"];
+        let spoof = Some("1.2.3.4");
+        assert_eq!(ip_for(spoof, "172.19.0.2:5000", &trusted), "172.19.0.2");
+        assert_eq!(ip_for(spoof, "8.8.8.8:5000", &trusted), "8.8.8.8");
+        assert_eq!(ip_for(spoof, "10.0.0.8:5000", &trusted), "10.0.0.8");
+        assert_eq!(ip_for(spoof, "10.0.0.7:5000", &trusted), "1.2.3.4", "a single listed host");
+    }
+
+    #[test]
+    fn client_ip_cidr_boundaries() {
+        let trusted = ["192.168.4.0/23"];
+        for (peer, listed) in [("192.168.3.255", false), ("192.168.4.0", true), ("192.168.5.255", true), ("192.168.6.0", false)] {
+            let got = ip_for(Some("7.7.7.7"), &format!("{peer}:1"), &trusted);
+            let want = if listed { "7.7.7.7" } else { peer };
+            assert_eq!(got, want, "{peer}");
+        }
+    }
+
+    #[test]
+    fn client_ip_handles_ipv6_proxies_and_clients() {
+        let trusted = ["fd00:abcd::/32"];
+        assert_eq!(ip_for(Some("2001:db8::5"), "[fd00:abcd::7]:1", &trusted), "2001:db8::5");
+        assert_eq!(ip_for(Some("2001:db8::5"), "[fd00:abce::7]:1", &trusted), "fd00:abce::7");
+        assert_eq!(ip_for(Some("2001:DB8:0:0:0:0:0:5"), "[fd00:abcd::7]:1", &trusted), "2001:db8::5", "normalised");
+        // The same IPv4 proxy seen as an IPv4-mapped IPv6 peer still matches.
+        assert_eq!(ip_for(Some("9.9.9.9"), "[::ffff:172.18.0.2]:1", &["172.18.0.0/16"]), "9.9.9.9");
+        // A v6 list entry never matches a v4 peer.
+        assert_eq!(ip_for(Some("9.9.9.9"), "172.18.0.2:1", &trusted), "172.18.0.2");
+    }
+
+    #[test]
+    fn client_ip_malformed_forwarded_for_falls_back_to_the_peer() {
+        let trusted = ["172.18.0.0/16"];
+        for bad in ["not-an-ip", "1.2.3.4, evil", "999.1.1.1", "1.2.3.4:80", " , "] {
+            assert_eq!(ip_for(Some(bad), "172.18.0.2:1", &trusted), "172.18.0.2", "{bad:?}");
+        }
+        assert_eq!(ip_for(Some("evil"), "127.0.0.1:1", &[]), "127.0.0.1");
+    }
+
+    // ------------------------------------------------- management commands
+
+    async fn ok(c: &mut TestClient, req: u32) {
+        assert_eq!(c.next().await, ServerMsg::Ok { req });
+    }
+
+    fn err_code(m: &ServerMsg, req: u32) -> String {
+        match m {
+            ServerMsg::Error { req: r, code, .. } => {
+                assert_eq!(*r, Some(req), "the error echoes the request");
+                code.clone()
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    /// Next `n` messages.
+    async fn take(c: &mut TestClient, n: usize) -> Vec<ServerMsg> {
+        let mut v = Vec::new();
+        for _ in 0..n {
+            v.push(c.next().await);
+        }
+        v
+    }
+
+    /// Next message that is not a `MemberUpserted` (those are noise from earlier registrations).
+    async fn next_skipping_members(c: &mut TestClient) -> ServerMsg {
+        loop {
+            let m = c.next().await;
+            if !matches!(m, ServerMsg::MemberUpserted { .. }) {
+                return m;
+            }
+        }
+    }
+
+    /// Registers an owner (claims with the server's code) and a plain member.
+    /// Both sockets are idle afterwards. Returns (owner, owner_id, member, member_id).
+    async fn owner_and_member(run: &Running) -> (TestClient, String, TestClient, String) {
+        let (mut o, oid) = member(run, "Owner").await;
+        let (mut m, mid) = member(run, "Member").await;
+        assert!(matches!(o.next().await, ServerMsg::MemberUpserted { .. }), "the owner sees the member arrive");
+        let code = run.owner_code.clone().expect("fresh server");
+        let req = o.send(ClientMsg::ClaimOwner { code }).await;
+        ok(&mut o, req).await;
+        for c in [&mut o, &mut m] {
+            match c.next().await {
+                ServerMsg::MemberUpserted { member } => {
+                    assert_eq!(member.user_id, oid);
+                    assert!(member.roles.iter().any(|r| r == ROLE_OWNER));
+                }
+                other => panic!("expected MemberUpserted, got {other:?}"),
+            }
+        }
+        (o, oid, m, mid)
+    }
+
+    async fn make_category(o: &mut TestClient, m: &mut TestClient, name: &str) -> Category {
+        let req = o.send(ClientMsg::CreateCategory { name: name.into() }).await;
+        ok(o, req).await;
+        let cat = match (o.next().await, m.next().await) {
+            (ServerMsg::CategoryUpserted { category: a }, ServerMsg::CategoryUpserted { category: b }) => {
+                assert_eq!(a, b);
+                a
+            }
+            other => panic!("{other:?}"),
+        };
+        cat
+    }
+
+    async fn make_channel(o: &mut TestClient, m: &mut TestClient, cat: &str, kind: ChannelKind, name: &str) -> Channel {
+        let req = o.send(ClientMsg::CreateChannel { category_id: cat.into(), kind, name: name.into() }).await;
+        ok(o, req).await;
+        let ch = match (o.next().await, m.next().await) {
+            (ServerMsg::ChannelUpserted { channel: a }, ServerMsg::ChannelUpserted { channel: b }) => {
+                assert_eq!(a, b);
+                a
+            }
+            other => panic!("{other:?}"),
+        };
+        ch
+    }
+
+    #[tokio::test]
+    async fn claim_owner_grants_all_perms_and_is_broadcast() {
+        let (run, _d) = spawn(None).await;
+        let (mut a, a_id) = member(&run, "A").await;
+        let (mut b, _) = member(&run, "B").await;
+        assert!(matches!(a.next().await, ServerMsg::MemberUpserted { .. }));
+        let code = run.owner_code.clone().unwrap();
+        let req = a.send(ClientMsg::ClaimOwner { code: code.clone() }).await;
+        assert_eq!(a.next().await, ServerMsg::Ok { req }, "the reply comes first");
+        for c in [&mut a, &mut b] {
+            match c.next().await {
+                ServerMsg::MemberUpserted { member } => {
+                    assert_eq!(member.user_id, a_id);
+                    assert!(member.roles.iter().any(|r| r == ROLE_OWNER), "{:?}", member.roles);
+                    assert!(member.online);
+                }
+                other => panic!("expected MemberUpserted, got {other:?}"),
+            }
+        }
+        // All permissions: structure works, and the next Challenge says there is an owner.
+        let req = a.send(ClientMsg::CreateCategory { name: "Einsatz".into() }).await;
+        ok(&mut a, req).await;
+        assert!(matches!(a.next().await, ServerMsg::CategoryUpserted { .. }));
+        let (_c, ch) = hello(&run).await;
+        assert!(ch.has_owner);
+        // The code was single use.
+        let req = b.send(ClientMsg::ClaimOwner { code }).await;
+        let m = next_non_event(&mut b).await;
+        assert_eq!(err_code(&m, req), ERR_BAD_OWNER_CODE);
+    }
+
+    /// Next message that is a reply or error (skips broadcast events).
+    async fn next_non_event(c: &mut TestClient) -> ServerMsg {
+        loop {
+            let m = c.next().await;
+            if matches!(m, ServerMsg::Ok { .. } | ServerMsg::Error { .. }) {
+                return m;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_owner_with_wrong_code_three_times_closes() {
+        let (run, _d) = spawn(None).await;
+        let (mut a, _) = member(&run, "A").await;
+        for _ in 0..2 {
+            let req = a.send(ClientMsg::ClaimOwner { code: "AAAA-AAAA-AAAA".into() }).await;
+            assert_eq!(err_code(&a.next().await, req), ERR_BAD_OWNER_CODE);
+        }
+        let req = a.send(ClientMsg::ClaimOwner { code: "AAAA-AAAA-AAAA".into() }).await;
+        assert_eq!(err_code(&a.next().await, req), ERR_TOO_MANY_ATTEMPTS);
+        a.expect_closed().await;
+    }
+
+    #[tokio::test]
+    async fn claim_owner_failures_count_toward_the_ip_throttle() {
+        let (run, _d) = spawn(None).await;
+        let mut clients = Vec::new();
+        for i in 0..4 {
+            clients.push(member(&run, &format!("M{i}")).await.0);
+        }
+        // 3 + 3 + 3 failures on three connections, then the 10th blocks the IP.
+        for c in clients.iter_mut().take(3) {
+            for _ in 0..2 {
+                let req = c.send(ClientMsg::ClaimOwner { code: "AAAA-AAAA-AAAA".into() }).await;
+                assert_eq!(err_code(&next_skipping_members(c).await, req), ERR_BAD_OWNER_CODE);
+            }
+            let req = c.send(ClientMsg::ClaimOwner { code: "AAAA-AAAA-AAAA".into() }).await;
+            assert_eq!(err_code(&c.next().await, req), ERR_TOO_MANY_ATTEMPTS);
+            c.expect_closed().await;
+        }
+        let c = &mut clients[3];
+        let req = c.send(ClientMsg::ClaimOwner { code: "AAAA-AAAA-AAAA".into() }).await;
+        assert_eq!(err_code(&next_skipping_members(c).await, req), ERR_TOO_MANY_ATTEMPTS, "the 10th failure on this IP blocks it");
+        c.expect_closed().await;
+        let mut late = connect(&run).await;
+        late.send(ClientMsg::Hello { proto: SINGULARITY_PROTOCOL_VERSION }).await;
+        assert_eq!(code(&late.next().await), ERR_TOO_MANY_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn claim_owner_by_a_blocked_ip_is_refused_even_with_the_right_code() {
+        let (run, _d) = spawn(None).await;
+        let (mut a, _) = member(&run, "A").await;
+        // Burn the IP budget through the register path on other connections.
+        for _ in 0..3 {
+            let (mut c, ch) = hello(&run).await;
+            for _ in 0..2 {
+                assert_eq!(code_of(&c.register(&ch, "nope", None, "X").await), ERR_BAD_INVITE);
+            }
+            assert_eq!(code_of(&c.register(&ch, "nope", None, "X").await), ERR_TOO_MANY_ATTEMPTS);
+        }
+        let (mut c, ch) = hello(&run).await;
+        assert_eq!(code_of(&c.register(&ch, "nope", None, "X").await), ERR_TOO_MANY_ATTEMPTS);
+        let req = a.send(ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await;
+        assert_eq!(err_code(&a.next().await, req), ERR_TOO_MANY_ATTEMPTS);
+        a.expect_closed().await;
+    }
+
+    #[tokio::test]
+    async fn member_cannot_manage_structure() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, oid, mut m, _) = owner_and_member(&run).await;
+        // Ids that exist, so only the permission can be the reason.
+        let cat = make_category(&mut o, &mut m, "Einsatz").await;
+        let ch = make_channel(&mut o, &mut m, &cat.id, ChannelKind::Voice, "Brücke").await;
+
+        let forbidden = vec![
+            ClientMsg::SetServerName { name: "X".into() },
+            ClientMsg::CreateCategory { name: "X".into() },
+            ClientMsg::RenameCategory { id: cat.id.clone(), name: "X".into() },
+            ClientMsg::MoveCategory { id: cat.id.clone(), position: 0 },
+            ClientMsg::DeleteCategory { id: cat.id.clone() },
+            ClientMsg::CreateChannel { category_id: cat.id.clone(), kind: ChannelKind::Text, name: "X".into() },
+            ClientMsg::RenameChannel { id: ch.id.clone(), name: "X".into() },
+            ClientMsg::MoveChannel { id: ch.id.clone(), category_id: cat.id.clone(), position: 0 },
+            ClientMsg::DeleteChannel { id: ch.id.clone() },
+            ClientMsg::CreateInvite { expires_in_secs: None, max_uses: None },
+            ClientMsg::ListInvites,
+            ClientMsg::RevokeInvite { id: "whatever".into() },
+        ];
+        for msg in forbidden {
+            let label = format!("{msg:?}");
+            let req = m.send(msg).await;
+            assert_eq!(err_code(&m.next().await, req), ERR_FORBIDDEN, "{label}");
+        }
+        assert!(o.quiet(300).await, "nothing was broadcast");
+        // Nothing changed.
+        let sign = o.sign.clone();
+        let (_o2, reply) = login(&run, &sign, &oid).await;
+        match reply {
+            ServerMsg::Welcome { snapshot, .. } => {
+                assert_eq!(snapshot.categories, vec![cat]);
+                assert_eq!(snapshot.channels, vec![ch]);
+                assert_eq!(snapshot.server_name, "subraum");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_builds_and_reorders_structure() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, mut m, _) = owner_and_member(&run).await;
+
+        let einsatz = make_category(&mut o, &mut m, "  Einsatz ").await;
+        assert_eq!((einsatz.name.as_str(), einsatz.position), ("Einsatz", 0));
+        let lager = make_category(&mut o, &mut m, "Lager").await;
+        assert_eq!(lager.position, 1);
+        let bruecke = make_channel(&mut o, &mut m, &einsatz.id, ChannelKind::Voice, "Brücke").await;
+        assert_eq!((bruecke.kind, bruecke.position), (ChannelKind::Voice, 0));
+        let hangar = make_channel(&mut o, &mut m, &einsatz.id, ChannelKind::Text, "Hangar").await;
+        assert_eq!(hangar.position, 1);
+
+        // a. rename a category: one upsert
+        let req = o.send(ClientMsg::RenameCategory { id: einsatz.id.clone(), name: "Einsatz 2".into() }).await;
+        ok(&mut o, req).await;
+        for c in [&mut o, &mut m] {
+            match c.next().await {
+                ServerMsg::CategoryUpserted { category } => {
+                    assert_eq!((category.id.as_str(), category.name.as_str()), (einsatz.id.as_str(), "Einsatz 2"))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // b. move a category: one upsert per changed category
+        let req = o.send(ClientMsg::MoveCategory { id: lager.id.clone(), position: 0 }).await;
+        ok(&mut o, req).await;
+        for c in [&mut o, &mut m] {
+            let mut got: Vec<(String, u32)> = take(c, 2)
+                .await
+                .into_iter()
+                .map(|e| match e {
+                    ServerMsg::CategoryUpserted { category } => (category.id, category.position),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            got.sort();
+            let mut want = vec![(lager.id.clone(), 0), (einsatz.id.clone(), 1)];
+            want.sort();
+            assert_eq!(got, want);
+        }
+        // c. rename a channel
+        let req = o.send(ClientMsg::RenameChannel { id: hangar.id.clone(), name: "Dock".into() }).await;
+        ok(&mut o, req).await;
+        for c in [&mut o, &mut m] {
+            match c.next().await {
+                ServerMsg::ChannelUpserted { channel } => {
+                    assert_eq!((channel.id.as_str(), channel.name.as_str()), (hangar.id.as_str(), "Dock"))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // d. move Brücke to position 0 of another category: it and the renumbered Dock
+        let req = o.send(ClientMsg::MoveChannel { id: bruecke.id.clone(), category_id: lager.id.clone(), position: 0 }).await;
+        ok(&mut o, req).await;
+        for c in [&mut o, &mut m] {
+            let mut got: Vec<(String, String, u32)> = take(c, 2)
+                .await
+                .into_iter()
+                .map(|e| match e {
+                    ServerMsg::ChannelUpserted { channel } => (channel.id, channel.category_id, channel.position),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            got.sort();
+            let mut want = vec![(bruecke.id.clone(), lager.id.clone(), 0), (hangar.id.clone(), einsatz.id.clone(), 0)];
+            want.sort();
+            assert_eq!(got, want);
+        }
+        // e. a category with a channel cannot go
+        let req = o.send(ClientMsg::DeleteCategory { id: lager.id.clone() }).await;
+        assert_eq!(err_code(&o.next().await, req), ERR_NOT_EMPTY);
+        assert!(m.quiet(300).await, "a refused delete broadcasts nothing");
+        // f. delete a channel
+        let req = o.send(ClientMsg::DeleteChannel { id: bruecke.id.clone() }).await;
+        ok(&mut o, req).await;
+        for c in [&mut o, &mut m] {
+            assert_eq!(c.next().await, ServerMsg::ChannelDeleted { id: bruecke.id.clone() });
+        }
+        // g. delete the now empty category at position 0: CategoryDeleted, then the renumbered one
+        let req = o.send(ClientMsg::DeleteCategory { id: lager.id.clone() }).await;
+        ok(&mut o, req).await;
+        for c in [&mut o, &mut m] {
+            assert_eq!(c.next().await, ServerMsg::CategoryDeleted { id: lager.id.clone() });
+            match c.next().await {
+                ServerMsg::CategoryUpserted { category } => {
+                    assert_eq!((category.id.as_str(), category.position), (einsatz.id.as_str(), 0))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // h. the last channel and category go without renumbering events
+        let req = o.send(ClientMsg::DeleteChannel { id: hangar.id.clone() }).await;
+        ok(&mut o, req).await;
+        assert_eq!(o.next().await, ServerMsg::ChannelDeleted { id: hangar.id.clone() });
+        assert_eq!(m.next().await, ServerMsg::ChannelDeleted { id: hangar.id.clone() });
+        let req = o.send(ClientMsg::DeleteCategory { id: einsatz.id.clone() }).await;
+        ok(&mut o, req).await;
+        for c in [&mut o, &mut m] {
+            assert_eq!(c.next().await, ServerMsg::CategoryDeleted { id: einsatz.id.clone() });
+            assert!(c.quiet(200).await);
+        }
+        // unknown ids
+        let req = o.send(ClientMsg::DeleteChannel { id: "nope".into() }).await;
+        assert_eq!(err_code(&o.next().await, req), ERR_NOT_FOUND);
+        let req = o.send(ClientMsg::MoveChannel { id: "nope".into(), category_id: "nope".into(), position: 0 }).await;
+        assert_eq!(err_code(&o.next().await, req), ERR_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn reply_comes_before_the_broadcast_on_the_senders_socket() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, mut m, _) = owner_and_member(&run).await;
+        for i in 0..10 {
+            let req = o.send(ClientMsg::CreateCategory { name: format!("c{i}") }).await;
+            assert_eq!(o.next().await, ServerMsg::Ok { req }, "first frame after the request is the reply");
+            assert!(matches!(o.next().await, ServerMsg::CategoryUpserted { .. }), "then the event");
+            assert!(matches!(m.next().await, ServerMsg::CategoryUpserted { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn hostile_names_are_refused_over_the_wire() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, mut m, _) = owner_and_member(&run).await;
+        let cat = make_category(&mut o, &mut m, "Einsatz").await;
+        let ch = make_channel(&mut o, &mut m, &cat.id, ChannelKind::Text, "Brücke").await;
+
+        let long = "x".repeat(5000);
+        let bidi = "evil\u{202E}name";
+        let hostile = vec![
+            ClientMsg::SetName { name: "   ".into() },
+            ClientMsg::SetName { name: bidi.into() },
+            ClientMsg::SetServerName { name: long.clone() },
+            ClientMsg::CreateCategory { name: long.clone() },
+            ClientMsg::CreateCategory { name: "tab\there".into() },
+            ClientMsg::RenameCategory { id: cat.id.clone(), name: bidi.into() },
+            ClientMsg::CreateChannel { category_id: cat.id.clone(), kind: ChannelKind::Voice, name: long },
+            ClientMsg::RenameChannel { id: ch.id.clone(), name: bidi.into() },
+            ClientMsg::RenameChannel { id: ch.id.clone(), name: "".into() },
+        ];
+        for msg in hostile {
+            let label = format!("{msg:.40?}");
+            let req = o.send(msg).await;
+            assert_eq!(err_code(&o.next().await, req), ERR_INVALID, "{label}");
+        }
+        assert!(m.quiet(300).await, "no broadcast for refused names");
+        assert!(o.quiet(100).await);
+        let req = o.send(ClientMsg::Ping).await;
+        assert_eq!(o.next().await, ServerMsg::Pong { req }, "the socket is fine");
+    }
+
+    #[tokio::test]
+    async fn set_name_is_broadcast() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, mut m, mid) = owner_and_member(&run).await;
+        let req = m.send(ClientMsg::SetName { name: " Neuer Name ".into() }).await;
+        ok(&mut m, req).await;
+        for c in [&mut m, &mut o] {
+            match c.next().await {
+                ServerMsg::MemberUpserted { member } => {
+                    assert_eq!(member.user_id, mid);
+                    assert_eq!(member.name, "Neuer Name");
+                    assert!(member.online);
+                    assert_eq!(member.roles, vec![ROLE_MEMBER.to_string()]);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invite_lifecycle() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, oid, mut m, _) = owner_and_member(&run).await;
+
+        let req = o.send(ClientMsg::CreateInvite { expires_in_secs: None, max_uses: Some(1) }).await;
+        let (invite, code) = match o.next().await {
+            ServerMsg::InviteCreated { req: r, invite, code } => {
+                assert_eq!(r, req);
+                (invite, code)
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(code.len(), 26);
+        assert_eq!((invite.max_uses, invite.uses, invite.revoked), (Some(1), 0, false));
+        assert_eq!(invite.created_by.as_deref(), Some(oid.as_str()));
+        assert!(m.quiet(200).await, "invites are not broadcast");
+
+        let (mut c1, ch1) = hello(&run).await;
+        assert!(matches!(c1.register(&ch1, &code, None, "Neu").await, ServerMsg::Welcome { .. }));
+        let (mut c2, ch2) = hello(&run).await;
+        assert_eq!(code_of(&c2.register(&ch2, &code, None, "Zu spät").await), ERR_BAD_INVITE);
+
+        for c in [&mut o, &mut m] {
+            assert!(matches!(c.next().await, ServerMsg::MemberUpserted { .. }));
+        }
+
+        let find = |msg: ServerMsg, req: u32| match msg {
+            ServerMsg::Invites { req: r, invites } => {
+                assert_eq!(r, req);
+                invites.into_iter().find(|i| i.id == invite.id).expect("listed")
+            }
+            other => panic!("{other:?}"),
+        };
+        let req = o.send(ClientMsg::ListInvites).await;
+        let listed = find(o.next().await, req);
+        assert_eq!((listed.uses, listed.revoked), (1, false));
+
+        let req = o.send(ClientMsg::RevokeInvite { id: invite.id.clone() }).await;
+        ok(&mut o, req).await;
+        let req = o.send(ClientMsg::ListInvites).await;
+        assert!(find(o.next().await, req).revoked);
+        let req = o.send(ClientMsg::RevokeInvite { id: "nope".into() }).await;
+        assert_eq!(err_code(&o.next().await, req), ERR_NOT_FOUND);
+
+        let req = m.send(ClientMsg::CreateInvite { expires_in_secs: None, max_uses: None }).await;
+        assert_eq!(err_code(&m.next().await, req), ERR_FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn expired_invite_is_refused() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, _m, _) = owner_and_member(&run).await;
+        let req = o.send(ClientMsg::CreateInvite { expires_in_secs: Some(0), max_uses: None }).await;
+        let code = match o.next().await {
+            ServerMsg::InviteCreated { req: r, invite, code } => {
+                assert_eq!(r, req);
+                assert!(invite.expires_at.is_some());
+                code
+            }
+            other => panic!("{other:?}"),
+        };
+        let (mut c, ch) = hello(&run).await;
+        assert_eq!(code_of(&c.register(&ch, &code, None, "X").await), ERR_BAD_INVITE);
+    }
+
+    #[tokio::test]
+    async fn invite_limits_over_the_wire() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, _m, _) = owner_and_member(&run).await;
+        for msg in [
+            ClientMsg::CreateInvite { expires_in_secs: Some(u64::MAX), max_uses: None },
+            ClientMsg::CreateInvite { expires_in_secs: Some(crate::store::INVITE_MAX_LIFETIME_SECS + 1), max_uses: None },
+            ClientMsg::CreateInvite { expires_in_secs: None, max_uses: Some(0) },
+        ] {
+            let label = format!("{msg:?}");
+            let req = o.send(msg).await;
+            assert_eq!(err_code(&o.next().await, req), ERR_INVALID, "{label}");
+        }
+        // The server is still up and a normal invite works.
+        let req = o.send(ClientMsg::CreateInvite { expires_in_secs: Some(3600), max_uses: Some(5) }).await;
+        match o.next().await {
+            ServerMsg::InviteCreated { req: r, invite, .. } => {
+                assert_eq!(r, req);
+                assert_eq!(invite.max_uses, Some(5));
+                assert!(invite.expires_at.is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn set_server_name_needs_manage_server() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, mut m, _) = owner_and_member(&run).await;
+        let req = m.send(ClientMsg::SetServerName { name: "Mein Server".into() }).await;
+        assert_eq!(err_code(&m.next().await, req), ERR_FORBIDDEN);
+        assert!(o.quiet(200).await);
+
+        let req = o.send(ClientMsg::SetServerName { name: " Basis Alpha ".into() }).await;
+        ok(&mut o, req).await;
+        for c in [&mut o, &mut m] {
+            assert_eq!(c.next().await, ServerMsg::ServerRenamed { name: "Basis Alpha".into() });
+        }
+        let (_c, ch) = hello(&run).await;
+        assert_eq!(ch.server_name, "Basis Alpha");
+    }
+
+    #[tokio::test]
+    async fn leave_removes_the_member() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, mut m, mid) = owner_and_member(&run).await;
+        let sign = m.sign.clone();
+        let req = m.send(ClientMsg::Leave).await;
+        ok(&mut m, req).await;
+        m.expect_closed().await;
+        assert_eq!(o.next().await, ServerMsg::MemberLeft { user_id: mid.clone() });
+        let (mut again, reply) = login(&run, &sign, &mid).await;
+        assert_eq!(code(&reply), ERR_LEFT);
+        again.expect_closed().await;
+        // A newcomer's snapshot no longer lists the member.
+        let code = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        match n.register(&ch, &code, None, "N").await {
+            ServerMsg::Welcome { snapshot, .. } => assert!(snapshot.members.iter().all(|x| x.user_id != mid)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sole_owner_cannot_leave() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, mut m, _) = owner_and_member(&run).await;
+        let req = o.send(ClientMsg::Leave).await;
+        assert_eq!(err_code(&o.next().await, req), ERR_LAST_OWNER);
+        let req = o.send(ClientMsg::Ping).await;
+        assert_eq!(o.next().await, ServerMsg::Pong { req }, "the socket stays open");
+        assert!(m.quiet(200).await);
+    }
+
+    #[tokio::test]
+    async fn auth_messages_after_auth_are_invalid() {
+        let (run, _d) = spawn(None).await;
+        let (mut a, a_id) = member(&run, "A").await;
+        let dummy = B64.encode([0u8; 32]);
+        for msg in [
+            ClientMsg::Hello { proto: SINGULARITY_PROTOCOL_VERSION },
+            ClientMsg::Login { user_id: a_id.clone(), sig: "x".into() },
+            ClientMsg::Register {
+                invite: "x".into(),
+                password: None,
+                name: "B".into(),
+                sign_pub: dummy.clone(),
+                kem_pub: dummy.clone(),
+                sig: dummy.clone(),
+            },
+        ] {
+            let label = format!("{msg:.30?}");
+            let req = a.send(msg).await;
+            assert_eq!(err_code(&a.next().await, req), ERR_INVALID, "{label}");
+        }
+        let req = a.send(ClientMsg::Ping).await;
+        assert_eq!(a.next().await, ServerMsg::Pong { req }, "still open");
+    }
+
+    #[tokio::test]
+    async fn permissions_are_read_on_every_command() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, oid, mut m, _) = owner_and_member(&run).await;
+        let _ = make_category(&mut o, &mut m, "A").await;
+        // The role changes under the live connection.
+        run.db()
+            .call(move |c| Ok(c.execute("DELETE FROM user_roles WHERE user_id = ?1 AND role_id = 'owner'", [&oid])?))
+            .await
+            .unwrap();
+        let req = o.send(ClientMsg::CreateCategory { name: "B".into() }).await;
+        assert_eq!(err_code(&o.next().await, req), ERR_FORBIDDEN);
+        assert!(m.quiet(200).await);
+    }
+
+    #[tokio::test]
+    async fn an_owner_code_set_from_outside_works_on_a_running_server() {
+        // What `subraum-singularity owner-code` does from another process.
+        let (run, _d) = spawn(None).await;
+        let (_o, _, mut m, mid) = owner_and_member(&run).await;
+        run.db().call(|c| Ok(crate::store::set_owner_code(c, "ABCD-EFGH-JKMN")?)).await.unwrap();
+        let req = m.send(ClientMsg::ClaimOwner { code: "abcd-efgh-jkmn".into() }).await;
+        ok(&mut m, req).await;
+        match m.next().await {
+            ServerMsg::MemberUpserted { member } => {
+                assert_eq!(member.user_id, mid);
+                assert!(member.roles.iter().any(|r| r == ROLE_OWNER));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Now an owner: the member can manage structure.
+        let req = m.send(ClientMsg::CreateCategory { name: "Neu".into() }).await;
+        ok(&mut m, req).await;
+    }
+
+    #[tokio::test]
+    async fn state_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(config(&dir, None)).await.unwrap();
+        let (mut o, oid, mut m, mid) = owner_and_member(&run).await;
+        let cat = make_category(&mut o, &mut m, "Einsatz").await;
+        let channel = make_channel(&mut o, &mut m, &cat.id, ChannelKind::Voice, "Brücke").await;
+        let req = o.send(ClientMsg::SetServerName { name: "Basis".into() }).await;
+        ok(&mut o, req).await;
+        assert_eq!(o.next().await, ServerMsg::ServerRenamed { name: "Basis".into() });
+        let (osign, msign) = (o.sign.clone(), m.sign.clone());
+        let server_id = run.server_id.clone();
+        assert_eq!(server_id.len(), 64);
+        run.shutdown().await;
+        drop((o, m));
+
+        let run2 = start(config(&dir, None)).await.unwrap();
+        assert!(run2.owner_code.is_none(), "an owner exists: no owner code is minted after a restart");
+        assert_eq!(run2.server_id, server_id);
+        let (_o, reply) = login(&run2, &osign, &oid).await;
+        match reply {
+            ServerMsg::Welcome { snapshot, .. } => {
+                assert_eq!(snapshot.me, oid);
+                assert_eq!(snapshot.server_name, "Basis");
+                assert_eq!(snapshot.server_id, server_id);
+                assert_eq!(snapshot.categories, vec![cat]);
+                assert_eq!(snapshot.channels, vec![channel]);
+                assert_eq!(snapshot.members.len(), 2);
+                let owner = snapshot.members.iter().find(|x| x.user_id == oid).unwrap();
+                assert!(owner.roles.iter().any(|r| r == ROLE_OWNER));
+                assert!(owner.online);
+                assert!(snapshot.members.iter().any(|x| x.user_id == mid));
+            }
+            other => panic!("{other:?}"),
+        }
+        let (_m, reply) = login(&run2, &msign, &mid).await;
+        assert!(matches!(reply, ServerMsg::Welcome { .. }));
+        run2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_without_owner_mints_a_code_on_every_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(config(&dir, None)).await.unwrap();
+        let first = run.owner_code.clone().expect("no owner yet");
+        run.shutdown().await;
+        let run = start(config(&dir, None)).await.unwrap();
+        let second = run.owner_code.clone().expect("still no owner");
+        assert_ne!(first, second, "a restart replaces the unused code");
+        run.shutdown().await;
     }
 }
