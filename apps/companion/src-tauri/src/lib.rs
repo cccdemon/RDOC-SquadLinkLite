@@ -131,6 +131,8 @@ static TALK_KEYS: Mutex<Vec<TalkKey>> = Mutex::new(Vec::new());
 static TALK_ANY_BOUND: AtomicBool = AtomicBool::new(false);
 // Id of the talk key being captured, if any.
 static TALK_CAPTURE: Mutex<Option<String>> = Mutex::new(None);
+// True while a capture is armed; `handle_raw` only locks `TALK_CAPTURE` then.
+static TALK_CAPTURE_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// "all" or "c:<1..=MAX_CHANNEL_LEN chars, no control chars>".
 fn valid_talk_id(id: &str) -> bool {
@@ -190,6 +192,20 @@ fn talk_edges(keys: &mut [TalkKey], code: &str, down: bool, held: Mods) -> Vec<(
         }
     }
     flips
+}
+
+/// Forget every held key (a capture is about to swallow their key-ups).
+/// Returns, in list order, the ids that were active and need a release edge.
+fn release_all_talk_keys(keys: &mut [TalkKey]) -> Vec<String> {
+    let mut released = Vec::new();
+    for k in keys.iter_mut() {
+        if k.active {
+            released.push(k.id.clone());
+        }
+        k.base_down = false;
+        k.active = false;
+    }
+    released
 }
 
 /// Validate the target channel list from the webview: at most `MAX_TARGET_TAGS`
@@ -355,18 +371,21 @@ fn handle_raw(code: String, down: bool) {
     }
     // Talk-key capture: reported to the webview, NOT stored here — the webview
     // resolves collisions and answers with `set_talk_keys`. Esc cancels (code null).
-    {
-        let mut tcap = TALK_CAPTURE.lock().unwrap();
-        if tcap.is_some() {
-            if down && !is_mod {
-                let id = tcap.take().unwrap_or_default();
+    if TALK_CAPTURE_ARMED.load(Ordering::SeqCst) {
+        if down && !is_mod {
+            let id = {
+                let mut tcap = TALK_CAPTURE.lock().unwrap();
+                TALK_CAPTURE_ARMED.store(false, Ordering::SeqCst);
+                tcap.take()
+            };
+            if let Some(id) = id {
                 let combo = if code == "Escape" { None } else { Some(build_combo(&code, held_mods())) };
                 if let Some(app) = APP_HANDLE.get() {
                     let _ = app.emit("talk-bound", serde_json::json!({ "id": id, "code": combo }));
                 }
             }
-            return;
         }
+        return;
     }
 
     let held = held_mods();
@@ -917,13 +936,22 @@ fn set_talk_keys(keys: Vec<TalkKeyIn>) {
 /// for `id`. The shell does not store it — the webview answers `set_talk_keys`.
 #[tauri::command]
 fn start_talk_capture(id: String) {
-    if valid_talk_id(&id) {
-        *TALK_CAPTURE.lock().unwrap() = Some(id);
+    if !valid_talk_id(&id) {
+        return;
+    }
+    // The capture swallows raw edges, so a key held now would never see its
+    // key-up: release everything first, or the webview keeps a stuck target.
+    let released = release_all_talk_keys(&mut TALK_KEYS.lock().unwrap());
+    *TALK_CAPTURE.lock().unwrap() = Some(id);
+    TALK_CAPTURE_ARMED.store(true, Ordering::SeqCst);
+    for id in released {
+        emit_talk_key(&id, false);
     }
 }
 
 #[tauri::command]
 fn cancel_talk_capture() {
+    TALK_CAPTURE_ARMED.store(false, Ordering::SeqCst);
     *TALK_CAPTURE.lock().unwrap() = None;
 }
 
@@ -2039,6 +2067,25 @@ mod binding_state_tests {
         talk_edges(&mut keys, "F9", true, NONE);
         assert!(replace_talk_keys(&mut keys, clean_talk_keys(vec![k("all", "F9"), k("c:b", "F4")])).is_empty());
         assert_eq!(talk_edges(&mut keys, "F9", false, NONE), vec![("all".to_string(), false)]);
+    }
+
+    #[test]
+    fn release_all_clears_state_and_reports_only_active_ids() {
+        let mut keys = clean_talk_keys(vec![k("all", "F9"), k("c:alpha", "Ctrl+F5")]);
+        talk_edges(&mut keys, "F9", true, NONE);
+        talk_edges(&mut keys, "F5", true, NONE); // base down, Ctrl missing: not active
+        assert!(keys[1].base_down && !keys[1].active);
+        assert_eq!(release_all_talk_keys(&mut keys), vec!["all".to_string()]);
+        assert!(keys.iter().all(|k| !k.base_down && !k.active));
+        assert_eq!(talk_edges(&mut keys, "F9", false, NONE), vec![], "key-up after release is no edge");
+        assert_eq!(talk_edges(&mut keys, "F9", true, NONE), vec![("all".to_string(), true)]);
+    }
+
+    #[test]
+    fn release_all_on_idle_keys_reports_nothing() {
+        let mut keys = clean_talk_keys(vec![k("all", "F9"), k("c:alpha", "F5")]);
+        assert_eq!(release_all_talk_keys(&mut keys), Vec::<String>::new());
+        assert_eq!(release_all_talk_keys(&mut []), Vec::<String>::new());
     }
 
     #[test]
