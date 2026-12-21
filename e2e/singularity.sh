@@ -66,8 +66,10 @@ wait_log() {
 }
 
 # sg-smoke inside a throwaway container on the e2e network, with the vault volume.
-sg() { "$DOCKER" run --rm --network "$NET" -e SG_PASS="$PASS" \
-  -v "$TARGET_VOL:/target:ro" -v "$VAULT:/vault" "$TEST_IMG" /target/debug/sg-smoke --dir /vault "$@"; }
+sg() { sgdir /vault "$@"; }
+sgdir() { local d=$1; shift; "$DOCKER" run --rm --network "$NET" -e SG_PASS="$PASS" \
+  -v "$TARGET_VOL:/target:ro" -v "$VAULT:/vault" "$TEST_IMG" /target/debug/sg-smoke --dir "$d" "$@"; }
+sg2() { sgdir /vault/second "$@"; }   # a second identity in its own vault dir
 
 echo "== build =="
 "$DOCKER" build -q -t "$SERVER_IMG" -f server/singularity/Dockerfile . >/dev/null
@@ -121,6 +123,21 @@ echo "$STATUS"
 grep -qF '"members":1,' <<<"$STATUS" || fail "expected exactly one member"
 grep -qF '"has_owner":true' <<<"$STATUS" || fail "status reports no owner"
 grep -qF '"saved":true' <<<"$STATUS" || fail "identity not saved in the vault"
+
+echo "== a second member joins and leaves; the sole owner cannot leave =="
+INVITE2=$("$DOCKER" exec "$SRV" subraum-singularity invite | tr -d '[:space:]')
+[ -n "$INVITE2" ] || fail "no second invite code"
+sg2 join --url "$URL" --fp "$FP" --invite "$INVITE2" --name Gast >/dev/null
+STATUS=$(sg status)
+grep -qF '"members":2,' <<<"$STATUS" || fail "expected two members after the second join: $STATUS"
+LEFT=$(sg2 leave)
+grep -qF '"left":"' <<<"$LEFT" || fail "leave printed no confirmation: $LEFT"
+STATUS=$(sg status)
+grep -qF '"members":1,' <<<"$STATUS" || fail "expected one member after the guest left: $STATUS"
+if sg leave >/dev/null 2>&1; then fail "the sole owner was allowed to leave"; fi
+STATUS=$(sg status)
+grep -qF '"members":1,' <<<"$STATUS" || fail "the owner is gone after a refused leave: $STATUS"
+grep -qF '"has_owner":true' <<<"$STATUS" || fail "owner role lost after a refused leave: $STATUS"
 
 echo "== wrong DATA_KEY refuses to start =="
 "$DOCKER" stop "$SRV" >/dev/null

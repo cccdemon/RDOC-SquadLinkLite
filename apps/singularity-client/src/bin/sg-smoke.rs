@@ -27,6 +27,8 @@ commands:
   create-category --name <name>
   create-channel  --category <category name> --kind voice|text|forum --name <name>
   snapshot        print the snapshot of the single server in the vault
+  leave           leave the single server in the vault (removes this member on the
+                  server and the vault entry); prints {\"left\":\"<server_id>\"}
   status          print {server_id,server_name,conn,members,categories,channels,
                   has_owner,saved}; exit 0 only when the server is Online
 
@@ -80,7 +82,7 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "claim" => &["code"],
         "create-category" => &["name"],
         "create-channel" => &["category", "kind", "name"],
-        "snapshot" | "status" => &[],
+        "snapshot" | "status" | "leave" => &[],
         _ => return None,
     })
 }
@@ -215,6 +217,10 @@ async fn run(args: Args) -> Result<(), Failure> {
             };
             send(&m, &sid, ClientMsg::CreateChannel { category_id: category.id.clone(), kind, name: name.clone() }).await?;
             wait_view(&m, SETTLE_WAIT, "the new channel", |v| v.snapshot.as_ref().is_some_and(|s| s.channels.iter().any(|c| c.name == name))).await?;
+        }
+        "leave" => {
+            m.leave(&sid).await?;
+            return print_json(&serde_json::json!({ "left": sid }));
         }
         "status" => {
             let s = snap(&v);
