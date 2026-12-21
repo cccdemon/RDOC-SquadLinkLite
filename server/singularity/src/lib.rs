@@ -1,6 +1,376 @@
-//! Singularity server: configuration and the encrypted store.
+//! Singularity server: configuration, the encrypted store and the WebSocket
+//! endpoint.
 
 pub mod codes;
 pub mod config;
 pub mod db;
+pub mod hub;
 pub mod store;
+pub mod throttle;
+pub mod tls;
+pub mod ws;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tokio::sync::{mpsc, watch};
+
+use crate::config::{Config, TlsMode};
+use crate::db::Db;
+use crate::hub::Hub;
+use crate::throttle::{Throttle, IP_MAX_FAILURES, IP_WINDOW};
+use crate::ws::{AppState, Gate};
+
+/// Timeouts of the WebSocket layer; a parameter so tests can shorten them.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub handshake_timeout: Duration,
+    pub idle_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { handshake_timeout: ws::HANDSHAKE_TIMEOUT, idle_timeout: ws::IDLE_TIMEOUT }
+    }
+}
+
+pub(crate) fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// A server serving in the background until [`Running::shutdown`].
+pub struct Running {
+    /// The bound address (`0.0.0.0:<port>`); connect via [`Running::local_url`].
+    pub addr: SocketAddr,
+    /// Set when the server had no owner at start: the fresh one-time code.
+    pub owner_code: Option<String>,
+    /// SHA-256 of the served certificate (lower hex) in the two TLS modes.
+    pub cert_sha256: Option<String>,
+    tls: bool,
+    gate: Gate,
+    db: Db,
+    handle: axum_server::Handle,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+    stop: watch::Sender<bool>,
+    alive: mpsc::Receiver<()>,
+}
+
+impl Running {
+    /// `ws://127.0.0.1:<port>/ws`, or `wss://…` in the TLS modes.
+    pub fn local_url(&self) -> String {
+        format!("{}://127.0.0.1:{}/ws", if self.tls { "wss" } else { "ws" }, self.addr.port())
+    }
+
+    /// Sockets that have not reached `Welcome` yet.
+    pub fn unauth_count(&self) -> usize {
+        self.gate.count()
+    }
+
+    /// Creates an invite without limits and returns its code (for tests and
+    /// tooling that run the server in-process).
+    pub async fn mint_invite(&self) -> Result<String> {
+        let now = unix_now();
+        self.db.call(move |c| Ok(store::create_invite(c, None, None, None, now)?.1)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn db(&self) -> &Db {
+        &self.db
+    }
+
+    /// Stops accepting, closes every socket, and returns once the listening
+    /// port and the database are released.
+    pub async fn shutdown(self) {
+        let Running { db, handle, server, stop, mut alive, .. } = self;
+        stop.send_replace(true);
+        handle.shutdown();
+        let _ = server.await;
+        // Resolves once the shared state (and every socket task holding it) is gone.
+        let _ = alive.recv().await;
+        release(db).await;
+    }
+}
+
+/// Drops a `Db` off the async threads: the last drop joins the DB thread.
+async fn release(db: Db) {
+    let _ = tokio::task::spawn_blocking(move || drop(db)).await;
+}
+
+/// Binds `cfg.port` on 0.0.0.0 (port 0 = ephemeral, used by tests), opens the DB,
+/// generates + stores an owner code when there is no owner, serves until shutdown.
+pub async fn start(cfg: Config) -> Result<Running> {
+    start_with(cfg, Limits::default()).await
+}
+
+pub async fn start_with(cfg: Config, limits: Limits) -> Result<Running> {
+    let (dir, key) = (cfg.data_dir.clone(), cfg.data_key.clone());
+    let db = tokio::task::spawn_blocking(move || Db::open(&dir, key.as_deref())).await??;
+    match serve(&cfg, limits, &db).await {
+        Ok(run) => Ok(run),
+        Err(e) => {
+            release(db).await;
+            Err(e)
+        }
+    }
+}
+
+async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
+    let owner_code = db
+        .call(|c| {
+            if store::has_owner(c)? {
+                return Ok(None);
+            }
+            let code = codes::new_owner_code();
+            store::set_owner_code(c, &code)?;
+            Ok(Some(code))
+        })
+        .await?;
+
+    let tls = match &cfg.tls {
+        TlsMode::Plain => None,
+        TlsMode::SelfSigned { sans } => Some(tls::ensure(&cfg.data_dir, sans).context("self-signed certificate")?),
+        TlsMode::Provided { cert, key } => {
+            let cert_pem = std::fs::read_to_string(cert).with_context(|| format!("reading {}", cert.display()))?;
+            let key_pem = std::fs::read_to_string(key).with_context(|| format!("reading {}", key.display()))?;
+            let fingerprint = tls::fingerprint_of(&cert_pem)?;
+            Some(tls::Tls { cert_pem, key_pem, fingerprint })
+        }
+    };
+    let rustls = match &tls {
+        None => None,
+        Some(t) => {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let pem = (t.cert_pem.clone().into_bytes(), t.key_pem.clone().into_bytes());
+            Some(axum_server::tls_rustls::RustlsConfig::from_pem(pem.0, pem.1).await.context("loading the TLS certificate")?)
+        }
+    };
+
+    let listener = std::net::TcpListener::bind(("0.0.0.0", cfg.port)).with_context(|| format!("binding port {}", cfg.port))?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+
+    let (stop, stop_rx) = watch::channel(false);
+    let (alive_tx, alive) = mpsc::channel(1);
+    let gate = Gate::new();
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        hub: Hub::new(),
+        throttle: Throttle::new(IP_MAX_FAILURES, IP_WINDOW),
+        gate: gate.clone(),
+        password: cfg.server_password.clone(),
+        limits,
+        shutdown: stop_rx,
+        _alive: alive_tx,
+    });
+    let app = ws::router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let handle = axum_server::Handle::new();
+    let server = match rustls {
+        None => tokio::spawn(axum_server::from_tcp(listener).handle(handle.clone()).serve(app)),
+        Some(rc) => tokio::spawn(axum_server::from_tcp_rustls(listener, rc).handle(handle.clone()).serve(app)),
+    };
+    Ok(Running {
+        addr,
+        owner_code,
+        cert_sha256: tls.map(|t| t.fingerprint),
+        tls: matches!(cfg.tls, TlsMode::SelfSigned { .. } | TlsMode::Provided { .. }),
+        gate,
+        db: db.clone(),
+        handle,
+        server,
+        stop,
+        alive,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    //! Real sockets against a real in-process server, modelled on the helpers
+    //! in `server/init/src/main.rs`.
+    use std::time::Duration;
+
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use ed25519_dalek::{Signer, SigningKey};
+    use futures::{SinkExt, StreamExt};
+    use rand::RngCore;
+    use singularity_protocol::{
+        login_payload, register_payload, ClientFrame, ClientMsg, ServerMsg, KEM_PUB_LEN, SINGULARITY_PROTOCOL_VERSION,
+    };
+    use tempfile::TempDir;
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+    use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+    use crate::config::{Config, TlsMode};
+    use crate::{start, start_with, Limits, Running};
+
+    pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    pub fn config(dir: &TempDir, password: Option<&str>) -> Config {
+        Config {
+            data_dir: dir.path().to_path_buf(),
+            port: 0,
+            voice_port: 0,
+            tls: TlsMode::Plain,
+            server_password: password.map(String::from),
+            data_key: Some("0123456789abcdef".into()),
+        }
+    }
+
+    pub async fn spawn(password: Option<&str>) -> (Running, TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(config(&dir, password)).await.unwrap();
+        (run, dir)
+    }
+
+    pub async fn spawn_with(limits: Limits) -> (Running, TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let run = start_with(config(&dir, None), limits).await.unwrap();
+        (run, dir)
+    }
+
+    /// A fresh invite code with no limits.
+    pub async fn invite(run: &Running) -> String {
+        run.mint_invite().await.unwrap()
+    }
+
+    /// The fields of a `Challenge`, decoded.
+    pub struct Ch {
+        pub nonce: Vec<u8>,
+        pub server_id: String,
+        pub server_pub: Vec<u8>,
+        pub server_name: String,
+        pub has_owner: bool,
+        pub password_required: bool,
+    }
+
+    pub struct TestClient {
+        pub ws: Ws,
+        pub sign: SigningKey,
+        pub kem_pub: Vec<u8>,
+        pub req: u32,
+    }
+
+    fn new_key() -> SigningKey {
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        SigningKey::from_bytes(&seed)
+    }
+
+    /// Connects without sending anything.
+    pub async fn connect(run: &Running) -> TestClient {
+        let (ws, _) = connect_async(run.local_url()).await.unwrap();
+        let mut kem_pub = vec![0u8; KEM_PUB_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut kem_pub);
+        TestClient { ws, sign: new_key(), kem_pub, req: 0 }
+    }
+
+    /// Connects, sends `Hello`, reads the `Challenge`.
+    pub async fn hello(run: &Running) -> (TestClient, Ch) {
+        let mut c = connect(run).await;
+        c.send(ClientMsg::Hello { proto: SINGULARITY_PROTOCOL_VERSION }).await;
+        let ch = c.challenge().await;
+        (c, ch)
+    }
+
+    /// Logs in on a fresh connection as `user_id` with `sign`; returns the reply.
+    pub async fn login(run: &Running, sign: &SigningKey, user_id: &str) -> (TestClient, ServerMsg) {
+        let (mut c, ch) = hello(run).await;
+        c.sign = sign.clone();
+        let sig = sign.sign(&login_payload(&ch.nonce, &ch.server_id, user_id));
+        c.send(ClientMsg::Login { user_id: user_id.into(), sig: B64.encode(sig.to_bytes()) }).await;
+        let reply = c.next().await;
+        (c, reply)
+    }
+
+    /// Registers a new member with a fresh invite; returns the client after `Welcome` and its id.
+    pub async fn member(run: &Running, name: &str) -> (TestClient, String) {
+        let code = invite(run).await;
+        let (mut c, ch) = hello(run).await;
+        match c.register(&ch, &code, None, name).await {
+            ServerMsg::Welcome { user_id, .. } => (c, user_id),
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+    }
+
+    impl TestClient {
+        pub async fn challenge(&mut self) -> Ch {
+            match self.next().await {
+                ServerMsg::Challenge { nonce, server_id, server_pub, server_name, has_owner, password_required } => Ch {
+                    nonce: B64.decode(nonce).unwrap(),
+                    server_id,
+                    server_pub: B64.decode(server_pub).unwrap(),
+                    server_name,
+                    has_owner,
+                    password_required,
+                },
+                other => panic!("expected Challenge, got {other:?}"),
+            }
+        }
+
+        /// `Register` signed with this client's key over the challenge nonce.
+        pub async fn register(&mut self, ch: &Ch, invite: &str, password: Option<&str>, name: &str) -> ServerMsg {
+            let sign_pub = self.sign.verifying_key().to_bytes();
+            let sig = self.sign.sign(&register_payload(&ch.nonce, &ch.server_id, &sign_pub, &self.kem_pub));
+            self.send(ClientMsg::Register {
+                invite: invite.into(),
+                password: password.map(String::from),
+                name: name.into(),
+                sign_pub: B64.encode(sign_pub),
+                kem_pub: B64.encode(&self.kem_pub),
+                sig: B64.encode(sig.to_bytes()),
+            })
+            .await;
+            self.next().await
+        }
+
+        /// Sends a frame with the next `req`; returns it.
+        pub async fn send(&mut self, msg: ClientMsg) -> u32 {
+            self.req += 1;
+            let req = self.req;
+            self.send_raw(&serde_json::to_string(&ClientFrame { req, msg }).unwrap()).await;
+            req
+        }
+
+        pub async fn send_raw(&mut self, text: &str) {
+            self.ws.send(WsMsg::Text(text.into())).await.unwrap();
+        }
+
+        /// Next message, or None once the server has closed the socket.
+        pub async fn next_opt(&mut self) -> Option<ServerMsg> {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(5), self.ws.next()).await {
+                    Ok(Some(Ok(WsMsg::Text(t)))) => return Some(serde_json::from_str(&t).unwrap()),
+                    Ok(Some(Ok(WsMsg::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return None,
+                    Ok(Some(Ok(_))) => continue,
+                    Err(_) => panic!("no frame within 5 s"),
+                }
+            }
+        }
+
+        pub async fn next(&mut self) -> ServerMsg {
+            self.next_opt().await.expect("socket closed")
+        }
+
+        /// Asserts the next thing that happens is the server closing the socket.
+        pub async fn expect_closed(&mut self) {
+            if let Some(m) = self.next_opt().await {
+                panic!("expected close, got {m:?}");
+            }
+        }
+
+        /// True if nothing arrives within `ms`.
+        pub async fn quiet(&mut self, ms: u64) -> bool {
+            tokio::time::timeout(Duration::from_millis(ms), self.ws.next()).await.is_err()
+        }
+    }
+
+    /// The error code of `msg`, or a panic naming what arrived instead.
+    pub fn code(msg: &ServerMsg) -> &str {
+        match msg {
+            ServerMsg::Error { code, .. } => code,
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+}

@@ -2718,16 +2718,25 @@ name = "subraum-singularity"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "axum-server",
  "base64 0.22.1",
  "ed25519-dalek",
+ "futures",
  "hex",
  "rand",
+ "rcgen",
  "rusqlite",
+ "rustls",
+ "rustls-pemfile",
+ "serde_json",
  "sha2",
  "singularity-protocol",
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
+ "tracing",
  "uuid",
 ]
 
