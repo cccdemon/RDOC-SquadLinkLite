@@ -463,6 +463,9 @@ pub struct ChanState {
     /// owns the canonical set; this copy lets the mesh announce it to a
     /// newly-connected peer on DataChannel open without reaching into the loop.
     dir: Mutex<Vec<String>>,
+    /// Peers whose `HeardTracker` must forget its held kind on the next
+    /// admitted packet (set by the engine when their transmission starts).
+    heard_reset: Mutex<HashSet<String>>,
 }
 impl ChanState {
     fn new() -> Self {
@@ -471,7 +474,16 @@ impl ChanState {
             my_tag: Mutex::new(target::channel_tag(&canon_channel(DEFAULT_CHANNEL))),
             peers: Mutex::new(HashMap::new()),
             dir: Mutex::new(vec![DEFAULT_CHANNEL.to_string()]),
+            heard_reset: Mutex::new(HashSet::new()),
         }
+    }
+    /// Ask `read_track` to re-report how `peer` is heard on its next played packet.
+    pub fn request_heard_reset(&self, peer: &str) {
+        self.heard_reset.lock().unwrap().insert(peer.to_string());
+    }
+    /// True once per request, then false until requested again.
+    pub fn take_heard_reset(&self, peer: &str) -> bool {
+        self.heard_reset.lock().unwrap().remove(peer)
     }
     /// The channel directory to announce to a peer (raw display form).
     pub fn dir(&self) -> Vec<String> {
@@ -494,6 +506,7 @@ impl ChanState {
     }
     pub fn remove_peer(&self, peer: &str) {
         self.peers.lock().unwrap().remove(peer);
+        self.heard_reset.lock().unwrap().remove(peer);
     }
     /// A peer's last-announced channel (raw display form), if any.
     pub fn peer(&self, peer: &str) -> Option<String> {
@@ -834,6 +847,10 @@ struct Member {
 
 /// The radio click marks the moment audio becomes audible, not the server's
 /// PTT message: only the silent-to-heard transition clicks.
+fn ptt_starts_transmission(was_speaking: bool, active: bool) -> bool {
+    active && !was_speaking
+}
+
 fn click_on_heard(old: Option<target::Heard>, new: Option<target::Heard>) -> bool {
     old.is_none() && new.is_some()
 }
@@ -1235,10 +1252,15 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                         ServerMsg::Answer { from, sdp } => { let _ = mesh.on_answer(&from, sdp).await; }
                         ServerMsg::Ice { from, candidate } => { mesh.on_ice(&from, candidate).await; }
                         ServerMsg::Ptt { user_id, active } => {
+                            let was = members.get(&user_id).map(|m| m.speaking).unwrap_or(false);
                             if let Some(m) = members.get_mut(&user_id) { m.speaking = active; }
+                            // A new transmission re-arms the marker + click even when the
+                            // kind equals the previous burst's (read_track's tracker is
+                            // told to forget). The end only clears; tail packets stay quiet.
+                            if ptt_starts_transmission(was, active) { chan.request_heard_reset(&user_id); }
                             // The click now fires on audible onset (MeshEvent::Heard).
                             // End of transmission clears the marker at once.
-                            if !active { if let Some(m) = members.get_mut(&user_id) { m.heard = None; } }
+                            if !active || ptt_starts_transmission(was, active) { if let Some(m) = members.get_mut(&user_id) { m.heard = None; } }
                             emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                         }
                         ServerMsg::Rekey { by } => {
@@ -2487,6 +2509,27 @@ mod heard_signal_tests {
         assert_eq!(j["heard"], "home");
         let j = serde_json::to_value(row(None)).unwrap();
         assert!(j["heard"].is_null());
+    }
+
+    #[test]
+    fn heard_reset_is_one_shot_per_peer_and_dropped_with_the_peer() {
+        let c = ChanState::new();
+        assert!(!c.take_heard_reset("a"));
+        c.request_heard_reset("a");
+        assert!(!c.take_heard_reset("b"));
+        assert!(c.take_heard_reset("a"));
+        assert!(!c.take_heard_reset("a"));
+        c.request_heard_reset("a");
+        c.remove_peer("a");
+        assert!(!c.take_heard_reset("a"));
+    }
+
+    #[test]
+    fn only_a_rising_ptt_edge_requests_a_reset() {
+        assert!(ptt_starts_transmission(false, true));
+        assert!(!ptt_starts_transmission(true, true));
+        assert!(!ptt_starts_transmission(true, false));
+        assert!(!ptt_starts_transmission(false, false));
     }
 
     #[test]

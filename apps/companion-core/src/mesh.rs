@@ -804,6 +804,12 @@ impl HeardTracker {
         self.last.take().map(|_| None)
     }
 
+    /// Forget the held kind without an event: the engine already cleared its
+    /// side, so the next played packet must report afresh.
+    pub(crate) fn reset(&mut self) {
+        self.last = None;
+    }
+
     pub(crate) fn is_holding(&self) -> bool {
         self.last.is_some()
     }
@@ -841,6 +847,9 @@ async fn read_track(
             continue;
         }
         if let Some((heard, opus)) = admit_payload(&chan, &room, &peer, &pkt.payload) {
+            if chan.take_heard_reset(&peer) {
+                tracker.reset();
+            }
             if let Some(ev) = tracker.played(heard) {
                 send(ev);
             }
@@ -1652,6 +1661,24 @@ mod heard_tests {
         assert_eq!(t.played(Heard::Home), Some(Some(Heard::Home)));
         assert_eq!(t.idle(), Some(None));
         assert_eq!(t.idle(), None);
+    }
+
+    #[test]
+    fn reset_forgets_the_kind_so_the_next_packet_reports_again() {
+        let mut t = HeardTracker::default();
+        assert_eq!(t.played(Heard::All), Some(Some(Heard::All)));
+        t.reset();
+        assert_eq!(t.played(Heard::All), Some(Some(Heard::All)));
+        let mut empty = HeardTracker::default();
+        empty.reset();
+        assert_eq!(empty.idle(), None);
+    }
+
+    #[test]
+    fn tail_packets_stay_silent_without_a_reset() {
+        let mut t = HeardTracker::default();
+        assert_eq!(t.played(Heard::All), Some(Some(Heard::All)));
+        assert_eq!(t.played(Heard::All), None);
     }
 
     #[test]
