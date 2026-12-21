@@ -564,7 +564,9 @@ export function AddServerDialog(props: {
         <form onSubmit={submitJoin}>
           <h4>2 · Wer bist du hier?</h4>
           <div className="sg-s sg-s0">
-            Für <b className="sg-name">{prepared?.server_name}</b> wird eine neue Identität erzeugt.
+            Für <b className="sg-name">
+              <bdi>{prepared?.server_name}</bdi>
+            </b> wird eine neue Identität erzeugt.
           </div>
           <label htmlFor="sg-add-name">Anzeigename</label>
           <input id="sg-add-name" autoFocus autoComplete="off" maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />

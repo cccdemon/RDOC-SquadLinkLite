@@ -12,6 +12,11 @@ type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 const MAX_HOURS = 8760;
 const U32_MAX = 4294967295;
 
+/** A reply of the wrong kind: shown as an error instead of being ignored. */
+function unexpected(tag: string): string {
+  return `error:unerwartete Antwort (${tag})`;
+}
+
 function when(secs: number): string {
   return new Date(secs * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" });
 }
@@ -46,15 +51,20 @@ export function InvitesDialog(props: { view: ServerView; request: Request; onClo
   const [created, setCreated] = useState<{ link: string | null; code: string } | null>(null);
   const [copied, setCopied] = useState<boolean | null>(null);
   const linkRef = useRef<HTMLInputElement>(null);
+  const [revoking, setRevoking] = useState<string | null>(null);
 
+  // Latest load wins: an older, slower answer must not overwrite a newer one.
+  const loadSeq = useRef(0);
   const load = async () => {
+    const seq = ++loadSeq.current;
     setListErr(null);
     try {
       const r = await request({ t: "list_invites" });
-      if (!alive.current) return;
+      if (!alive.current || seq !== loadSeq.current) return;
       if (r.t === "invites") setInvites([...r.invites].sort((a, b) => b.created_at - a.created_at));
+      else setListErr(unexpected(r.t));
     } catch (e) {
-      if (alive.current) setListErr(asCode(e));
+      if (alive.current && seq === loadSeq.current) setListErr(asCode(e));
     }
   };
   useEffect(() => {
@@ -87,6 +97,8 @@ export function InvitesDialog(props: { view: ServerView; request: Request; onClo
         setHours("");
         setUses("");
         void load();
+      } else {
+        setErr(unexpected(r.t));
       }
     } catch (e2) {
       if (!alive.current) return;
@@ -96,12 +108,16 @@ export function InvitesDialog(props: { view: ServerView; request: Request; onClo
   };
 
   const revoke = async (id: string) => {
+    if (revoking !== null) return; // one at a time, no double clicks
     setErr(null);
+    setRevoking(id);
     try {
       await request({ t: "revoke_invite", id });
       if (alive.current) void load();
     } catch (e) {
       if (alive.current) setErr(asCode(e));
+    } finally {
+      if (alive.current) setRevoking(null);
     }
   };
 
@@ -123,7 +139,8 @@ export function InvitesDialog(props: { view: ServerView; request: Request; onClo
   const now = Date.now() / 1000;
 
   return (
-    <Modal label="Einladungen" onClose={props.onClose}>
+    // While the one-time link is on screen, only "Schließen" closes the dialog.
+    <Modal label="Einladungen" onClose={props.onClose} dismissable={created === null}>
       <h4>Einladungen</h4>
       {created && (
         <div className="sg-created">
@@ -147,7 +164,7 @@ export function InvitesDialog(props: { view: ServerView; request: Request; onClo
               </div>
             </>
           )}
-          <div className="sg-s">Der Code wird nur jetzt angezeigt.</div>
+          <div className="sg-s">Dieser Link wird nur jetzt angezeigt.</div>
         </div>
       )}
 
@@ -196,7 +213,7 @@ export function InvitesDialog(props: { view: ServerView; request: Request; onClo
                 </div>
                 <span className="sg-invstate">{st}</span>
                 {st === "aktiv" && (
-                  <button type="button" className="sg-link" onClick={() => revoke(inv.id)}>
+                  <button type="button" className="sg-link" onClick={() => revoke(inv.id)} disabled={revoking !== null}>
                     Widerrufen
                   </button>
                 )}

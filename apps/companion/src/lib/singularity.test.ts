@@ -372,7 +372,7 @@ describe("dropTarget", () => {
     expect(dropTarget(tree, ch("a1"), ch("zz"), true)).toBeNull();
     expect(dropTarget(tree, ca("zz"), ca("A"), true)).toBeNull();
   });
-  it("puts a channel last when dropped on the end of a one-channel category it already holds", () =>
+  it("is a no-op for a channel dropped at the end of the category it already ends", () =>
     expect(dropTarget(tree, ch("b1"), ca("B"), true)).toBeNull());
 });
 

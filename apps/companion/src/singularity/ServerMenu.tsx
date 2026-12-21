@@ -19,6 +19,11 @@ const MIN_PASS = 8;
 const LEAVE_TEXT = "Deine Identität auf diesem Server wird gelöscht. Ohne Export kommst du nicht mehr als dieselbe Person zurück.";
 const LAST_OWNER = "Du bist der einzige Besitzer und kannst den Server nicht verlassen.";
 const UNREACHABLE = "Server nicht erreichbar. Deine Mitgliedschaft dort bleibt bestehen.";
+const LOCAL_TEXT =
+  "Der Server wird nur aus deiner Liste entfernt. Deine Identität für diesen Server wird hier gelöscht; deine Mitgliedschaft auf dem Server bleibt bestehen. Ohne Export kommst du nicht mehr als dieselbe Person zurück.";
+/** The shell accepts 1..=128 bytes; owner codes are base32 groups with "-". */
+const OWNER_CODE_MAX = 128;
+const OWNER_CODE_RE = /^[A-Za-z0-9 -]+$/;
 
 export function ServerMenu(props: {
   view: ServerView;
@@ -32,6 +37,8 @@ export function ServerMenu(props: {
   const { view, vault, perms, call, request } = props;
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  // "Vorher exportieren": the leave dialog to return to once the export closes.
+  const [returnTo, setReturnTo] = useState<Dialog | null>(null);
   const gear = useRef<HTMLButtonElement>(null);
   const online = view.conn.state === "online";
   const myName = view.snapshot?.members.find((m) => m.user_id === view.user_id)?.name ?? "";
@@ -60,7 +67,14 @@ export function ServerMenu(props: {
 
   const close = () => {
     setDialog(null);
+    setReturnTo(null);
     gear.current?.focus();
+  };
+  const closeExport = () => {
+    if (returnTo) {
+      setDialog(returnTo);
+      setReturnTo(null);
+    } else close();
   };
 
   let dialogEl: JSX.Element | null = null;
@@ -96,7 +110,7 @@ export function ServerMenu(props: {
       dialogEl = <OwnerDialog request={request} onClose={close} />;
       break;
     case "export":
-      dialogEl = <ExportDialog view={view} call={call} onClose={close} />;
+      dialogEl = <ExportDialog view={view} call={call} onClose={closeExport} />;
       break;
     case "passphrase":
       dialogEl = vault ? (
@@ -108,7 +122,16 @@ export function ServerMenu(props: {
     case "leave":
     case "remove-local":
       dialogEl = (
-        <LeaveDialog view={view} call={call} localOnly={dialog === "remove-local"} onExport={() => setDialog("export")} onClose={close} />
+        <LeaveDialog
+          view={view}
+          call={call}
+          localOnly={dialog === "remove-local"}
+          onExport={() => {
+            setReturnTo(dialog);
+            setDialog("export");
+          }}
+          onClose={close}
+        />
       );
       break;
     case null:
@@ -126,13 +149,19 @@ export function ServerMenu(props: {
         aria-haspopup="menu"
         aria-expanded={menuAt !== null}
         onClick={() => {
+          // Toggles: the Menu ignores presses on its anchor, so this click
+          // is the one that closes it.
+          if (menuAt) {
+            setMenuAt(null);
+            return;
+          }
           const r = gear.current!.getBoundingClientRect();
           setMenuAt({ x: r.right - 200, y: r.bottom + 2 });
         }}
       >
         ⚙
       </button>
-      {menuAt && <Menu at={menuAt} items={items} label="Server-Menü" onClose={() => setMenuAt(null)} />}
+      {menuAt && <Menu at={menuAt} items={items} label="Server-Menü" anchor={gear.current} onClose={() => setMenuAt(null)} />}
       {dialogEl}
     </>
   );
@@ -153,6 +182,12 @@ function OwnerDialog(props: { request: Request; onClose(): void }) {
     const c = code.trim();
     if (!c) {
       setLocal("Bitte gib den Besitzer-Code ein.");
+      return;
+    }
+    // Checked here in bytes, as the shell does, so a bad input gets a
+    // sentence instead of `invalid-request`.
+    if (!OWNER_CODE_RE.test(c) || new TextEncoder().encode(c).length > OWNER_CODE_MAX) {
+      setLocal("Der Besitzer-Code besteht nur aus Buchstaben, Ziffern und Bindestrichen (höchstens 128 Zeichen).");
       return;
     }
     setWorking(true);
@@ -177,7 +212,7 @@ function OwnerDialog(props: { request: Request; onClose(): void }) {
           autoFocus
           autoComplete="off"
           spellCheck={false}
-          maxLength={128}
+          maxLength={256}
           value={code}
           onChange={(e) => setCode(e.target.value)}
         />
@@ -258,7 +293,11 @@ export function ExportDialog(props: { view: ServerView; call: Call; onClose(): v
         <>
           <h4>Identität exportieren</h4>
           <div className="sg-hint sg-s0" role="status">
-            Die Identität für <b className="sg-name">{props.view.server_name}</b> ist exportiert. Bewahre die Datei und ihre
+            Die Identität für{" "}
+            <b className="sg-name">
+              <bdi>{props.view.server_name}</bdi>
+            </b>{" "}
+            ist exportiert. Bewahre die Datei und ihre
             Passphrase getrennt auf.
           </div>
           <button type="button" className="btn primary sg-wide" autoFocus onClick={close}>
@@ -269,7 +308,11 @@ export function ExportDialog(props: { view: ServerView; call: Call; onClose(): v
         <form onSubmit={submit}>
           <h4>Identität exportieren</h4>
           <div className="sg-s sg-s0">
-            Sichert deine Identität für <b className="sg-name">{props.view.server_name}</b> in eine Datei. Die Datei wird mit
+            Sichert deine Identität für{" "}
+            <b className="sg-name">
+              <bdi>{props.view.server_name}</bdi>
+            </b>{" "}
+            in eine Datei. Die Datei wird mit
             dieser Passphrase verschlüsselt.
           </div>
           <label htmlFor="sg-exp-pass">Passphrase für die Datei</label>
@@ -303,7 +346,8 @@ export function ExportDialog(props: { view: ServerView; call: Call; onClose(): v
 function LeaveDialog(props: { view: ServerView; call: Call; localOnly: boolean; onExport(): void; onClose(): void }) {
   const { view, call } = props;
   const [err, setErr] = useState<string | null>(null);
-  const [unreachable, setUnreachable] = useState(props.localOnly);
+  // Only after an sg_leave attempt really failed with offline/timeout.
+  const [unreachable, setUnreachable] = useState(false);
   const [working, setWorking] = useState(false);
   const alive = useAlive();
   const id = { serverId: view.server_id };
@@ -328,11 +372,11 @@ function LeaveDialog(props: { view: ServerView; call: Call; localOnly: boolean; 
   return (
     <Modal label={title} onClose={props.onClose}>
       <h4>{title}</h4>
-      <div className="sg-s sg-s0">{LEAVE_TEXT}</div>
+      <div className="sg-s sg-s0">{props.localOnly ? LOCAL_TEXT : LEAVE_TEXT}</div>
       {unreachable && (
         <div className="sg-notice warn sg-gap" role="status">
           <div>{UNREACHABLE}</div>
-          <div>„Nur lokal entfernen“ löscht die Identität nur auf diesem Gerät.</div>
+          <div>{LOCAL_TEXT}</div>
         </div>
       )}
       {err === "last-owner" ? (
@@ -351,7 +395,7 @@ function LeaveDialog(props: { view: ServerView; call: Call; localOnly: boolean; 
             Verlassen
           </button>
         )}
-        {unreachable && (
+        {(props.localOnly || unreachable) && (
           <button type="button" className="btn sm sg-danger" onClick={() => run("sg_remove_local")} disabled={working}>
             Nur lokal entfernen
           </button>

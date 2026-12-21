@@ -162,7 +162,8 @@ Neben dem Mesh-Betrieb kann subraum sich mit einem selbst gehosteten
 **Singularity-Server** verbinden: ein dauerhafter Server für Mitgliederliste,
 Rollen, Kanalstruktur und Einladungen einer Gruppe. In der App ist das der
 **Server-Modus** (Einstellungen → Experte, standardmäßig aus). Funk und Text
-gibt es dort noch nicht; der Server sieht auch später keine Audiodaten.
+gibt es dort noch nicht. Funk wird Ende-zu-Ende verschlüsselt; Text wird für
+den Serverbetreiber lesbar sein.
 
 Betrieb, Einstellungen (`DATA_KEY` ist Pflicht, `TRUSTED_PROXIES` hinter einem
 Proxy), Besitzer-Code und erste Einladung:

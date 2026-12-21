@@ -6,7 +6,7 @@
 // online the right pane is replaced by the connection notice; the tree keeps
 // the last known structure.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   buildTree,
   kindLabel,
@@ -43,7 +43,8 @@ export function ServerView({ view, vault, call }: { view: View; vault: VaultStat
   const snap = view.snapshot;
   const me = snap?.members.find((m) => m.user_id === view.user_id);
   const perms = snap ? permsOf(snap, view.user_id) : 0;
-  const tree = snap ? buildTree(snap) : [];
+  // Stable per snapshot: ChannelTree closes an open menu when `tree` changes.
+  const tree = useMemo(() => (snap ? buildTree(snap) : []), [snap]);
   const online = view.conn.state === "online";
   const request = (msg: ClientMsg) => call<ServerMsg>("sg_request", { serverId: view.server_id, msg });
 
@@ -60,9 +61,11 @@ export function ServerView({ view, vault, call }: { view: View; vault: VaultStat
     right = (
       <>
         <div className="sg-ttl">
-          <b>{channel.name}</b>
+          <b>
+            <bdi>{channel.name}</bdi>
+          </b>
           <span className="sg-mono sg-dim">
-            {kindLabel(channel.kind)} · {category?.name ?? ""}
+            {kindLabel(channel.kind)} · <bdi>{category?.name ?? ""}</bdi>
           </span>
         </div>
         <div className="sg-notice">{COMING[channel.kind]}</div>
@@ -77,13 +80,17 @@ export function ServerView({ view, vault, call }: { view: View; vault: VaultStat
     <div className="sg-view">
       <div className="sg-status">
         <span>
-          Server <b>{hostOf(view.url)}</b>
+          Server <b>
+            <bdi>{hostOf(view.url)}</bdi>
+          </b>
         </span>
         <span>
           Online <b>{snap && online ? snap.members.filter((m) => m.online).length : "–"}</b>
         </span>
         <span>
-          Ich <b>{me?.name ?? "…"}</b> · {me?.roles.includes("owner") ? "Besitzer" : "Mitglied"}
+          {/* No role is guessed until the own member row is known. */}
+          Ich <b>{me ? <bdi>{me.name}</bdi> : "…"}</b>
+          {me && <> · {me.roles.includes("owner") ? "Besitzer" : "Mitglied"}</>}
         </span>
         <span className="sg-statusend">
           <ServerMenu view={view} vault={vault} perms={perms} call={call} request={request} onError={setMenuErr} />

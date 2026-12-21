@@ -6,7 +6,7 @@
 // The tree only ever renders the server's state: a move or rename sends a
 // request and waits for the server's event; nothing is reordered locally.
 
-import { useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
   dropTarget,
   kindLabel,
@@ -44,11 +44,32 @@ export function ChannelTree(props: {
 }) {
   const { tree, canManage, selected, request } = props;
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[]; label: string } | null>(null);
+  const [menu, setMenu] = useState<{
+    at: { x: number; y: number };
+    items: MenuItem[];
+    label: string;
+    anchor: HTMLElement | null;
+  } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [hover, setHover] = useState<Hover | null>(null);
   const dragged = useRef<DragItem | null>(null);
   const alive = useAlive();
+
+  // A menu was built from the tree and rights it was opened with: once either
+  // changes (the parent memoises `tree` per snapshot), its entries may be
+  // stale, so close it.
+  useEffect(() => setMenu(null), [tree, canManage]);
+  // Drag state never outlives the tree.
+  useEffect(
+    () => () => {
+      dragged.current = null;
+    },
+    [],
+  );
+  const endDrag = () => {
+    dragged.current = null;
+    setHover(null);
+  };
 
   /** Fire-and-report for menu and drop actions; the tree follows the event. */
   const send = (msg: ClientMsg) => {
@@ -96,15 +117,20 @@ export function ChannelTree(props: {
     return items;
   };
 
-  const openMenu = (at: { x: number; y: number }, items: MenuItem[], label: string) => setMenu({ at, items, label });
-  const atButton = (e: ReactMouseEvent<HTMLElement>) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    return { x: r.left, y: r.bottom + 2 };
+  /** The ⋯ button toggles: pressing it while its own menu is open closes it. */
+  const toggleMenu = (e: ReactMouseEvent<HTMLElement>, items: () => MenuItem[], label: string) => {
+    const anchor = e.currentTarget;
+    if (menu && menu.anchor === anchor) {
+      setMenu(null);
+      return;
+    }
+    const r = anchor.getBoundingClientRect();
+    setMenu({ at: { x: r.left, y: r.bottom + 2 }, items: items(), label, anchor });
   };
   const onContext = (e: ReactMouseEvent, items: () => MenuItem[], label: string) => {
     if (!canManage) return;
     e.preventDefault();
-    openMenu({ x: e.clientX, y: e.clientY }, items(), label);
+    setMenu({ at: { x: e.clientX, y: e.clientY }, items: items(), label, anchor: null });
   };
 
   // ---------------------------------------------------------- drag and drop
@@ -119,10 +145,7 @@ export function ChannelTree(props: {
             e.dataTransfer.setData("text/plain", "");
             setErr(null);
           },
-          onDragEnd: () => {
-            dragged.current = null;
-            setHover(null);
-          },
+          onDragEnd: endDrag,
           onDragOver: (e: DragEvent<HTMLElement>) => {
             const d = dragged.current;
             if (!d) return;
@@ -143,6 +166,9 @@ export function ChannelTree(props: {
             const d = dragged.current;
             dragged.current = null;
             setHover(null);
+            // Only drags that started in this tree (the ref is set by our own
+            // onDragStart, never by a foreign drag) and whose item still
+            // exists in the current tree (dropTarget is null otherwise).
             if (!d) return;
             const r = e.currentTarget.getBoundingClientRect();
             const target = dropTarget(tree, d, item, e.clientY > r.top + r.height / 2);
@@ -177,7 +203,12 @@ export function ChannelTree(props: {
         const category_id = dialog.category.id;
         dialogEl = (
           <NameDialog
-            title={`Kanal in ${dialog.category.name}`}
+            title="Kanal anlegen"
+            note={
+              <>
+                In <bdi>{dialog.category.name}</bdi>
+              </>
+            }
             label="Name"
             submitLabel="Anlegen"
             withKind
@@ -224,7 +255,14 @@ export function ChannelTree(props: {
   // ----------------------------------------------------------------- render
 
   return (
-    <nav className="sg-tree" aria-label="Kanäle">
+    <nav
+      className="sg-tree"
+      aria-label="Kanäle"
+      onDragLeave={(e) => {
+        // Left the tree as a whole (not just moved between its rows).
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) endDrag();
+      }}
+    >
       {tree.length === 0 && <div className="sg-dim">Noch keine Kanäle.</div>}
       {tree.map((t, ci) => (
         <div key={t.category.id} className="sg-catblock">
@@ -233,7 +271,7 @@ export function ChannelTree(props: {
             {...dragProps({ kind: "category", id: t.category.id })}
             onContextMenu={(e) => onContext(e, () => categoryItems(t, ci), t.category.name)}
           >
-            <span className="sg-catname">{t.category.name}</span>
+            <bdi className="sg-catname">{t.category.name}</bdi>
             {canManage && (
               <>
                 <button
@@ -251,7 +289,7 @@ export function ChannelTree(props: {
                   title="Mehr"
                   aria-label="Mehr"
                   aria-haspopup="menu"
-                  onClick={(e) => openMenu(atButton(e), categoryItems(t, ci), t.category.name)}
+                  onClick={(e) => toggleMenu(e, () => categoryItems(t, ci), t.category.name)}
                 >
                   ⋯
                 </button>
@@ -267,7 +305,7 @@ export function ChannelTree(props: {
             >
               <button type="button" className="sg-chbtn" aria-current={ch.id === selected} onClick={() => props.onSelect(ch.id)}>
                 <span className="sg-kind">{kindLabel(ch.kind)}</span>
-                <span className="sg-chname">{ch.name}</span>
+                <bdi className="sg-chname">{ch.name}</bdi>
               </button>
               {canManage && (
                 <button
@@ -276,7 +314,7 @@ export function ChannelTree(props: {
                   title="Mehr"
                   aria-label="Mehr"
                   aria-haspopup="menu"
-                  onClick={(e) => openMenu(atButton(e), channelItems(ci, ch, j), ch.name)}
+                  onClick={(e) => toggleMenu(e, () => channelItems(ci, ch, j), ch.name)}
                 >
                   ⋯
                 </button>
@@ -291,7 +329,7 @@ export function ChannelTree(props: {
         </button>
       )}
       <ErrorLine code={err} />
-      {menu && <Menu at={menu.at} items={menu.items} label={menu.label} onClose={() => setMenu(null)} />}
+      {menu && <Menu at={menu.at} items={menu.items} label={menu.label} anchor={menu.anchor} onClose={() => setMenu(null)} />}
       {dialogEl}
     </nav>
   );
@@ -322,13 +360,16 @@ function DeleteDialog(props: { item: DragItem; name: string; request: Request; o
     <Modal label={`${what} löschen`} onClose={props.onClose}>
       <h4>{what} löschen</h4>
       <div className="sg-s sg-s0">
-        <b className="sg-name">{props.name}</b> wird für alle gelöscht.
+        <b className="sg-name">
+          <bdi>{props.name}</bdi>
+        </b>{" "}
+        wird für alle gelöscht.
       </div>
       <ErrorLine code={err} />
-      <button type="button" className="btn primary sg-wide" onClick={del} disabled={working}>
-        {working ? "Bitte warten …" : "Löschen"}
-      </button>
-      <div className="sg-row">
+      <div className="sg-btnrow sg-gap">
+        <button type="button" className="btn sm sg-danger" onClick={del} disabled={working}>
+          {working ? "Bitte warten …" : "Löschen"}
+        </button>
         <button type="button" className="sg-link" autoFocus onClick={props.onClose}>
           Abbrechen
         </button>

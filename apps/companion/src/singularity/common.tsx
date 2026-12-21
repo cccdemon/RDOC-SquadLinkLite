@@ -2,6 +2,7 @@
 // and fingerprint formatting. Every value shown here is a React text child.
 
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { cleanName, errorPayload, errorText, type ChannelKind } from "../lib/singularity";
 
 /** The `call` of useSingularity: invoke wrapper that rejects with the shell's
@@ -61,21 +62,28 @@ function useEscape(onClose: () => void) {
   }, []);
 }
 
-/** A dialog over the server view: scrim plus a `.sg-dlg` card. Escape and a
- *  click on the scrim close it. */
-export function Modal(props: { label: string; onClose(): void; children: ReactNode }) {
-  useEscape(props.onClose);
-  return (
+/** A dialog over the server view: scrim plus a `.sg-dlg` card, portalled to
+ *  `document.body` so no ancestor (e.g. the mono, nowrap status line) can
+ *  leak text styles into it. Escape and a click on the scrim close it, unless
+ *  `dismissable` is false (a one-time code is on screen): then only the
+ *  dialog's own close button does. */
+export function Modal(props: { label: string; onClose(): void; dismissable?: boolean; children: ReactNode }) {
+  const dismissable = props.dismissable !== false;
+  useEscape(() => {
+    if (dismissable) props.onClose();
+  });
+  return createPortal(
     <div
       className="sg-modal"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) props.onClose();
+        if (e.target === e.currentTarget && dismissable) props.onClose();
       }}
     >
       <div className="sg-dlg" role="dialog" aria-modal="true" aria-label={props.label}>
         {props.children}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -88,17 +96,29 @@ export interface MenuItem {
   checked?: boolean;
 }
 
-/** Small own context menu at a viewport point. Closes on Escape, on a click
- *  outside and after an entry was chosen. Focus starts on the first entry. */
-export function Menu(props: { at: { x: number; y: number }; items: MenuItem[]; label: string; onClose(): void }) {
+/** Small own context menu at a viewport point, portalled to `document.body`
+ *  like Modal. Closes on Escape, on a click outside and after an entry was
+ *  chosen. A press on `anchor` (the button that opened it) is not "outside":
+ *  that button toggles the menu itself. Focus starts on the first entry. */
+export function Menu(props: {
+  at: { x: number; y: number };
+  items: MenuItem[];
+  label: string;
+  anchor?: HTMLElement | null;
+  onClose(): void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState(props.at);
   useEscape(props.onClose);
   const closeRef = useRef(props.onClose);
   closeRef.current = props.onClose;
+  const anchorRef = useRef(props.anchor);
+  anchorRef.current = props.anchor;
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) closeRef.current();
+      const t = e.target as Node;
+      if (anchorRef.current?.contains(t)) return;
+      if (ref.current && !ref.current.contains(t)) closeRef.current();
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
@@ -124,7 +144,7 @@ export function Menu(props: { at: { x: number; y: number }; items: MenuItem[]; l
     if (n) btns[(i + (e.key === "ArrowDown" ? 1 : n - 1) + n) % n].focus();
   };
 
-  return (
+  return createPortal(
     <div ref={ref} className="sg-menu" role="menu" aria-label={props.label} style={{ left: pos.x, top: pos.y }} onKeyDown={onKey}>
       {props.items.map((it, i) => (
         <button
@@ -142,7 +162,8 @@ export function Menu(props: { at: { x: number; y: number }; items: MenuItem[]; l
           {it.checked !== undefined && <i>{it.checked ? "AN" : "AUS"}</i>}
         </button>
       ))}
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -157,6 +178,8 @@ const KINDS: { kind: ChannelKind; label: string }[] = [
  *  keeps the dialog open with what was typed. */
 export function NameDialog(props: {
   title: string;
+  /** A line under the title, e.g. the category a new channel goes into. */
+  note?: ReactNode;
   label: string;
   initial?: string;
   submitLabel: string;
@@ -194,6 +217,7 @@ export function NameDialog(props: {
     <Modal label={props.title} onClose={props.onClose}>
       <form onSubmit={submit}>
         <h4>{props.title}</h4>
+        {props.note && <div className="sg-s sg-s0">{props.note}</div>}
         <label htmlFor="sg-name-in">{props.label}</label>
         <input
           id="sg-name-in"

@@ -58,7 +58,7 @@ export function MemberList({ snapshot, me }: { snapshot: Snapshot; me: string })
         <div key={m.user_id} className={`peer sg-member${m.online ? "" : " off"}`}>
           <span className={`talk${m.online ? " on" : ""}`} title={m.online ? "Online" : "Offline"} aria-label={m.online ? "Online" : "Offline"} />
           <span className="pname sg-mname">
-            {m.name}
+            <bdi>{m.name}</bdi>
             {m.user_id === me && <span className="me"> (ich)</span>}
           </span>
           {m.roles.includes("owner") && <span className="badge sg-role">BESITZER</span>}

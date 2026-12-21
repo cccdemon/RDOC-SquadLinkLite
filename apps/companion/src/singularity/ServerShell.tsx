@@ -186,7 +186,7 @@ export function ServerShell(props: {
             <>
               {locked
                 ? tabButton(UNLOCK, "Entsperren")
-                : servers.map((v) => tabButton(v.server_id, v.server_name, tabMark(v)))}
+                : servers.map((v) => tabButton(v.server_id, <bdi>{v.server_name}</bdi>, tabMark(v)))}
               {tabButton(ADD, "+")}
             </>
           ) : null}

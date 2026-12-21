@@ -171,7 +171,13 @@
 .btn.sg-danger:hover:not(:disabled) { background: var(--fill); }
 .btn.sg-danger:disabled { opacity: 0.5; cursor: default; }
 
-/* Dialogs over the server view: Space scrim, no shadow. */
+/* Dialogs over the server view: Space scrim, no shadow. Modal and Menu are
+   portalled to <body>; the reset below also makes them self-contained, so no
+   ancestor can leak mono / nowrap / dim text into them again. */
+.sg-modal, .sg-menu, .sg-dlg {
+  white-space: normal; font-family: var(--sans); color: var(--txt); font-weight: normal;
+  letter-spacing: normal; text-transform: none; text-align: left;
+}
 .sg-modal {
   position: fixed; inset: 0; z-index: 60; background: rgba(18, 20, 22, 0.78);
   display: flex; align-items: flex-start; justify-content: center; padding: 8vh 16px; overflow: auto;
