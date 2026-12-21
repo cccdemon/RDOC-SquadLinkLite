@@ -333,15 +333,20 @@ selection and mic gain versus a webview-based client).
 
 - **`crates/singularity-protocol`** — wire types and pure rules shared by the
   Singularity server and client (`ClientMsg`/`ServerMsg`, `Snapshot::apply`,
-  `clean_name`, `member_fingerprint`, the `perm` bits). It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (currently 1), matched exactly via
+  `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
+  voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
+  client and `sg-load` share one implementation. It has its **own**
+  `SINGULARITY_PROTOCOL_VERSION` (currently 2), matched exactly via
   `Hello { proto }` and independent of the mesh `PROTOCOL_VERSION` in
   `crates/protocol` — bumping one never implies the other. Same no-shims rule:
   no `#[serde(default)]` on wire types.
 - **`server/singularity`** — `subraum-singularity`, the persistent self-hosted
-  server (EXPERIMENTAL, "Singularity" part 1: members, roles, channel tree,
-  invites, owner code; no voice/text yet). axum WS, SQLCipher DB (`db.rs`, `store.rs`),
-  own self-signed TLS (`tls.rs`), per-IP throttling (`throttle.rs`). Subcommands
+  server (EXPERIMENTAL, "Singularity" parts 1-2: members, roles, channel tree,
+  invites, owner code, voice "Funk"; no text yet). axum WS, SQLCipher DB
+  (`db.rs`, `store.rs`), own self-signed TLS (`tls.rs`), per-IP throttling
+  (`throttle.rs`). `voice.rs` is the voice control plane (occupancy, modes,
+  key relay, WS-fallback frames), `voice_udp.rs` the UDP router (session
+  table, per-listener bundling every 10 ms, rate and size limits). Subcommands
   `owner-code` and `invite`. Deploy: `deploy/singularity/` (env table in its
   README).
 - **`apps/singularity-client`** — client core used by src-tauri
@@ -349,7 +354,13 @@ selection and mic gain versus a webview-based client).
   the passphrase vault (`vault.rs`) plus OS keystore for "remember"
   (`keystore.rs`), the connection (`conn.rs`) with pinned TLS (`tls.rs`), and the
   `Manager` that owns all servers and emits `ClientEvent`s. `bin/sg-smoke.rs` is
-  the headless client `e2e/singularity.sh` drives. The UI lives in
+  the headless client `e2e/singularity.sh` drives. `kem.rs` is the per-session
+  X25519 + ML-KEM-768 key exchange and `src/voice/` the voice engine without
+  audio devices (`keys`, `jitter`, `core`, `driver`: UDP session, WS fallback,
+  sender keys, reorder buffer); its interface is Opus frames. `bin/sg-load.rs`
+  is the headless load tool (N simulated members in one process, real
+  sealing and packet sizes). In src-tauri, `funk.rs` joins the voice engine to
+  the shared audio path (mesh OR server voice owns it, never both). The UI lives in
   `apps/companion/src/singularity/` (pure logic in `src/lib/singularity.ts`),
   behind the off-by-default `sa.servermode` switch — with it off, App renders
   exactly as before.
@@ -417,6 +428,24 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   reverse proxy set `TRUSTED_PROXIES` (IPs/CIDRs) — otherwise every client
   shares the proxy's IP for the per-IP limits; `X-Forwarded-For` is honoured
   only from loopback and listed proxies, and an invalid entry is a start error.
+- **Singularity voice (Funk) rules — do not relax:**
+  - UDP never passes a reverse proxy: the voice port is published straight
+    from the container (`VOICE_PORT`, `VOICE_PUBLIC_PORT` when the outside
+    port differs; `VOICE_CHANNEL_MAX` 2–1000, default 100, anything else is a
+    start error). When UDP is blocked, audio falls back to binary WebSocket
+    frames.
+  - Address validation: the server never sends voice to a UDP address that has
+    not echoed its cookie (reply to a new address is a cookie no larger than
+    the probe; same on every address change, audio keeps going to the old
+    address meanwhile). Otherwise the server is an amplifier.
+  - A channel in E2E mode (`Channel.e2e`) is undecryptable by the server, and
+    a client in E2E mode **never accepts a server secret**. A sender key is
+    never used twice with the same counter (one key = one voice session of
+    the sender + one epoch). No speaker cap anywhere ("loudest N" etc.).
+  - Server voice is **push-to-talk only** — no open mic, no voice activation —
+    so "who is silent sends nothing". Mesh behaviour is unchanged.
+  - For `bash e2e/*.sh` from Git Bash, `MSYS_NO_PATHCONV` must be **unset**
+    (it breaks the scripts); the docker-run examples above need it set.
 - **Pinned TLS: Singularity verifies, the mesh does not (known open issue).** The
   Singularity client's pinned-cert verifier (`apps/singularity-client/src/tls.rs`)
   checks the fingerprint **and** the handshake signature against the pinned
