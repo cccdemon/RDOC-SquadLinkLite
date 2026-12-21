@@ -1146,7 +1146,9 @@ mod tests {
     async fn the_invite_is_checked_before_the_password() {
         let (run, _d) = spawn(Some("geheim")).await;
         let (mut c, ch) = hello(&run).await;
-        assert_eq!(code_of(&c.register(&ch, "nope", Some("geheim"), "A").await), ERR_BAD_INVITE);
+        // Both wrong: the invite must be the one reported, so the password
+        // cannot be probed without a valid invite.
+        assert_eq!(code_of(&c.register(&ch, "nope", Some("falsch"), "A").await), ERR_BAD_INVITE);
         let code = invite(&run).await;
         assert_eq!(code_of(&c.register(&ch, &code, Some("falsch"), "A").await), ERR_BAD_PASSWORD);
         let uses: Vec<u32> = run.db().call(|c| Ok(crate::store::list_invites(c)?)).await.unwrap().iter().map(|i| i.uses).collect();

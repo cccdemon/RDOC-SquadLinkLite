@@ -65,6 +65,7 @@ export function useServerMode(notice: (text: string) => void): ServerMode {
 
   const onRef = useRef(on);
   onRef.current = on;
+  const genRef = useRef(0);
   const setOn = useCallback((v: boolean) => {
     const store = (x: boolean) => {
       setOnState(x);
@@ -74,6 +75,8 @@ export function useServerMode(notice: (text: string) => void): ServerMode {
         /* ignore */
       }
     };
+    // Any newer switch action outdates a lock that is still on its way.
+    const gen = ++genRef.current;
     if (v || !onRef.current) {
       store(v);
       return;
@@ -82,8 +85,12 @@ export function useServerMode(notice: (text: string) => void): ServerMode {
     // the shell refuses (an identity held only in memory cannot be written),
     // the switch stays on and the reason is shown.
     invoke("sg_lock")
-      .then(() => store(false))
+      .then(() => {
+        // Switched on again meanwhile: stay on (the vault just asks again).
+        if (genRef.current === gen) store(false);
+      })
       .catch((e: unknown) => {
+        if (genRef.current !== gen) return;
         const code = asCode(e);
         if (code === "unavailable") {
           store(false); // nothing was ever running

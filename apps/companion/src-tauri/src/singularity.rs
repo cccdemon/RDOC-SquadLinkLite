@@ -461,10 +461,13 @@ pub async fn sg_reconnect(app: AppHandle, server_id: String) -> Result<(), Strin
 
 /// Pool: server mode was switched off. Disconnects every server and locks the
 /// vault (`Manager::lock`); refused (and nothing locked) if an identity held
-/// only in memory cannot be written first.
+/// only in memory cannot be written first. Takes the KDF single-flight: an
+/// unlock still running would otherwise finish after the lock and reconnect
+/// every server with the mode off, so that case is refused as `"busy"`.
 #[tauri::command]
 pub async fn sg_lock(app: AppHandle) -> Result<(), String> {
     let m = mgr(&app).await?;
+    let _g = state(&app)?.kdf.try_enter().ok_or(BUSY)?;
     blocking(move || m.lock()).await
 }
 
