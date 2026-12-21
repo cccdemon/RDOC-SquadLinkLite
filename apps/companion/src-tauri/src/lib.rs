@@ -1335,10 +1335,10 @@ pub fn run() {
                 let _ = app.emit("deeplink", url.clone());
             }
         }));
+        builder = builder.plugin(tauri_plugin_dialog::init()); // Singularity is desktop-only
     }
     builder
         .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_dialog::init())
         // Closing the MAIN window must end the app, full stop. The in-game
         // overlay is a second window; without this, Tauri's "exit when the last
         // window closes" default keeps the process (overlay, engine, audio,
@@ -1402,6 +1402,7 @@ pub fn run() {
                 });
             }
             // Singularity client manager: built on the blocking pool, never fatal.
+            #[cfg(desktop)]
             singularity::install(app.handle());
             // Cold start: stash the launch URL for the webview to drain on mount
             // (Windows delivers deep links via argv).
