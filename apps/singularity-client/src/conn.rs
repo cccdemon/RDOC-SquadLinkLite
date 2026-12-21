@@ -1,0 +1,291 @@
+//! One WebSocket connection to a Singularity server: TLS with pinning, the
+//! `Hello`/`Challenge` exchange, and framed send/receive.
+
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use futures::stream::{SplitSink, SplitStream};
+use futures::{SinkExt, StreamExt};
+use singularity_protocol::{server_id_of, ClientFrame, ClientMsg, ServerMsg, NONCE_LEN, SINGULARITY_PROTOCOL_VERSION};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+use crate::tls::{connector, server_url_ok, Pin};
+
+/// Budget for TCP + TLS + upgrade + `Hello`/`Challenge`.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request (or the auth reply) may take.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keepalive interval on an authenticated socket (the server drops idle ones after 90 s).
+pub const PING_EVERY: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// The decoded `Challenge`. `server_id == server_id_of(server_pub)` is
+/// already checked by [`open`].
+#[derive(Debug, Clone)]
+pub struct Challenge {
+    pub nonce: Vec<u8>,
+    pub server_id: String,
+    /// Standard base64, as on the wire.
+    pub server_pub: String,
+    pub server_name: String,
+    pub has_owner: bool,
+    pub password_required: bool,
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum ConnectError {
+    #[error("certificate not trusted")]
+    UntrustedCert { sha256: String },
+    #[error("certificate changed")]
+    CertChanged { sha256: String },
+    #[error("{code}: {text}")]
+    Refused { code: String, text: String },
+    #[error("server identity changed")]
+    ServerIdChanged,
+    #[error("{0}")]
+    Io(String),
+}
+
+/// An open WebSocket to a server, split so a reader can wait while frames
+/// are written. Exactly one owner at a time.
+pub struct Socket {
+    sink: SplitSink<Ws, Message>,
+    stream: SplitStream<Ws>,
+}
+
+impl Socket {
+    /// Writes one frame (bounded by `REQUEST_TIMEOUT`).
+    pub async fn send(&mut self, frame: &ClientFrame) -> Result<(), ConnectError> {
+        let text = serde_json::to_string(frame).map_err(|e| ConnectError::Io(e.to_string()))?;
+        match tokio::time::timeout(REQUEST_TIMEOUT, self.sink.send(Message::Text(text))).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(ConnectError::Io(e.to_string())),
+            Err(_) => Err(ConnectError::Io("send timed out".into())),
+        }
+    }
+
+    /// The next server message; `Err` once the socket is closed or broken.
+    /// Frames that are not a `ServerMsg` are skipped. Cancel-safe: the only
+    /// await point is the stream's `next()`.
+    pub async fn recv(&mut self) -> Result<ServerMsg, ConnectError> {
+        loop {
+            match self.stream.next().await {
+                Some(Ok(Message::Text(t))) => match serde_json::from_str::<ServerMsg>(&t) {
+                    Ok(m) => return Ok(m),
+                    Err(e) => tracing::debug!("ignoring an unparseable frame: {e}"),
+                },
+                Some(Ok(Message::Close(_))) | None => return Err(ConnectError::Io("connection closed".into())),
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => return Err(ConnectError::Io(e.to_string())),
+            }
+        }
+    }
+
+    /// `recv` bounded by `REQUEST_TIMEOUT`.
+    pub async fn recv_timeout(&mut self) -> Result<ServerMsg, ConnectError> {
+        tokio::time::timeout(REQUEST_TIMEOUT, self.recv()).await.unwrap_or_else(|_| Err(ConnectError::Io("no reply".into())))
+    }
+
+    /// Sends a Close frame (bounded) and drops the socket.
+    pub async fn close(mut self) {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.sink.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.sink.close()).await;
+    }
+}
+
+/// 1 s, 2 s, 4 s … capped at 60 s.
+pub fn backoff(attempt: u32) -> Duration {
+    Duration::from_secs((1u64 << attempt.min(6)).min(60))
+}
+
+/// Connects, sends `Hello`, returns the `Challenge`.
+///
+/// `wss://` with `pin: None` validates against the WebPKI roots; a certificate
+/// that fails is reported as `UntrustedCert` with its fingerprint (recorded
+/// during the refused handshake, so nothing is ever sent over it). With
+/// `pin: Some(fp)` a different certificate is `CertChanged` with the one
+/// actually presented. `ws://` (loopback only) ignores the pin.
+pub async fn open(url: &str, pin: Option<&str>) -> Result<(Socket, Challenge), ConnectError> {
+    open_with(url, pin, CONNECT_TIMEOUT).await
+}
+
+pub(crate) async fn open_with(url: &str, pin: Option<&str>, budget: Duration) -> Result<(Socket, Challenge), ConnectError> {
+    let url = url.trim();
+    if !server_url_ok(url) {
+        return Err(ConnectError::Io("invalid server address: use wss://host or ws://127.0.0.1".into()));
+    }
+    let tls_pin = if url.starts_with("wss://") {
+        Some(match pin {
+            Some(fp) => Pin::Sha256(fp.to_string()),
+            None => Pin::WebPki,
+        })
+    } else {
+        None
+    };
+    match tokio::time::timeout(budget, open_inner(url, tls_pin)).await {
+        Ok(r) => r,
+        Err(_) => Err(ConnectError::Io(format!("no answer within {} s", budget.as_secs_f32()))),
+    }
+}
+
+async fn open_inner(url: &str, pin: Option<Pin>) -> Result<(Socket, Challenge), ConnectError> {
+    let ws = match &pin {
+        None => tokio_tungstenite::connect_async(url).await.map_err(|e| ConnectError::Io(e.to_string()))?.0,
+        Some(p) => {
+            let (conn, seen) = connector(p).map_err(ConnectError::Io)?;
+            match tokio_tungstenite::connect_async_tls_with_config(url, None, false, Some(conn)).await {
+                Ok((ws, _)) => ws,
+                Err(e) => {
+                    let refused = seen.lock().ok().and_then(|g| g.clone());
+                    return Err(match (p, refused) {
+                        (Pin::Sha256(_), Some(sha256)) => ConnectError::CertChanged { sha256 },
+                        (Pin::WebPki, Some(sha256)) => ConnectError::UntrustedCert { sha256 },
+                        _ => ConnectError::Io(e.to_string()),
+                    });
+                }
+            }
+        }
+    };
+    let (sink, stream) = ws.split();
+    let mut sock = Socket { sink, stream };
+    sock.send(&ClientFrame { req: 0, msg: ClientMsg::Hello { proto: SINGULARITY_PROTOCOL_VERSION } }).await?;
+    let ch = match sock.recv().await? {
+        ServerMsg::Challenge { nonce, server_id, server_pub, server_name, has_owner, password_required } => {
+            let nonce = B64.decode(nonce).map_err(|_| ConnectError::Io("malformed challenge".into()))?;
+            let pub_bytes = B64.decode(&server_pub).map_err(|_| ConnectError::Io("malformed challenge".into()))?;
+            if nonce.len() != NONCE_LEN {
+                return Err(ConnectError::Io("malformed challenge".into()));
+            }
+            // A server that cannot back its id with its key is not that server.
+            if server_id_of(&pub_bytes) != server_id {
+                return Err(ConnectError::ServerIdChanged);
+            }
+            Challenge { nonce, server_id, server_pub, server_name, has_owner, password_required }
+        }
+        ServerMsg::Error { code, text, .. } => return Err(ConnectError::Refused { code, text }),
+        other => return Err(ConnectError::Io(format!("unexpected first message: {}", msg_kind(&other)))),
+    };
+    Ok((sock, ch))
+}
+
+/// The wire tag of a message, for log and error text (never its content).
+pub(crate) fn msg_kind(m: &ServerMsg) -> String {
+    serde_json::to_value(m).ok().and_then(|v| v.get("t").and_then(|t| t.as_str()).map(String::from)).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{server, wait_unauth};
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        assert_eq!(backoff(0), Duration::from_secs(1));
+        assert_eq!(backoff(1), Duration::from_secs(2));
+        assert_eq!(backoff(3), Duration::from_secs(8));
+        assert_eq!(backoff(5), Duration::from_secs(32));
+        assert_eq!(backoff(6), Duration::from_secs(60));
+        assert_eq!(backoff(20), Duration::from_secs(60));
+        assert_eq!(backoff(u32::MAX), Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn plain_loopback_connects_and_reads_the_challenge() {
+        let (run, _dir) = server(false).await;
+        let (sock, ch) = open(&run.local_url(), None).await.unwrap();
+        assert_eq!(ch.server_id, run.server_id);
+        assert_eq!(ch.nonce.len(), singularity_protocol::NONCE_LEN);
+        assert!(!ch.has_owner && !ch.password_required);
+        sock.close().await;
+        wait_unauth(&run, 0).await;
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn self_signed_cert_without_pin_reports_its_fingerprint() {
+        let (run, _dir) = server(true).await;
+        let fp = run.cert_sha256.clone().unwrap();
+        match open(&run.local_url(), None).await {
+            Err(ConnectError::UntrustedCert { sha256 }) => assert_eq!(sha256, fp),
+            other => panic!("expected UntrustedCert, got {:?}", other.map(|(_, c)| c.server_id)),
+        }
+        // Nothing reached the application layer.
+        wait_unauth(&run, 0).await;
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pinned_cert_connects() {
+        let (run, _dir) = server(true).await;
+        let fp = run.cert_sha256.clone().unwrap();
+        let (sock, ch) = open(&run.local_url(), Some(&fp)).await.unwrap();
+        assert_eq!(ch.server_id, run.server_id);
+        // Upper-case pins are the same pin.
+        let (sock2, _) = open(&run.local_url(), Some(&fp.to_uppercase())).await.unwrap();
+        sock.close().await;
+        sock2.close().await;
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn changed_cert_is_a_hard_failure() {
+        let (run, _dir) = server(true).await;
+        let fp = run.cert_sha256.clone().unwrap();
+        match open(&run.local_url(), Some(&"00".repeat(32))).await {
+            Err(ConnectError::CertChanged { sha256 }) => assert_eq!(sha256, fp),
+            other => panic!("expected CertChanged, got {:?}", other.map(|(_, c)| c.server_id)),
+        }
+        wait_unauth(&run, 0).await;
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bad_urls_are_refused_before_dialing() {
+        for url in ["ws://evil.example:1/ws", "http://127.0.0.1:1/ws", "WSS://127.0.0.1:1/ws"] {
+            assert!(matches!(open(url, None).await, Err(ConnectError::Io(_))), "{url}");
+        }
+        assert!(matches!(open("wss://127.0.0.1:1/ws", Some("zz")).await, Err(ConnectError::Io(_))));
+    }
+
+    #[tokio::test]
+    async fn nothing_listening_is_an_io_error() {
+        let port = crate::test_util::free_port();
+        let r = tokio::time::timeout(Duration::from_secs(5), open(&format!("ws://127.0.0.1:{port}/ws"), None)).await.unwrap();
+        assert!(matches!(r, Err(ConnectError::Io(_))));
+    }
+
+    #[tokio::test]
+    async fn silent_server_times_out() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        let r = tokio::time::timeout(Duration::from_secs(3), open_with(&format!("ws://{addr}/ws"), None, Duration::from_millis(300)))
+            .await
+            .expect("open hung past its budget");
+        assert!(matches!(r, Err(ConnectError::Io(_))));
+    }
+
+    #[tokio::test]
+    async fn frames_round_trip() {
+        let (run, _dir) = server(false).await;
+        let (mut sock, _ch) = open(&run.local_url(), None).await.unwrap();
+        // A non-auth message during the handshake is refused by the server.
+        sock.send(&ClientFrame { req: 1, msg: ClientMsg::Ping }).await.unwrap();
+        match sock.recv().await.unwrap() {
+            ServerMsg::Error { code, .. } => assert_eq!(code, singularity_protocol::ERR_INVALID),
+            other => panic!("{other:?}"),
+        }
+        assert!(sock.recv().await.is_err(), "the server closes after the refusal");
+        run.shutdown().await;
+    }
+}
