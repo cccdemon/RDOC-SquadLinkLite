@@ -843,16 +843,70 @@ struct Member {
     link_warned: bool,
     /// How this peer's audio is currently played; None while silent.
     heard: Option<target::Heard>,
+    /// `read_track`'s tracker may still hold the kind of a finished
+    /// transmission (set when `Ptt(false)` cleared `heard`).
+    heard_stale: bool,
 }
 
-/// The radio click marks the moment audio becomes audible, not the server's
-/// PTT message: only the silent-to-heard transition clicks.
 fn ptt_starts_transmission(was_speaking: bool, active: bool) -> bool {
     active && !was_speaking
 }
 
+/// The radio click marks the moment audio becomes audible, not the server's
+/// PTT message: only the silent-to-heard transition clicks.
 fn click_on_heard(old: Option<target::Heard>, new: Option<target::Heard>) -> bool {
     old.is_none() && new.is_some()
+}
+
+/// What the engine's heard bookkeeping reacts to for one member.
+#[derive(Debug, Clone, Copy)]
+enum HeardInput {
+    /// `ServerMsg::Ptt`: the member's previous `speaking` and the new state.
+    Ptt { was: bool, active: bool },
+    /// `MeshEvent::Heard` from the member's `read_track` tracker.
+    Heard(Option<target::Heard>),
+}
+
+/// The member's new `heard` / `heard_stale`, whether to click and whether to
+/// ask `read_track`'s tracker to forget its held kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeardStep {
+    heard: Option<target::Heard>,
+    stale: bool,
+    click: bool,
+    reset: bool,
+}
+
+/// Exactly one click per fresh transmission, whichever of `Ptt(true)` and the
+/// first audio packet arrives first. The end of a transmission clears the
+/// marker at once but leaves the tracker holding its kind, so tail packets stay
+/// quiet; that held kind is "stale", and only a stale tracker is reset on the
+/// next rising edge (a quick re-key). Resetting a fresh one would report the
+/// already-clicked onset a second time.
+fn heard_step(heard: Option<target::Heard>, stale: bool, input: HeardInput) -> HeardStep {
+    let mut s = HeardStep { heard, stale, click: false, reset: false };
+    match input {
+        HeardInput::Ptt { was, active } => {
+            if ptt_starts_transmission(was, active) {
+                if stale {
+                    s.reset = true;
+                    s.stale = false;
+                }
+            } else if !active && heard.is_some() {
+                s.heard = None;
+                s.stale = true;
+            }
+        }
+        HeardInput::Heard(kind) => {
+            s.click = click_on_heard(heard, kind);
+            s.heard = kind;
+            if kind.is_none() {
+                // The tracker idled out by itself: nothing left to forget.
+                s.stale = false;
+            }
+        }
+    }
+    s
 }
 
 impl Member {
@@ -869,6 +923,7 @@ impl Member {
             last_relink: None,
             link_warned: false,
             heard: None,
+            heard_stale: false,
         }
     }
 }
@@ -1252,15 +1307,16 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                         ServerMsg::Answer { from, sdp } => { let _ = mesh.on_answer(&from, sdp).await; }
                         ServerMsg::Ice { from, candidate } => { mesh.on_ice(&from, candidate).await; }
                         ServerMsg::Ptt { user_id, active } => {
-                            let was = members.get(&user_id).map(|m| m.speaking).unwrap_or(false);
-                            if let Some(m) = members.get_mut(&user_id) { m.speaking = active; }
-                            // A new transmission re-arms the marker + click even when the
-                            // kind equals the previous burst's (read_track's tracker is
-                            // told to forget). The end only clears; tail packets stay quiet.
-                            if ptt_starts_transmission(was, active) { chan.request_heard_reset(&user_id); }
-                            // The click now fires on audible onset (MeshEvent::Heard).
-                            // End of transmission clears the marker at once.
-                            if !active || ptt_starts_transmission(was, active) { if let Some(m) = members.get_mut(&user_id) { m.heard = None; } }
+                            if let Some(m) = members.get_mut(&user_id) {
+                                let was = m.speaking;
+                                m.speaking = active;
+                                // The click fires on audible onset (MeshEvent::Heard); the
+                                // end clears the marker at once. See `heard_step`.
+                                let step = heard_step(m.heard, m.heard_stale, HeardInput::Ptt { was, active });
+                                m.heard = step.heard;
+                                m.heard_stale = step.stale;
+                                if step.reset { chan.request_heard_reset(&user_id); }
+                            }
                             emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                         }
                         ServerMsg::Rekey { by } => {
@@ -1318,8 +1374,10 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                         }
                         Some(MeshEvent::Heard { peer, kind }) => {
                             if let Some(m) = members.get_mut(&peer) {
-                                if click_on_heard(m.heard, kind) { earcon_loop.click(); }
-                                m.heard = kind;
+                                let step = heard_step(m.heard, m.heard_stale, HeardInput::Heard(kind));
+                                if step.click { earcon_loop.click(); }
+                                m.heard = step.heard;
+                                m.heard_stale = step.stale;
                                 emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                             }
                         }
@@ -2539,5 +2597,125 @@ mod heard_signal_tests {
         assert!(!click_on_heard(Some(Home), Some(All)));
         assert!(!click_on_heard(Some(All), None));
         assert!(!click_on_heard(None, None));
+    }
+
+    /// One member's heard bookkeeping driven end to end: the real
+    /// `HeardTracker` stands in for read_track, a pending flag for
+    /// `ChanState`'s one-shot reset, and `heard_step` for the engine arms.
+    struct Sim {
+        tracker: mesh::HeardTracker,
+        pending_reset: bool,
+        heard: Option<target::Heard>,
+        stale: bool,
+        speaking: bool,
+        clicks: usize,
+        resets: usize,
+    }
+
+    impl Sim {
+        fn new() -> Self {
+            Sim {
+                tracker: mesh::HeardTracker::default(),
+                pending_reset: false,
+                heard: None,
+                stale: false,
+                speaking: false,
+                clicks: 0,
+                resets: 0,
+            }
+        }
+
+        fn apply(&mut self, input: HeardInput) -> HeardStep {
+            let step = heard_step(self.heard, self.stale, input);
+            self.heard = step.heard;
+            self.stale = step.stale;
+            if step.click {
+                self.clicks += 1;
+            }
+            if step.reset {
+                self.resets += 1;
+                self.pending_reset = true;
+            }
+            step
+        }
+
+        fn ptt(&mut self, active: bool) -> HeardStep {
+            let was = self.speaking;
+            self.speaking = active;
+            self.apply(HeardInput::Ptt { was, active })
+        }
+
+        fn played(&mut self, kind: target::Heard) {
+            if std::mem::take(&mut self.pending_reset) {
+                self.tracker.reset();
+            }
+            if let Some(ev) = self.tracker.played(kind) {
+                self.apply(HeardInput::Heard(ev));
+            }
+        }
+
+        fn idle(&mut self) {
+            if let Some(ev) = self.tracker.idle() {
+                self.apply(HeardInput::Heard(ev));
+            }
+        }
+    }
+
+    #[test]
+    fn ptt_trailing_the_first_packet_clicks_once() {
+        use target::Heard::*;
+        let mut s = Sim::new();
+        s.played(Home);
+        s.ptt(true);
+        s.played(Home);
+        assert_eq!(s.clicks, 1);
+        assert_eq!(s.heard, Some(Home));
+        assert_eq!(s.resets, 0);
+    }
+
+    #[test]
+    fn ptt_leading_the_first_packet_clicks_once() {
+        use target::Heard::*;
+        let mut s = Sim::new();
+        s.ptt(true);
+        s.played(Home);
+        s.played(Home);
+        assert_eq!(s.clicks, 1);
+        assert_eq!(s.heard, Some(Home));
+    }
+
+    #[test]
+    fn quick_rekey_clicks_again_and_tail_packets_stay_quiet() {
+        use target::Heard::*;
+        let mut s = Sim::new();
+        s.played(Home);
+        s.ptt(true);
+        s.ptt(false);
+        assert_eq!(s.heard, None);
+        // Tail packet: the tracker still holds Home, so no event and no marker.
+        s.played(Home);
+        assert_eq!(s.clicks, 1);
+        assert_eq!(s.heard, None);
+        let step = s.ptt(true);
+        assert!(step.reset, "the tracker holds a stale kind");
+        s.played(Home);
+        assert_eq!(s.clicks, 2);
+        assert_eq!(s.heard, Some(Home));
+    }
+
+    #[test]
+    fn rekey_after_the_tracker_idled_out_needs_no_reset() {
+        use target::Heard::*;
+        let mut s = Sim::new();
+        s.played(Home);
+        s.ptt(true);
+        s.ptt(false);
+        s.idle();
+        let step = s.ptt(true);
+        assert!(!step.reset, "the tracker already forgot by itself");
+        s.played(Home);
+        assert_eq!(s.clicks, 2);
+        assert_eq!(s.heard, Some(Home));
+        assert_eq!(s.resets, 0);
     }
 }
