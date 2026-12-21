@@ -8,6 +8,7 @@ pub mod mesh;
 pub mod selfcheck;
 pub mod serverless;
 pub mod signaling;
+pub mod target;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
