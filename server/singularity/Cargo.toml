@@ -5,8 +5,10 @@ edition.workspace = true
 
 # Singularity — persistent community server (roster, channels, roles) with an
 # encrypted SQLite store. Voice (Part 2) is routed through this server as
-# end-to-end sealed packets: it forwards them and cannot listen in, but it
-# sees the metadata (who sends to whom, when).
+# sealed packets it copies without opening. In the default mode the server
+# hands out the channel secret and could listen in; a channel can be switched
+# to the encrypted mode, where every sender holds its own key and the server
+# cannot. Either way it sees the metadata (who sends, when, how much).
 
 [lib]
 name = "subraum_singularity"
