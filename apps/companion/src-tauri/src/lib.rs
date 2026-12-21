@@ -1401,8 +1401,8 @@ pub fn run() {
                     }
                 });
             }
-            // Singularity client manager (created inside the async runtime: it spawns tasks).
-            tauri::async_runtime::block_on(async { singularity::install(app.handle()) })?;
+            // Singularity client manager: built on the blocking pool, never fatal.
+            singularity::install(app.handle());
             // Cold start: stash the launch URL for the webview to drain on mount
             // (Windows delivers deep links via argv).
             if let Some(url) = std::env::args().find(|a| is_deeplink(a)) {

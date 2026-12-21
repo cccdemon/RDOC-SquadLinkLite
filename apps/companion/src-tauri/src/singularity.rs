@@ -8,49 +8,116 @@
 //! opened from Rust and the chosen import path stays in Rust state.
 //!
 //! Threading: every command is `async` (Tauri runs sync commands on the main
-//! thread). Every synchronous `Manager` method, and anything that can reach
-//! the OS keystore, runs through `tauri::async_runtime::spawn_blocking`, so
-//! Argon2 and keystore prompts never occupy an async worker.
+//! thread). Anything that can reach the OS keystore or run Argon2 runs on
+//! Tauri's blocking pool (`spawn_blocking`); async manager methods that touch
+//! the keystore are driven there by `pooled` (see its note on why not
+//! `Handle::block_on`). The manager itself
+//! is built on the blocking pool, off the main thread, and a failure to build
+//! it is not fatal: every `sg_*` command then answers `"unavailable"`.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use singularity_client::conn::ConnectError;
-use singularity_client::keystore::OsKeystore;
+use singularity_client::keystore::{Keystore, OsKeystore};
 use singularity_client::manager::{
-    ImportReport, Manager as SgManager, Prepared, ServerView, SgError, VaultStatus,
+    ConnState, ImportReport, Manager as SgManager, Prepared, ServerView, SgError, Sink, VaultStatus,
 };
 use singularity_client::tls::server_url_ok;
 use singularity_client::vault::VaultError;
 use singularity_protocol::{clean_name, ClientMsg, ServerMsg};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use tokio::sync::watch;
 
 /// Event name the webview listens on; the payload is a `ClientEvent`.
 pub const EVENT: &str = "singularity";
 const MAX_URL: usize = 300;
 const MAX_INVITE_SECS: u64 = 365 * 24 * 60 * 60;
 const MAX_ID: usize = 64;
+const UNAVAILABLE: &str = "unavailable";
+const BUSY: &str = "busy";
 
-/// Managed state: the manager plus the import file chosen in the last
-/// `sg_import_pick` (a path that never leaves Rust).
-pub struct Sg {
-    manager: SgManager,
-    import_path: Mutex<Option<PathBuf>>,
+/// Lifecycle of the manager, which is built asynchronously after start-up.
+enum Init {
+    Pending,
+    Ready(SgManager),
+    Failed,
 }
 
-/// Creates the manager and registers it as managed state. Must run inside
-/// Tauri's async runtime context (the manager spawns tokio tasks).
-pub fn install(app: &AppHandle) -> tauri::Result<()> {
-    let dir = app.path().app_config_dir()?;
-    std::fs::create_dir_all(&dir)?;
-    let handle = app.clone();
-    let sink: singularity_client::manager::Sink = Arc::new(move |ev| {
-        let _ = handle.emit(EVENT, ev);
+/// Managed state: the manager (once built), the import file chosen in the last
+/// `sg_import_pick` (a path that never leaves Rust) and the KDF single-flight.
+pub struct Sg {
+    init: watch::Receiver<Init>,
+    import_path: Mutex<Option<PathBuf>>,
+    kdf: Arc<Flight>,
+}
+
+impl Sg {
+    /// The manager, waiting for start-up to finish; `"unavailable"` if it
+    /// could not be built.
+    async fn mgr(&self) -> Result<SgManager, String> {
+        let mut rx = self.init.clone();
+        let st = rx.wait_for(|s| !matches!(s, Init::Pending)).await.map_err(|_| UNAVAILABLE.to_string())?;
+        match &*st {
+            Init::Ready(m) => Ok(m.clone()),
+            _ => Err(UNAVAILABLE.to_string()),
+        }
+    }
+}
+
+/// Single-flight guard: at most one KDF-bearing command at a time, so a
+/// script cannot pile up Argon2 runs on the blocking pool.
+#[derive(Default)]
+struct Flight(AtomicBool);
+
+struct FlightGuard(Arc<Flight>);
+
+impl Flight {
+    fn try_enter(self: &Arc<Self>) -> Option<FlightGuard> {
+        self.0.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok().map(|_| FlightGuard(self.clone()))
+    }
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        self.0 .0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Builds the manager. Runs on the blocking pool (it reads the keystore).
+fn build_manager(dir: PathBuf, keystore: Arc<dyn Keystore>, sink: Sink) -> Result<SgManager, String> {
+    std::fs::create_dir_all(&dir).map_err(|e| format!("config dir {}: {e}", dir.display()))?;
+    Ok(SgManager::new(dir, keystore, sink))
+}
+
+/// Registers the managed state and builds the manager on the blocking pool.
+/// Never fails: if the manager cannot be built, the app runs without
+/// Singularity and every `sg_*` command answers `"unavailable"`.
+pub fn install(app: &AppHandle) {
+    let (tx, rx) = watch::channel(Init::Pending);
+    app.manage(Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()) });
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let built = app.path().app_config_dir().map_err(|e| e.to_string()).and_then(|dir| {
+            let handle = app.clone();
+            let sink: Sink = Arc::new(move |ev| {
+                let _ = handle.emit(EVENT, ev);
+            });
+            build_manager(dir, Arc::new(OsKeystore::new()), sink)
+        });
+        match built {
+            Ok(m) => {
+                let _ = tx.send(Init::Ready(m));
+            }
+            Err(e) => {
+                eprintln!("singularity: disabled: {e}");
+                let _ = tx.send(Init::Failed);
+            }
+        }
     });
-    let manager = SgManager::new(dir, Arc::new(OsKeystore::new()), sink);
-    app.manage(Sg { manager, import_path: Mutex::new(None) });
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -71,10 +138,11 @@ fn valid_server_url(s: &str) -> bool {
     if s.len() > MAX_URL || s != s.trim() || !server_url_ok(s) {
         return false;
     }
-    match s.split_once("://").map(|(_, rest)| rest) {
-        Some(rest) => rest.find('/').map(|i| &rest[i..]) == Some("/ws"),
-        None => false,
-    }
+    let Some((_, rest)) = s.split_once("://") else { return false };
+    // Split authority from the rest exactly like `url_host` does.
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    !authority.contains('@') && tail == "/ws"
 }
 
 fn valid_sha256(s: &str) -> bool {
@@ -120,6 +188,16 @@ fn valid_request(msg: &ClientMsg) -> bool {
         MoveChannel { id, category_id, .. } => valid_id(id) && valid_id(category_id),
         CreateInvite { expires_in_secs, max_uses } => valid_invite_request(*expires_in_secs, *max_uses),
     }
+}
+
+/// True only if `server_id` is currently stopped on a certificate change and
+/// `sha256` is exactly the certificate it presented: re-pinning is only ever
+/// the answer to a change the user is being shown.
+fn cert_change_matches(views: &[ServerView], server_id: &str, sha256: &str) -> bool {
+    views.iter().any(|v| {
+        v.server_id == server_id
+            && matches!(&v.conn, ConnState::CertChanged { presented, .. } if presented.eq_ignore_ascii_case(sha256))
+    })
 }
 
 /// Last path component only, lossy UTF-8: all the webview ever learns about
@@ -171,6 +249,28 @@ where
     }
 }
 
+/// Runs an async manager call on the blocking pool, for methods that reach the
+/// OS keystore or run Argon2 outside their own `spawn_blocking`.
+///
+/// The future is driven by `futures::executor::block_on` with only the tokio
+/// handle entered (so the manager's `spawn_blocking` and timers still work).
+/// Not `Handle::block_on`: that marks the thread as inside a runtime, and the
+/// Linux keystore (zbus) then panics with "Cannot start a runtime from within
+/// a runtime" (verified in the test image).
+async fn pooled<T, Fut, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, SgError>>,
+    F: FnOnce() -> Fut + Send + 'static,
+{
+    let handle = tokio::runtime::Handle::current();
+    blocking(move || {
+        let _entered = handle.enter();
+        futures::executor::block_on(f())
+    })
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
@@ -180,47 +280,60 @@ pub fn sg_supported() -> bool {
     cfg!(desktop)
 }
 
+/// Pool: the first call probes the OS keystore.
 #[tauri::command]
 pub async fn sg_vault_status(sg: State<'_, Sg>) -> Result<VaultStatus, String> {
-    let m = sg.manager.clone();
+    let m = sg.mgr().await?;
     blocking(move || Ok(m.vault_status())).await
 }
 
+/// Pool + single-flight: Argon2 and the keystore.
 #[tauri::command]
 pub async fn sg_vault_create(sg: State<'_, Sg>, passphrase: String, remember: bool) -> Result<(), String> {
     if !valid_passphrase(&passphrase) {
         return Err(bad("passphrase"));
     }
-    sg.manager.vault_create(&passphrase, remember).await.map_err(|e| err_string(&e))
+    let m = sg.mgr().await?;
+    let _g = sg.kdf.try_enter().ok_or(BUSY)?;
+    pooled(move || async move { m.vault_create(&passphrase, remember).await }).await
 }
 
+/// Pool + single-flight: Argon2 and the keystore (`None` reads it).
 #[tauri::command]
 pub async fn sg_vault_unlock(sg: State<'_, Sg>, passphrase: Option<String>, remember: bool) -> Result<(), String> {
     if passphrase.as_deref().is_some_and(|p| !passphrase_entry_ok(p)) {
         return Err(bad("passphrase"));
     }
-    sg.manager.vault_unlock(passphrase.as_deref(), remember).await.map_err(|e| err_string(&e))
+    let m = sg.mgr().await?;
+    let _g = sg.kdf.try_enter().ok_or(BUSY)?;
+    pooled(move || async move { m.vault_unlock(passphrase.as_deref(), remember).await }).await
 }
 
+/// Pool + single-flight: Argon2 and the keystore.
 #[tauri::command]
 pub async fn sg_vault_change_passphrase(sg: State<'_, Sg>, old: String, new: String) -> Result<(), String> {
     if !passphrase_entry_ok(&old) || !valid_passphrase(&new) {
         return Err(bad("passphrase"));
     }
-    sg.manager.vault_change_passphrase(&old, &new).await.map_err(|e| err_string(&e))
+    let m = sg.mgr().await?;
+    let _g = sg.kdf.try_enter().ok_or(BUSY)?;
+    pooled(move || async move { m.vault_change_passphrase(&old, &new).await }).await
 }
 
+/// Pool: keystore write.
 #[tauri::command]
 pub async fn sg_vault_set_remember(sg: State<'_, Sg>, on: bool) -> Result<(), String> {
-    let m = sg.manager.clone();
+    let m = sg.mgr().await?;
     blocking(move || m.vault_set_remember(on)).await
 }
 
+/// Async worker: only takes short in-memory locks.
 #[tauri::command]
 pub async fn sg_state(sg: State<'_, Sg>) -> Result<Vec<ServerView>, String> {
-    Ok(sg.manager.state())
+    Ok(sg.mgr().await?.state())
 }
 
+/// Async worker: network and key generation only.
 #[tauri::command]
 pub async fn sg_prepare_join(sg: State<'_, Sg>, url: String, cert_sha256: Option<String>) -> Result<Prepared, String> {
     if !valid_server_url(&url) {
@@ -229,9 +342,10 @@ pub async fn sg_prepare_join(sg: State<'_, Sg>, url: String, cert_sha256: Option
     if cert_sha256.as_deref().is_some_and(|c| !valid_sha256(c)) {
         return Err(bad("fingerprint"));
     }
-    sg.manager.prepare_join(&url, cert_sha256).await.map_err(|e| err_string(&e))
+    sg.mgr().await?.prepare_join(&url, cert_sha256).await.map_err(|e| err_string(&e))
 }
 
+/// Async worker: network; the vault seal inside the manager is offloaded by it.
 #[tauri::command]
 pub async fn sg_join(
     sg: State<'_, Sg>,
@@ -247,12 +361,13 @@ pub async fn sg_join(
         return Err(bad("password"));
     }
     let name = clean_name(&name).ok_or_else(|| bad("name"))?;
-    sg.manager.join(pending, &invite, password, &name).await.map_err(|e| err_string(&e))
+    sg.mgr().await?.join(pending, &invite, password, &name).await.map_err(|e| err_string(&e))
 }
 
+/// Pool.
 #[tauri::command]
 pub async fn sg_cancel_join(sg: State<'_, Sg>, pending: u32) -> Result<(), String> {
-    let m = sg.manager.clone();
+    let m = sg.mgr().await?;
     blocking(move || {
         m.cancel_join(pending);
         Ok(())
@@ -260,6 +375,7 @@ pub async fn sg_cancel_join(sg: State<'_, Sg>, pending: u32) -> Result<(), Strin
     .await
 }
 
+/// Async worker: network.
 #[tauri::command]
 pub async fn sg_request(sg: State<'_, Sg>, server_id: String, msg: ClientMsg) -> Result<ServerMsg, String> {
     if !valid_server_id(&server_id) {
@@ -268,26 +384,30 @@ pub async fn sg_request(sg: State<'_, Sg>, server_id: String, msg: ClientMsg) ->
     if !valid_request(&msg) {
         return Err(bad("request"));
     }
-    sg.manager.request(&server_id, msg).await.map_err(|e| err_string(&e))
+    sg.mgr().await?.request(&server_id, msg).await.map_err(|e| err_string(&e))
 }
 
+/// Async worker: network; the vault seal inside the manager is offloaded by it.
 #[tauri::command]
 pub async fn sg_leave(sg: State<'_, Sg>, server_id: String) -> Result<(), String> {
     if !valid_server_id(&server_id) {
         return Err(bad("server-id"));
     }
-    sg.manager.leave(&server_id).await.map_err(|e| err_string(&e))
+    sg.mgr().await?.leave(&server_id).await.map_err(|e| err_string(&e))
 }
 
+/// Pool: vault seal.
 #[tauri::command]
 pub async fn sg_remove_local(sg: State<'_, Sg>, server_id: String) -> Result<(), String> {
     if !valid_server_id(&server_id) {
         return Err(bad("server-id"));
     }
-    let m = sg.manager.clone();
+    let m = sg.mgr().await?;
     blocking(move || m.remove_local(&server_id)).await
 }
 
+/// Pool: vault seal. Only accepted for a server that is stopped on a changed
+/// certificate and only for the fingerprint it presented.
 #[tauri::command]
 pub async fn sg_accept_cert(sg: State<'_, Sg>, server_id: String, sha256: String) -> Result<(), String> {
     if !valid_server_id(&server_id) {
@@ -296,21 +416,25 @@ pub async fn sg_accept_cert(sg: State<'_, Sg>, server_id: String, sha256: String
     if !valid_sha256(&sha256) {
         return Err(bad("fingerprint"));
     }
-    let m = sg.manager.clone();
+    let m = sg.mgr().await?;
+    if !cert_change_matches(&m.state(), &server_id, &sha256) {
+        return Err(bad("fingerprint"));
+    }
     blocking(move || m.accept_cert(&server_id, &sha256)).await
 }
 
+/// Pool.
 #[tauri::command]
 pub async fn sg_reconnect(sg: State<'_, Sg>, server_id: String) -> Result<(), String> {
     if !valid_server_id(&server_id) {
         return Err(bad("server-id"));
     }
-    let m = sg.manager.clone();
+    let m = sg.mgr().await?;
     blocking(move || m.reconnect(&server_id)).await
 }
 
-/// Opens a native save dialog, then writes the export there. `false` = the
-/// user cancelled.
+/// Pool + single-flight. Opens a native save dialog, then writes the export
+/// there. `false` = the user cancelled.
 #[tauri::command]
 pub async fn sg_export(
     app: AppHandle,
@@ -324,7 +448,8 @@ pub async fn sg_export(
     if server_id.as_deref().is_some_and(|s| !valid_server_id(s)) {
         return Err(bad("server-id"));
     }
-    let m = sg.manager.clone();
+    let m = sg.mgr().await?;
+    let _g = sg.kdf.try_enter().ok_or(BUSY)?;
     blocking(move || {
         // Do not ask for a file when there is nothing to export yet.
         if !m.vault_status().unlocked {
@@ -349,6 +474,7 @@ pub async fn sg_export(
 /// file NAME only; `None` = cancelled (which also forgets an earlier pick).
 #[tauri::command]
 pub async fn sg_import_pick(app: AppHandle, sg: State<'_, Sg>) -> Result<Option<String>, String> {
+    sg.mgr().await?;
     let sg: &Sg = &sg;
     let picked = tauri::async_runtime::spawn_blocking(move || {
         app.dialog().file().set_title("subraum").add_filter("subraum", &["vault"]).blocking_pick_file()
@@ -364,18 +490,23 @@ pub async fn sg_import_pick(app: AppHandle, sg: State<'_, Sg>) -> Result<Option<
     Ok(name)
 }
 
-/// Imports the file chosen by `sg_import_pick`; the path is forgotten on
-/// success.
+/// Pool + single-flight. Imports the file chosen by `sg_import_pick`; the
+/// path is forgotten on success unless a newer pick replaced it meanwhile.
 #[tauri::command]
 pub async fn sg_import(sg: State<'_, Sg>, passphrase: String, replace: bool) -> Result<ImportReport, String> {
     if !passphrase_entry_ok(&passphrase) {
         return Err(bad("passphrase"));
     }
+    let m = sg.mgr().await?;
     let path = sg.import_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let path = path.ok_or_else(|| "error:no file chosen".to_string())?;
-    let m = sg.manager.clone();
+    let _g = sg.kdf.try_enter().ok_or(BUSY)?;
+    let used = path.clone();
     let report = blocking(move || m.import(&path, &passphrase, replace)).await?;
-    *sg.import_path.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut slot = sg.import_path.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref() == Some(&used) {
+        *slot = None;
+    }
     Ok(report)
 }
 
@@ -403,6 +534,12 @@ mod tests {
         assert!(!valid_server_url("wss://a.example"));
         assert!(!valid_server_url("wss://a.example/ws?x=1"));
         assert!(!valid_server_url(" wss://a.example/ws"));
+        assert!(!valid_server_url("wss://a.example?x/ws"));
+        assert!(!valid_server_url("wss://a.example#/ws"));
+        assert!(!valid_server_url("wss://a.example/ws?x"));
+        assert!(!valid_server_url("wss://a.example/ws#x"));
+        assert!(!valid_server_url("wss://user:pw@a.example/ws"));
+        assert!(!valid_server_url("wss://a.example/ws/"));
         assert!(!valid_server_url(&format!("wss://{}/ws", "a".repeat(400))));
     }
 
@@ -542,5 +679,53 @@ mod tests {
             sig: "c".into()
         }));
         assert!(!ok(ClientMsg::DeleteChannel { id: "x".repeat(65) }));
+    }
+
+    fn view(id: &str, conn: ConnState) -> ServerView {
+        ServerView {
+            server_id: id.into(),
+            url: "wss://a/ws".into(),
+            cert_sha256: None,
+            server_name: "n".into(),
+            user_id: "u".into(),
+            conn,
+            snapshot: None,
+            saved: true,
+        }
+    }
+
+    #[test]
+    fn accept_cert_only_for_the_presented_fingerprint() {
+        let pres = "ab".repeat(32);
+        let changed = ConnState::CertChanged { expected: "cd".repeat(32), presented: pres.clone() };
+        let views = vec![view("s1", changed), view("s2", ConnState::Online)];
+        assert!(cert_change_matches(&views, "s1", &pres));
+        assert!(cert_change_matches(&views, "s1", &pres.to_uppercase()));
+        assert!(!cert_change_matches(&views, "s1", &"ef".repeat(32)));
+        assert!(!cert_change_matches(&views, "s2", &pres), "online server must not be re-pinned");
+        assert!(!cert_change_matches(&views, "nope", &pres));
+        assert!(!cert_change_matches(&[], "s1", &pres));
+    }
+
+    #[test]
+    fn kdf_single_flight() {
+        let f = Arc::new(Flight::default());
+        let g = f.try_enter().expect("first acquire");
+        assert!(f.try_enter().is_none());
+        drop(g);
+        let g2 = f.try_enter().expect("acquire after release");
+        assert!(f.try_enter().is_none());
+        drop(g2);
+    }
+
+    #[test]
+    fn unusable_config_dir_is_an_error_not_a_panic() {
+        use singularity_client::keystore::MemKeystore;
+        let file = std::env::temp_dir().join(format!("sg-not-a-dir-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let sink: Sink = Arc::new(|_| {});
+        let r = build_manager(file.join("cfg"), Arc::new(MemKeystore::new(true)), sink);
+        let _ = std::fs::remove_file(&file);
+        assert!(r.is_err());
     }
 }
