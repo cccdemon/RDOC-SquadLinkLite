@@ -61,7 +61,7 @@ impl SessionKem {
         let ct_k = Ciphertext::<MlKem768>::try_from(&ct[X_LEN..]).ok()?;
         let ss_k = self.dk.decapsulate(&ct_k).ok()?;
         let recipient = PublicKey::from(&self.x);
-        combine(&ss_x, ss_k, &eph, recipient.as_bytes())
+        hybrid(ss_x, ss_k, &eph, recipient.as_bytes())
     }
 
     /// Same ML-KEM key, a different x25519 key: lets tests isolate the
@@ -73,17 +73,40 @@ impl SessionKem {
         enc.as_mut_slice().zeroize();
         SessionKem { x: StaticSecret::random_from_rng(OsRng), dk }
     }
+
+    /// Same x25519 key, a new ML-KEM key: lets tests isolate the ML-KEM half.
+    #[cfg(test)]
+    fn with_new_ml_kem(&self) -> SessionKem {
+        let (dk, _ek) = MlKem768::generate(&mut OsRng);
+        let x = Zeroizing::new(self.x.to_bytes());
+        SessionKem { x: StaticSecret::from(*x), dk }
+    }
+
+    /// Rebuild from an `Identity`'s `kem_sk` (x25519 secret ‖ ML-KEM dk), to
+    /// test that `Identity::kem_pub` interoperates.
+    #[cfg(test)]
+    fn from_identity_kem_sk(kem_sk: &[u8]) -> SessionKem {
+        let x: [u8; X_LEN] = kem_sk[..X_LEN].try_into().unwrap();
+        let dk = Dk::from_bytes(&ml_kem::Encoded::<Dk>::try_from(&kem_sk[X_LEN..]).unwrap());
+        SessionKem { x: StaticSecret::from(x), dk }
+    }
 }
 
 /// Encapsulate to a peer's `SessionKem::public()` (or `Identity::kem_pub`).
 /// Returns `(ciphertext, shared secret)`; `None` unless `peer_pub` is
-/// `KEM_PUB_LEN` bytes, its ML-KEM half is canonically encoded and the
+/// `KEM_PUB_LEN` bytes, both halves are canonically encoded and the
 /// x25519 result is not all zero.
 pub fn encapsulate(peer_pub: &[u8]) -> Option<(Vec<u8>, Zeroizing<[u8; 32]>)> {
     if peer_pub.len() != KEM_PUB_LEN {
         return None;
     }
     let peer_x: [u8; X_LEN] = peer_pub[..X_LEN].try_into().ok()?;
+    // Both sides hash the recipient's x25519 bytes; the decapsulating side
+    // uses its canonical encoding, so a non-canonical one would silently
+    // disagree.
+    if !x25519_canonical(&peer_x) {
+        return None;
+    }
     let ek_bytes = &peer_pub[X_LEN..];
     let ek = Ek::from_bytes(&ml_kem::Encoded::<Ek>::try_from(ek_bytes).ok()?);
     // FIPS 203 modulus check: decoding reduces mod q, so a non-canonical
@@ -95,37 +118,61 @@ pub fn encapsulate(peer_pub: &[u8]) -> Option<(Vec<u8>, Zeroizing<[u8; 32]>)> {
     let eph_pub = PublicKey::from(&eph);
     let ss_x = eph.diffie_hellman(&PublicKey::from(peer_x));
     let (ct_k, ss_k) = ek.encapsulate(&mut OsRng).ok()?;
-    let shared = combine(&ss_x, ss_k, eph_pub.as_bytes(), &peer_x)?;
+    let shared = hybrid(ss_x, ss_k, eph_pub.as_bytes(), &peer_x)?;
     let mut ct = Vec::with_capacity(KEM_CT_LEN);
     ct.extend_from_slice(eph_pub.as_bytes());
     ct.extend_from_slice(&ct_k);
     Some((ct, shared))
 }
 
-/// HKDF-SHA256(ikm = ss_kem ‖ ss_x ‖ eph_x_pub ‖ recipient_x_pub,
-/// info = COMBINE_INFO) -> 32 bytes; `None` for a non-contributory
-/// (low-order) x25519 result. Every intermediate secret is zeroized.
-fn combine(
-    ss_x: &SharedSecret,
+/// Little-endian x25519 u-coordinate: bit 255 clear and value < 2^255 - 19.
+/// Public data, so not constant time.
+fn x25519_canonical(b: &[u8; X_LEN]) -> bool {
+    if b[31] & 0x80 != 0 {
+        return false;
+    }
+    // With bit 255 clear, the only values >= p are 0x7fff..ff[ed..ff].
+    let at_least_p = b[31] == 0x7f && b[1..31].iter().all(|&v| v == 0xff) && b[0] >= 0xed;
+    !at_least_p
+}
+
+/// Hybrid step: `None` for a non-contributory (low-order) x25519 result,
+/// else `combine`. Zeroizes the ML-KEM shared key; `SharedSecret` zeroizes
+/// itself on drop.
+fn hybrid(
+    ss_x: SharedSecret,
     mut ss_k: ml_kem::SharedKey<MlKem768>,
     eph_x_pub: &[u8; X_LEN],
     recipient_x_pub: &[u8; X_LEN],
 ) -> Option<Zeroizing<[u8; 32]>> {
     let out = if ss_x.was_contributory() {
-        let mut ikm = Zeroizing::new([0u8; 4 * 32]);
-        ikm[..32].copy_from_slice(&ss_k);
-        ikm[32..64].copy_from_slice(ss_x.as_bytes());
-        ikm[64..96].copy_from_slice(eph_x_pub);
-        ikm[96..].copy_from_slice(recipient_x_pub);
-        let mut out = Zeroizing::new([0u8; 32]);
-        Hkdf::<Sha256>::new(None, ikm.as_slice())
-            .expand(COMBINE_INFO, out.as_mut_slice())
-            .expect("32 bytes is a valid HKDF-SHA256 output length");
-        Some(out)
+        let mut k = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(&ss_k);
+        Some(combine(&k, ss_x.as_bytes(), eph_x_pub, recipient_x_pub))
     } else {
         None
     };
     ss_k.as_mut_slice().zeroize();
+    out
+}
+
+/// HKDF-SHA256(salt = none, ikm = ss_kem ‖ ss_x ‖ eph_x_pub ‖ recipient_x_pub,
+/// info = "subraum-singularity-voice-kem-combine-v1") -> 32 bytes.
+fn combine(
+    ss_kem: &[u8; 32],
+    ss_x: &[u8; 32],
+    eph_x_pub: &[u8; X_LEN],
+    recipient_x_pub: &[u8; X_LEN],
+) -> Zeroizing<[u8; 32]> {
+    let mut ikm = Zeroizing::new([0u8; 4 * 32]);
+    ikm[..32].copy_from_slice(ss_kem);
+    ikm[32..64].copy_from_slice(ss_x);
+    ikm[64..96].copy_from_slice(eph_x_pub);
+    ikm[96..].copy_from_slice(recipient_x_pub);
+    let mut out = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, ikm.as_slice())
+        .expand(COMBINE_INFO, out.as_mut_slice())
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
     out
 }
 
@@ -233,6 +280,66 @@ mod tests {
     }
 
     #[test]
+    fn combine_depends_on_each_input() {
+        let base = *combine(&[1; 32], &[2; 32], &[3; 32], &[4; 32]);
+        assert_ne!(*combine(&[9; 32], &[2; 32], &[3; 32], &[4; 32]), base);
+        assert_ne!(*combine(&[1; 32], &[9; 32], &[3; 32], &[4; 32]), base);
+        assert_ne!(*combine(&[1; 32], &[2; 32], &[9; 32], &[4; 32]), base);
+        assert_ne!(*combine(&[1; 32], &[2; 32], &[3; 32], &[9; 32]), base);
+    }
+
+    #[test]
+    fn combine_known_answer_pins_order_and_label() {
+        let mut ikm = Vec::new();
+        for b in [1u8, 2, 3, 4] {
+            ikm.extend_from_slice(&[b; 32]);
+        }
+        let mut want = [0u8; 32];
+        hkdf::Hkdf::<sha2::Sha256>::new(None, &ikm)
+            .expand(b"subraum-singularity-voice-kem-combine-v1", &mut want)
+            .unwrap();
+        assert_eq!(*combine(&[1; 32], &[2; 32], &[3; 32], &[4; 32]), want);
+    }
+
+    #[test]
+    fn ml_kem_half_is_in_the_secret() {
+        // Same ephemeral key (so same ss_x), different ML-KEM ciphertext.
+        let b = SessionKem::generate();
+        let (ct1, s1) = encapsulate(&b.public()).unwrap();
+        let (ct2, s2) = encapsulate(&b.public()).unwrap();
+        let spliced = [&ct1[..32], &ct2[32..]].concat();
+        let s = b.decapsulate(&spliced).unwrap();
+        assert_ne!(*s, *s1);
+        assert_ne!(*s, *s2);
+        // Same x25519 key, different ML-KEM key, same ciphertext.
+        let c = b.with_new_ml_kem();
+        assert_eq!(c.public()[..32], b.public()[..32]);
+        assert_ne!(*c.decapsulate(&ct1).unwrap(), *s1);
+    }
+
+    #[test]
+    fn non_canonical_x25519_key_is_refused() {
+        let b = SessionKem::generate();
+        let mut p = b.public();
+        p[31] |= 0x80;
+        assert!(encapsulate(&p).is_none());
+        // p itself (2^255 - 19) and p + 1.
+        for low in [0xedu8, 0xee] {
+            let mut q = b.public();
+            q[0] = low;
+            q[1..31].fill(0xff);
+            q[31] = 0x7f;
+            assert!(encapsulate(&q).is_none());
+        }
+        assert!(x25519_canonical(&{
+            let mut k = [0xffu8; 32];
+            k[0] = 0xec; // p - 1
+            k[31] = 0x7f;
+            k
+        }));
+    }
+
+    #[test]
     fn pair_key_binds_both_sessions_and_the_direction() {
         let s = [9u8; 32];
         assert_ne!(*pair_key(&s, &[1; 8], &[2; 8]), *pair_key(&s, &[2; 8], &[1; 8]));
@@ -249,6 +356,10 @@ mod tests {
         assert_eq!(p, b.public());
         assert_ne!(p, SessionKem::generate().public());
         let id = crate::identity::Identity::generate();
-        assert!(encapsulate(&id.kem_pub()).is_some());
+        let (ct, s1) = encapsulate(&id.kem_pub()).unwrap();
+        let (_, kem_sk) = id.secret_parts();
+        let session = SessionKem::from_identity_kem_sk(kem_sk);
+        assert_eq!(session.public(), id.kem_pub());
+        assert_eq!(*session.decapsulate(&ct).unwrap(), *s1);
     }
 }
