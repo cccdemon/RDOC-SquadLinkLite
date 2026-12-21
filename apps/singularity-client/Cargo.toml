@@ -10,7 +10,7 @@ edition.workspace = true
 singularity-protocol = { path = "../../crates/singularity-protocol" }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-ml-kem = "0.2"
+ml-kem = { version = "0.2", features = ["zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
@@ -19,7 +19,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 sha2 = "0.10"
-anyhow = "1"
 thiserror = "1"
 tracing = "0.1"
 

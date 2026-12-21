@@ -1,6 +1,7 @@
 //! Remembers the vault passphrase in the OS credential store.
 
 use std::sync::Mutex;
+use zeroize::Zeroizing;
 
 pub trait Keystore: Send + Sync {
     fn available(&self) -> bool;
@@ -22,7 +23,7 @@ enum ReadErr {
 
 /// Minimal credential backend, so the probe logic is testable with a fake.
 trait Backend: Send + Sync {
-    fn read(&self) -> Result<String, ReadErr>;
+    fn read(&self) -> Result<Zeroizing<String>, ReadErr>;
     fn write(&self, value: &str) -> bool;
     fn delete(&self);
 }
@@ -47,10 +48,10 @@ mod os {
     }
 
     impl Backend for KeyringBackend {
-        fn read(&self) -> Result<String, ReadErr> {
+        fn read(&self) -> Result<Zeroizing<String>, ReadErr> {
             let Some(e) = Self::entry() else { return Err(ReadErr::Other) };
             match e.get_password() {
-                Ok(v) => Ok(v),
+                Ok(v) => Ok(Zeroizing::new(v)),
                 Err(keyring::Error::NoEntry) => Err(ReadErr::NoEntry),
                 Err(e) => {
                     tracing::debug!("keyring read: {e}");
@@ -80,7 +81,7 @@ mod os {
     pub struct KeyringBackend;
 
     impl Backend for KeyringBackend {
-        fn read(&self) -> Result<String, ReadErr> {
+        fn read(&self) -> Result<Zeroizing<String>, ReadErr> {
             Err(ReadErr::Other)
         }
         fn write(&self, _value: &str) -> bool {
@@ -116,7 +117,7 @@ impl Keystore for OsKeystore {
         if !self.available() {
             return None;
         }
-        self.backend.read().ok()
+        self.backend.read().ok().map(|v| (*v).clone())
     }
     fn set(&self, passphrase: &str) -> bool {
         self.available() && self.backend.write(passphrase)
@@ -203,11 +204,11 @@ mod tests {
         read_err: bool,
     }
     impl Backend for Fake {
-        fn read(&self) -> Result<String, ReadErr> {
+        fn read(&self) -> Result<Zeroizing<String>, ReadErr> {
             if self.read_err {
                 return Err(ReadErr::Other);
             }
-            self.value.lock().unwrap().clone().ok_or(ReadErr::NoEntry)
+            self.value.lock().unwrap().clone().map(Zeroizing::new).ok_or(ReadErr::NoEntry)
         }
         fn write(&self, v: &str) -> bool {
             self.writes.fetch_add(1, Ordering::SeqCst);

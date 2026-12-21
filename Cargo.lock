@@ -2088,6 +2088,7 @@ dependencies = [
  "kem",
  "rand_core",
  "sha3",
+ "zeroize",
 ]
 
 [[package]]
@@ -3129,7 +3130,6 @@ dependencies = [
 name = "singularity-client"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "argon2",
  "base64 0.22.1",
  "chacha20poly1305",

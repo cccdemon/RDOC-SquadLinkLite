@@ -16,7 +16,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const VAULT_FILE: &str = "identities.vault";
 pub const VAULT_MAGIC: &[u8; 8] = b"SRVAULT1";
@@ -36,7 +36,7 @@ const P_RANGE: std::ops::RangeInclusive<u32> = 1..=4;
 
 /// One server's identity as stored on disk. Keys are base64.
 /// Only ever serialized inside `seal`.
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Zeroize, ZeroizeOnDrop)]
 pub struct ServerEntry {
     pub url: String,
     pub cert_sha256: Option<String>,
@@ -101,7 +101,11 @@ fn derive_key(
 }
 
 fn seal_with(data: &VaultData, passphrase: &str, m: u32, t: u32, p: u32) -> Vec<u8> {
-    let plain = Zeroizing::new(serde_json::to_vec(data).expect("vault data serializes"));
+    // Pre-sized so the buffer never reallocates (a realloc would leave an unwiped
+    // copy of the plaintext behind).
+    let cap = 256 + data.servers.iter().map(|e| 512 + 2 * (e.url.len() + e.server_pub.len() + e.server_name.len() + e.name.len() + e.sign_sk.len() + e.kem_sk.len())).sum::<usize>();
+    let mut plain = Zeroizing::new(Vec::with_capacity(cap));
+    serde_json::to_writer(&mut *plain, data).expect("vault data serializes");
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut salt);
@@ -146,6 +150,8 @@ pub fn open(bytes: &[u8], passphrase: &str) -> Result<VaultData, VaultError> {
     if !M_COST_RANGE.contains(&m) || !T_COST_RANGE.contains(&t) || !P_RANGE.contains(&p) {
         return Err(VaultError::Corrupt);
     }
+    // Argon2 allocates its memory with `vec!` (OOM aborts, it is not an error), so
+    // the parameter window above is what bounds the allocation to 128 MiB.
     let key = derive_key(passphrase, &bytes[20..36], m, t, p).map_err(|_| VaultError::Corrupt)?;
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_slice()));
     let plain = cipher
@@ -162,24 +168,38 @@ fn io(e: std::io::Error) -> VaultError {
     VaultError::Io(e.to_string())
 }
 
-/// Write `bytes` to a temp file in the same directory, fsync it, then rename it
-/// over `path` (`fs::rename` replaces an existing file on Windows too).
+/// Write `bytes` to a uniquely named temp file in the same directory (mode 0600
+/// on Unix), fsync it, rename it over `path` (`fs::rename` replaces an existing
+/// file on Windows too) and fsync the directory. No temp file survives, success or not.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
     let name = path.file_name().ok_or_else(|| VaultError::Io("path has no file name".into()))?;
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
     let mut tmp_name = name.to_os_string();
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    tmp_name.push(format!(".{suffix}.tmp"));
     let tmp = dir.join(tmp_name);
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.flush()?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
     })();
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
@@ -330,6 +350,12 @@ mod tests {
     }
 
     #[test]
+    fn lower_bound_of_the_window_is_inclusive() {
+        let v = seal_with(&data(), "pw", 8192, 1, 1);
+        assert_eq!(open(&v, "pw"), Ok(data()));
+    }
+
+    #[test]
     fn plaintext_never_appears_in_the_file() {
         let d = data();
         let v = seal(&d, "pw");
@@ -358,8 +384,29 @@ mod tests {
         assert_eq!(read(&path).unwrap(), Some(b"A".to_vec()));
         write_atomic(&path, b"BB").unwrap();
         assert_eq!(read(&path).unwrap(), Some(b"BB".to_vec()));
-        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names, vec![std::ffi::OsString::from(VAULT_FILE)]);
+        write_atomic(&path, b"CCC").unwrap();
+        assert_eq!(read(&path).unwrap(), Some(b"CCC".to_vec()));
+        // A temp file left by a crashed run must not block later writes.
+        std::fs::write(dir.path().join(format!("{VAULT_FILE}.deadbeef.tmp")), b"stale").unwrap();
+        write_atomic(&path, b"D").unwrap();
+        assert_eq!(read(&path).unwrap(), Some(b"D".to_vec()));
+        let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, vec![VAULT_FILE.to_string(), format!("{VAULT_FILE}.deadbeef.tmp")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(VAULT_FILE);
+        write_atomic(&path, b"A").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        // Replacing an existing world-readable file must yield a private one.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&path, b"B").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
     }
 
     #[test]
