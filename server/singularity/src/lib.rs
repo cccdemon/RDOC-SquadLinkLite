@@ -73,6 +73,8 @@ pub struct Running {
     pub(crate) hooks: Arc<ws::Hooks>,
     #[cfg(test)]
     pub(crate) voice: VoiceHub,
+    #[cfg(feature = "test-hooks")]
+    voice_hooks: voice::VoiceHooks,
 }
 
 impl Running {
@@ -91,6 +93,13 @@ impl Running {
     pub async fn mint_invite(&self) -> Result<String> {
         let now = unix_now();
         self.db.call(move |c| Ok(store::create_invite(c, None, None, None, now)?.1)).await
+    }
+
+    /// Observation and fault-injection points on the voice path (feature
+    /// `test-hooks`, for tests that run the server in-process).
+    #[cfg(feature = "test-hooks")]
+    pub fn voice_hooks(&self) -> voice::VoiceHooks {
+        self.voice_hooks.clone()
     }
 
     #[cfg(test)]
@@ -186,6 +195,8 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     let gate = Gate::new();
     let hub = Hub::new();
     let voice = VoiceHub::new(cfg.voice_channel_max, public_port);
+    #[cfg(feature = "test-hooks")]
+    let voice_hooks = voice.hooks().clone();
     #[cfg(test)]
     let hooks = Arc::new(ws::Hooks::default());
     let state = Arc::new(AppState {
@@ -231,6 +242,8 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         hooks,
         #[cfg(test)]
         voice,
+        #[cfg(feature = "test-hooks")]
+        voice_hooks,
     })
 }
 

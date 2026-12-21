@@ -278,6 +278,23 @@ impl Inner {
         }
     }
 
+    /// See [`VoiceHub::mode_changed`].
+    fn mode_changed(&mut self, channel_id: &str, e2e: bool) -> Option<Renewal> {
+        let room = self.rooms.get_mut(channel_id)?;
+        if room.e2e == e2e {
+            return None;
+        }
+        room.e2e = e2e;
+        room.mode_since = Some(Instant::now());
+        if e2e {
+            room.secret = None;
+            room.rotate_at = None;
+            None
+        } else {
+            self.renew(channel_id)
+        }
+    }
+
     fn state_of(&self, seat: &Seat) -> VoiceStateInfo {
         VoiceStateInfo {
             user_id: seat.occ.user_id.clone(),
@@ -293,15 +310,39 @@ pub struct VoiceHub {
     inner: Arc<Mutex<Inner>>,
     channel_max: usize,
     public_port: u16,
+    #[cfg(feature = "test-hooks")]
+    hooks: test_hooks::VoiceHooks,
 }
 
 impl VoiceHub {
     pub fn new(channel_max: usize, public_port: u16) -> Self {
-        VoiceHub { inner: Arc::default(), channel_max, public_port }
+        VoiceHub {
+            inner: Arc::default(),
+            channel_max,
+            public_port,
+            #[cfg(feature = "test-hooks")]
+            hooks: test_hooks::VoiceHooks::default(),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn hooks(&self) -> &test_hooks::VoiceHooks {
+        &self.hooks
+    }
+
+    /// Records a routed frame: reads the speaker's channel, releases the
+    /// hub lock, then takes the (leaf) hooks lock.
+    #[cfg(feature = "test-hooks")]
+    fn tap(&self, g: std::sync::MutexGuard<'_, Inner>, user_id: &str, routed: bool, body: Vec<u8>) {
+        let channel_id = if routed { g.seats.get(user_id).map(|s| s.channel_id.clone()) } else { None };
+        drop(g);
+        if let Some(channel_id) = channel_id {
+            self.hooks.record_frame(channel_id, user_id, body);
+        }
     }
 
     /// Puts `user_id` into `channel` with a new voice session. Leaves any
@@ -375,7 +416,13 @@ impl VoiceHub {
         let media = Media::new(serial, sid, occ.key_s2c.clone(), ws_out);
         seats.insert(user_id.to_string(), Seat { channel_id: channel.id.clone(), occ, media });
         sids.insert(sid, user_id.to_string());
-        Ok(JoinOutcome { session, peers, secret, me, left })
+        let out = JoinOutcome { session, peers, secret, me, left };
+        #[cfg(feature = "test-hooks")]
+        {
+            drop(g);
+            self.hooks.record_join(user_id, sid, &channel.id, out.secret.as_ref());
+        }
+        Ok(out)
     }
 
     /// None if the user is not in voice.
@@ -424,20 +471,10 @@ impl VoiceHub {
     /// pending rotation (None); turning it off renews the secret. None as
     /// well when nobody is in the channel or the mode did not change.
     pub fn mode_changed(&self, channel_id: &str, e2e: bool) -> Option<Renewal> {
-        let mut g = self.lock();
-        let room = g.rooms.get_mut(channel_id)?;
-        if room.e2e == e2e {
-            return None;
-        }
-        room.e2e = e2e;
-        room.mode_since = Some(Instant::now());
-        if e2e {
-            room.secret = None;
-            room.rotate_at = None;
-            None
-        } else {
-            g.renew(channel_id)
-        }
+        let renewal = self.lock().mode_changed(channel_id, e2e);
+        #[cfg(feature = "test-hooks")]
+        self.hooks.record_renewal(channel_id, renewal.as_ref());
+        renewal
     }
 
     /// Removes everyone from the channel (it was deleted); returns who was in it.
@@ -452,9 +489,16 @@ impl VoiceHub {
 
     /// Renews every standard-mode secret whose rotation is due.
     pub fn rotate_due(&self, now: Instant) -> Vec<(Id, Renewal)> {
-        let mut g = self.lock();
-        let due: Vec<Id> = g.rooms.iter().filter(|(_, r)| r.rotation_due(now)).map(|(id, _)| id.clone()).collect();
-        due.into_iter().filter_map(|id| g.renew(&id).map(|r| (id, r))).collect()
+        let renewed: Vec<(Id, Renewal)> = {
+            let mut g = self.lock();
+            let due: Vec<Id> = g.rooms.iter().filter(|(_, r)| r.rotation_due(now)).map(|(id, _)| id.clone()).collect();
+            due.into_iter().filter_map(|id| g.renew(&id).map(|r| (id, r))).collect()
+        };
+        #[cfg(feature = "test-hooks")]
+        for (id, r) in &renewed {
+            self.hooks.record_renewal(id, Some(r));
+        }
+        renewed
     }
 
     /// Test only: puts the room's secret generation at `gen`.
@@ -492,6 +536,8 @@ impl VoiceHub {
     /// dropped; a frame from an unconfirmed address is dropped; a control
     /// body may yield a reply.
     pub(crate) fn udp_in(&self, sid: &[u8; 8], serial: u64, ctr: u64, from: SocketAddr, body: Vec<u8>, now: Instant) -> Option<Reply> {
+        #[cfg(feature = "test-hooks")]
+        let tap = body.clone();
         let mut g = self.lock();
         let user_id = g.sids.get(sid)?.clone();
         let media = &mut g.seats.get_mut(&user_id)?.media;
@@ -501,7 +547,9 @@ impl VoiceHub {
         media.seen(from, now);
         if matches!(parse_body(&body), Some(Body::Frame { .. })) {
             if media.live_confirmed(now) == Some(from) {
-                g.route(&user_id, body, now);
+                let _routed = g.route(&user_id, body, now);
+                #[cfg(feature = "test-hooks")]
+                self.tap(g, &user_id, _routed, tap);
             }
             return None;
         }
@@ -513,11 +561,16 @@ impl VoiceHub {
     /// owning `conn`. Dropped unless that connection's session is the
     /// user's current one and the routing rules allow it.
     pub(crate) fn ws_frame(&self, user_id: &str, conn: &Arc<VoiceQueue>, body: Vec<u8>, now: Instant) -> bool {
+        #[cfg(feature = "test-hooks")]
+        let tap = body.clone();
         let mut g = self.lock();
         if !g.seats.get(user_id).is_some_and(|s| Arc::ptr_eq(&s.media.ws, conn)) {
             return false;
         }
-        g.route(user_id, body, now)
+        let routed = g.route(user_id, body, now);
+        #[cfg(feature = "test-hooks")]
+        self.tap(g, user_id, routed, tap);
+        routed
     }
 
     /// The connection owning `conn` says its UDP path is gone: if it owns
@@ -567,6 +620,126 @@ impl VoiceHub {
         let e2e = g.rooms.get(ch).is_some_and(|r| r.e2e);
         let here = candidates.iter().map(|c| *c != from && g.seats.get(*c).is_some_and(|s| &s.channel_id == ch)).collect();
         Some((e2e, here))
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+pub use test_hooks::{TappedFrame, VoiceHooks};
+
+/// Observation and fault-injection points on the voice path, for tests in
+/// other crates (feature `test-hooks`; absent from a default build).
+///
+/// Lock order: the hooks lock is a leaf. It is only taken after the
+/// `VoiceHub` lock has been released and nothing else is ever locked while
+/// it is held. The pause flag is an atomic and takes no lock at all.
+#[cfg(feature = "test-hooks")]
+mod test_hooks {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use singularity_protocol::VoiceSecretInfo;
+    use zeroize::Zeroizing;
+
+    use super::Renewal;
+    use crate::voice_udp::FRAME_HEAD;
+
+    /// Frames kept by the tap; the oldest are dropped beyond this.
+    pub const TAP_KEEP: usize = 10_000;
+
+    /// A frame the router accepted for forwarding.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TappedFrame {
+        pub channel_id: String,
+        /// The speaker's user id.
+        pub speaker: String,
+        /// The encoded inner frame, exactly as routed.
+        pub inner: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct Recorded {
+        frames: VecDeque<TappedFrame>,
+        /// (channel_id, epoch, secret); test data, but still wiped on drop.
+        secrets: Vec<(String, u32, Zeroizing<[u8; 32]>)>,
+        joins: Vec<(String, [u8; 8])>,
+    }
+
+    #[derive(Default)]
+    struct Shared {
+        udp_paused: AtomicBool,
+        recorded: Mutex<Recorded>,
+    }
+
+    /// Handle to the server's voice hooks. No `Debug`: it holds the
+    /// channel secrets the server issued.
+    #[derive(Clone, Default)]
+    pub struct VoiceHooks {
+        shared: Arc<Shared>,
+    }
+
+    impl VoiceHooks {
+        /// Every frame the router accepted for forwarding since the last call
+        /// (drains). At most [`TAP_KEEP`] are kept, oldest dropped.
+        pub fn take_frames(&self) -> Vec<TappedFrame> {
+            self.shared.recorded.lock().unwrap().frames.drain(..).collect()
+        }
+
+        /// Every standard-mode secret the server ever issued: (channel_id, epoch, secret).
+        pub fn secrets(&self) -> Vec<(String, u32, [u8; 32])> {
+            self.shared.recorded.lock().unwrap().secrets.iter().map(|(c, e, s)| (c.clone(), *e, **s)).collect()
+        }
+
+        /// Every accepted `VoiceJoin` in order: (user_id, sid).
+        pub fn joins(&self) -> Vec<(String, [u8; 8])> {
+            self.shared.recorded.lock().unwrap().joins.clone()
+        }
+
+        /// While true the server sends no UDP datagram at all (cookies,
+        /// `Ready`, `Pong`, voice); they are discarded instead. WebSocket
+        /// delivery is unaffected.
+        pub fn set_udp_paused(&self, paused: bool) {
+            self.shared.udp_paused.store(paused, Ordering::SeqCst);
+        }
+
+        pub(crate) fn udp_paused(&self) -> bool {
+            self.shared.udp_paused.load(Ordering::SeqCst)
+        }
+
+        /// `body` is the whole `Frame` body; the inner frame is kept.
+        pub(crate) fn record_frame(&self, channel_id: String, speaker: &str, mut body: Vec<u8>) {
+            body.drain(..FRAME_HEAD);
+            let mut r = self.shared.recorded.lock().unwrap();
+            if r.frames.len() >= TAP_KEEP {
+                r.frames.pop_front();
+            }
+            r.frames.push_back(TappedFrame { channel_id, speaker: speaker.to_string(), inner: body });
+        }
+
+        pub(crate) fn record_join(&self, user_id: &str, sid: [u8; 8], channel_id: &str, secret: Option<&VoiceSecretInfo>) {
+            self.shared.recorded.lock().unwrap().joins.push((user_id.to_string(), sid));
+            if let Some(s) = secret {
+                self.record_secret(channel_id, s);
+            }
+        }
+
+        pub(crate) fn record_renewal(&self, channel_id: &str, renewal: Option<&Renewal>) {
+            if let Some(Renewal::Secret { secret, .. }) = renewal {
+                self.record_secret(channel_id, secret);
+            }
+        }
+
+        /// Once per (channel, epoch): later joiners get the same secret.
+        fn record_secret(&self, channel_id: &str, s: &VoiceSecretInfo) {
+            let bytes = Zeroizing::new(B64.decode(&s.secret).expect("the server encodes its own secret"));
+            let mut key = Zeroizing::new([0u8; 32]);
+            key.copy_from_slice(&bytes);
+            let mut r = self.shared.recorded.lock().unwrap();
+            if !r.secrets.iter().any(|(c, e, k)| c == channel_id && *e == s.epoch && **k == *key) {
+                r.secrets.push((channel_id.to_string(), s.epoch, key));
+            }
+        }
     }
 }
 

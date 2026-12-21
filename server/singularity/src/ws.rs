@@ -2714,7 +2714,7 @@ pub(crate) mod tests {
         }
     }
 
-    async fn set_e2e(o: &mut TestClient, ch: &str, on: bool) {
+    pub(crate) async fn set_e2e(o: &mut TestClient, ch: &str, on: bool) {
         let req = o.send(ClientMsg::SetVoiceEncryption { channel_id: ch.into(), on }).await;
         assert_eq!(next_non_event(o).await, ServerMsg::Ok { req });
     }

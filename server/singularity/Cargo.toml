@@ -18,6 +18,11 @@ path = "src/lib.rs"
 name = "subraum-singularity"
 path = "src/main.rs"
 
+[features]
+# Observation and fault-injection points on the voice path, for tests in
+# other crates that run this server in-process. Never enabled in a release.
+test-hooks = []
+
 [dependencies]
 singularity-protocol = { path = "../../crates/singularity-protocol" }
 anyhow = "1"

@@ -303,8 +303,17 @@ impl VoiceRouter {
         drop(key);
         if let Some(reply) = self.hub.udp_in(&sid, serial, ctr, from, body, Instant::now()) {
             let d = reply.out.seal(&reply.body);
-            let _ = self.socket.send_to(&d, reply.to).await;
+            self.send_to(&d, reply.to).await;
         }
+    }
+
+    /// The one place the server writes a UDP datagram (replies and voice).
+    async fn send_to(&self, d: &[u8], to: SocketAddr) {
+        #[cfg(feature = "test-hooks")]
+        if self.hub.hooks().udp_paused() {
+            return;
+        }
+        let _ = self.socket.send_to(d, to).await;
     }
 
     /// One bundling round: every frame queued since the last one goes to
@@ -329,9 +338,16 @@ impl VoiceRouter {
     /// here, should it ever be needed).
     async fn flush(&self, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
         for (addr, d) in out.drain(..) {
-            let _ = self.socket.send_to(&d, addr).await;
+            self.send_to(&d, addr).await;
         }
     }
+}
+
+/// Whether a receive error counts towards the back-off. `ConnectionReset`
+/// does not: Windows reports an ICMP port-unreachable for an earlier send
+/// that way, which says nothing about the socket itself.
+fn counts_towards_backoff(kind: std::io::ErrorKind) -> bool {
+    kind != std::io::ErrorKind::ConnectionReset
 }
 
 /// Resolves once shutdown has been signalled (or the signal is gone).
@@ -340,9 +356,10 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
 }
 
 /// Reads the socket until shutdown. Datagrams longer than
-/// `MAX_DATAGRAM_BYTES` are dropped. Receive errors (e.g. an ICMP
-/// unreachable reported on the socket) are skipped; after several in a row
-/// the loop pauses briefly, so a persistent error cannot spin a core.
+/// `MAX_DATAGRAM_BYTES` are dropped. Receive errors are skipped; after
+/// several in a row the loop pauses briefly, so a persistent error cannot
+/// spin a core. A `ConnectionReset` (an ICMP unreachable for an earlier
+/// send, on Windows) is skipped without counting.
 pub async fn recv_loop(router: VoiceRouter, stop: watch::Receiver<bool>) {
     let stopped = stopped(stop);
     tokio::pin!(stopped);
@@ -358,6 +375,7 @@ pub async fn recv_loop(router: VoiceRouter, stop: watch::Receiver<bool>) {
                         router.on_datagram(from, &buf[..n]).await;
                     }
                 }
+                Err(e) if !counts_towards_backoff(e.kind()) => {}
                 Err(e) => {
                     tracing::debug!("voice udp receive: {e}");
                     errors = errors.saturating_add(1);
@@ -1059,5 +1077,103 @@ mod tests {
         let (ctr, body) = new.recv_on(&new.sock, 500).await.expect("a cookie");
         assert!(matches!(parse_body(&body), Some(Body::Cookie(_))));
         assert_eq!(ctr, 0, "the new session's counter starts at 0");
+    }
+
+    #[test]
+    fn connection_reset_does_not_trigger_the_back_off() {
+        use std::io::ErrorKind;
+        assert!(!counts_towards_backoff(ErrorKind::ConnectionReset), "an ICMP unreachable for an earlier send");
+        for k in [ErrorKind::Other, ErrorKind::PermissionDenied, ErrorKind::WouldBlock, ErrorKind::ConnectionRefused] {
+            assert!(counts_towards_backoff(k), "{k:?}");
+        }
+    }
+
+    /// The `test-hooks` feature, driven through a real server.
+    #[cfg(feature = "test-hooks")]
+    mod hooks {
+        use super::*;
+        use crate::ws::tests::set_e2e;
+
+        #[tokio::test]
+        async fn tap_sees_routed_frames_and_drains() {
+            let (run, _d) = spawn(None).await;
+            let hooks = run.voice_hooks();
+            let mut w = world(&run, &["A", "B"]).await;
+            let v1 = w.v1.id.clone();
+            let a_id = w.m[0].1.clone();
+            let sa = session(&mut w.m[0].0, &v1).await;
+            let sb = session(&mut w.m[1].0, &v1).await;
+            let (mut a, mut b) = (VoiceClient::for_run(&run, &sa).await, VoiceClient::for_run(&run, &sb).await);
+            a.probe_until_ready().await;
+            b.probe_until_ready().await;
+            assert!(hooks.take_frames().is_empty(), "no frame yet");
+            for n in 0..3 {
+                a.send_frame(n, &payload(n)).await;
+            }
+            let heard: Vec<Vec<u8>> = b.recv_frames(300).await.into_iter().map(|(_, i)| i).collect();
+            assert_eq!(heard.len(), 3);
+            let tapped = hooks.take_frames();
+            assert_eq!(tapped.len(), 3);
+            for (t, inner) in tapped.iter().zip(&heard) {
+                assert_eq!(t.speaker, a_id);
+                assert_eq!(t.channel_id, v1);
+                assert_eq!(&t.inner, inner, "exactly the bytes B received");
+            }
+            assert!(hooks.take_frames().is_empty(), "drained");
+        }
+
+        #[tokio::test]
+        async fn secrets_and_joins_are_recorded() {
+            let (run, _d) = spawn(None).await;
+            let hooks = run.voice_hooks();
+            let mut w = world(&run, &["A", "B"]).await;
+            let (v1, v2) = (w.v1.id.clone(), w.v2.id.clone());
+            let a_id = w.m[0].1.clone();
+            let (sa, _, secret) = joined(voice_join(&mut w.m[0].0, &v1).await);
+            let secret = secret.expect("standard mode");
+            let bytes: [u8; 32] = B64.decode(&secret.secret).unwrap().try_into().unwrap();
+            assert!(hooks.secrets().contains(&(v1.clone(), secret.epoch, bytes)));
+            assert_eq!(hooks.joins().last(), Some(&(a_id, parse_sid(&sa.sid).unwrap())));
+
+            set_e2e(&mut w.o, &v2, true).await;
+            let before = hooks.secrets().len();
+            let (sb, _, none) = joined(voice_join(&mut w.m[1].0, &v2).await);
+            assert!(none.is_none());
+            assert_eq!(hooks.secrets().len(), before, "an E2E channel adds no secret");
+            assert_eq!(hooks.joins().last(), Some(&(w.m[1].1.clone(), parse_sid(&sb.sid).unwrap())));
+        }
+
+        #[tokio::test]
+        async fn paused_udp_sends_nothing() {
+            let (run, _d) = spawn(None).await;
+            let hooks = run.voice_hooks();
+            let mut w = world(&run, &["A", "B"]).await;
+            let v1 = w.v1.id.clone();
+            let sa = session(&mut w.m[0].0, &v1).await;
+            let sb = session(&mut w.m[1].0, &v1).await;
+            settle(&mut w.m[1].0).await;
+            let (mut a, mut b) = (VoiceClient::for_run(&run, &sa).await, VoiceClient::for_run(&run, &sb).await);
+            a.probe_until_ready().await;
+            b.probe_until_ready().await;
+
+            hooks.set_udp_paused(true);
+            for n in 0..3 {
+                a.send_frame(n, &payload(n)).await;
+            }
+            b.send(&Body::Ping).await;
+            assert!(VoiceClient::recv_raw(&b.sock, 300).await.is_none(), "no voice, no Pong");
+            assert!(w.m[1].0.next_binary(100).await.is_none(), "still UDP for the tick: nothing on the WebSocket");
+
+            w.m[1].0.send_binary(vec![0x05]).await;
+            let req = w.m[1].0.send(ClientMsg::Ping).await;
+            assert_eq!(next_voice(&mut w.m[1].0).await, ServerMsg::Pong { req });
+            let f = a.send_frame(10, &payload(10)).await;
+            assert_eq!(ws_frames(&mut w.m[1].0, 300).await, vec![(a.index, f)], "the switch moves voice to the WebSocket");
+
+            hooks.set_udp_paused(false);
+            b.probe_until_ready().await;
+            let f = a.send_frame(11, &payload(11)).await;
+            assert_eq!(b.recv_frames(300).await, vec![(a.index, f)], "UDP again after a fresh probe and echo");
+        }
     }
 }
