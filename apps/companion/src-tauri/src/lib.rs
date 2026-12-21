@@ -208,16 +208,26 @@ fn release_all_talk_keys(keys: &mut [TalkKey]) -> Vec<String> {
     released
 }
 
-/// Validate the target channel list from the webview: at most `MAX_TARGET_TAGS`
-/// names, each trimmed and `valid_channel`. `None` = drop the whole call.
-fn clean_talk_targets(channels: Vec<String>) -> Option<Vec<String>> {
-    if channels.len() > companion_core::target::MAX_TARGET_TAGS {
-        return None;
-    }
-    channels
+/// Whether an armed capture swallows this edge. Only presses: a release must
+/// still reach PTT / talk-key processing, or a key held while the capture was
+/// armed would never see its key-up and keep transmitting.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn capture_consumes(down: bool) -> bool {
+    down
+}
+
+/// Clean the target channel list from the webview, failing toward silence:
+/// each name is trimmed, invalid ones are dropped, the rest capped at
+/// `MAX_TARGET_TAGS`. Never rejects the call, so the engine cannot keep an
+/// older, wider target.
+fn clean_talk_targets(channels: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = channels
         .into_iter()
-        .map(|c| Some(c.trim().to_string()).filter(|c| valid_channel(c)))
-        .collect()
+        .map(|c| c.trim().to_string())
+        .filter(|c| valid_channel(c))
+        .collect();
+    out.truncate(companion_core::target::MAX_TARGET_TAGS);
+    out
 }
 
 fn emit_talk_key(id: &str, down: bool) {
@@ -340,9 +350,10 @@ fn handle_raw(code: String, down: bool) {
     let is_mod = mod_of_label(&code).is_some();
 
     // ── Capture: the first non-modifier press binds the slot as a chord ──────
+    // Every capture consumes presses only; releases fall through below.
     let cap = PTT_CAPTURE_SLOT.load(Ordering::SeqCst);
-    if cap >= 0 {
-        if down && !is_mod {
+    if cap >= 0 && capture_consumes(down) {
+        if !is_mod {
             PTT_CAPTURE_SLOT.store(-1, Ordering::SeqCst);
             let slot = (cap as usize).min(1);
             let combo = build_combo(&code, held_mods());
@@ -355,8 +366,8 @@ fn handle_raw(code: String, down: bool) {
         return;
     }
     let ccap = CHAN_CAPTURE_SLOT.load(Ordering::SeqCst);
-    if ccap >= 0 {
-        if down && !is_mod {
+    if ccap >= 0 && capture_consumes(down) {
+        if !is_mod {
             CHAN_CAPTURE_SLOT.store(-1, Ordering::SeqCst);
             let slot = (ccap as usize).min(1);
             let combo = build_combo(&code, held_mods());
@@ -371,8 +382,8 @@ fn handle_raw(code: String, down: bool) {
     }
     // Talk-key capture: reported to the webview, NOT stored here — the webview
     // resolves collisions and answers with `set_talk_keys`. Esc cancels (code null).
-    if TALK_CAPTURE_ARMED.load(Ordering::SeqCst) {
-        if down && !is_mod {
+    if TALK_CAPTURE_ARMED.load(Ordering::SeqCst) && capture_consumes(down) {
+        if !is_mod {
             let id = {
                 let mut tcap = TALK_CAPTURE.lock().unwrap();
                 TALK_CAPTURE_ARMED.store(false, Ordering::SeqCst);
@@ -955,11 +966,11 @@ fn cancel_talk_capture() {
     *TALK_CAPTURE.lock().unwrap() = None;
 }
 
-/// Where the transmitted voice goes while a talk key is held. Invalid input
-/// drops the whole call; a no-op in serverless mode (no channels there).
+/// Where the transmitted voice goes while a talk key is held. Invalid names
+/// are dropped, never the call; a no-op in serverless mode (no channels there).
 #[tauri::command]
 fn set_talk_targets(state: State<AppState>, all: bool, channels: Vec<String>) {
-    let Some(channels) = clean_talk_targets(channels) else { return };
+    let channels = clean_talk_targets(channels);
     if state.serverless.lock().unwrap().is_some() {
         return;
     }
@@ -2089,16 +2100,26 @@ mod binding_state_tests {
     }
 
     #[test]
-    fn talk_targets_are_validated() {
+    fn talk_targets_fail_toward_silence() {
         let eight: Vec<String> = (0..8).map(|i| format!("ch{i}")).collect();
-        assert_eq!(clean_talk_targets(eight.clone()), Some(eight.clone()));
-        let mut nine = eight;
+        assert_eq!(clean_talk_targets(eight.clone()), eight.clone());
+        let mut nine = eight.clone();
         nine.push("ch8".into());
-        assert_eq!(clean_talk_targets(nine), None);
-        assert_eq!(clean_talk_targets(vec!["ok".into(), "a\u{7}b".into()]), None);
-        assert_eq!(clean_talk_targets(vec!["   ".into()]), None, "blank after trim");
-        assert_eq!(clean_talk_targets(vec!["  alpha ".into()]), Some(vec!["alpha".to_string()]));
-        assert_eq!(clean_talk_targets(vec![]), Some(vec![]));
+        assert_eq!(clean_talk_targets(nine), eight, "first eight kept");
+        assert_eq!(
+            clean_talk_targets(vec!["ok".into(), "a\u{7}b".into(), "fine".into()]),
+            vec!["ok".to_string(), "fine".to_string()],
+            "a control-char name is dropped, the others kept"
+        );
+        assert_eq!(clean_talk_targets(vec!["   ".into()]), Vec::<String>::new(), "blank after trim");
+        assert_eq!(clean_talk_targets(vec!["  alpha ".into()]), vec!["alpha".to_string()]);
+        assert_eq!(clean_talk_targets(vec![]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_armed_capture_consumes_only_presses() {
+        assert!(capture_consumes(true));
+        assert!(!capture_consumes(false), "a release must reach PTT / talk-key processing");
     }
 
     #[test]
