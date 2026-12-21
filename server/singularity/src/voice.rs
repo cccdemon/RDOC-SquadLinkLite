@@ -1,0 +1,543 @@
+//! Voice control plane: who is in which voice channel, each occupant's voice
+//! session (id, transport keys, speaker index), the channel mode and the
+//! standard-mode channel secret with its rotation.
+//!
+//! Everything here lives in memory only: after a restart nobody is in voice
+//! and every key is gone.
+//!
+//! Locking: every method takes the hub's own lock briefly and never calls
+//! out while holding it (it knows nothing of [`crate::hub::Hub`]). Callers
+//! act on the returned outcome afterwards. The order of the resulting events
+//! is kept by `AppState::mutate`, which the WebSocket layer holds across
+//! "change voice state, then send" for every membership, mode or secret
+//! change. Lock order: `mutate` -> `VoiceHub` (released) -> `Hub`; the
+//! `VoiceHub` and `Hub` locks are never held at the same time.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use rand::RngCore;
+use singularity_protocol::voice::epoch;
+use singularity_protocol::{
+    Channel, ChannelKind, Id, VoicePeerInfo, VoiceSecretInfo, VoiceSession, VoiceStateInfo, ERR_CHANNEL_FULL, ERR_INVALID,
+};
+use zeroize::Zeroizing;
+
+/// A standard-mode secret rotates this long after the first leave of a burst.
+pub const ROTATE_AFTER_LEAVE: Duration = Duration::from_secs(3);
+/// How often the server checks for due rotations.
+pub const ROTATION_TICK: Duration = Duration::from_secs(1);
+/// `VoiceEnded.reason` values.
+pub const ENDED_SUPERSEDED: &str = "superseded";
+pub const ENDED_CHANNEL_DELETED: &str = "channel-deleted";
+
+/// A 32-byte key, wiped on drop.
+pub type Key = Zeroizing<[u8; 32]>;
+
+fn random_key() -> Key {
+    let mut k = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut *k);
+    k
+}
+
+/// One person in a voice channel. No `Debug`: it carries the session keys.
+#[derive(Clone)]
+pub struct Occupant {
+    pub user_id: Id,
+    pub index: u16,
+    pub sid: [u8; 8],
+    pub can_speak: bool,
+    pub key_c2s: Key,
+    pub key_s2c: Key,
+    pub kem_pub: String,
+    pub kem_sig: String,
+    pub muted: bool,
+    pub deafened: bool,
+}
+
+impl Occupant {
+    fn peer_info(&self) -> VoicePeerInfo {
+        VoicePeerInfo {
+            user_id: self.user_id.clone(),
+            index: self.index,
+            sid: hex::encode(self.sid),
+            kem_pub: self.kem_pub.clone(),
+            kem_sig: self.kem_sig.clone(),
+        }
+    }
+}
+
+/// What the media plane needs to know about a voice session.
+#[derive(Clone)]
+pub struct SessionRef {
+    pub user_id: Id,
+    pub channel_id: Id,
+    pub index: u16,
+    pub key_c2s: Key,
+    pub key_s2c: Key,
+    pub can_speak: bool,
+}
+
+pub struct JoinOutcome {
+    pub session: VoiceSession,
+    /// The other occupants, in index order.
+    pub peers: Vec<VoicePeerInfo>,
+    /// Standard mode only.
+    pub secret: Option<VoiceSecretInfo>,
+    pub me: VoicePeerInfo,
+    /// The channel the user was in before, when this join was a switch.
+    pub left: Option<LeaveOutcome>,
+}
+
+pub struct LeaveOutcome {
+    pub channel_id: Id,
+    pub remaining: Vec<Id>,
+}
+
+struct Seat {
+    channel_id: Id,
+    occ: Occupant,
+}
+
+/// A voice channel with at least one occupant.
+struct Room {
+    e2e: bool,
+    /// index -> user
+    seats: BTreeMap<u16, Id>,
+    /// Generation of the standard-mode secret; never goes back while the room exists.
+    gen: u16,
+    secret: Option<Key>,
+    rotate_at: Option<Instant>,
+}
+
+impl Room {
+    fn new(e2e: bool) -> Self {
+        let mut r = Room { e2e, seats: BTreeMap::new(), gen: 0, secret: None, rotate_at: None };
+        if !e2e {
+            r.renew();
+        }
+        r
+    }
+
+    /// A fresh secret one generation up. Saturates at `u16::MAX`: that takes
+    /// 65535 bursts of leaves in one uninterrupted occupancy.
+    fn renew(&mut self) {
+        self.gen = self.gen.saturating_add(1);
+        self.secret = Some(random_key());
+        self.rotate_at = None;
+    }
+
+    fn secret_info(&self) -> Option<VoiceSecretInfo> {
+        self.secret.as_ref().map(|s| VoiceSecretInfo { epoch: epoch(self.gen, 0), secret: B64.encode(s.as_slice()) })
+    }
+
+    fn free_index(&self) -> u16 {
+        let mut i = 0u16;
+        for &taken in self.seats.keys() {
+            if taken != i {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    seats: HashMap<Id, Seat>,
+    sids: HashMap<[u8; 8], Id>,
+    rooms: HashMap<Id, Room>,
+}
+
+impl Inner {
+    fn leave(&mut self, user_id: &str, now: Instant) -> Option<LeaveOutcome> {
+        let seat = self.seats.remove(user_id)?;
+        self.sids.remove(&seat.occ.sid);
+        let mut remaining = Vec::new();
+        if let Some(room) = self.rooms.get_mut(&seat.channel_id) {
+            room.seats.remove(&seat.occ.index);
+            if room.seats.is_empty() {
+                self.rooms.remove(&seat.channel_id);
+            } else {
+                if room.secret.is_some() && room.rotate_at.is_none() {
+                    room.rotate_at = Some(now + ROTATE_AFTER_LEAVE);
+                }
+                remaining = room.seats.values().cloned().collect();
+            }
+        }
+        Some(LeaveOutcome { channel_id: seat.channel_id, remaining })
+    }
+
+    fn state_of(&self, seat: &Seat) -> VoiceStateInfo {
+        VoiceStateInfo {
+            user_id: seat.occ.user_id.clone(),
+            channel_id: seat.channel_id.clone(),
+            muted: seat.occ.muted,
+            deafened: seat.occ.deafened,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct VoiceHub {
+    inner: Arc<Mutex<Inner>>,
+    channel_max: usize,
+    public_port: u16,
+}
+
+impl VoiceHub {
+    pub fn new(channel_max: usize, public_port: u16) -> Self {
+        VoiceHub { inner: Arc::default(), channel_max, public_port }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
+
+    /// Puts `user_id` into `channel` with a new voice session. Leaves any
+    /// previous channel first (also when it is the same channel). Refused
+    /// before anything changes: `channel-full`, or `invalid` for a sid that
+    /// is in use (the user's own current one included) or a non-voice channel.
+    pub fn join(
+        &self,
+        user_id: &str,
+        channel: &Channel,
+        can_speak: bool,
+        sid: [u8; 8],
+        kem_pub: String,
+        kem_sig: String,
+    ) -> Result<JoinOutcome, &'static str> {
+        if channel.kind != ChannelKind::Voice {
+            return Err(ERR_INVALID);
+        }
+        let mut g = self.lock();
+        if g.sids.contains_key(&sid) {
+            return Err(ERR_INVALID);
+        }
+        let present = g.rooms.get(&channel.id).map_or(0, |r| r.seats.len());
+        let already_here = g.seats.get(user_id).is_some_and(|s| s.channel_id == channel.id);
+        if present - usize::from(already_here) >= self.channel_max {
+            return Err(ERR_CHANNEL_FULL);
+        }
+        let left = g.leave(user_id, Instant::now());
+
+        let Inner { seats, sids, rooms } = &mut *g;
+        let room = rooms.entry(channel.id.clone()).or_insert_with(|| Room::new(channel.e2e));
+        let index = room.free_index();
+        let peers = room.seats.values().filter_map(|u| seats.get(u)).map(|s| s.occ.peer_info()).collect();
+        room.seats.insert(index, user_id.to_string());
+        let secret = room.secret_info();
+
+        let key_c2s = random_key();
+        let mut key_s2c = random_key();
+        while *key_s2c == *key_c2s {
+            key_s2c = random_key();
+        }
+        let session = VoiceSession {
+            sid: hex::encode(sid),
+            key_c2s: B64.encode(key_c2s.as_slice()),
+            key_s2c: B64.encode(key_s2c.as_slice()),
+            udp_port: self.public_port,
+            index,
+        };
+        let occ = Occupant {
+            user_id: user_id.to_string(),
+            index,
+            sid,
+            can_speak,
+            key_c2s,
+            key_s2c,
+            kem_pub,
+            kem_sig,
+            muted: false,
+            deafened: false,
+        };
+        let me = occ.peer_info();
+        seats.insert(user_id.to_string(), Seat { channel_id: channel.id.clone(), occ });
+        sids.insert(sid, user_id.to_string());
+        Ok(JoinOutcome { session, peers, secret, me, left })
+    }
+
+    /// None if the user is not in voice.
+    pub fn leave(&self, user_id: &str) -> Option<LeaveOutcome> {
+        self.lock().leave(user_id, Instant::now())
+    }
+
+    pub fn set_state(&self, user_id: &str, muted: bool, deafened: bool) -> Option<VoiceStateInfo> {
+        let mut g = self.lock();
+        let seat = g.seats.get_mut(user_id)?;
+        seat.occ.muted = muted;
+        seat.occ.deafened = deafened;
+        let seat = g.seats.get(user_id)?;
+        Some(g.state_of(seat))
+    }
+
+    pub fn set_can_speak(&self, user_id: &str, can: bool) {
+        if let Some(seat) = self.lock().seats.get_mut(user_id) {
+            seat.occ.can_speak = can;
+        }
+    }
+
+    pub fn channel_of(&self, user_id: &str) -> Option<Id> {
+        self.lock().seats.get(user_id).map(|s| s.channel_id.clone())
+    }
+
+    /// In index order.
+    pub fn occupants(&self, channel_id: &str) -> Vec<Occupant> {
+        let g = self.lock();
+        let Some(room) = g.rooms.get(channel_id) else { return Vec::new() };
+        room.seats.values().filter_map(|u| g.seats.get(u)).map(|s| s.occ.clone()).collect()
+    }
+
+    /// The occupants' user ids, in index order.
+    pub fn occupant_ids(&self, channel_id: &str) -> Vec<Id> {
+        self.lock().rooms.get(channel_id).map(|r| r.seats.values().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Everyone in voice, for `Snapshot.voice`.
+    pub fn states(&self) -> Vec<VoiceStateInfo> {
+        let g = self.lock();
+        g.seats.values().map(|s| g.state_of(s)).collect()
+    }
+
+    /// The channel's mode changed. Turning E2E on drops the secret and any
+    /// pending rotation; turning it off issues a fresh secret one generation
+    /// up and returns it. None as well when nobody is in the channel or the
+    /// mode did not change.
+    pub fn mode_changed(&self, channel_id: &str, e2e: bool) -> Option<VoiceSecretInfo> {
+        let mut g = self.lock();
+        let room = g.rooms.get_mut(channel_id)?;
+        if room.e2e == e2e {
+            return None;
+        }
+        room.e2e = e2e;
+        if e2e {
+            room.secret = None;
+            room.rotate_at = None;
+            None
+        } else {
+            room.renew();
+            room.secret_info()
+        }
+    }
+
+    /// Removes everyone from the channel (it was deleted); returns who was in it.
+    pub fn drop_channel(&self, channel_id: &str) -> Vec<Id> {
+        let mut g = self.lock();
+        let Some(room) = g.rooms.remove(channel_id) else { return Vec::new() };
+        let users: Vec<Id> = room.seats.into_values().collect();
+        for u in &users {
+            if let Some(seat) = g.seats.remove(u) {
+                g.sids.remove(&seat.occ.sid);
+            }
+        }
+        users
+    }
+
+    /// Rotates every standard-mode secret whose rotation is due; returns
+    /// (channel, new secret, occupants) for each.
+    pub fn rotate_due(&self, now: Instant) -> Vec<(Id, VoiceSecretInfo, Vec<Id>)> {
+        let mut g = self.lock();
+        let mut out = Vec::new();
+        for (id, room) in g.rooms.iter_mut() {
+            if room.e2e || !room.rotate_at.is_some_and(|t| t <= now) {
+                continue;
+            }
+            room.renew();
+            if let Some(secret) = room.secret_info() {
+                out.push((id.clone(), secret, room.seats.values().cloned().collect()));
+            }
+        }
+        out
+    }
+
+    /// The voice session with this id.
+    pub fn session(&self, sid: &[u8; 8]) -> Option<SessionRef> {
+        let g = self.lock();
+        let seat = g.seats.get(g.sids.get(sid)?)?;
+        Some(SessionRef {
+            user_id: seat.occ.user_id.clone(),
+            channel_id: seat.channel_id.clone(),
+            index: seat.occ.index,
+            key_c2s: seat.occ.key_c2s.clone(),
+            key_s2c: seat.occ.key_s2c.clone(),
+            can_speak: seat.occ.can_speak,
+        })
+    }
+
+    /// For relaying key messages from `from`: None if `from` is not in voice,
+    /// else the channel's E2E flag and, per candidate, whether it is another
+    /// occupant of the same channel.
+    pub fn peers_among(&self, from: &str, candidates: &[&str]) -> Option<(bool, Vec<bool>)> {
+        let g = self.lock();
+        let ch = &g.seats.get(from)?.channel_id;
+        let e2e = g.rooms.get(ch).is_some_and(|r| r.e2e);
+        let here = candidates.iter().map(|c| *c != from && g.seats.get(*c).is_some_and(|s| &s.channel_id == ch)).collect();
+        Some((e2e, here))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chan(id: &str, e2e: bool) -> Channel {
+        Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e }
+    }
+
+    fn sid(n: u8) -> [u8; 8] {
+        [n; 8]
+    }
+
+    fn join(hub: &VoiceHub, user: &str, ch: &Channel, s: u8) -> JoinOutcome {
+        hub.join(user, ch, true, sid(s), "kem".into(), "sig".into()).unwrap()
+    }
+
+    #[test]
+    fn smallest_free_index_is_reused() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        assert_eq!(join(&hub, "a", &ch, 1).me.index, 0);
+        assert_eq!(join(&hub, "b", &ch, 2).me.index, 1);
+        assert_eq!(join(&hub, "c", &ch, 3).me.index, 2);
+        hub.leave("b").unwrap();
+        let d = join(&hub, "d", &ch, 4);
+        assert_eq!(d.me.index, 1, "the gap is filled first");
+        assert_eq!(d.session.index, 1);
+        assert_eq!(join(&hub, "e", &ch, 5).me.index, 3);
+        let idx: Vec<u16> = hub.occupants("h").iter().map(|o| o.index).collect();
+        assert_eq!(idx, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn sid_collision_is_refused() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        join(&hub, "a", &ch, 1);
+        assert_eq!(hub.join("b", &ch, true, sid(1), "k".into(), "s".into()).err(), Some(ERR_INVALID));
+        assert_eq!(hub.join("b", &chan("other", false), true, sid(1), "k".into(), "s".into()).err(), Some(ERR_INVALID));
+        assert_eq!(hub.join("a", &ch, true, sid(1), "k".into(), "s".into()).err(), Some(ERR_INVALID), "no reuse of one's own sid");
+        assert_eq!(hub.channel_of("a").as_deref(), Some("h"), "a refused join changes nothing");
+        assert!(hub.channel_of("b").is_none());
+        // Once the session is gone the sid is free again (the server only refuses live collisions).
+        hub.leave("a").unwrap();
+        assert!(hub.session(&sid(1)).is_none());
+        join(&hub, "b", &ch, 1);
+    }
+
+    #[test]
+    fn rotate_due_fires_once_per_burst_of_leaves() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        let first = join(&hub, "a", &ch, 1).secret.unwrap();
+        assert_eq!(first.epoch, epoch(1, 0));
+        join(&hub, "b", &ch, 2);
+        join(&hub, "c", &ch, 3);
+        join(&hub, "d", &ch, 4);
+        let t0 = Instant::now();
+        hub.leave("b").unwrap();
+        hub.leave("c").unwrap();
+        assert!(hub.rotate_due(t0).is_empty(), "not before the debounce");
+        let later = t0 + ROTATE_AFTER_LEAVE + Duration::from_millis(500);
+        let rotated = hub.rotate_due(later);
+        assert_eq!(rotated.len(), 1, "one rotation for the burst");
+        let (id, secret, occupants) = &rotated[0];
+        assert_eq!(id, "h");
+        assert_eq!(secret.epoch, epoch(2, 0));
+        assert_ne!(secret.secret, first.secret);
+        assert_eq!(occupants, &vec!["a".to_string(), "d".to_string()]);
+        assert!(hub.rotate_due(later + Duration::from_secs(10)).is_empty(), "and only one");
+    }
+
+    #[test]
+    fn e2e_rooms_have_no_secret_and_never_rotate() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", true);
+        assert!(join(&hub, "a", &ch, 1).secret.is_none());
+        join(&hub, "b", &ch, 2);
+        hub.leave("b").unwrap();
+        assert!(hub.rotate_due(Instant::now() + Duration::from_secs(60)).is_empty());
+        // Turning e2e off issues a secret; turning it on again drops it.
+        let s = hub.mode_changed("h", false).unwrap();
+        assert_eq!(s.epoch, epoch(1, 0));
+        assert!(hub.mode_changed("h", false).is_none(), "no change, no secret");
+        assert!(hub.mode_changed("h", true).is_none());
+        assert!(join(&hub, "c", &ch, 3).secret.is_none());
+        let s2 = hub.mode_changed("h", false).unwrap();
+        assert!(s2.epoch > s.epoch, "generations never go back while the room lives");
+    }
+
+    #[test]
+    fn a_full_channel_refuses_but_a_member_may_rejoin_it() {
+        let hub = VoiceHub::new(2, 9000);
+        let ch = chan("h", false);
+        join(&hub, "a", &ch, 1);
+        join(&hub, "b", &ch, 2);
+        assert_eq!(hub.join("c", &ch, true, sid(3), "k".into(), "s".into()).err(), Some(ERR_CHANNEL_FULL));
+        let again = join(&hub, "a", &ch, 4);
+        let left = again.left.expect("the old session ended");
+        assert_eq!(left.remaining, vec!["b".to_string()]);
+        assert!(hub.session(&sid(1)).is_none(), "the old session is gone");
+    }
+
+    #[test]
+    fn switching_reports_the_old_channel_and_keys_are_fresh() {
+        let hub = VoiceHub::new(100, 9000);
+        let a1 = join(&hub, "a", &chan("h1", false), 1);
+        join(&hub, "b", &chan("h1", false), 2);
+        let a2 = join(&hub, "a", &chan("h2", false), 3);
+        let left = a2.left.expect("left h1");
+        assert_eq!(left.channel_id, "h1");
+        assert_eq!(left.remaining, vec!["b".to_string()]);
+        assert!(a2.peers.is_empty());
+        assert_ne!(a1.session.key_c2s, a2.session.key_c2s);
+        assert_ne!(a2.session.key_c2s, a2.session.key_s2c, "one key per direction");
+        let s = hub.session(&sid(3)).unwrap();
+        assert_eq!((s.user_id.as_str(), s.channel_id.as_str(), s.index), ("a", "h2", 0));
+        assert_eq!(B64.encode(s.key_c2s.as_slice()), a2.session.key_c2s);
+        assert_eq!(a2.session.udp_port, 9000);
+        assert_eq!(a2.session.sid, "0303030303030303");
+    }
+
+    #[test]
+    fn drop_channel_removes_everyone_and_their_sessions() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        join(&hub, "a", &ch, 1);
+        join(&hub, "b", &ch, 2);
+        join(&hub, "c", &chan("other", false), 3);
+        let mut gone = hub.drop_channel("h");
+        gone.sort();
+        assert_eq!(gone, vec!["a".to_string(), "b".to_string()]);
+        assert!(hub.session(&sid(1)).is_none());
+        assert!(hub.channel_of("a").is_none());
+        assert_eq!(hub.states().len(), 1);
+        assert!(hub.leave("a").is_none());
+    }
+
+    #[test]
+    fn peers_among_reports_mode_and_channel() {
+        let hub = VoiceHub::new(100, 9000);
+        join(&hub, "a", &chan("h", true), 1);
+        join(&hub, "b", &chan("h", true), 2);
+        join(&hub, "c", &chan("x", false), 3);
+        assert_eq!(hub.peers_among("a", &["b", "c", "a", "nobody"]), Some((true, vec![true, false, false, false])));
+        assert_eq!(hub.peers_among("c", &["a"]), Some((false, vec![false])));
+        assert_eq!(hub.peers_among("nobody", &["a"]), None);
+    }
+
+    #[test]
+    fn state_and_speak_flags() {
+        let hub = VoiceHub::new(100, 9000);
+        join(&hub, "a", &chan("h", false), 1);
+        let st = hub.set_state("a", true, false).unwrap();
+        assert_eq!(st, VoiceStateInfo { user_id: "a".into(), channel_id: "h".into(), muted: true, deafened: false });
+        assert_eq!(hub.states(), vec![st]);
+        assert!(hub.set_state("b", true, true).is_none());
+        hub.set_can_speak("a", false);
+        assert!(!hub.session(&sid(1)).unwrap().can_speak);
+    }
+}

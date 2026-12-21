@@ -8,6 +8,7 @@ pub mod hub;
 pub mod store;
 pub mod throttle;
 pub mod tls;
+pub mod voice;
 pub mod ws;
 
 use std::net::SocketAddr;
@@ -21,6 +22,7 @@ use crate::config::{Config, TlsMode};
 use crate::db::Db;
 use crate::hub::Hub;
 use crate::throttle::{Throttle, IP_MAX_FAILURES, IP_WINDOW};
+use crate::voice::VoiceHub;
 use crate::ws::{AppState, Gate};
 
 /// Timeouts of the WebSocket layer; a parameter so tests can shorten them.
@@ -63,6 +65,8 @@ pub struct Running {
     pub(crate) hub: Hub,
     #[cfg(test)]
     pub(crate) hooks: Arc<ws::Hooks>,
+    #[cfg(test)]
+    pub(crate) voice: VoiceHub,
 }
 
 impl Running {
@@ -164,11 +168,13 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     let (alive_tx, alive) = mpsc::channel(1);
     let gate = Gate::new();
     let hub = Hub::new();
+    let voice = VoiceHub::new(cfg.voice_channel_max, cfg.voice_public_port);
     #[cfg(test)]
     let hooks = Arc::new(ws::Hooks::default());
     let state = Arc::new(AppState {
         db: db.clone(),
         hub: hub.clone(),
+        voice: voice.clone(),
         throttle: Throttle::new(IP_MAX_FAILURES, IP_WINDOW),
         gate: gate.clone(),
         password: cfg.server_password.clone(),
@@ -180,6 +186,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         #[cfg(test)]
         hooks: hooks.clone(),
     });
+    spawn_rotation(state.clone());
     let app = ws::router(state).into_make_service_with_connect_info::<SocketAddr>();
     let handle = axum_server::Handle::new();
     let server = match rustls {
@@ -202,7 +209,28 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         hub,
         #[cfg(test)]
         hooks,
+        #[cfg(test)]
+        voice,
     })
+}
+
+/// Rotates due standard-mode voice secrets once per [`voice::ROTATION_TICK`]
+/// until shutdown (or until the shutdown sender is gone).
+fn spawn_rotation(state: Arc<AppState>) {
+    let mut stop = state.shutdown.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(voice::ROTATION_TICK);
+        let stopped = async move {
+            let _ = stop.wait_for(|v| *v).await;
+        };
+        tokio::pin!(stopped);
+        loop {
+            tokio::select! {
+                _ = &mut stopped => break,
+                _ = tick.tick() => ws::rotate_secrets(&state).await,
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -245,6 +273,15 @@ pub(crate) mod test_util {
     pub async fn spawn(password: Option<&str>) -> (Running, TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let run = start(config(&dir, password)).await.unwrap();
+        (run, dir)
+    }
+
+    /// A server whose config `f` adjusted first.
+    pub async fn spawn_cfg(f: impl FnOnce(&mut Config)) -> (Running, TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(&dir, None);
+        f(&mut cfg);
+        let run = start(cfg).await.unwrap();
         (run, dir)
     }
 

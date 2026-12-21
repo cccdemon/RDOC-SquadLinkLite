@@ -64,6 +64,11 @@ impl Hub {
         self.inner.lock().unwrap().conns.contains_key(user_id)
     }
 
+    /// Whether `id` is the user's current connection (attached and not superseded).
+    pub fn is_current(&self, user_id: &str, id: ConnId) -> bool {
+        self.inner.lock().unwrap().conns.get(user_id).is_some_and(|e| e.id == id)
+    }
+
     /// Registers a connection; returns the previous connection's kill handle if one existed.
     /// Nothing is announced here: the new connection calls [`Hub::announce`]
     /// after its Welcome, so it never sees an event before its Welcome.
@@ -231,12 +236,15 @@ mod tests {
         let (tx2, mut rx2) = chan();
         let (id1, _) = hub.attach("a", tx1);
         let (id2, _) = hub.attach("a", tx2);
+        assert!(!hub.is_current("a", id1), "superseded");
+        assert!(hub.is_current("a", id2));
         assert!(!hub.detach("a", id1));
         assert!(hub.is_attached("a"));
         hub.send_to("a", ServerMsg::Pong { req: 1 });
         assert_eq!(rx2.try_recv().unwrap(), ServerMsg::Pong { req: 1 });
         assert!(hub.detach("a", id2));
         assert!(!hub.is_attached("a"));
+        assert!(!hub.is_current("a", id2), "detached");
         assert!(!hub.detach("a", id2));
     }
 
