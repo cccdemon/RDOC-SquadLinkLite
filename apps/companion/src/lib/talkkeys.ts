@@ -157,3 +157,15 @@ export function talkTarget(h: Holds, channels: string[], muted: boolean): { all:
   }
   return { all: held.includes(TALK_ALL), channels: out.slice(0, MAX_TARGETS) };
 }
+
+/** Whether a pointer at (x, y) has left `rect` grown by `slack` px on every
+ *  side. A hold button releases once this turns true; the slack lets a finger
+ *  wobble on a small button. The edge of the slack band counts as inside. */
+export function pointerOutside(
+  rect: { left: number; top: number; right: number; bottom: number },
+  x: number,
+  y: number,
+  slack = 12,
+): boolean {
+  return x < rect.left - slack || x > rect.right + slack || y < rect.top - slack || y > rect.bottom + slack;
+}

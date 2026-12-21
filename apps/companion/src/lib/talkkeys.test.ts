@@ -4,6 +4,7 @@ import {
   baseOf,
   holdReducer,
   loadTalkKeys,
+  pointerOutside,
   removeTalkKey,
   stolenNotice,
   talkId,
@@ -122,5 +123,30 @@ describe("talkkeys", () => {
     expect(stolenNotice(["chanPrev", "chanNext", "all"])).toBe(
       "Taste war schon belegt — entfernt von: Kanal zurück, Kanal vor, 📢 Alle.",
     );
+  });
+});
+
+describe("pointerOutside", () => {
+  const r = { left: 100, top: 50, right: 130, bottom: 72 };
+  test("inside and on the edge are not outside", () => {
+    expect(pointerOutside(r, 115, 60)).toBe(false);
+    expect(pointerOutside(r, 100, 50)).toBe(false);
+    expect(pointerOutside(r, 130, 72)).toBe(false);
+  });
+  test("the slack band still counts as inside", () => {
+    expect(pointerOutside(r, 88, 60)).toBe(false); // left - 12
+    expect(pointerOutside(r, 142, 60)).toBe(false); // right + 12
+    expect(pointerOutside(r, 115, 38)).toBe(false); // top - 12
+    expect(pointerOutside(r, 115, 84)).toBe(false); // bottom + 12
+  });
+  test("just past the slack on each side is outside", () => {
+    expect(pointerOutside(r, 87.5, 60)).toBe(true);
+    expect(pointerOutside(r, 142.5, 60)).toBe(true);
+    expect(pointerOutside(r, 115, 37.5)).toBe(true);
+    expect(pointerOutside(r, 115, 84.5)).toBe(true);
+  });
+  test("slack is configurable", () => {
+    expect(pointerOutside(r, 95, 60, 0)).toBe(true);
+    expect(pointerOutside(r, 95, 60, 5)).toBe(false);
   });
 });

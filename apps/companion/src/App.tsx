@@ -59,6 +59,7 @@ import {
   baseOf,
   holdReducer,
   loadTalkKeys,
+  pointerOutside,
   removeTalkKey,
   stolenNotice,
   talkId,
@@ -1034,7 +1035,10 @@ export default function App() {
       if (code === null) return; // Esc
       // A plain left click is "click elsewhere", never a talk key: it would
       // make every click in the app talk.
-      if (baseOf(code) === "Mouse:Left") return;
+      if (baseOf(code) === "Mouse:Left") {
+        setLog("Linke Maustaste kann keine Sprechtaste sein.");
+        return;
+      }
       assignKeyRef.current(id, code);
     });
     // Chip holds die with focus (pointer-up may never arrive); held global
@@ -1109,6 +1113,15 @@ export default function App() {
       chipPointers.current.set(e.pointerId, id);
       dispatchHold({ t: "chip", id, down: true });
     },
+    // Pointer capture keeps pointerleave from firing, so dragging off the
+    // button is detected here. Once released this way the hold stays off,
+    // even if the pointer comes back: a new press is needed.
+    onPointerMove: (e: ReactPointerEvent<HTMLButtonElement>) => {
+      if (chipPointers.current.get(e.pointerId) !== id) return;
+      if (!pointerOutside(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY)) return;
+      chipRelease(e, id);
+      try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+    },
     onPointerUp: (e: ReactPointerEvent<HTMLButtonElement>) => chipRelease(e, id),
     onPointerCancel: (e: ReactPointerEvent<HTMLButtonElement>) => chipRelease(e, id),
     onLostPointerCapture: (e: ReactPointerEvent<HTMLButtonElement>) => chipRelease(e, id),
@@ -1134,10 +1147,13 @@ export default function App() {
       window.removeEventListener("keydown", onKey);
     };
   }, [talkMenu]);
-  // Capture armed: a click anywhere or Esc in the window cancels it.
+  // Capture armed: a left click anywhere or Esc in the window cancels it.
+  // Other mouse buttons are left to the shell — they may be the key to bind.
   useEffect(() => {
     if (capturingTalk === null) return;
-    const onDown = () => cancelTalkCapture();
+    const onDown = (e: PointerEvent) => {
+      if (e.button === 0) cancelTalkCapture();
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") cancelTalkCapture();
     };
