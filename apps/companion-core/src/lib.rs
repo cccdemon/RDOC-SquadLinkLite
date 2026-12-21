@@ -451,6 +451,8 @@ fn channel_in_use(canon: &str, my_channel: &str, members: &HashMap<String, Membe
 /// raw (display form); matching canonicalizes both sides.
 pub struct ChanState {
     mine: Mutex<String>,
+    /// Wire tag of `mine`, refreshed by `set_mine` so the hot path never hashes.
+    my_tag: Mutex<target::Tag>,
     peers: Mutex<HashMap<String, String>>,
     /// Shared channel directory I currently know (raw display form). The engine
     /// owns the canonical set; this copy lets the mesh announce it to a
@@ -461,6 +463,7 @@ impl ChanState {
     fn new() -> Self {
         Self {
             mine: Mutex::new(DEFAULT_CHANNEL.to_string()),
+            my_tag: Mutex::new(target::channel_tag(&canon_channel(DEFAULT_CHANNEL))),
             peers: Mutex::new(HashMap::new()),
             dir: Mutex::new(vec![DEFAULT_CHANNEL.to_string()]),
         }
@@ -478,6 +481,7 @@ impl ChanState {
         self.mine.lock().unwrap().clone()
     }
     pub fn set_mine(&self, name: String) {
+        *self.my_tag.lock().unwrap() = target::channel_tag(&canon_channel(&name));
         *self.mine.lock().unwrap() = name;
     }
     pub fn set_peer(&self, peer: &str, name: String) {
@@ -503,6 +507,12 @@ impl ChanState {
             .unwrap_or_else(|| canon_channel(DEFAULT_CHANNEL));
         mine == theirs
     }
+    /// Play this packet from `peer`? Combines `hears(peer)` (sender stands on
+    /// my channel) with my channel tag, via `target::decide`.
+    pub fn admit(&self, peer: &str, h: &target::Header) -> Option<target::Heard> {
+        let my_tag = *self.my_tag.lock().unwrap();
+        target::decide(h, self.hears(peer), my_tag)
+    }
 }
 
 pub struct EngineConfig {
@@ -522,6 +532,8 @@ pub struct EngineConfig {
 enum Cmd {
     ToggleTx,
     SetTx(bool),
+    /// Replace the `all` flag and the channel list of the talk target.
+    SetTalkTargets { all: bool, channels: Vec<String> },
     Chat(String),
     Rekey,
     Reconnect,
@@ -581,6 +593,12 @@ impl Engine {
     /// Hold-to-talk: set transmit explicitly (idempotent).
     pub fn set_transmit(&self, on: bool) {
         let _ = self.cmd_tx.send(Cmd::SetTx(on));
+    }
+    /// Channel/all part of the talk target; `channels` are display or
+    /// canonical names (canonicalized in the engine loop). `set_transmit`
+    /// keeps owning `home`.
+    pub fn set_talk_targets(&self, all: bool, channels: Vec<String>) {
+        let _ = self.cmd_tx.send(Cmd::SetTalkTargets { all, channels });
     }
     pub fn send_chat(&self, text: String) {
         let _ = self.cmd_tx.send(Cmd::Chat(text));
@@ -743,6 +761,42 @@ pub(crate) fn setup_audio(in_name: Option<String>, out_name: Option<String>) -> 
 
 fn is_transmitting(tx: &audio::TxPrefix) -> bool {
     tx.lock().unwrap().is_some()
+}
+
+/// How a command changes the talk target (see `apply_target_cmd`).
+enum TargetCmd {
+    Toggle,
+    Home(bool),
+    Talk { all: bool, channels: Vec<String> },
+}
+
+/// Pure target update: old target + command -> new target, and whether
+/// "transmitting" (target non-empty) flipped. Only an edge triggers the side
+/// effects (server PTT, click, status); other changes just rewrite the prefix.
+fn apply_target_cmd(t: &mut target::TxTarget, cmd: TargetCmd) -> Option<bool> {
+    let was = !t.is_empty();
+    match cmd {
+        TargetCmd::Toggle => t.home = !t.home,
+        TargetCmd::Home(on) => t.home = on,
+        TargetCmd::Talk { all, channels } => {
+            t.all = all;
+            let mut chans: Vec<String> = channels
+                .iter()
+                .map(|n| canon_channel(n))
+                .filter(|n| !n.is_empty())
+                .collect();
+            chans.sort();
+            chans.dedup();
+            t.channels = chans;
+        }
+    }
+    let now = !t.is_empty();
+    (was != now).then_some(now)
+}
+
+/// Publish the target's header to the encoder (`None` = not transmitting).
+fn publish_target(tx: &audio::TxPrefix, t: &target::TxTarget) {
+    *tx.lock().unwrap() = t.header().map(Bytes::from);
 }
 
 /// Plain PTT: transmit with an empty frame prefix (nothing extra on the wire).
@@ -930,6 +984,7 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
         // My current channel (display form). Mirrors `chan.mine()`; kept here so
         // the roster + UiEvent::Channel show the exact name I typed.
         let mut my_channel = DEFAULT_CHANNEL.to_string();
+        let mut tx_target = target::TxTarget::default();
         sink(UiEvent::Channel { mine: my_channel.clone() }); // tell the UI our start channel
         // Shared channel directory: every channel this client has created,
         // switched to, or learned from a peer. Announced on DataChannel open and
@@ -1328,23 +1383,22 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(Cmd::ToggleTx) => {
-                            let n = !is_transmitting(&transmit);
-                            set_transmitting(&transmit, n);
-                            // Local self-feedback: click on our own transmit-onset too
-                            // (the server doesn't echo our PTT back to us).
-                            if n { earcon_loop.click(); }
-                            if let Some(o) = &cur_out { let _ = o.send(ClientMsg::Ptt { active: n }); }
-                            sink(UiEvent::Status { connected: true, transmitting: n });
-                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, n);
-                        }
-                        Some(Cmd::SetTx(on)) => {
-                            if is_transmitting(&transmit) != on {
-                                set_transmitting(&transmit, on);
-                                if on { earcon_loop.click(); }
-                                if let Some(o) = &cur_out { let _ = o.send(ClientMsg::Ptt { active: on }); }
-                                sink(UiEvent::Status { connected: true, transmitting: on });
-                                emit_roster(&sink, &members, &me_id, &me_name, &my_channel, on);
+                        Some(c @ (Cmd::ToggleTx | Cmd::SetTx(_) | Cmd::SetTalkTargets { .. })) => {
+                            let tc = match c {
+                                Cmd::ToggleTx => TargetCmd::Toggle,
+                                Cmd::SetTx(on) => TargetCmd::Home(on),
+                                Cmd::SetTalkTargets { all, channels } => TargetCmd::Talk { all, channels },
+                                _ => unreachable!(),
+                            };
+                            let edge = apply_target_cmd(&mut tx_target, tc);
+                            publish_target(&transmit, &tx_target);
+                            if let Some(n) = edge {
+                                // Local self-feedback: click on our own transmit-onset too
+                                // (the server doesn't echo our PTT back to us).
+                                if n { earcon_loop.click(); }
+                                if let Some(o) = &cur_out { let _ = o.send(ClientMsg::Ptt { active: n }); }
+                                sink(UiEvent::Status { connected: true, transmitting: n });
+                                emit_roster(&sink, &members, &me_id, &me_name, &my_channel, n);
                             }
                         }
                         Some(Cmd::Chat(t)) => {
@@ -1986,6 +2040,68 @@ mod channel_tests {
     }
 
     #[test]
+    fn admit_uses_my_current_channel_tag() {
+        let c = ChanState::new();
+        c.set_mine("  BRAVO ".into());
+        let h = target::Header { home: false, all: false, tags: vec![target::channel_tag("bravo")] };
+        assert_eq!(c.admit("p", &h), Some(target::Heard::Channel));
+        c.set_mine("Charlie".into());
+        assert_eq!(c.admit("p", &h), None);
+    }
+
+    #[test]
+    fn admit_home_needs_the_sender_on_my_channel() {
+        let c = ChanState::new();
+        let h = target::Header { home: true, all: false, tags: vec![] };
+        assert_eq!(c.admit("p", &h), Some(target::Heard::Home)); // default == default
+        c.set_peer("p", "Bravo".into());
+        assert_eq!(c.admit("p", &h), None);
+    }
+
+    #[test]
+    fn target_cmds_union_home_and_channels_and_replace_the_list() {
+        let mut t = target::TxTarget::default();
+        assert_eq!(apply_target_cmd(&mut t, TargetCmd::Home(true)), Some(true));
+        // Channel key added while PTT is held: still transmitting, no edge.
+        let talk = |all, ch: &[&str]| TargetCmd::Talk { all, channels: ch.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(apply_target_cmd(&mut t, talk(false, &["  BRAVO ", "bravo", ""])), None);
+        assert_eq!(t.channels, vec!["bravo".to_string()]);
+        let h = t.header().unwrap();
+        assert_eq!(h[0] & 0b11, 0b01, "home flag stays");
+        assert_eq!(h[0] >> 2, 1);
+        assert_eq!(h[1..], target::channel_tag("bravo"));
+        // A new list replaces the old one wholesale.
+        assert_eq!(apply_target_cmd(&mut t, talk(true, &["Charlie"])), None);
+        assert_eq!(t.channels, vec!["charlie".to_string()]);
+        assert!(t.all && t.home);
+    }
+
+    #[test]
+    fn target_edge_fires_only_on_empty_to_non_empty_and_back() {
+        let mut t = target::TxTarget::default();
+        let talk = |ch: &[&str]| TargetCmd::Talk { all: false, channels: ch.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(apply_target_cmd(&mut t, TargetCmd::Home(false)), None, "already empty");
+        assert_eq!(apply_target_cmd(&mut t, talk(&["a"])), Some(true));
+        assert_eq!(apply_target_cmd(&mut t, TargetCmd::Home(true)), None);
+        assert_eq!(apply_target_cmd(&mut t, TargetCmd::Home(false)), None, "channel still held");
+        assert_eq!(apply_target_cmd(&mut t, talk(&[])), Some(false));
+        assert!(t.is_empty());
+        assert_eq!(apply_target_cmd(&mut t, TargetCmd::Toggle), Some(true));
+        assert_eq!(apply_target_cmd(&mut t, TargetCmd::Toggle), Some(false));
+    }
+
+    #[test]
+    fn publish_target_writes_the_header_or_none() {
+        let tx: audio::TxPrefix = Arc::new(Mutex::new(None));
+        let mut t = target::TxTarget { home: true, ..Default::default() };
+        publish_target(&tx, &t);
+        assert_eq!(tx.lock().unwrap().as_deref(), Some(&[0b01u8][..]));
+        t.home = false;
+        publish_target(&tx, &t);
+        assert!(tx.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn chan_state_directory_is_replaced_wholesale() {
         let c = ChanState::new();
         c.set_dir(vec!["A".into(), "B".into()]);
@@ -2103,6 +2219,7 @@ mod engine_state_tests {
 
         e.toggle_transmit();
         e.set_transmit(true);
+        e.set_talk_targets(true, vec!["Bravo".into()]);
         e.send_chat("hi".into());
         e.rotate_key();
         e.reconnect();
@@ -2114,6 +2231,7 @@ mod engine_state_tests {
                 Cmd::ToggleTx => "toggle",
                 Cmd::SetTx(true) => "tx-on",
                 Cmd::SetTx(false) => "tx-off",
+                Cmd::SetTalkTargets { .. } => "talk",
                 Cmd::Chat(t) if t == "hi" => "chat",
                 Cmd::Chat(_) => "chat?",
                 Cmd::Rekey => "rekey",
@@ -2124,7 +2242,7 @@ mod engine_state_tests {
                 Cmd::RemoveChannel(_) => "rm-chan?",
             });
         }
-        assert_eq!(kinds, vec!["toggle", "tx-on", "chat", "rekey", "reconnect", "set-chan", "rm-chan"]);
+        assert_eq!(kinds, vec!["toggle", "tx-on", "talk", "chat", "rekey", "reconnect", "set-chan", "rm-chan"]);
 
         e.set_low_bandwidth(true);
         assert_eq!(e.bitrate.load(Ordering::SeqCst), 14_000);

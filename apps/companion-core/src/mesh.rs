@@ -15,6 +15,7 @@ use protocol::{ChatMsg, ClientMsg, CtrlMsg};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::crypto::{Hello, Kind, PeerCrypto, Reply, RoomAudio};
+use crate::target::{self, Heard};
 use crate::{ChanState, MeshEvent};
 use webrtc::api::API;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
@@ -759,6 +760,23 @@ async fn selected_kind(pc: &RTCPeerConnection) -> Option<&'static str> {
     None
 }
 
+/// The receive gate, pure so it is testable without a `TrackRemote`: unseal
+/// the group-audio frame (raw passthrough pre-key), split off the target
+/// header and let `ChanState::admit` decide. The decision needs the decrypted
+/// header, so nothing can be dropped before the unseal. Returns how the frame
+/// is heard and the bare Opus bytes for the decoder.
+pub(crate) fn admit_payload(
+    chan: &ChanState,
+    room: &RoomAudio,
+    peer: &str,
+    payload: &[u8],
+) -> Option<(Heard, Bytes)> {
+    let plain = room.open_inbound(peer, payload)?;
+    let (hdr, opus) = target::parse(&plain)?;
+    let heard = chan.admit(peer, &hdr)?;
+    Some((heard, Bytes::copy_from_slice(opus)))
+}
+
 async fn read_track(
     track: Arc<TrackRemote>,
     peer: String,
@@ -767,13 +785,11 @@ async fn read_track(
     room: Arc<RoomAudio>,
 ) {
     while let Ok((pkt, _)) = track.read_rtp().await {
-        // Channel RX-gate: only feed the decoder when this peer is tuned
-        // to the same channel as me. Off-channel audio is dropped here.
-        if !pkt.payload.is_empty() && chan.hears(&peer) {
-            // Unseal the group-audio frame (raw passthrough pre-key).
-            if let Some(opus) = room.open_inbound(&peer, &pkt.payload) {
-                let _ = dtx.send((peer.clone(), Bytes::from(opus)));
-            }
+        if pkt.payload.is_empty() {
+            continue;
+        }
+        if let Some((_heard, opus)) = admit_payload(&chan, &room, &peer, &pkt.payload) {
+            let _ = dtx.send((peer.clone(), opus));
         }
     }
 }
@@ -1471,5 +1487,97 @@ mod rekey_tests {
         for pc in pcs {
             assert_eq!(pc.connection_state(), RTCPeerConnectionState::Closed, "PC left open");
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use crate::crypto::RoomKey;
+    use crate::target::TxTarget;
+
+    fn keyed_pair() -> (RoomAudio, RoomAudio) {
+        let key = RoomKey::generate(1, "auth".into());
+        let (tx, rx) = (RoomAudio::new(), RoomAudio::new());
+        tx.install(key.clone());
+        rx.install(key);
+        (tx, rx)
+    }
+
+    /// A receiver standing on `mine`, with sender "p" announced on "Alpha".
+    fn chan_on(mine: &str) -> ChanState {
+        let c = ChanState::new();
+        c.set_mine(mine.into());
+        c.set_peer("p", "Alpha".into());
+        c
+    }
+
+    fn frame(room: &RoomAudio, sender: &str, t: &TxTarget) -> Vec<u8> {
+        let mut p = t.header().unwrap();
+        p.extend_from_slice(b"opus");
+        room.seal_outbound(sender, &p).unwrap()
+    }
+
+    #[test]
+    fn targeted_frame_is_played_by_the_target_and_not_by_home() {
+        let (tx_room, rx_room) = keyed_pair();
+        let t = TxTarget { channels: vec!["bravo".into()], ..Default::default() };
+        let wire = frame(&tx_room, "p", &t);
+        assert!(admit_payload(&chan_on("Alpha"), &rx_room, "p", &wire).is_none());
+        let (heard, opus) = admit_payload(&chan_on("Bravo"), &rx_room, "p", &wire).unwrap();
+        assert_eq!(heard, Heard::Channel);
+        assert_eq!(&opus[..], b"opus");
+    }
+
+    #[test]
+    fn all_frame_is_played_on_every_channel() {
+        let (tx_room, rx_room) = keyed_pair();
+        let t = TxTarget { all: true, ..Default::default() };
+        let wire = frame(&tx_room, "p", &t);
+        for ch in ["Bravo", "Charlie", "Alpha"] {
+            let (heard, opus) = admit_payload(&chan_on(ch), &rx_room, "p", &wire).unwrap();
+            assert_eq!(heard, Heard::All, "{ch}");
+            assert_eq!(&opus[..], b"opus");
+        }
+    }
+
+    #[test]
+    fn home_frame_keeps_the_old_rule() {
+        let (tx_room, rx_room) = keyed_pair();
+        let t = TxTarget { home: true, ..Default::default() };
+        let wire = frame(&tx_room, "p", &t);
+        let (heard, _) = admit_payload(&chan_on("Alpha"), &rx_room, "p", &wire).unwrap();
+        assert_eq!(heard, Heard::Home);
+        assert!(admit_payload(&chan_on("Bravo"), &rx_room, "p", &wire).is_none());
+    }
+
+    #[test]
+    fn home_plus_channel_reaches_both_but_a_third_channel_hears_nothing() {
+        let (tx_room, rx_room) = keyed_pair();
+        let t = TxTarget { home: true, channels: vec!["bravo".into()], ..Default::default() };
+        let wire = frame(&tx_room, "p", &t);
+        assert_eq!(admit_payload(&chan_on("Alpha"), &rx_room, "p", &wire).unwrap().0, Heard::Home);
+        assert_eq!(admit_payload(&chan_on("Bravo"), &rx_room, "p", &wire).unwrap().0, Heard::Channel);
+        assert!(admit_payload(&chan_on("Charlie"), &rx_room, "p", &wire).is_none());
+    }
+
+    #[test]
+    fn headerless_payload_is_dropped() {
+        let (tx_room, rx_room) = keyed_pair();
+        let wire = tx_room.seal_outbound("p", b"").unwrap();
+        assert!(admit_payload(&chan_on("Alpha"), &rx_room, "p", &wire).is_none());
+    }
+
+    #[test]
+    fn raw_prekey_frame_carries_the_header_too() {
+        // Un-keyed RoomAudio on both sides: AUDIO_RAW || header || opus.
+        let (tx_room, rx_room) = (RoomAudio::new(), RoomAudio::new());
+        let t = TxTarget { channels: vec!["bravo".into()], ..Default::default() };
+        let wire = frame(&tx_room, "p", &t);
+        assert_eq!(wire[0], 0, "AUDIO_RAW marker");
+        assert!(admit_payload(&chan_on("Alpha"), &rx_room, "p", &wire).is_none());
+        let (heard, opus) = admit_payload(&chan_on("Bravo"), &rx_room, "p", &wire).unwrap();
+        assert_eq!(heard, Heard::Channel);
+        assert_eq!(&opus[..], b"opus", "header stripped before the decoder");
     }
 }

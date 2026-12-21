@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 ///   `secret`, bare `ChatMsg` fallback on the DataChannel).
 /// - 2: 0.4.0 — `proto` + `secret` mandatory on `Join`; DataChannel frames
 ///   are `CtrlMsg` only.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// - 3: 0.5.0 — every audio frame carries a target header (home / all /
+///   channel tags) in front of the Opus bytes.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// `ServerMsg::Error.code` for a `Join` from a different protocol generation.
 /// Terminal for the client: reconnecting will not help, only an update.
@@ -274,9 +276,9 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_two() {
+    fn protocol_version_is_three() {
         // Bumping this is a deliberate break; the test makes it a conscious edit.
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 3);
     }
 
     fn rt<T: Serialize + for<'a> Deserialize<'a>>(v: &T) -> (String, T) {
