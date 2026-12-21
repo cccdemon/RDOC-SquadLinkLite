@@ -53,6 +53,8 @@ import {
   type OverlayPos,
   type OverlaySize,
 } from "./lib/overlay";
+import { ServerShell } from "./singularity/ServerShell";
+import { useServerMode } from "./singularity/useServerMode";
 
 const REPO = "cccdemon/RDOC-SquadLinkLite";
 
@@ -1065,6 +1067,9 @@ PIN: ${sessionInfo.pin}`);
     });
   };
 
+  // Singularity server mode (sa.servermode, default off); also routes subraum://s/ links.
+  const sgMode = useServerMode(setLog);
+
   // subraum:// deep link (from Rust) → auto-connect with the carried creds.
   useEffect(() => {
     if (connected || connecting) setPendingLink(null);
@@ -1072,12 +1077,12 @@ PIN: ${sessionInfo.pin}`);
   const connectDirectRef = useRef(connectDirect);
   connectDirectRef.current = connectDirect;
   useEffect(() => {
-    const off = listen<string>("deeplink", (e) => connectDirectRef.current(e.payload));
+    const off = listen<string>("deeplink", (e) => sgMode.route(e.payload) || connectDirectRef.current(e.payload));
     // Cold start: app launched by a subraum:// link (event fired before this
     // listener existed) → drain the stashed URL from Rust.
     invoke<string | null>("take_pending_deeplink")
       .then((url) => {
-        if (url) connectDirectRef.current(url);
+        if (url && !sgMode.route(url)) connectDirectRef.current(url);
       })
       .catch(() => {});
     return () => {
@@ -1255,6 +1260,15 @@ PIN: ${sessionInfo.pin}`);
 
       {settingsTab === "expert" && (
         <>
+          {sgMode.supported && (
+            <>
+              <label className="ckrow">
+                <input type="checkbox" checked={sgMode.on} onChange={(e) => sgMode.setOn(e.target.checked)} />{" "}
+                Server-Modus (experimentell)
+              </label>
+              <div className="sub2" style={{ opacity: 0.7 }}>Verbindet subraum mit selbst gehosteten Singularity-Servern.</div>
+            </>
+          )}
           <label>📺 Kanal-Overlay</label>
           <button className={`btn sm ${overlayOn ? "primary" : ""}`} onClick={() => setOverlayOn((v) => !v)}>
             {overlayOn ? "An — Overlay sichtbar" : "Aus"}
@@ -1492,8 +1506,11 @@ PIN: ${sessionInfo.pin}`);
       </div>
     ) : null;
 
+  const sgShell = (mesh: JSX.Element) =>
+    sgMode.active ? <ServerShell mesh={mesh} pendingLink={sgMode.link} onLinkConsumed={sgMode.consumeLink} /> : mesh;
+
   if (!connected) {
-    return (
+    return sgShell(
       <div className="screen center">
         {updateBanner}
         <div className="card connect">
@@ -1643,7 +1660,7 @@ PIN: ${sessionInfo.pin}`);
   // Receiving = measurable incoming audio, else any peer marked speaking.
   const receiving = net ? net.down > 4 : participants.some((p) => !p.you && p.speaking);
 
-  return (
+  return sgShell(
     <div className="screen app">
       <header>
         <div className="brand">sub<span>raum</span></div>

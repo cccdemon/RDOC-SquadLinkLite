@@ -1,0 +1,534 @@
+// "Add server" flow behind the "+" tab, in the three steps of the mockup:
+//   1. invite link (+ optional server password) -> sg_prepare_join,
+//      with the self-signed-certificate interstitial and identity import;
+//   2. display name + the new identity's fingerprint -> sg_join;
+//   3. only on a server without owner: owner code -> claim_owner.
+// Leaving before step 2 completed cancels the prepared join.
+//
+// Passphrase and owner code live only in this component's state.
+
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  cleanName,
+  errorPayload,
+  errorText,
+  parseServerLink,
+  type ImportReport,
+  type Prepared,
+  type ServerLink,
+  type Views,
+} from "../lib/singularity";
+import { ErrorLine, asCode, groupHex, type Call } from "./common";
+import { BAD_SERVER_LINK } from "./useServerMode";
+
+type Step = "link" | "cert" | "import-pass" | "import-replace" | "who" | "owner";
+
+/** Back to the text a user would paste, for prefilling from a deep link. */
+export function linkToText(l: ServerLink): string {
+  const host = l.url.replace(/^wss?:\/\//, "").replace(/\/ws$/, "");
+  return `subraum://s/${host}/${l.invite}${l.certSha256 ? `?fp=${l.certSha256}` : ""}`;
+}
+
+/** The mesh display name from `sa.form`, as the starting value here. */
+function meshName(): string {
+  try {
+    const s = localStorage.getItem("sa.form");
+    const n = s ? (JSON.parse(s) as { name?: unknown }).name : "";
+    return typeof n === "string" ? n.slice(0, 64) : "";
+  } catch {
+    return "";
+  }
+}
+
+export function AddServerDialog(props: {
+  call: Call;
+  views: Views;
+  prefill: ServerLink | null;
+  onJoined(serverId: string): void;
+  onClose(): void;
+}) {
+  const { call } = props;
+  const [step, setStep] = useState<Step>("link");
+  const [linkText, setLinkText] = useState(props.prefill ? linkToText(props.prefill) : "");
+  const [password, setPassword] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [local, setLocal] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+
+  const [cert, setCert] = useState<{ url: string; fp: string; invite: string } | null>(null);
+  const [prepared, setPrepared] = useState<(Prepared & { url: string }) | null>(null);
+  const [invite, setInvite] = useState("");
+  const [name, setName] = useState(meshName);
+  const [joinedId, setJoinedId] = useState<string | null>(null);
+  const [ownerCode, setOwnerCode] = useState("");
+
+  const [importName, setImportName] = useState("");
+  const [importPass, setImportPass] = useState("");
+  const [firstReport, setFirstReport] = useState<ImportReport | null>(null);
+
+  // The prepared join that has not been consumed by sg_join yet.
+  const pendingRef = useRef<number | null>(null);
+  const callRef = useRef(call);
+  callRef.current = call;
+  const cancelPending = () => {
+    const p = pendingRef.current;
+    pendingRef.current = null;
+    if (p !== null) callRef.current("sg_cancel_join", { pending: p }).catch(() => {});
+  };
+  useEffect(() => cancelPending, []);
+
+  const reset = () => {
+    setErr(null);
+    setLocal(null);
+    setInfo(null);
+  };
+
+  const close = () => {
+    cancelPending();
+    setPassword("");
+    setImportPass("");
+    setOwnerCode("");
+    props.onClose();
+  };
+
+  // ---------------------------------------------------------------- step 1
+
+  const prepare = async (url: string, fp: string | null, inv: string) => {
+    setWorking(true);
+    try {
+      const p = await call<Prepared>("sg_prepare_join", { url, certSha256: fp });
+      pendingRef.current = p.pending;
+      setPrepared({ ...p, url });
+      setInvite(inv);
+      setCert(null);
+      setStep("who");
+    } catch (e) {
+      const code = asCode(e);
+      const presented = code.startsWith("cert-untrusted:") ? errorPayload(code) : null;
+      if (presented) {
+        setCert({ url, fp: presented, invite: inv });
+        setStep("cert");
+      } else {
+        setErr(code);
+        setStep("link");
+      }
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const submitLink = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (working) return;
+    reset();
+    const l = parseServerLink(linkText);
+    if (!l) {
+      setLocal(BAD_SERVER_LINK);
+      return;
+    }
+    // Same server after a refused invite or password: keep the prepared
+    // identity (the shell restored the pending join) and just retry.
+    if (prepared && prepared.url === l.url && pendingRef.current !== null) {
+      setInvite(l.invite);
+      setStep("who");
+      return;
+    }
+    cancelPending();
+    setPrepared(null);
+    await prepare(l.url, l.certSha256, l.invite);
+  };
+
+  const trustCert = async () => {
+    if (!cert || working) return;
+    reset();
+    await prepare(cert.url, cert.fp, cert.invite);
+  };
+
+  // ---------------------------------------------------------------- import
+
+  const pickImport = async () => {
+    if (working) return null;
+    reset();
+    try {
+      return await call<string | null>("sg_import_pick");
+    } catch (e) {
+      setErr(asCode(e));
+      return null;
+    }
+  };
+
+  const startImport = async () => {
+    const file = await pickImport();
+    if (file === null) return;
+    setImportName(file);
+    setImportPass("");
+    setFirstReport(null);
+    setStep("import-pass");
+  };
+
+  const finishImport = (added: string[]) => {
+    setImportPass("");
+    setFirstReport(null);
+    if (added.length > 0) {
+      props.onJoined(added[0]);
+      return;
+    }
+    setStep("link");
+    setInfo("Es wurde keine Identität importiert.");
+  };
+
+  const submitImport = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (working) return;
+    reset();
+    setWorking(true);
+    try {
+      const r = await call<ImportReport>("sg_import", { passphrase: importPass, replace: false });
+      if (r.conflicts.length > 0) {
+        setFirstReport(r);
+        setStep("import-replace");
+      } else {
+        finishImport(r.added);
+      }
+    } catch (e2) {
+      const code = asCode(e2);
+      if (code !== "busy") setImportPass("");
+      setErr(code);
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const replaceImport = async () => {
+    if (working) return;
+    reset();
+    setWorking(true);
+    try {
+      let r: ImportReport;
+      try {
+        r = await call<ImportReport>("sg_import", { passphrase: importPass, replace: true });
+      } catch (e) {
+        // The shell forgets the chosen file after the first import; ask for it again.
+        if (asCode(e) !== "error:no file chosen") throw e;
+        setInfo("Bitte wähle die Datei zum Ersetzen noch einmal aus.");
+        const file = await call<string | null>("sg_import_pick");
+        if (file === null) {
+          finishImport(firstReport?.added ?? []);
+          return;
+        }
+        setImportName(file);
+        r = await call<ImportReport>("sg_import", { passphrase: importPass, replace: true });
+      }
+      setInfo(null);
+      finishImport([...(firstReport?.added ?? []), ...r.added]);
+    } catch (e) {
+      setErr(asCode(e));
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  // ---------------------------------------------------------------- step 2
+
+  const submitJoin = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (working || !prepared) return;
+    reset();
+    const clean = cleanName(name);
+    if (!clean) {
+      setLocal(errorText("invalid-name"));
+      return;
+    }
+    const pending = prepared.pending;
+    setWorking(true);
+    try {
+      const id = await call<string>("sg_join", { pending, invite, password: password === "" ? null : password, name: clean });
+      pendingRef.current = null;
+      joined(id);
+    } catch (e2) {
+      const code = asCode(e2);
+      if (code === "bad-invite" || code === "bad-password") {
+        // The pending join was restored by the shell: fix step 1, keep it.
+        setErr(code);
+        setStep("link");
+      } else if (code === "join-expired") {
+        pendingRef.current = null;
+        setPrepared(null);
+        setErr(code);
+        setStep("link");
+      } else if (props.views[prepared.server_id]) {
+        // Registered, but the vault write failed: the server runs with
+        // saved=false and its tab carries the warning.
+        pendingRef.current = null;
+        joined(prepared.server_id);
+      } else {
+        setErr(code);
+      }
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const joined = (id: string) => {
+    setPassword("");
+    setJoinedId(id);
+    if (prepared && !prepared.has_owner) setStep("owner");
+    else props.onJoined(id);
+  };
+
+  // ---------------------------------------------------------------- step 3
+
+  const submitOwner = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (working || !joinedId) return;
+    reset();
+    const code = ownerCode.trim();
+    if (!code) {
+      setLocal(errorText("bad-owner-code"));
+      return;
+    }
+    setWorking(true);
+    try {
+      await call("sg_request", { serverId: joinedId, msg: { t: "claim_owner", code } });
+      setOwnerCode("");
+      props.onJoined(joinedId);
+    } catch (e2) {
+      setErr(asCode(e2));
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const skipOwner = () => {
+    setOwnerCode("");
+    if (joinedId) props.onJoined(joinedId);
+  };
+
+  // ---------------------------------------------------------------- render
+
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key !== "Escape") return;
+    e.preventDefault();
+    reset();
+    switch (step) {
+      case "link":
+        close();
+        break;
+      case "cert":
+      case "who":
+        setStep("link");
+        break;
+      case "import-pass":
+      case "import-replace":
+        setImportPass("");
+        setStep("link");
+        break;
+      case "owner":
+        skipOwner();
+        break;
+    }
+  };
+
+  const messages = (
+    <>
+      {local && <div className="err sg-err" role="alert">{local}</div>}
+      <ErrorLine code={err} />
+      {info && <div className="sg-hint" role="status">{info}</div>}
+    </>
+  );
+
+  let body: JSX.Element;
+  switch (step) {
+    case "link":
+      body = (
+        <form onSubmit={submitLink}>
+          <h4>1 · Server hinzufügen</h4>
+          <label htmlFor="sg-add-link">Einladungslink</label>
+          <input
+            id="sg-add-link"
+            className="mono"
+            autoFocus
+            spellCheck={false}
+            autoComplete="off"
+            placeholder="subraum://s/…"
+            value={linkText}
+            onChange={(e) => setLinkText(e.target.value)}
+          />
+          <label htmlFor="sg-add-pw">
+            Server-Passwort <span className="sg-opt">optional</span>
+          </label>
+          <input id="sg-add-pw" type="password" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} />
+          {messages}
+          <button className="btn primary sg-wide" type="submit" disabled={working}>
+            {working ? "Verbinde …" : "Verbinden"}
+          </button>
+          <div className="sg-row">
+            <button type="button" className="sg-link" onClick={startImport} disabled={working}>
+              Oder: Identität importieren
+            </button>
+            <button type="button" className="sg-link" onClick={close}>
+              Abbrechen
+            </button>
+          </div>
+        </form>
+      );
+      break;
+
+    case "cert":
+      body = (
+        <div>
+          <h4>Zertifikat prüfen</h4>
+          <div className="sg-s sg-s0">Dieser Server benutzt ein selbst ausgestelltes Zertifikat.</div>
+          <label>Fingerabdruck</label>
+          <div className="sg-fp">{groupHex(cert?.fp ?? "")}</div>
+          <div className="sg-s">Vergleiche ihn mit dem Fingerabdruck aus dem Server-Log.</div>
+          {messages}
+          <button className="btn primary sg-wide" type="button" autoFocus onClick={trustCert} disabled={working}>
+            {working ? "Verbinde …" : "Vertrauen und fortfahren"}
+          </button>
+          <div className="sg-row">
+            <button
+              type="button"
+              className="sg-link"
+              onClick={() => {
+                reset();
+                setStep("link");
+              }}
+            >
+              Abbrechen
+            </button>
+          </div>
+        </div>
+      );
+      break;
+
+    case "import-pass":
+      body = (
+        <form onSubmit={submitImport}>
+          <h4>Identität importieren</h4>
+          <div className="sg-s sg-s0">
+            Datei <span className="sg-mono">{importName}</span>
+          </div>
+          <label htmlFor="sg-imp-pass">Passphrase der Datei</label>
+          <input
+            id="sg-imp-pass"
+            type="password"
+            autoComplete="off"
+            autoFocus
+            value={importPass}
+            onChange={(e) => setImportPass(e.target.value)}
+          />
+          {messages}
+          <button className="btn primary sg-wide" type="submit" disabled={working || importPass === ""}>
+            {working ? "Bitte warten …" : "Importieren"}
+          </button>
+          <div className="sg-row">
+            <button
+              type="button"
+              className="sg-link"
+              onClick={() => {
+                reset();
+                setImportPass("");
+                setStep("link");
+              }}
+            >
+              Abbrechen
+            </button>
+          </div>
+        </form>
+      );
+      break;
+
+    case "import-replace":
+      body = (
+        <div>
+          <h4>Vorhandene Identität ersetzen?</h4>
+          <div className="sg-s sg-s0">
+            Für {firstReport?.conflicts.length ?? 0} Server aus der Datei hast du hier schon eine Identität. Ersetzen
+            überschreibt sie mit der aus der Datei.
+          </div>
+          {messages}
+          <button className="btn primary sg-wide" type="button" autoFocus onClick={replaceImport} disabled={working}>
+            {working ? "Bitte warten …" : "Ersetzen"}
+          </button>
+          <div className="sg-row">
+            <button type="button" className="sg-link" onClick={() => finishImport(firstReport?.added ?? [])} disabled={working}>
+              Behalten
+            </button>
+          </div>
+        </div>
+      );
+      break;
+
+    case "who":
+      body = (
+        <form onSubmit={submitJoin}>
+          <h4>2 · Wer bist du hier?</h4>
+          <div className="sg-s sg-s0">
+            Für <b className="sg-name">{prepared?.server_name}</b> wird eine neue Identität erzeugt.
+          </div>
+          <label htmlFor="sg-add-name">Anzeigename</label>
+          <input id="sg-add-name" autoFocus autoComplete="off" maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
+          <label htmlFor="sg-add-fp">Fingerabdruck</label>
+          <input id="sg-add-fp" className="mono sg-fpin" readOnly value={prepared?.fingerprint ?? ""} />
+          {messages}
+          <button className="btn primary sg-wide" type="submit" disabled={working}>
+            {working ? "Trete bei …" : "Beitreten"}
+          </button>
+          <div className="sg-row">
+            <button
+              type="button"
+              className="sg-link"
+              onClick={() => {
+                reset();
+                setStep("link");
+              }}
+              disabled={working}
+            >
+              Zurück
+            </button>
+            <button type="button" className="sg-link" onClick={close} disabled={working}>
+              Abbrechen
+            </button>
+          </div>
+        </form>
+      );
+      break;
+
+    case "owner":
+      body = (
+        <form onSubmit={submitOwner}>
+          <h4>3 · Dieser Server hat noch keinen Besitzer</h4>
+          <div className="sg-s sg-s0">Wenn du ihn hostest: Code aus dem Server-Log eingeben.</div>
+          <label htmlFor="sg-add-owner">Besitzer-Code</label>
+          <input
+            id="sg-add-owner"
+            className="mono"
+            autoFocus
+            autoComplete="off"
+            spellCheck={false}
+            maxLength={128}
+            value={ownerCode}
+            onChange={(e) => setOwnerCode(e.target.value)}
+          />
+          {messages}
+          <button className="btn primary sg-wide" type="submit" disabled={working}>
+            {working ? "Bitte warten …" : "Besitz übernehmen"}
+          </button>
+          <div className="sg-row">
+            <button type="button" className="sg-link" onClick={skipOwner} disabled={working}>
+              Überspringen, ich bin nur Mitglied
+            </button>
+          </div>
+        </form>
+      );
+      break;
+  }
+
+  return (
+    <div className="sg-dlg" onKeyDown={onKey}>
+      {body}
+    </div>
+  );
+}

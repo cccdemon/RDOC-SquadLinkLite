@@ -1,0 +1,87 @@
+/* Singularity server mode: the tab shell and its dialogs. Same rules as
+   style.css — palette variables only, Copper only on the one primary action of
+   a view (the dialog's main button), Patina for selection, mono for machine
+   text, no shadow/gradient. Every coloured state carries its own word.
+   Deliberately not a chat-app look: no icon rail, no avatars, no "#". */
+
+/* Shell: tab bar on top, the rest below. The mesh's own .screen uses 100vh,
+   which inside the shell has to become "the space that is left". */
+.sg-shell { height: 100vh; display: flex; flex-direction: column; }
+.sg-shell .screen { height: 100%; }
+
+.sg-head {
+  display: flex; align-items: center; gap: 14px; flex: none;
+  padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--bg);
+}
+.sg-brand { font-size: 17px; }
+.sg-tabs { display: flex; gap: 6px; flex: 1; min-width: 0; overflow-x: auto; align-items: center; }
+.sg-tab {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  padding: 6px 12px; color: var(--dim); font-weight: 600; font-size: 12px;
+  white-space: nowrap; cursor: pointer; font-family: var(--sans);
+}
+.sg-tab:hover { border-color: var(--patina); color: var(--txt); }
+.sg-tab.on { color: var(--patina); border-color: var(--patina); background: var(--fill); }
+/* State mark (OFFLINE / GESTOPPT / ZERT): a word, so Warning only repeats it. */
+.sg-tab i { font-style: normal; font-weight: 400; color: var(--warn); font-family: var(--mono); font-size: 10px; margin-left: 6px; }
+.sg-tab i.wait { color: inherit; }
+.sg-unavail { color: var(--warn); font-size: 12px; }
+
+.sg-body { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+.sg-pane { height: 100%; }
+.sg-center { height: 100%; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px; }
+
+/* Dialog card, after the mockup's .dlg. */
+.sg-dlg {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  padding: 20px; width: min(380px, 100%); font-size: 13px; line-height: 1.4;
+}
+.sg-dlg h4 { margin: 0 0 4px; font-size: 14px; font-weight: 600; }
+.sg-dlg label {
+  display: block; font-family: var(--mono); font-size: 11px; text-transform: uppercase;
+  letter-spacing: 0.07em; color: var(--dim); margin: 12px 0 4px;
+}
+.sg-dlg input:not([type="checkbox"]) { width: 100%; }
+.sg-dlg label.sg-ck {
+  display: flex; align-items: center; gap: 6px; text-transform: none; letter-spacing: 0;
+  font-family: var(--sans); font-size: 12px; color: var(--txt); accent-color: var(--patina); cursor: pointer;
+}
+.sg-opt { color: var(--patina); text-transform: none; letter-spacing: 0; }
+.sg-s { color: var(--dim); font-size: 11px; margin-top: 8px; line-height: 1.45; }
+.sg-s0 { margin-top: 0; }
+.sg-mono { font-family: var(--mono); }
+.sg-dim { color: var(--dim); font-size: 11px; }
+.sg-name { font-weight: 600; color: var(--txt); }
+/* Certificate fingerprint: machine text, Patina, grouped in fours. */
+.sg-fp {
+  font-family: var(--mono); font-size: 12px; color: var(--patina); line-height: 1.6;
+  border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; word-spacing: 0.2em;
+}
+.sg-dlg input.sg-fpin { color: var(--patina); }
+.btn.sg-wide { width: 100%; margin-top: 16px; }
+.sg-row { display: flex; justify-content: space-between; gap: 12px; margin-top: 10px; }
+/* Text action: visibly an action, but neither Copper nor a Patina button. */
+.sg-link {
+  background: none; border: none; padding: 0; cursor: pointer;
+  color: var(--dim); font-family: var(--sans); font-size: 11px;
+  text-decoration: underline; text-underline-offset: 2px;
+}
+.sg-link:hover:not(:disabled) { color: var(--txt); }
+.sg-link:disabled { opacity: 0.5; cursor: default; }
+.err.sg-err { margin-top: 12px; }
+.sg-errdetail { color: var(--dim); font-size: 11px; margin-top: 2px; word-break: break-all; }
+/* Neutral hint ("busy", "nothing imported"): not an error, so Info. */
+.sg-hint { margin-top: 12px; font-size: 12px; color: var(--txt); border-left: 2px solid var(--info); padding-left: 8px; }
+
+/* Server tab body (placeholder until the server view exists). */
+.sg-empty { height: 100%; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.sg-emptyname { font-weight: 600; font-size: 16px; }
+.sg-notice {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  border: 1px solid var(--line); border-radius: 6px; padding: 9px 11px;
+  background: var(--panel); font-size: 12px;
+}
+.sg-notice.warn { border-color: var(--warn); }
+.sg-notice.bad { border-color: var(--err); }
+.sg-notice .btn.sm { margin-top: 0; }
+.sg-notice .err.sg-err { margin-top: 0; }
