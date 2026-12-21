@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
+use crate::audio;
 use protocol::ChatMsg;
 use tokio::sync::mpsc::UnboundedSender;
 use webrtc::api::media_engine::MIME_TYPE_OPUS;
@@ -84,7 +85,7 @@ fn decode_code(code: &str) -> Result<String> {
 async fn build_pc(
     sink: Sink,
     me: String,
-) -> Result<(Arc<RTCPeerConnection>, Arc<AtomicBool>, Arc<AtomicBool>, ChatSlot)> {
+) -> Result<(Arc<RTCPeerConnection>, audio::TxPrefix, Arc<AtomicBool>, ChatSlot)> {
     let (transmit, mut opus_rx, decode_tx, _gains, _dsp, _radio, _monitor, stop, _br, _dtx, _dev_tx, _earcon) =
         setup_audio(None, None)?;
     // Until `Serverless` owns `stop`, a failing `?` below must take the rig down.
@@ -204,7 +205,7 @@ pub struct Serverless {
     pc: Arc<RTCPeerConnection>,
     /// Stops the audio rig `build_pc` started; set on drop.
     stop: Arc<AtomicBool>,
-    transmit: Arc<AtomicBool>,
+    transmit: audio::TxPrefix,
     chat: ChatSlot,
     sink: Sink,
     me: String,
@@ -266,15 +267,15 @@ impl Serverless {
     }
 
     fn set(&self, on: bool) {
-        self.transmit.store(on, Ordering::SeqCst);
+        crate::set_transmitting(&self.transmit, on);
         (self.sink)(UiEvent::Status { connected: true, transmitting: on });
     }
     pub fn toggle_transmit(&self) {
-        let n = !self.transmit.load(Ordering::SeqCst);
+        let n = !crate::is_transmitting(&self.transmit);
         self.set(n);
     }
     pub fn set_transmit(&self, on: bool) {
-        if self.transmit.load(Ordering::SeqCst) != on {
+        if crate::is_transmitting(&self.transmit) != on {
             self.set(on);
         }
     }
@@ -344,7 +345,7 @@ mod tests {
         let s = Serverless {
             pc: pc.clone(),
             stop: stop.clone(),
-            transmit: Arc::new(AtomicBool::new(false)),
+            transmit: Arc::new(Mutex::new(None)),
             chat: Arc::new(Mutex::new(None)),
             sink: sink(),
             me: "me".into(),
@@ -384,7 +385,7 @@ mod tests {
         let s = Serverless {
             pc: pc.clone(),
             stop: Arc::new(AtomicBool::new(false)),
-            transmit: Arc::new(AtomicBool::new(false)),
+            transmit: Arc::new(Mutex::new(None)),
             chat: Arc::new(Mutex::new(None)),
             sink,
             me: "me".into(),
@@ -408,7 +409,7 @@ mod tests {
         let (sink, log) = recording_sink();
         let (s, _pc) = bare_session(sink).await;
         s.toggle_transmit();
-        assert!(s.transmit.load(Ordering::SeqCst));
+        assert!(crate::is_transmitting(&s.transmit));
         s.set_transmit(true); // already on: no second event
         s.set_transmit(false);
         s.set_transmit(false); // already off: no event

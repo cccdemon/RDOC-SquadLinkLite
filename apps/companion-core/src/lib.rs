@@ -668,7 +668,7 @@ pub(crate) fn build_api() -> Result<API> {
 /// encoder bitrate (0 = auto; low-bw mode), app-level DTX toggle, live device
 /// switch, local "Funk-Klick" earcon.
 pub(crate) type AudioHandles = (
-    Arc<AtomicBool>,
+    audio::TxPrefix,
     mpsc::UnboundedReceiver<Bytes>,
     mpsc::UnboundedSender<(String, Bytes)>,
     Arc<audio::Gains>,
@@ -689,7 +689,7 @@ pub(crate) fn setup_audio(in_name: Option<String>, out_name: Option<String>) -> 
     let cap: Buf = Arc::new(Mutex::new(VecDeque::new()));
     let play: Buf = Arc::new(Mutex::new(VecDeque::new()));
     let mix: MixMap = Arc::new(Mutex::new(HashMap::new()));
-    let transmit = Arc::new(AtomicBool::new(false));
+    let transmit: audio::TxPrefix = Arc::new(Mutex::new(None));
     let gains = Arc::new(audio::Gains::new());
     let dsp_cfg = Arc::new(Mutex::new(audio::DspConfig::default()));
     let radio_cfg = Arc::new(Mutex::new(audio::RadioCfg::default()));
@@ -739,6 +739,15 @@ pub(crate) fn setup_audio(in_name: Option<String>, out_name: Option<String>) -> 
     }
 
     Ok((transmit, opus_rx, decode_tx, gains, dsp_cfg, radio_cfg, monitor, stop, bitrate, dtx, dev_tx, earcon))
+}
+
+fn is_transmitting(tx: &audio::TxPrefix) -> bool {
+    tx.lock().unwrap().is_some()
+}
+
+/// Plain PTT: transmit with an empty frame prefix (nothing extra on the wire).
+fn set_transmitting(tx: &audio::TxPrefix, on: bool) {
+    *tx.lock().unwrap() = if on { Some(Bytes::new()) } else { None };
 }
 
 #[derive(Clone)]
@@ -1108,7 +1117,7 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                             }
                             members = fresh;
                             for p in &peers { let _ = mesh.on_peer(&p.user_id).await; }
-                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, transmit.load(Ordering::SeqCst));
+                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                             // Forward secrecy for the departed, same as PeerLeft.
                             if !gone.is_empty() && am_authority(&me_id, &members) {
                                 let acts = keys.rotate(&secure_peer_ids(&members, &crypto));
@@ -1123,7 +1132,7 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                                 crypto.is_secure(&user_id),
                             ));
                             let _ = mesh.on_peer(&user_id).await;
-                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, transmit.load(Ordering::SeqCst));
+                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                             // Future secrecy: if I'm the authority and a room key
                             // already exists, rotate so the joiner only ever holds
                             // a fresh epoch — never the key that protected pre-join
@@ -1139,7 +1148,7 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                             members.remove(&user_id);
                             chan.remove_peer(&user_id);
                             mesh.on_left(&user_id).await;
-                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, transmit.load(Ordering::SeqCst));
+                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                             // Forward secrecy: if I'm the authority (which now
                             // includes the case where the previous authority just
                             // left), mint a fresh group-audio key so the departed
@@ -1160,7 +1169,7 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                             // Onset of an incoming transmission → local "Funk-Klick",
                             // but only for peers on MY channel (off-channel is muted).
                             if active && !was && chan.hears(&user_id) { earcon_loop.click(); }
-                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, transmit.load(Ordering::SeqCst));
+                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                         }
                         ServerMsg::Rekey { by } => {
                             let _ = mesh.rekey().await;
@@ -1213,7 +1222,7 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                         }
                         Some(MeshEvent::Badge { peer, badge }) => {
                             if let Some(m) = members.get_mut(&peer) { m.badge = Some(badge); }
-                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, transmit.load(Ordering::SeqCst));
+                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                         }
                         Some(MeshEvent::Link { peer, up }) => {
                             if let Some(m) = members.get_mut(&peer) {
@@ -1237,14 +1246,14 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                                     m.fingerprint = None;
                                     m.down_since = Some(std::time::Instant::now());
                                 }
-                                emit_roster(&sink, &members, &me_id, &me_name, &my_channel, transmit.load(Ordering::SeqCst));
+                                emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                             }
                         }
                         Some(MeshEvent::PeerChannel { peer, name }) => {
                             // A peer announced its channel; reflect it in the roster.
                             // (ChanState was already updated in the mesh RX path.)
                             if let Some(m) = members.get_mut(&peer) { m.channel = name; }
-                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, transmit.load(Ordering::SeqCst));
+                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                         }
                         Some(MeshEvent::PeerChannels { names }) => {
                             // A peer shared its directory. Union it in — but drop
@@ -1286,7 +1295,7 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                                 m.secure = true;
                                 m.fingerprint = Some(fingerprint).filter(|f| !f.is_empty());
                             }
-                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, transmit.load(Ordering::SeqCst));
+                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                             // The authority hands over the key; everyone else reports
                             // the live generation to the authority. Both directions
                             // are decided in the coordinator.
@@ -1320,8 +1329,8 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(Cmd::ToggleTx) => {
-                            let n = !transmit.load(Ordering::SeqCst);
-                            transmit.store(n, Ordering::SeqCst);
+                            let n = !is_transmitting(&transmit);
+                            set_transmitting(&transmit, n);
                             // Local self-feedback: click on our own transmit-onset too
                             // (the server doesn't echo our PTT back to us).
                             if n { earcon_loop.click(); }
@@ -1330,8 +1339,8 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                             emit_roster(&sink, &members, &me_id, &me_name, &my_channel, n);
                         }
                         Some(Cmd::SetTx(on)) => {
-                            if transmit.load(Ordering::SeqCst) != on {
-                                transmit.store(on, Ordering::SeqCst);
+                            if is_transmitting(&transmit) != on {
+                                set_transmitting(&transmit, on);
                                 if on { earcon_loop.click(); }
                                 if let Some(o) = &cur_out { let _ = o.send(ClientMsg::Ptt { active: on }); }
                                 sink(UiEvent::Status { connected: true, transmitting: on });
@@ -1372,7 +1381,7 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
                                 mesh.broadcast_channels(&known_channels).await;
                             }
                             sink(UiEvent::Channel { mine: name });
-                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, transmit.load(Ordering::SeqCst));
+                            emit_roster(&sink, &members, &me_id, &me_name, &my_channel, is_transmitting(&transmit));
                         }
                         Some(Cmd::RemoveChannel(name)) => {
                             // Delete an empty channel from the shared directory and

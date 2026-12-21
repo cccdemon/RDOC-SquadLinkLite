@@ -665,6 +665,10 @@ impl RadioFx {
     }
 }
 
+/// `None` = not transmitting. `Some(prefix)` = transmit; every encoded
+/// frame is sent as `prefix ‖ opus`. Read once per 20 ms frame.
+pub type TxPrefix = Arc<Mutex<Option<Bytes>>>;
+
 /// Capture → resample(in→48k) → RNNoise noise-suppression (10ms blocks) →
 /// compressor → 20ms frame → (if transmitting) Opus encode → WebRTC writer task.
 ///
@@ -675,7 +679,7 @@ impl RadioFx {
 pub fn encode_loop(
     cap: Buf,
     in_rate: Arc<AtomicU32>, // live capture rate (changes on a device switch)
-    transmit: Arc<AtomicBool>,
+    tx: TxPrefix,
     opus_tx: UnboundedSender<Bytes>,
     dsp_cfg: Arc<Mutex<DspConfig>>,
     mix: MixMap,
@@ -749,7 +753,9 @@ pub fn encode_loop(
             }
             // Mic self-check is a LOCAL loopback only: while monitoring, never
             // encode/send to peers (otherwise the room hears the test).
-            if transmit.load(Ordering::SeqCst) && !monitor.load(Ordering::SeqCst) {
+            // Snapshot the prefix once per frame; it travels with that frame.
+            let prefix = tx.lock().unwrap().clone();
+            if let (Some(prefix), false) = (prefix, monitor.load(Ordering::SeqCst)) {
                 // Live bitrate (low-bandwidth mode).
                 let br = bitrate.load(Ordering::SeqCst);
                 if br != last_br {
@@ -764,7 +770,10 @@ pub fn encode_loop(
                 let silent = frame.iter().all(|&s| (s as i32).abs() < 250);
                 if !(dtx.load(Ordering::SeqCst) && silent) {
                     if let Ok(n) = enc.encode(&frame[..], &mut encoded[..]) {
-                        let _ = opus_tx.send(Bytes::copy_from_slice(&encoded[..n]));
+                        let mut out = Vec::with_capacity(prefix.len() + n);
+                        out.extend_from_slice(&prefix);
+                        out.extend_from_slice(&encoded[..n]);
+                        let _ = opus_tx.send(Bytes::from(out));
                     }
                 }
             }
@@ -1372,6 +1381,10 @@ mod loop_tests {
         Arc::new(AtomicBool::new(v))
     }
 
+    fn tx_on(prefix: &'static [u8]) -> TxPrefix {
+        Arc::new(Mutex::new(Some(Bytes::from_static(prefix))))
+    }
+
     /// The mixer tops the playback ring up to ~60 ms and applies per-peer and
     /// master gain on the way; a muted master yields pure silence.
     #[test]
@@ -1462,7 +1475,7 @@ mod loop_tests {
     fn encode_loop_sends_only_while_transmitting_and_not_monitoring() {
         let cap: Buf = Arc::new(Mutex::new(VecDeque::new()));
         let in_rate = Arc::new(AtomicU32::new(OPUS_SR));
-        let transmit = flag(true);
+        let transmit = tx_on(b"");
         let (opus_tx, mut opus_rx) = unbounded_channel::<Bytes>();
         let dsp = Arc::new(Mutex::new(DspConfig { gate: false, ..DspConfig::default() }));
         let mix: MixMap = Arc::new(Mutex::new(HashMap::new()));
@@ -1508,7 +1521,7 @@ mod loop_tests {
         assert!(drain_count(&mut opus_rx) >= 40, "tone not sent in low-bandwidth mode");
 
         // Not transmitting: input is consumed but nothing is encoded.
-        transmit.store(false, Ordering::SeqCst);
+        *transmit.lock().unwrap() = None;
         cap.lock().unwrap().extend(loud_tone(48000));
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(drain_count(&mut opus_rx), 0);
@@ -1516,6 +1529,58 @@ mod loop_tests {
 
         stop.store(true, Ordering::SeqCst);
         t.join().unwrap();
+    }
+
+    /// The prefix in force when a frame is encoded travels with that frame.
+    #[test]
+    fn encode_loop_prepends_the_prefix_snapshotted_per_frame() {
+        let cap: Buf = Arc::new(Mutex::new(VecDeque::new()));
+        let in_rate = Arc::new(AtomicU32::new(OPUS_SR));
+        let transmit = tx_on(b"\x01");
+        let (opus_tx, mut opus_rx) = unbounded_channel::<Bytes>();
+        let stop = flag(false);
+        let (c2, r2, t2, s2) = (cap.clone(), in_rate.clone(), transmit.clone(), stop.clone());
+        let t = std::thread::spawn(move || {
+            encode_loop(
+                c2, r2, t2, opus_tx,
+                Arc::new(Mutex::new(DspConfig { gate: false, ..DspConfig::default() })),
+                Arc::new(Mutex::new(HashMap::new())), flag(false), s2,
+                Arc::new(AtomicU32::new(0)), flag(false),
+            )
+        });
+        let mut frames: Vec<Bytes> = Vec::new();
+        fn collect(rx: &mut UnboundedReceiver<Bytes>, frames: &mut Vec<Bytes>) {
+            while let Ok(f) = rx.try_recv() {
+                frames.push(f);
+            }
+        }
+
+        cap.lock().unwrap().extend(loud_tone(24000));
+        std::thread::sleep(Duration::from_millis(400));
+        collect(&mut opus_rx, &mut frames);
+        let first_phase = frames.len();
+        assert!(first_phase >= 15, "expected ~25 frames, got {first_phase}");
+
+        *transmit.lock().unwrap() = Some(Bytes::from_static(b"\x04abcd"));
+        cap.lock().unwrap().extend(loud_tone(24000));
+        std::thread::sleep(Duration::from_millis(400));
+        collect(&mut opus_rx, &mut frames);
+        stop.store(true, Ordering::SeqCst);
+        t.join().unwrap();
+        collect(&mut opus_rx, &mut frames);
+
+        let mut seen_new = false;
+        for f in &frames {
+            if f.starts_with(b"\x04abcd") {
+                assert!(f.len() > 5, "prefix-only frame");
+                seen_new = true;
+            } else {
+                assert!(f.starts_with(b"\x01"), "frame without a known prefix: {:?}", &f[..f.len().min(6)]);
+                assert!(f.len() > 1, "prefix-only frame");
+                assert!(!seen_new, "old-prefix frame after the switch");
+            }
+        }
+        assert!(seen_new, "no frame carried the new prefix");
     }
 
     /// A device switch publishes a new capture rate; the encoder must retune
@@ -1529,7 +1594,7 @@ mod loop_tests {
         let (c2, r2, s2) = (cap.clone(), in_rate.clone(), stop.clone());
         let t = std::thread::spawn(move || {
             encode_loop(
-                c2, r2, flag(true), opus_tx,
+                c2, r2, tx_on(b""), opus_tx,
                 Arc::new(Mutex::new(DspConfig { gate: false, ..DspConfig::default() })),
                 Arc::new(Mutex::new(HashMap::new())), flag(false), s2,
                 Arc::new(AtomicU32::new(0)), flag(false),
