@@ -13,6 +13,7 @@ use companion_core::{start, Engine, EngineConfig, Sink, UiEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod control;
+mod singularity;
 
 struct AppState {
     engine: Mutex<Option<Engine>>,
@@ -1337,6 +1338,7 @@ pub fn run() {
     }
     builder
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_dialog::init())
         // Closing the MAIN window must end the app, full stop. The in-game
         // overlay is a second window; without this, Tauri's "exit when the last
         // window closes" default keeps the process (overlay, engine, audio,
@@ -1399,6 +1401,8 @@ pub fn run() {
                     }
                 });
             }
+            // Singularity client manager (created inside the async runtime: it spawns tasks).
+            tauri::async_runtime::block_on(async { singularity::install(app.handle()) })?;
             // Cold start: stash the launch URL for the webview to drain on mount
             // (Windows delivers deep links via argv).
             if let Some(url) = std::env::args().find(|a| is_deeplink(a)) {
@@ -1460,7 +1464,25 @@ pub fn run() {
             set_duck_amount,
             set_earcon,
             set_earcon_volume,
-            ptt_latch_cue
+            ptt_latch_cue,
+            singularity::sg_supported,
+            singularity::sg_vault_status,
+            singularity::sg_vault_create,
+            singularity::sg_vault_unlock,
+            singularity::sg_vault_change_passphrase,
+            singularity::sg_vault_set_remember,
+            singularity::sg_state,
+            singularity::sg_prepare_join,
+            singularity::sg_join,
+            singularity::sg_cancel_join,
+            singularity::sg_request,
+            singularity::sg_leave,
+            singularity::sg_remove_local,
+            singularity::sg_accept_cert,
+            singularity::sg_reconnect,
+            singularity::sg_export,
+            singularity::sg_import_pick,
+            singularity::sg_import
         ])
         .run(tauri::generate_context!())
         .expect("error running tauri app");

@@ -26,6 +26,11 @@ futures = "0.3"
 getrandom = "0.2"
 # Deep link (subraum://) config — supported on desktop + mobile.
 tauri-plugin-deep-link = "2"
+# Singularity (persistent servers): client manager + wire types. The file
+# dialogs for vault export/import are opened from Rust, never from the webview.
+singularity-client = { path = "../../singularity-client" }
+singularity-protocol = { path = "../../../crates/singularity-protocol" }
+tauri-plugin-dialog = "2"
 
 # Single-instance (launch-URL forwarding) is desktop-only — the plugin has no
 # mobile target, so keep it out of Android/iOS builds.
