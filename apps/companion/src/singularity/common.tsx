@@ -1,7 +1,8 @@
 // Small shared pieces of the Singularity UI: the invoke signature, error lines
 // and fingerprint formatting. Every value shown here is a React text child.
 
-import { errorPayload, errorText } from "../lib/singularity";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { cleanName, errorPayload, errorText, type ChannelKind } from "../lib/singularity";
 
 /** The `call` of useSingularity: invoke wrapper that rejects with the shell's
  *  error string. */
@@ -42,4 +43,200 @@ export function ErrorLine({ code }: { code: string | null }) {
 /** Normalise an invoke rejection to the shell's error string. */
 export function asCode(e: unknown): string {
   return typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+}
+
+/** Closes on Escape anywhere in the document while mounted. */
+function useEscape(onClose: () => void) {
+  const ref = useRef(onClose);
+  ref.current = onClose;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        ref.current();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+}
+
+/** A dialog over the server view: scrim plus a `.sg-dlg` card. Escape and a
+ *  click on the scrim close it. */
+export function Modal(props: { label: string; onClose(): void; children: ReactNode }) {
+  useEscape(props.onClose);
+  return (
+    <div
+      className="sg-modal"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) props.onClose();
+      }}
+    >
+      <div className="sg-dlg" role="dialog" aria-modal="true" aria-label={props.label}>
+        {props.children}
+      </div>
+    </div>
+  );
+}
+
+export interface MenuItem {
+  label: ReactNode;
+  onSelect(): void;
+  /** Destructive entry (rendered in the Error colour, with its own word). */
+  danger?: boolean;
+  /** A toggle: rendered as menuitemcheckbox with AN / AUS. */
+  checked?: boolean;
+}
+
+/** Small own context menu at a viewport point. Closes on Escape, on a click
+ *  outside and after an entry was chosen. Focus starts on the first entry. */
+export function Menu(props: { at: { x: number; y: number }; items: MenuItem[]; label: string; onClose(): void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState(props.at);
+  useEscape(props.onClose);
+  const closeRef = useRef(props.onClose);
+  closeRef.current = props.onClose;
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) closeRef.current();
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, []);
+  // Keep the menu inside the window.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    setPos({
+      x: Math.max(4, Math.min(props.at.x, window.innerWidth - r.width - 4)),
+      y: Math.max(4, Math.min(props.at.y, window.innerHeight - r.height - 4)),
+    });
+    el.querySelector<HTMLButtonElement>("button")?.focus();
+  }, [props.at.x, props.at.y]);
+
+  const onKey = (e: ReactKeyboardEvent) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const btns = Array.from(ref.current?.querySelectorAll<HTMLButtonElement>("button") ?? []);
+    const i = btns.indexOf(document.activeElement as HTMLButtonElement);
+    const n = btns.length;
+    if (n) btns[(i + (e.key === "ArrowDown" ? 1 : n - 1) + n) % n].focus();
+  };
+
+  return (
+    <div ref={ref} className="sg-menu" role="menu" aria-label={props.label} style={{ left: pos.x, top: pos.y }} onKeyDown={onKey}>
+      {props.items.map((it, i) => (
+        <button
+          key={i}
+          type="button"
+          role={it.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+          aria-checked={it.checked}
+          className={it.danger ? "danger" : ""}
+          onClick={() => {
+            props.onClose();
+            it.onSelect();
+          }}
+        >
+          <span>{it.label}</span>
+          {it.checked !== undefined && <i>{it.checked ? "AN" : "AUS"}</i>}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+const KINDS: { kind: ChannelKind; label: string }[] = [
+  { kind: "voice", label: "Funk" },
+  { kind: "text", label: "Text" },
+  { kind: "forum", label: "Forum" },
+];
+
+/** One name (1..=64, `cleanName`) and, for a new channel, its kind. The name
+ *  is checked here before any request; the server checks it again. `busy`
+ *  keeps the dialog open with what was typed. */
+export function NameDialog(props: {
+  title: string;
+  label: string;
+  initial?: string;
+  submitLabel: string;
+  withKind?: boolean;
+  onSubmit(name: string, kind: ChannelKind): Promise<unknown>;
+  onClose(): void;
+}) {
+  const [name, setName] = useState(props.initial ?? "");
+  const [kind, setKind] = useState<ChannelKind>("voice");
+  const [err, setErr] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const alive = useAlive();
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (working) return;
+    const clean = cleanName(name);
+    if (!clean) {
+      setErr("invalid-name");
+      return;
+    }
+    setErr(null);
+    setWorking(true);
+    try {
+      await props.onSubmit(clean, kind);
+      if (alive.current) props.onClose();
+    } catch (e2) {
+      if (!alive.current) return;
+      setErr(asCode(e2));
+      setWorking(false);
+    }
+  };
+
+  return (
+    <Modal label={props.title} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        <h4>{props.title}</h4>
+        <label htmlFor="sg-name-in">{props.label}</label>
+        <input
+          id="sg-name-in"
+          autoFocus
+          autoComplete="off"
+          spellCheck={false}
+          maxLength={256}
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+        />
+        {props.withKind && (
+          <fieldset className="sg-kinds">
+            <legend>Art</legend>
+            {KINDS.map((k) => (
+              <label key={k.kind} className="sg-ck">
+                <input type="radio" name="sg-kind" checked={kind === k.kind} onChange={() => setKind(k.kind)} /> {k.label}
+              </label>
+            ))}
+          </fieldset>
+        )}
+        <ErrorLine code={err} />
+        <button className="btn primary sg-wide" type="submit" disabled={working}>
+          {working ? "Bitte warten …" : props.submitLabel}
+        </button>
+        <div className="sg-row">
+          <button type="button" className="sg-link" onClick={props.onClose}>
+            Abbrechen
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** True while the component is mounted; for answers that arrive after a
+ *  dialog closed. */
+export function useAlive(): { current: boolean } {
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  return alive;
 }

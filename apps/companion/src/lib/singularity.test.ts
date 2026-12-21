@@ -5,10 +5,12 @@ import {
   applyDelta,
   buildTree,
   cleanName,
+  dropTarget,
   errorPayload,
   errorText,
   fingerprintOf,
   hasOwner,
+  inviteLink,
   kindLabel,
   parseServerLink,
   permsOf,
@@ -21,6 +23,7 @@ import {
   type ServerMsg,
   type ServerView,
   type Snapshot,
+  type TreeCategory,
   type Views,
 } from "./singularity";
 
@@ -337,4 +340,69 @@ describe("fingerprintOf", () => {
   it("differs when a key differs", async () => {
     expect(await fingerprintOf(b64(32, 1), b64(1216, 3))).not.toBe("0FE2 1EA9 84B2 92D8 7C2D");
   });
+});
+
+describe("dropTarget", () => {
+  // tree: A[a1,a2], B[b1]
+  const tree: TreeCategory[] = [
+    { category: cat("A", 0), channels: [chan("a1", "A", 0), chan("a2", "A", 1)] },
+    { category: cat("B", 1), channels: [chan("b1", "B", 0)] },
+  ];
+  const ch = (id: string) => ({ kind: "channel" as const, id });
+  const ca = (id: string) => ({ kind: "category" as const, id });
+  it("moves a channel within its category", () => expect(dropTarget(tree, ch("a1"), ch("a2"), true)).toEqual({ categoryId: "A", position: 1 }));
+  it("moves a channel into another category", () => expect(dropTarget(tree, ch("a1"), ch("b1"), false)).toEqual({ categoryId: "B", position: 0 }));
+  it("drops a channel on a category heading at its end", () => expect(dropTarget(tree, ch("a1"), ca("B"), true)).toEqual({ categoryId: "B", position: 1 }));
+  it("reorders categories", () => expect(dropTarget(tree, ca("B"), ca("A"), false)).toEqual({ categoryId: null, position: 0 }));
+  it("returns null for a no-op", () => {
+    expect(dropTarget(tree, ch("a1"), ch("a1"), true)).toBeNull();
+    expect(dropTarget(tree, ch("a1"), ch("a2"), false)).toBeNull();
+  });
+  it("never drops a category into a channel", () => expect(dropTarget(tree, ca("A"), ch("b1"), true)).toEqual({ categoryId: null, position: 1 }));
+  it("moves a channel up within its category", () => expect(dropTarget(tree, ch("a2"), ch("a1"), false)).toEqual({ categoryId: "A", position: 0 }));
+  it("drops a channel on a category heading's top edge at its start", () =>
+    expect(dropTarget(tree, ch("b1"), ca("A"), false)).toEqual({ categoryId: "A", position: 0 }));
+  it("returns null for a category dropped on its own place or channel", () => {
+    expect(dropTarget(tree, ca("A"), ca("A"), true)).toBeNull();
+    expect(dropTarget(tree, ca("A"), ca("B"), false)).toBeNull();
+    expect(dropTarget(tree, ca("A"), ch("a2"), true)).toBeNull();
+  });
+  it("returns null for unknown ids", () => {
+    expect(dropTarget(tree, ch("zz"), ch("a1"), true)).toBeNull();
+    expect(dropTarget(tree, ch("a1"), ch("zz"), true)).toBeNull();
+    expect(dropTarget(tree, ca("zz"), ca("A"), true)).toBeNull();
+  });
+  it("puts a channel last when dropped on the end of a one-channel category it already holds", () =>
+    expect(dropTarget(tree, ch("b1"), ca("B"), true)).toBeNull());
+});
+
+describe("inviteLink", () => {
+  const FP = "ab".repeat(32);
+  it("builds a link from a wss url", () =>
+    expect(inviteLink("wss://chat.example.org/ws", "abc123", null)).toBe("subraum://s/chat.example.org/abc123"));
+  it("keeps the port and appends the pinned fingerprint", () =>
+    expect(inviteLink("wss://chat.example.org:8443/ws", "abc", FP)).toBe(`subraum://s/chat.example.org:8443/abc?fp=${FP}`));
+  it("refuses what the parser would not read back", () => {
+    expect(inviteLink("https://chat.example.org/ws", "abc", null)).toBeNull();
+    expect(inviteLink("wss://chat.example.org/other", "abc", null)).toBeNull();
+    expect(inviteLink("wss://chat.example.org/ws", "a/b", null)).toBeNull();
+    expect(inviteLink("wss://chat.example.org/ws", "abc", "xyz")).toBeNull();
+    // ws:// is only read back for loopback hosts
+    expect(inviteLink("ws://chat.example.org/ws", "abc", null)).toBeNull();
+  });
+  const cases: [string, string, string | null][] = [
+    ["wss://chat.example.org/ws", "k7qmabcdefghijklmnopqrstuv", null],
+    ["wss://chat.example.org:8443/ws", "k7qm", FP],
+    ["ws://127.0.0.1:9000/ws", "abc-def", null],
+    ["ws://localhost/ws", "abc", FP],
+    ["wss://[2001:db8::1]:8443/ws", "abc", FP],
+    ["ws://[::1]:9000/ws", "abc", null],
+  ];
+  for (const [url, code, fp] of cases) {
+    it(`round-trips through parseServerLink: ${url}`, () => {
+      const link = inviteLink(url, code, fp);
+      expect(link).not.toBeNull();
+      expect(parseServerLink(link!)).toEqual({ url, invite: code, certSha256: fp });
+    });
+  }
 });

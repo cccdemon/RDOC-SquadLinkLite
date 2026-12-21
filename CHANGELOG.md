@@ -5,6 +5,17 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 
 ## Unveröffentlicht
 
+### Neu
+- **Server-Modus (experimentell)** für selbst gehostete Singularity-Server.
+  Er ist standardmäßig aus und lässt sich unter Einstellungen → Experte →
+  „Server-Modus (experimentell)“ einschalten. Dann bekommt subraum Reiter: der
+  gewohnte Mesh-Betrieb bleibt unverändert, daneben gibt es pro Server einen
+  Reiter mit Kanalstruktur, Mitgliederliste, Einladungen und Besitzer-Verwaltung.
+  Die Identitäten für die Server liegen in einem mit Passphrase geschützten
+  Schlüsselbund und lassen sich exportieren und importieren. **Funk und Text
+  gibt es dort noch nicht** — sie folgen in späteren Ausbauschritten. Ohne
+  eingeschalteten Server-Modus ändert sich nichts.
+
 ### Intern
 - **Abhängigkeiten mit Sicherheitshinweisen aktualisiert** (Dependabot-Fund
   nach dem 0.4.0-Push): `rustls` 0.23.46 (u. a. ein Downgrade des

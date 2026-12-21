@@ -260,9 +260,11 @@ export function AddServerDialog(props: {
       setErr(code);
       return;
     }
+    // A dead ticket returns before touching `importHeld`: unmount/close
+    // already released this file, and a newer pick may own the flag now.
+    if (!live(t)) return;
     // With conflicts the shell keeps the file for the replace call.
     if (r.conflicts.length === 0) importHeld.current = false;
-    if (!live(t)) return; // unmount/close already released a held file
     setWorking(false);
     if (r.conflicts.length > 0) {
       setFirstReport(r);
@@ -286,8 +288,8 @@ export function AddServerDialog(props: {
       setErr(asCode(e));
       return;
     }
+    if (!live(t)) return; // see submitImport: a newer pick may own the flag
     importHeld.current = false; // the shell forgets the file after a replace
-    if (!live(t)) return;
     setWorking(false);
     finishImport([...(firstReport?.added ?? []), ...r.added]);
   };
@@ -337,7 +339,13 @@ export function AddServerDialog(props: {
       }
       if (!live(t)) {
         // The shell may have restored the pending join; nobody will use it.
+        // Forget it here too, or re-submitting the same URL would jump to
+        // step 2 with a handle that was just cancelled.
         fire("sg_cancel_join", { pending });
+        if (pendingRef.current === pending) {
+          pendingRef.current = null;
+          if (mounted.current) setPrepared(null);
+        }
         return;
       }
       setWorking(false);

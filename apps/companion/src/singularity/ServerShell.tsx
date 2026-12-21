@@ -5,11 +5,11 @@
 // state.
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { errorText, tabMark, type ServerLink, type ServerView } from "../lib/singularity";
+import { errorText, tabMark, type ServerLink, type ServerView as View } from "../lib/singularity";
 import { AddServerDialog } from "./AddServerDialog";
-import { ConnNotice, UnsavedNotice } from "./ConnNotice";
 import { VaultDialog } from "./VaultDialog";
-import { asCode, type Call } from "./common";
+import { ServerView } from "./ServerView";
+import { asCode } from "./common";
 import { useSingularity } from "./useSingularity";
 import "./singularity.css";
 
@@ -27,26 +27,9 @@ function storedTab(): string {
 }
 
 /** Servers in the same order as the shell's `sg_state` (name, then id). */
-function sortedViews(views: Record<string, ServerView>): ServerView[] {
+function sortedViews(views: Record<string, View>): View[] {
   return Object.values(views).sort(
     (a, b) => a.server_name.localeCompare(b.server_name) || (a.server_id < b.server_id ? -1 : a.server_id > b.server_id ? 1 : 0),
-  );
-}
-
-/** Placeholder body of a server tab. Task 12 replaces the centre with the real
- *  server view; the two notices on top stay. */
-function ServerBody({ view, call }: { view: ServerView; call: Call }) {
-  return (
-    <div className="sg-empty">
-      {!view.saved && (
-        <UnsavedNotice
-          exportSlot={null /* Task 12: export button (sg_export with this server's id) goes here */}
-        />
-      )}
-      <ConnNotice view={view} call={call} />
-      <div className="sg-emptyname">{view.server_name}</div>
-      <div className="sg-mono sg-dim">{view.url}</div>
-    </div>
   );
 }
 
@@ -177,7 +160,7 @@ export function ServerShell(props: {
       </div>
     );
   } else if (current) {
-    body = <ServerBody view={current} call={call} />;
+    body = <ServerView key={current.server_id} view={current} vault={vault} call={call} />;
   }
 
   return (

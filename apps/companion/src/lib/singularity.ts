@@ -453,3 +453,73 @@ export async function fingerprintOf(signPubB64: string, kemPubB64: string): Prom
   const hex = Array.from(digest.slice(0, 10), (x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
   return hex.match(/.{4}/g)!.join(" ");
 }
+
+// ----------------------------------------------------------------- reordering
+
+export interface DragItem {
+  kind: "category" | "channel";
+  id: string;
+}
+
+/** Target of a drop: the new parent and index, or null if the drop changes
+ *  nothing. `categoryId` is null for a category move. `position` is the index
+ *  in the target list with the dragged item already taken out — the same
+ *  meaning as `position` in MoveCategory / MoveChannel on the server.
+ *  A category dropped on a channel counts as dropped on that channel's
+ *  category; a channel dropped on a category heading goes to its start
+ *  (`after` false) or its end (`after` true). */
+export function dropTarget(
+  tree: TreeCategory[],
+  dragged: DragItem,
+  over: DragItem,
+  after: boolean,
+): { categoryId: string | null; position: number } | null {
+  const catOf = (channelId: string) => tree.find((t) => t.channels.some((c) => c.id === channelId));
+
+  if (dragged.kind === "category") {
+    const overCat = over.kind === "category" ? tree.find((t) => t.category.id === over.id) : catOf(over.id);
+    const from = tree.findIndex((t) => t.category.id === dragged.id);
+    if (!overCat || from < 0) return null;
+    const rest = tree.filter((t) => t.category.id !== dragged.id);
+    const at = rest.indexOf(overCat);
+    if (at < 0) return null; // dropped on itself or one of its own channels
+    const position = at + (after ? 1 : 0);
+    return position === from ? null : { categoryId: null, position };
+  }
+
+  const src = catOf(dragged.id);
+  if (!src) return null;
+  const from = src.channels.findIndex((c) => c.id === dragged.id);
+  let dst: TreeCategory | undefined;
+  let position: number;
+  if (over.kind === "category") {
+    dst = tree.find((t) => t.category.id === over.id);
+    if (!dst) return null;
+    position = after ? dst.channels.filter((c) => c.id !== dragged.id).length : 0;
+  } else {
+    if (over.id === dragged.id) return null;
+    dst = catOf(over.id);
+    if (!dst) return null;
+    const rest = dst.channels.filter((c) => c.id !== dragged.id);
+    position = rest.findIndex((c) => c.id === over.id) + (after ? 1 : 0);
+  }
+  if (dst === src && position === from) return null;
+  return { categoryId: dst.category.id, position };
+}
+
+// --------------------------------------------------------------------- invites
+
+/** `subraum://s/<host[:port]>/<code>[?fp=<cert_sha256>]` for a server view's
+ *  url and pin. The result is checked by reading it back with
+ *  `parseServerLink`: anything that would not give the same url, code and pin
+ *  (an odd url, a code outside the link charset, a malformed pin) yields null
+ *  rather than a link that joins somewhere else. */
+export function inviteLink(url: string, code: string, certSha256: string | null): string | null {
+  const m = /^wss?:\/\/([^/?#@\s]+)\/ws$/.exec(url);
+  if (!m) return null;
+  const fp = certSha256 === null ? null : certSha256.toLowerCase();
+  const link = `subraum://s/${m[1]}/${code}${fp !== null ? `?fp=${fp}` : ""}`;
+  const back = parseServerLink(link);
+  if (!back || back.url !== url || back.invite !== code || back.certSha256 !== fp) return null;
+  return link;
+}

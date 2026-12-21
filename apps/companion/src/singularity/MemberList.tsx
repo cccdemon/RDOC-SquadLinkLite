@@ -1,0 +1,70 @@
+// Member list of a server: one bordered row per member with a presence lamp,
+// the name, a role tag for owners and the identity fingerprint (the same one
+// the member saw when joining, so two people can compare it out of band).
+
+import { useEffect, useRef, useState } from "react";
+import { fingerprintOf, type Member, type Snapshot } from "../lib/singularity";
+
+const NO_FP = "—";
+
+function keyOf(m: Member): string {
+  return `${m.sign_pub}|${m.kem_pub}`;
+}
+
+/** Fingerprints by key pair, computed once each. A pair that does not decode
+ *  gets "—" instead of breaking the list. */
+function useFingerprints(members: Member[]): Map<string, string> {
+  const cache = useRef(new Map<string, string>());
+  const [, bump] = useState(0);
+  // Mount-wide, not per run: a result that lands after the member list
+  // changed still has to show.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    for (const m of members) {
+      const k = keyOf(m);
+      if (cache.current.has(k)) continue;
+      cache.current.set(k, ""); // in flight
+      // fingerprintOf may also throw synchronously-in-async (atob): both land
+      // in the rejection.
+      fingerprintOf(m.sign_pub, m.kem_pub)
+        .catch(() => NO_FP)
+        .then((fp) => {
+          cache.current.set(k, fp);
+          if (mounted.current) bump((n) => n + 1);
+        });
+    }
+  }, [members]);
+  return cache.current;
+}
+
+export function MemberList({ snapshot, me }: { snapshot: Snapshot; me: string }) {
+  const fps = useFingerprints(snapshot.members);
+  const members = [...snapshot.members].sort(
+    (a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name) || (a.user_id < b.user_id ? -1 : 1),
+  );
+  const online = members.filter((m) => m.online).length;
+  return (
+    <div className="sg-members">
+      <div className="hsec">
+        Mitglieder <span className="sg-dim">{online} online · {members.length} gesamt</span>
+      </div>
+      {members.map((m) => (
+        <div key={m.user_id} className={`peer sg-member${m.online ? "" : " off"}`}>
+          <span className={`talk${m.online ? " on" : ""}`} title={m.online ? "Online" : "Offline"} aria-label={m.online ? "Online" : "Offline"} />
+          <span className="pname sg-mname">
+            {m.name}
+            {m.user_id === me && <span className="me"> (ich)</span>}
+          </span>
+          {m.roles.includes("owner") && <span className="badge sg-role">BESITZER</span>}
+          <span className="sg-mfp">{fps.get(keyOf(m)) || "…"}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
