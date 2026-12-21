@@ -41,7 +41,7 @@ use crate::hub::{ConnId, Hub};
 use crate::store::{self, ServerMeta, StoreError};
 use crate::throttle::{Throttle, CONN_MAX_FAILURES};
 use crate::voice::{LeaveOutcome, Renewal, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
-use crate::voice_udp::VoiceQueue;
+use crate::voice_udp::{VoiceQueue, WS_SEND_BATCH};
 use crate::{unix_now, Limits};
 
 /// Set as BOTH max_message_size and max_frame_size on the upgrade, so an
@@ -163,6 +163,8 @@ pub(crate) struct Hooks {
     pub before_attach: Pause,
     /// In `leave`, before the departure is written.
     pub before_leave: Pause,
+    /// In the authenticated loop, before a batch of voice bodies is written.
+    pub before_voice_send: Pause,
 }
 
 #[cfg(test)]
@@ -712,9 +714,11 @@ fn is_terminal_error(msg: &ServerMsg) -> bool {
     matches!(msg, ServerMsg::Error { code, .. } if is_terminal(code))
 }
 
-/// Writes every voice body waiting in `q`; false if the socket failed.
+/// Writes the next batch of voice bodies waiting in `q` (the rest after
+/// the next turn of the loop, so control messages interleave); false if
+/// the socket failed.
 async fn send_voice(sink: &mut Sink, q: &VoiceQueue) -> bool {
-    for body in q.take() {
+    for body in q.take(WS_SEND_BATCH) {
         if !matches!(tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Binary(body))).await, Ok(Ok(()))) {
             return false;
         }
@@ -723,14 +727,21 @@ async fn send_voice(sink: &mut Sink, q: &VoiceQueue) -> bool {
 }
 
 /// A binary message from an authenticated client: a voice `Frame` body
-/// (the WebSocket fallback), routed like one that came over UDP. Anything
-/// else is a protocol violation.
+/// (the WebSocket fallback), routed like one that came over UDP, or a bare
+/// `Ping` body, which means "my UDP path is gone, send voice here" (no
+/// reply; ignored without a voice session). Anything else is a protocol
+/// violation.
 fn voice_in(st: &AppState, s: &Session, body: Vec<u8>) -> Flow {
-    if !matches!(parse_body(&body), Some(Body::Frame { .. })) {
-        s.reply(error(None, ERR_INVALID, "unexpected binary frame"));
-        return Flow::Close;
+    match parse_body(&body) {
+        Some(Body::Frame { .. }) => {
+            st.voice.ws_frame(&s.user_id, &s.voice_out, body, Instant::now());
+        }
+        Some(Body::Ping) => st.voice.ws_unbind(&s.user_id, &s.voice_out),
+        _ => {
+            s.reply(error(None, ERR_INVALID, "unexpected binary frame"));
+            return Flow::Close;
+        }
     }
-    st.voice.ws_frame(&s.user_id, &s.voice_out, body, Instant::now());
     Flow::Continue
 }
 
@@ -751,6 +762,8 @@ async fn run(st: &AppState, s: &mut Session, sink: &mut Sink, stream: &mut Strea
                 }
             }
             _ = voice_out.ready() => {
+                #[cfg(test)]
+                Hooks::pass(&st.hooks.before_voice_send).await;
                 if !send_voice(sink, &voice_out).await {
                     break false;
                 }

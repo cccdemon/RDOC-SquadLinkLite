@@ -238,6 +238,7 @@ impl Inner {
     fn leave(&mut self, user_id: &str, now: Instant) -> Option<LeaveOutcome> {
         let seat = self.seats.remove(user_id)?;
         self.sids.remove(&seat.occ.sid);
+        seat.media.ws.reset(0);
         let mut remaining = Vec::new();
         if let Some(room) = self.rooms.get_mut(&seat.channel_id) {
             room.seats.remove(&seat.occ.index);
@@ -260,6 +261,7 @@ impl Inner {
         for u in &users {
             if let Some(seat) = self.seats.remove(u) {
                 self.sids.remove(&seat.occ.sid);
+                seat.media.ws.reset(0);
             }
         }
         users
@@ -369,6 +371,7 @@ impl VoiceHub {
             deafened: false,
         };
         let me = occ.peer_info();
+        ws_out.reset(serial);
         let media = Media::new(serial, sid, occ.key_s2c.clone(), ws_out);
         seats.insert(user_id.to_string(), Seat { channel_id: channel.id.clone(), occ, media });
         sids.insert(sid, user_id.to_string());
@@ -495,8 +498,9 @@ impl VoiceHub {
         if media.serial != serial || !media.replay_ok(ctr) {
             return None;
         }
+        media.seen(from, now);
         if matches!(parse_body(&body), Some(Body::Frame { .. })) {
-            if media.confirmed() == Some(from) {
+            if media.live_confirmed(now) == Some(from) {
                 g.route(&user_id, body, now);
             }
             return None;
@@ -516,24 +520,42 @@ impl VoiceHub {
         g.route(user_id, body, now)
     }
 
-    /// Takes every room's queued frames with a snapshot of its occupants.
-    /// Rooms without frames are skipped.
+    /// The connection owning `conn` says its UDP path is gone: if it owns
+    /// the user's voice session, voice goes over its WebSocket until an
+    /// address is confirmed again. Otherwise nothing happens.
+    pub(crate) fn ws_unbind(&self, user_id: &str, conn: &Arc<VoiceQueue>) {
+        if let Some(seat) = self.lock().seats.get_mut(user_id).filter(|s| Arc::ptr_eq(&s.media.ws, conn)) {
+            seat.media.unbind();
+        }
+    }
+
+    /// Test only: makes the user's confirmed UDP address look silent for
+    /// `by` longer than it was.
+    #[cfg(test)]
+    pub(crate) fn backdate_udp(&self, user_id: &str, by: Duration) {
+        if let Some(seat) = self.lock().seats.get_mut(user_id) {
+            seat.media.backdate(by);
+        }
+    }
+
+    /// Takes every room's queued frames with a snapshot of its occupants
+    /// (an expired UDP address is dropped here). Rooms without frames are
+    /// skipped.
     pub(crate) fn take_tick(&self) -> Vec<TickRoom> {
+        let now = Instant::now();
         let mut g = self.lock();
         let Inner { seats, rooms, .. } = &mut *g;
-        rooms
-            .values_mut()
-            .filter(|r| !r.frames.is_empty())
-            .map(|r| TickRoom {
-                frames: std::mem::take(&mut r.frames),
-                listeners: r
-                    .seats
-                    .values()
-                    .filter_map(|u| seats.get(u))
-                    .map(|s| Listener { index: s.occ.index, out: s.media.out.clone(), dest: s.media.dest() })
-                    .collect(),
-            })
-            .collect()
+        let mut out = Vec::new();
+        for r in rooms.values_mut().filter(|r| !r.frames.is_empty()) {
+            let mut listeners = Vec::with_capacity(r.seats.len());
+            for u in r.seats.values() {
+                if let Some(s) = seats.get_mut(u) {
+                    listeners.push(Listener { index: s.occ.index, out: s.media.out.clone(), dest: s.media.dest(now) });
+                }
+            }
+            out.push(TickRoom { frames: std::mem::take(&mut r.frames), listeners });
+        }
+        out
     }
 
     /// For relaying key messages from `from`: None if `from` is not in voice,

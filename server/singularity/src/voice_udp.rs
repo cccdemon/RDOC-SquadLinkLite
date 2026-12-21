@@ -8,6 +8,10 @@
 //! address that has not echoed one; the cookie is smaller than the probe
 //! that asked for it and goes out at most once per [`COOKIE_INTERVAL`] per
 //! session.
+//! A confirmed address that stays silent for [`UDP_ADDR_TTL`] is forgotten,
+//! and a client can give it up itself (a bare `Ping` body over its
+//! WebSocket); either way voice goes over the WebSocket until a new cookie
+//! round confirms an address.
 //!
 //! The server never opens the inner frame: frames are queued and forwarded
 //! byte-identical. There is no speaker cap; every frame that passes the
@@ -47,6 +51,13 @@ pub const RATE_PER_SEC: f64 = 60.0;
 pub const RATE_BURST: f64 = 60.0;
 /// Bodies a WebSocket listener may have waiting; the oldest go first.
 pub const WS_QUEUE_BODIES: usize = 256;
+/// Voice bodies a connection writes before it looks at its control
+/// messages again.
+pub const WS_SEND_BATCH: usize = 16;
+/// A confirmed UDP address that sent no authenticated datagram for this
+/// long gets no more voice; the session falls back to the WebSocket until
+/// an address is confirmed again. Clients ping every 5 s of send silence.
+pub const UDP_ADDR_TTL: Duration = Duration::from_secs(12);
 /// The largest body that still fits a datagram after sealing.
 pub const MAX_BODY: usize = MAX_DATAGRAM_BYTES - OUTER_OVERHEAD;
 /// Kind and target byte in front of the inner frame of a `Frame` body.
@@ -68,30 +79,61 @@ impl Outbound {
     }
 }
 
+#[derive(Default)]
+struct QueueState {
+    /// The voice session the queued bodies belong to; 0 = none.
+    serial: u64,
+    bodies: VecDeque<Vec<u8>>,
+}
+
 /// A connection's voice bodies for the WebSocket fallback: bounded, the
 /// oldest dropped when full, separate from the control channel (which is
-/// never dropped).
+/// never dropped). Bound to one voice session at a time, so bundles of an
+/// ended session are never delivered into the next one.
 #[derive(Default)]
 pub struct VoiceQueue {
-    bodies: Mutex<VecDeque<Vec<u8>>>,
+    state: Mutex<QueueState>,
     ready: Notify,
 }
 
 impl VoiceQueue {
-    pub fn push(&self, body: Vec<u8>) {
+    /// Binds the queue to session `serial` (0 = no session) and drops
+    /// everything queued for the previous one.
+    pub fn reset(&self, serial: u64) {
+        let mut q = self.state.lock().unwrap();
+        q.serial = serial;
+        q.bodies.clear();
+    }
+
+    /// Queues a body of session `serial`; ignored if the queue is bound to
+    /// another session by now.
+    pub fn push(&self, serial: u64, body: Vec<u8>) {
         {
-            let mut q = self.bodies.lock().unwrap();
-            if q.len() >= WS_QUEUE_BODIES {
-                q.pop_front();
+            let mut q = self.state.lock().unwrap();
+            if q.serial != serial || serial == 0 {
+                return;
             }
-            q.push_back(body);
+            if q.bodies.len() >= WS_QUEUE_BODIES {
+                q.bodies.pop_front();
+            }
+            q.bodies.push_back(body);
         }
         self.ready.notify_one();
     }
 
-    /// Everything waiting, oldest first.
-    pub fn take(&self) -> VecDeque<Vec<u8>> {
-        std::mem::take(&mut *self.bodies.lock().unwrap())
+    /// Up to `max` bodies, oldest first. If more are left, the next
+    /// [`VoiceQueue::ready`] resolves at once.
+    pub fn take(&self, max: usize) -> Vec<Vec<u8>> {
+        let (out, more) = {
+            let mut q = self.state.lock().unwrap();
+            let n = q.bodies.len().min(max);
+            let out: Vec<Vec<u8>> = q.bodies.drain(..n).collect();
+            (out, !q.bodies.is_empty())
+        };
+        if more {
+            self.ready.notify_one();
+        }
+        out
     }
 
     /// Resolves after a push (also one that happened before the call and
@@ -104,7 +146,8 @@ impl VoiceQueue {
 /// Where a listener's voice goes this tick.
 pub(crate) enum Dest {
     Udp(SocketAddr),
-    Ws(Arc<VoiceQueue>),
+    /// The connection's queue and the session the bodies belong to.
+    Ws(Arc<VoiceQueue>, u64),
 }
 
 struct Bucket {
@@ -117,6 +160,8 @@ pub(crate) struct Media {
     pub serial: u64,
     replay: ReplayWindow,
     confirmed: Option<SocketAddr>,
+    /// Last authenticated datagram from `confirmed`.
+    last_seen: Instant,
     pending: Option<(SocketAddr, [u8; 16])>,
     last_cookie: Option<Instant>,
     bucket: Bucket,
@@ -130,6 +175,7 @@ impl Media {
             serial,
             replay: ReplayWindow::new(),
             confirmed: None,
+            last_seen: Instant::now(),
             pending: None,
             last_cookie: None,
             bucket: Bucket { tokens: RATE_BURST, at: Instant::now() },
@@ -143,14 +189,41 @@ impl Media {
         self.replay.check_and_set(ctr)
     }
 
-    pub(crate) fn confirmed(&self) -> Option<SocketAddr> {
+    /// The confirmed address, unless it expired (then it is forgotten).
+    pub(crate) fn live_confirmed(&mut self, now: Instant) -> Option<SocketAddr> {
+        if self.confirmed.is_some() && now.saturating_duration_since(self.last_seen) >= UDP_ADDR_TTL {
+            self.confirmed = None;
+        }
         self.confirmed
     }
 
-    pub(crate) fn dest(&self) -> Dest {
-        match self.confirmed {
+    /// An authenticated datagram arrived from `from`: keeps a confirmed
+    /// address alive.
+    pub(crate) fn seen(&mut self, from: SocketAddr, now: Instant) {
+        if self.live_confirmed(now) == Some(from) {
+            self.last_seen = self.last_seen.max(now);
+        }
+    }
+
+    /// The client gave up on UDP: voice goes over the WebSocket until an
+    /// address is confirmed again.
+    pub(crate) fn unbind(&mut self) {
+        self.confirmed = None;
+        self.pending = None;
+    }
+
+    /// Test only: makes the confirmed address look silent for `by` longer.
+    #[cfg(test)]
+    pub(crate) fn backdate(&mut self, by: Duration) {
+        if let Some(t) = self.last_seen.checked_sub(by) {
+            self.last_seen = t;
+        }
+    }
+
+    pub(crate) fn dest(&mut self, now: Instant) -> Dest {
+        match self.live_confirmed(now) {
             Some(a) => Dest::Udp(a),
-            None => Dest::Ws(self.ws.clone()),
+            None => Dest::Ws(self.ws.clone(), self.serial),
         }
     }
 
@@ -198,6 +271,7 @@ impl Media {
                 }
                 self.pending = None;
                 self.confirmed = Some(from);
+                self.last_seen = now;
                 Body::Ready
             }
             Body::Ping if self.confirmed == Some(from) => Body::Pong,
@@ -243,7 +317,7 @@ impl VoiceRouter {
                 for body in pack_bundles(frames, MAX_BODY) {
                     match &l.dest {
                         Dest::Udp(addr) => out.push((*addr, l.out.seal(&body))),
-                        Dest::Ws(q) => q.push(body),
+                        Dest::Ws(q, serial) => q.push(*serial, body),
                     }
                 }
             }
@@ -266,22 +340,32 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
 }
 
 /// Reads the socket until shutdown. Datagrams longer than
-/// `MAX_DATAGRAM_BYTES` are dropped; receive errors (e.g. an ICMP
-/// unreachable reported on the socket) are ignored.
+/// `MAX_DATAGRAM_BYTES` are dropped. Receive errors (e.g. an ICMP
+/// unreachable reported on the socket) are skipped; after several in a row
+/// the loop pauses briefly, so a persistent error cannot spin a core.
 pub async fn recv_loop(router: VoiceRouter, stop: watch::Receiver<bool>) {
     let stopped = stopped(stop);
     tokio::pin!(stopped);
     let mut buf = [0u8; MAX_DATAGRAM_BYTES + 1];
+    let mut errors = 0u32;
     loop {
         tokio::select! {
             _ = &mut stopped => break,
-            got = router.socket.recv_from(&mut buf) => {
-                if let Ok((n, from)) = got {
+            got = router.socket.recv_from(&mut buf) => match got {
+                Ok((n, from)) => {
+                    errors = 0;
                     if n <= MAX_DATAGRAM_BYTES {
                         router.on_datagram(from, &buf[..n]).await;
                     }
                 }
-            }
+                Err(e) => {
+                    tracing::debug!("voice udp receive: {e}");
+                    errors = errors.saturating_add(1);
+                    if errors >= 3 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            },
         }
     }
 }
@@ -680,7 +764,7 @@ mod tests {
         let req = a.send(ClientMsg::Ping).await;
         assert_eq!(a.next().await, ServerMsg::Pong { req });
         // Any other binary body is invalid.
-        a.send_binary(vec![0x05]).await;
+        a.send_binary(vec![0x06]).await;
         assert_eq!(code(&a.next().await), ERR_INVALID);
         a.expect_closed().await;
     }
@@ -688,54 +772,194 @@ mod tests {
     #[tokio::test]
     async fn slow_ws_listener_does_not_grow_without_bound() {
         let (run, _d) = spawn(None).await;
-        let mut w = world(&run, &["A", "B"]).await;
+        let names: Vec<String> = (0..11).map(|i| format!("M{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut w = world(&run, &names).await;
         let v1 = w.v1.id.clone();
-        let a_id = w.m[0].1.clone();
-        let sa = session(&mut w.m[0].0, &v1).await;
-        session(&mut w.m[1].0, &v1).await;
-        let mut a = VoiceClient::for_run(&run, &sa).await;
-        a.probe_until_ready().await;
-        // B is on the fallback and does not read.
-        for n in 0..2000 {
-            a.send_frame(n, &payload(n)).await;
+        // B (m[0]) is on the fallback; ten speakers on UDP.
+        session(&mut w.m[0].0, &v1).await;
+        let mut speakers = Vec::new();
+        for i in 1..11 {
+            let s = session(&mut w.m[i].0, &v1).await;
+            let mut c = VoiceClient::for_run(&run, &s).await;
+            c.probe_until_ready().await;
+            speakers.push(c);
         }
-        a.send(&Body::Ping).await;
-        let (_, pong) = a.recv_on(&a.sock, 1000).await.expect("the server stays responsive");
+        // B's connection stalls before its first voice write, like a reader
+        // that stopped reading.
+        let (reached, go) = crate::ws::Hooks::arm(&run.hooks.before_voice_send);
+        // Full-size frames bundle two per body: 10 x 60 frames make ~300 bodies.
+        let big = [0x5a; MAX_OPUS_BYTES + 16];
+        for c in &mut speakers {
+            for n in 0..60 {
+                c.send_frame(n, &big).await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        reached.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let newest = speakers[0].send_frame(9999, &[0x77; 40]).await;
+        let pinger = &mut speakers[1];
+        // The speakers hear each other too; empty the socket first.
+        while VoiceClient::recv_raw(&pinger.sock, 50).await.is_some() {}
+        pinger.send(&Body::Ping).await;
+        let pong = loop {
+            let (_, b) = pinger.recv_on(&pinger.sock, 1000).await.expect("the server stays responsive");
+            if !matches!(parse_body(&b), Some(Body::Bundle(_))) {
+                break b;
+            }
+        };
         assert_eq!(parse_body(&pong), Some(Body::Pong));
+        tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let req = w.m[0].0.send(ClientMsg::VoiceLeave).await;
+        let leaver = w.m[1].1.clone();
+        let req = w.m[1].0.send(ClientMsg::VoiceLeave).await;
         loop {
-            if next_voice(&mut w.m[0].0).await == (ServerMsg::Ok { req }) {
+            if next_voice(&mut w.m[1].0).await == (ServerMsg::Ok { req }) {
                 break;
             }
         }
-        let mut bodies = 0;
+        let _ = go.send(());
+        let (mut bodies, mut frames, mut left) = (0usize, Vec::new(), false);
         loop {
-            match tokio::time::timeout(Duration::from_secs(5), futures::StreamExt::next(&mut w.m[1].0.ws)).await {
-                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_)))) => bodies += 1,
+            match tokio::time::timeout(Duration::from_millis(if left { 300 } else { 5000 }), futures::StreamExt::next(&mut w.m[0].0.ws)).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b)))) => {
+                    bodies += 1;
+                    let Some(Body::Bundle(raw)) = parse_body(&b) else { panic!("not a bundle") };
+                    frames.extend(bundle_entries(raw).map(|(_, i)| inner_bytes(&i)));
+                }
                 Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t)))) => {
-                    if serde_json::from_str::<ServerMsg>(&t).unwrap() == (ServerMsg::VoicePeerLeft { user_id: a_id.clone() }) {
-                        break;
+                    if serde_json::from_str::<ServerMsg>(&t).unwrap() == (ServerMsg::VoicePeerLeft { user_id: leaver.clone() }) {
+                        left = true;
                     }
                 }
                 Ok(Some(Ok(_))) => {}
+                Err(_) if left => break,
                 other => panic!("B lost its control messages: {other:?}"),
             }
         }
-        assert!(bodies <= WS_QUEUE_BODIES, "{bodies} bodies");
+        assert!(bodies > 100, "the test must actually overflow the queue, got {bodies}");
+        assert!(bodies <= WS_QUEUE_BODIES + WS_SEND_BATCH, "{bodies} bodies reached B");
+        assert!(frames.contains(&newest), "the newest frame survived");
+    }
+
+    #[test]
+    fn ws_queue_is_bound_to_one_session() {
+        let q = VoiceQueue::default();
+        q.push(0, vec![0]);
+        assert!(q.take(usize::MAX).is_empty(), "no session, nothing queued");
+        q.reset(1);
+        q.push(1, vec![1]);
+        q.reset(2);
+        assert!(q.take(usize::MAX).is_empty(), "a new session drops the old bodies");
+        q.push(1, vec![1]);
+        q.push(2, vec![2]);
+        assert_eq!(q.take(usize::MAX), vec![vec![2]], "late bodies of the old session are ignored");
+        for n in 0..40u8 {
+            q.push(2, vec![n]);
+        }
+        let first = q.take(WS_SEND_BATCH);
+        assert_eq!(first, (0..16u8).map(|n| vec![n]).collect::<Vec<_>>(), "batches keep the order");
+        assert_eq!(q.take(usize::MAX).len(), 24);
+    }
+
+    #[tokio::test]
+    async fn switching_channels_drops_queued_voice_of_the_old_one() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let hub = VoiceHub::new(100, 9000);
+        let router = VoiceRouter::new(hub.clone(), socket);
+        let (h1, h2) = (chan("h1", false), chan("h2", false));
+        let (qa, qb) = (Arc::new(VoiceQueue::default()), Arc::new(VoiceQueue::default()));
+        hub.join("a", &h1, true, [1; 8], "k".into(), "s".into(), qa.clone()).unwrap();
+        hub.join("b", &h1, true, [2; 8], "k".into(), "s".into(), qb.clone()).unwrap();
+        assert!(hub.ws_frame("a", &qa, frame_body(false, 1, &payload(1)), Instant::now()));
+        router.tick(&mut Vec::new()).await;
+        hub.join("b", &h2, true, [3; 8], "k".into(), "s".into(), qb.clone()).unwrap();
+        assert!(qb.take(usize::MAX).is_empty(), "the switch dropped h1's bundle");
+        assert!(hub.ws_frame("a", &qa, frame_body(false, 2, &payload(2)), Instant::now()));
+        router.tick(&mut Vec::new()).await;
+        assert!(qb.take(usize::MAX).is_empty(), "h1 no longer reaches b");
+        // Leaving drops it too.
+        hub.join("b", &h1, true, [4; 8], "k".into(), "s".into(), qb.clone()).unwrap();
+        assert!(hub.ws_frame("a", &qa, frame_body(false, 3, &payload(3)), Instant::now()));
+        router.tick(&mut Vec::new()).await;
+        hub.leave("b").unwrap();
+        assert!(qb.take(usize::MAX).is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_address_expires_without_traffic() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let v1 = w.v1.id.clone();
+        let b_id = w.m[1].1.clone();
+        let sa = session(&mut w.m[0].0, &v1).await;
+        let sb = session(&mut w.m[1].0, &v1).await;
+        settle(&mut w.m[1].0).await;
+        let (mut a, mut b) = (VoiceClient::for_run(&run, &sa).await, VoiceClient::for_run(&run, &sb).await);
+        a.probe_until_ready().await;
+        b.probe_until_ready().await;
+        let f1 = a.send_frame(1, &payload(1)).await;
+        assert_eq!(b.recv_frames(300).await, vec![(a.index, f1)]);
+
+        run.voice.backdate_udp(&b_id, UDP_ADDR_TTL + Duration::from_secs(1));
+        let f2 = a.send_frame(2, &payload(2)).await;
+        assert_eq!(ws_frames(&mut w.m[1].0, 300).await, vec![(a.index, f2)], "voice fell back to the WebSocket");
+        assert!(VoiceClient::recv_raw(&b.sock, 100).await.is_none(), "nothing more on the expired address");
+        b.send(&Body::Ping).await;
+        assert!(VoiceClient::recv_raw(&b.sock, 300).await.is_none(), "the expired address must be confirmed again");
+        b.probe_until_ready().await;
+        let f3 = a.send_frame(3, &payload(3)).await;
+        assert_eq!(b.recv_frames(300).await, vec![(a.index, f3)], "a new cookie round brings UDP back");
+    }
+
+    #[tokio::test]
+    async fn ws_ping_switches_the_session_to_the_fallback() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let v1 = w.v1.id.clone();
+        let sa = session(&mut w.m[0].0, &v1).await;
+        let sb = session(&mut w.m[1].0, &v1).await;
+        settle(&mut w.m[1].0).await;
+        let (mut a, mut b) = (VoiceClient::for_run(&run, &sa).await, VoiceClient::for_run(&run, &sb).await);
+        a.probe_until_ready().await;
+        b.probe_until_ready().await;
+
+        w.m[1].0.send_binary(vec![0x05]).await;
+        // Processed in order: once the Pong is here, the switch is done.
+        let req = w.m[1].0.send(ClientMsg::Ping).await;
+        assert_eq!(next_voice(&mut w.m[1].0).await, ServerMsg::Pong { req }, "no reply to the binary ping, no close");
+        let f1 = a.send_frame(1, &payload(1)).await;
+        assert_eq!(ws_frames(&mut w.m[1].0, 300).await, vec![(a.index, f1)]);
+        assert!(VoiceClient::recv_raw(&b.sock, 100).await.is_none());
+
+        b.probe_until_ready().await;
+        let f2 = a.send_frame(2, &payload(2)).await;
+        assert_eq!(b.recv_frames(300).await, vec![(a.index, f2)], "a fresh probe and echo move it back to UDP");
+        assert!(w.m[1].0.next_binary(100).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ws_ping_without_a_voice_session_is_ignored() {
+        let (run, _d) = spawn(None).await;
+        let (mut a, _) = member(&run, "A").await;
+        a.send_binary(vec![0x05]).await;
+        let req = a.send(ClientMsg::Ping).await;
+        assert_eq!(a.next().await, ServerMsg::Pong { req });
     }
 
     #[test]
     fn ws_queue_keeps_the_newest() {
         let q = VoiceQueue::default();
+        q.reset(1);
         for n in 0..1000u32 {
-            q.push(n.to_be_bytes().to_vec());
+            q.push(1, n.to_be_bytes().to_vec());
         }
-        let got = q.take();
+        let got = q.take(usize::MAX);
         assert_eq!(got.len(), WS_QUEUE_BODIES);
-        assert_eq!(got.front().unwrap(), &(1000 - WS_QUEUE_BODIES as u32).to_be_bytes().to_vec());
-        assert_eq!(got.back().unwrap(), &999u32.to_be_bytes().to_vec());
-        assert!(q.take().is_empty());
+        assert_eq!(got.first().unwrap(), &(1000 - WS_QUEUE_BODIES as u32).to_be_bytes().to_vec());
+        assert_eq!(got.last().unwrap(), &999u32.to_be_bytes().to_vec());
+        assert!(q.take(usize::MAX).is_empty());
     }
 
     fn chan(id: &str, e2e: bool) -> Channel {
