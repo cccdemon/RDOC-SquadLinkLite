@@ -4695,6 +4695,7 @@ dependencies = [
 name = "singularity-protocol"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
  "serde",
  "serde_json",
  "sha2",
