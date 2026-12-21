@@ -205,6 +205,8 @@ fn valid_request(msg: &ClientMsg) -> bool {
     use ClientMsg::*;
     match msg {
         Hello { .. } | Register { .. } | Login { .. } | Leave => false,
+        // Voice commands arrive with the voice client (Singularity part 2).
+        VoiceJoin { .. } | VoiceLeave | VoiceSetState { .. } | SetVoiceEncryption { .. } | VoiceKeys { .. } | VoiceKeyRequest { .. } => false,
         Ping | ListInvites => true,
         ClaimOwner { code } => (1..=128).contains(&code.len()),
         SetName { name } | SetServerName { name } | CreateCategory { name } => name_ok(name),

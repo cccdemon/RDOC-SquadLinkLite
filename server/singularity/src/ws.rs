@@ -800,6 +800,12 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::ClaimOwner { .. }
         | ClientMsg::SetName { .. }
         | ClientMsg::ListInvites
+        | ClientMsg::VoiceJoin { .. }
+        | ClientMsg::VoiceLeave
+        | ClientMsg::VoiceSetState { .. }
+        | ClientMsg::SetVoiceEncryption { .. }
+        | ClientMsg::VoiceKeys { .. }
+        | ClientMsg::VoiceKeyRequest { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     };
@@ -853,6 +859,12 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::CreateInvite { .. }
         | ClientMsg::ListInvites
         | ClientMsg::RevokeInvite { .. }
+        | ClientMsg::VoiceJoin { .. }
+        | ClientMsg::VoiceLeave
+        | ClientMsg::VoiceSetState { .. }
+        | ClientMsg::SetVoiceEncryption { .. }
+        | ClientMsg::VoiceKeys { .. }
+        | ClientMsg::VoiceKeyRequest { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => return Err(StoreError::Invalid),
     })
@@ -960,7 +972,7 @@ mod tests {
     async fn wrong_protocol_version_is_refused() {
         let (run, _d) = spawn(None).await;
         let mut c = connect(&run).await;
-        c.send(ClientMsg::Hello { proto: 2 }).await;
+        c.send(ClientMsg::Hello { proto: 3 }).await;
         assert_eq!(code(&c.next().await), ERR_PROTOCOL_MISMATCH);
         c.expect_closed().await;
     }

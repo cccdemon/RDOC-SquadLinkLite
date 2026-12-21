@@ -192,7 +192,7 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
         m.online = online(&m.user_id);
         members.push(m);
     }
-    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members })
+    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![] })
 }
 
 /// (id, expires_at, max_uses, uses, revoked)
@@ -427,7 +427,7 @@ fn channel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<R<Channel>> {
         "forum" => ChannelKind::Forum,
         _ => return Ok(Err(bad_value("unknown channel kind"))),
     };
-    Ok(Ok(Channel { id: r.get(0)?, category_id: r.get(1)?, kind, name: r.get(3)?, position: r.get::<_, i64>(4)? as u32 }))
+    Ok(Ok(Channel { id: r.get(0)?, category_id: r.get(1)?, kind, name: r.get(3)?, position: r.get::<_, i64>(4)? as u32, e2e: false }))
 }
 
 const CHANNEL_COLS: &str = "id, COALESCE(category_id, ''), kind, name, position";
@@ -544,7 +544,7 @@ pub fn create_channel(c: &mut Connection, category_id: &str, kind: ChannelKind, 
         params![id, category_id, kind_str(kind), name, pos],
     )?;
     tx.commit()?;
-    Ok(Channel { id, category_id: category_id.to_string(), kind, name, position: pos as u32 })
+    Ok(Channel { id, category_id: category_id.to_string(), kind, name, position: pos as u32, e2e: false })
 }
 
 pub fn rename_channel(c: &mut Connection, id: &str, name: &str) -> R<Channel> {

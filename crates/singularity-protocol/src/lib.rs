@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 1;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 2;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -33,6 +33,8 @@ pub const ERR_LIMIT: &str = "limit";
 pub const ERR_NOT_FOUND: &str = "not-found";
 pub const ERR_NOT_EMPTY: &str = "not-empty";
 pub const ERR_LAST_OWNER: &str = "last-owner";
+pub const ERR_CHANNEL_FULL: &str = "channel-full";
+pub const ERR_NOT_IN_VOICE: &str = "not-in-voice";
 
 /// True for error codes after which the server closes the socket (after
 /// sending the error). It does not by itself mean "stop for good": the client
@@ -62,8 +64,9 @@ pub mod perm {
     pub const CHANNEL_COMMANDER: u64 = 1 << 12;
     pub const MANAGE_INVITES: u64 = 1 << 13;
     pub const MANAGE_SERVER: u64 = 1 << 14;
-    pub const ALL: u64 = (1 << 15) - 1;
-    pub const MEMBER_DEFAULT: u64 = SEE_CHANNEL | JOIN;
+    pub const MANAGE_VOICE_ENCRYPTION: u64 = 1 << 15;
+    pub const ALL: u64 = (1 << 16) - 1;
+    pub const MEMBER_DEFAULT: u64 = SEE_CHANNEL | JOIN | SPEAK;
 }
 
 /// UUID v4 text, or "owner"/"member" for the built-in roles.
@@ -91,6 +94,53 @@ pub struct Channel {
     pub kind: ChannelKind,
     pub name: String,
     pub position: u32,
+    pub e2e: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceStateInfo {
+    pub user_id: Id,
+    pub channel_id: Id,
+    pub muted: bool,
+    pub deafened: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoicePeerInfo {
+    pub user_id: Id,
+    pub index: u16,
+    /// 16 hex chars.
+    pub sid: String,
+    /// base64
+    pub kem_pub: String,
+    /// base64
+    pub kem_sig: String,
+}
+
+/// base64 32-byte keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceSession {
+    pub sid: String,
+    pub key_c2s: String,
+    pub key_s2c: String,
+    pub udp_port: u16,
+    pub index: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceSecretInfo {
+    pub epoch: u32,
+    /// base64, 32 bytes
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceKeyOut {
+    pub to: Id,
+    pub epoch: u32,
+    pub kem: Option<String>,
+    pub wrapped: String,
+    pub sig: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,6 +182,7 @@ pub struct Snapshot {
     pub channels: Vec<Channel>,
     pub roles: Vec<Role>,
     pub members: Vec<Member>,
+    pub voice: Vec<VoiceStateInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,6 +207,14 @@ pub enum ClientMsg {
     RevokeInvite { id: Id },
     Leave,
     Ping,
+    /// `sid` is 8 random bytes as hex, picked by the client so it can sign its
+    /// session KEM key before the reply.
+    VoiceJoin { channel_id: Id, sid: String, kem_pub: String, kem_sig: String },
+    VoiceLeave,
+    VoiceSetState { muted: bool, deafened: bool },
+    SetVoiceEncryption { channel_id: Id, on: bool },
+    VoiceKeys { keys: Vec<VoiceKeyOut> },
+    VoiceKeyRequest { from: Id },
 }
 
 /// Every client frame: `{"req":7,"t":"create_category","name":"Einsatz"}`.
@@ -189,6 +248,17 @@ pub enum ServerMsg {
     MemberUpserted { member: Member },
     MemberLeft { user_id: Id },
     Presence { user_id: Id, online: bool },
+    VoiceJoined { req: u32, channel_id: Id, session: VoiceSession, peers: Vec<VoicePeerInfo>, secret: Option<VoiceSecretInfo> },
+    /// To all members; `None` = left voice.
+    VoiceState { user_id: Id, state: Option<VoiceStateInfo> },
+    VoicePeerJoined { peer: VoicePeerInfo },
+    VoicePeerLeft { user_id: Id },
+    VoiceSecret { secret: VoiceSecretInfo },
+    VoiceKey { from: Id, epoch: u32, kem: Option<String>, wrapped: String, sig: String },
+    VoiceKeyRequested { by: Id },
+    VoiceModeChanged { channel_id: Id, e2e: bool, by: Id },
+    /// To the user whose voice session the server ended: "channel-deleted" or "superseded".
+    VoiceEnded { reason: String },
 }
 
 impl Snapshot {
@@ -200,9 +270,19 @@ impl Snapshot {
             ServerMsg::CategoryUpserted { category } => upsert(&mut self.categories, category, |c| &c.id),
             ServerMsg::CategoryDeleted { id } => self.categories.retain(|c| &c.id != id),
             ServerMsg::ChannelUpserted { channel } => upsert(&mut self.channels, channel, |c| &c.id),
-            ServerMsg::ChannelDeleted { id } => self.channels.retain(|c| &c.id != id),
+            ServerMsg::ChannelDeleted { id } => {
+                self.channels.retain(|c| &c.id != id);
+                self.voice.retain(|v| &v.channel_id != id);
+            }
             ServerMsg::MemberUpserted { member } => upsert(&mut self.members, member, |m| &m.user_id),
-            ServerMsg::MemberLeft { user_id } => self.members.retain(|m| &m.user_id != user_id),
+            ServerMsg::MemberLeft { user_id } => {
+                self.members.retain(|m| &m.user_id != user_id);
+                self.voice.retain(|v| &v.user_id != user_id);
+            }
+            ServerMsg::VoiceState { user_id, state } => match state {
+                Some(st) => upsert(&mut self.voice, st, |v| &v.user_id),
+                None => self.voice.retain(|v| &v.user_id != user_id),
+            },
             ServerMsg::Presence { user_id, online } => {
                 if let Some(m) = self.members.iter_mut().find(|m| &m.user_id == user_id) {
                     m.online = *online;
@@ -295,7 +375,7 @@ mod tests {
         Category { id: id.into(), name: format!("cat-{id}"), position: pos }
     }
     fn chan(id: &str, cat_id: &str) -> Channel {
-        Channel { id: id.into(), category_id: cat_id.into(), kind: ChannelKind::Voice, name: format!("ch-{id}"), position: 0 }
+        Channel { id: id.into(), category_id: cat_id.into(), kind: ChannelKind::Voice, name: format!("ch-{id}"), position: 0, e2e: false }
     }
     fn member(id: &str, roles: &[&str], online: bool) -> Member {
         Member { user_id: id.into(), name: id.into(), sign_pub: "c2ln".into(), kem_pub: "a2Vt".into(), online, roles: roles.iter().map(|r| r.to_string()).collect() }
@@ -312,7 +392,20 @@ mod tests {
                 Role { id: ROLE_MEMBER.into(), name: "Member".into(), perms: perm::MEMBER_DEFAULT, builtin: true },
             ],
             members: vec![member("a", &[ROLE_OWNER], true), member("b", &[ROLE_MEMBER], false)],
+            voice: vec![],
         }
+    }
+    fn voice_state(user: &str, ch: &str) -> VoiceStateInfo {
+        VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false }
+    }
+    fn voice_peer() -> VoicePeerInfo {
+        VoicePeerInfo { user_id: "a".into(), index: 4, sid: "00112233aabbccdd".into(), kem_pub: "k".into(), kem_sig: "s".into() }
+    }
+    fn voice_session() -> VoiceSession {
+        VoiceSession { sid: "00112233aabbccdd".into(), key_c2s: "a".into(), key_s2c: "b".into(), udp_port: 9000, index: 1 }
+    }
+    fn voice_key_out() -> VoiceKeyOut {
+        VoiceKeyOut { to: "u".into(), epoch: 1, kem: None, wrapped: "w".into(), sig: "s".into() }
     }
     fn invite() -> Invite {
         Invite { id: "i1".into(), created_by: Some("a".into()), created_at: 100, expires_at: None, max_uses: Some(3), uses: 1, revoked: false }
@@ -347,6 +440,12 @@ mod tests {
             ClientMsg::RevokeInvite { id: "i".into() },
             ClientMsg::Leave,
             ClientMsg::Ping,
+            ClientMsg::VoiceJoin { channel_id: "c".into(), sid: "00112233aabbccdd".into(), kem_pub: "k".into(), kem_sig: "s".into() },
+            ClientMsg::VoiceLeave,
+            ClientMsg::VoiceSetState { muted: true, deafened: false },
+            ClientMsg::SetVoiceEncryption { channel_id: "c".into(), on: true },
+            ClientMsg::VoiceKeys { keys: vec![voice_key_out()] },
+            ClientMsg::VoiceKeyRequest { from: "u".into() },
         ];
         for (i, msg) in client.into_iter().enumerate() {
             let f = ClientFrame { req: i as u32, msg };
@@ -370,6 +469,18 @@ mod tests {
             ServerMsg::MemberUpserted { member: member("m", &[], true) },
             ServerMsg::MemberLeft { user_id: "m".into() },
             ServerMsg::Presence { user_id: "m".into(), online: false },
+            ServerMsg::VoiceJoined { req: 6, channel_id: "c".into(), session: voice_session(), peers: vec![voice_peer()], secret: Some(VoiceSecretInfo { epoch: 2, secret: "sec".into() }) },
+            ServerMsg::VoiceJoined { req: 7, channel_id: "c".into(), session: voice_session(), peers: vec![], secret: None },
+            ServerMsg::VoiceState { user_id: "a".into(), state: Some(voice_state("a", "c")) },
+            ServerMsg::VoiceState { user_id: "a".into(), state: None },
+            ServerMsg::VoicePeerJoined { peer: voice_peer() },
+            ServerMsg::VoicePeerLeft { user_id: "a".into() },
+            ServerMsg::VoiceSecret { secret: VoiceSecretInfo { epoch: 3, secret: "sec".into() } },
+            ServerMsg::VoiceKey { from: "a".into(), epoch: 1, kem: Some("k".into()), wrapped: "w".into(), sig: "s".into() },
+            ServerMsg::VoiceKey { from: "a".into(), epoch: 1, kem: None, wrapped: "w".into(), sig: "s".into() },
+            ServerMsg::VoiceKeyRequested { by: "a".into() },
+            ServerMsg::VoiceModeChanged { channel_id: "c".into(), e2e: true, by: "a".into() },
+            ServerMsg::VoiceEnded { reason: "superseded".into() },
         ];
         for msg in server {
             let s = serde_json::to_string(&msg).unwrap();
@@ -437,8 +548,47 @@ mod tests {
     fn perm_bits_are_frozen() {
         assert_eq!(perm::MANAGE_CHANNELS, 64);
         assert_eq!(perm::MANAGE_SERVER, 16384);
-        assert_eq!(perm::ALL, 32767);
-        assert_eq!(perm::MEMBER_DEFAULT, 3);
+        // Part 1 values are unchanged.
+        assert_eq!(perm::SEE_CHANNEL, 1);
+        assert_eq!(perm::MANAGE_INVITES, 8192);
+    }
+
+    #[test]
+    fn version_and_perm_bits_part_2() {
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 2);
+        assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
+        assert_eq!(perm::ALL, 65535);
+        assert_eq!(perm::MEMBER_DEFAULT, 7);
+    }
+
+    #[test]
+    fn voice_join_wire_shape() {
+        let f = ClientFrame { req: 3, msg: ClientMsg::VoiceJoin { channel_id: "c".into(), sid: "00112233aabbccdd".into(), kem_pub: "k".into(), kem_sig: "s".into() } };
+        assert_eq!(
+            serde_json::to_string(&f).unwrap(),
+            r#"{"req":3,"t":"voice_join","channel_id":"c","sid":"00112233aabbccdd","kem_pub":"k","kem_sig":"s"}"#
+        );
+    }
+
+    #[test]
+    fn snapshot_tracks_voice_state() {
+        let mut s = snap();
+        let st = voice_state("a", "ch1");
+        assert!(s.apply(&ServerMsg::VoiceState { user_id: "a".into(), state: Some(st.clone()) }));
+        assert_eq!(s.voice, vec![st]);
+        assert!(s.apply(&ServerMsg::ChannelDeleted { id: "ch1".into() }));
+        assert!(s.voice.is_empty());
+        // upsert replaces, None removes, MemberLeft removes.
+        let mut m = voice_state("a", "ch2");
+        s.apply(&ServerMsg::VoiceState { user_id: "a".into(), state: Some(m.clone()) });
+        m.muted = true;
+        s.apply(&ServerMsg::VoiceState { user_id: "a".into(), state: Some(m.clone()) });
+        assert_eq!(s.voice, vec![m]);
+        s.apply(&ServerMsg::VoiceState { user_id: "a".into(), state: None });
+        assert!(s.voice.is_empty());
+        s.apply(&ServerMsg::VoiceState { user_id: "b".into(), state: Some(voice_state("b", "ch2")) });
+        assert!(s.apply(&ServerMsg::MemberLeft { user_id: "b".into() }));
+        assert!(s.voice.is_empty());
     }
 
     #[test]
