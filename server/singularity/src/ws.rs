@@ -470,12 +470,18 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
         let _ = old.send(error(None, ERR_SUPERSEDED, "signed in from another connection"));
     }
 
-    // Events pushed after `attach` wait in `rx` until Welcome is written, so
-    // Welcome is always first; re-applying one already in the snapshot is idempotent.
-    // The Welcome write is still part of the handshake, so it is bounded by its deadline.
+    // `attach` MUST come before the snapshot: every presence change of
+    // another user after this point is queued in `rx`, so a user announced
+    // after the snapshot still reaches us as Presence{true}, and a departure
+    // after it as Presence{false}. Queued events wait until Welcome is
+    // written, so Welcome is always first; re-applying one already in the
+    // snapshot is idempotent. The Welcome write is still part of the
+    // handshake, so it is bounded by its deadline.
+    // Others count as online only once announced (`Hub::is_online`); the
+    // connecting user is not announced yet but is online in its own view.
     let hub = st.hub.clone();
     let uid = user_id.clone();
-    let snap = st.db.call(move |c| Ok(store::snapshot(c, &uid, &|id| hub.is_online(id))?)).await;
+    let snap = st.db.call(move |c| Ok(store::snapshot(c, &uid, &|id| id == uid || hub.is_online(id))?)).await;
     let welcomed = match snap {
         Ok(snapshot) => conn.send(&ServerMsg::Welcome { user_id: user_id.clone(), snapshot }).await,
         Err(e) => {
@@ -494,10 +500,11 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     } else {
         drop(guard);
         // The member exists in the DB even though its Welcome failed: the
-        // others still learn about it (a later login only sends Presence).
-        // If this was the arrival, the detach below announces the departure.
+        // others still learn about it (a later login only sends Presence),
+        // as offline unless a successor has announced it. Nothing is
+        // announced, so the detach below stays silent.
         if let Joined::Registered(member) = joined {
-            st.hub.announce_member(conn_id, member);
+            st.hub.upsert_member(member);
         }
     }
 

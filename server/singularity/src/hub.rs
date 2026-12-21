@@ -29,6 +29,10 @@ struct Inner {
 }
 
 impl Inner {
+    fn online(&self, user_id: &str) -> bool {
+        self.conns.get(user_id).is_some_and(|e| e.announced)
+    }
+
     fn send_except(&self, user_id: &str, msg: &ServerMsg) {
         for (uid, e) in &self.conns {
             if uid != user_id {
@@ -48,7 +52,15 @@ impl Hub {
         Self::default()
     }
 
+    /// The presence other members are told about: an entry exists AND its
+    /// arrival has been announced. The single definition of "online" for
+    /// everything reported to others (events and snapshots).
     pub fn is_online(&self, user_id: &str) -> bool {
+        self.inner.lock().unwrap().online(user_id)
+    }
+
+    /// Whether any connection is attached for the user, announced or not.
+    pub fn is_attached(&self, user_id: &str) -> bool {
         self.inner.lock().unwrap().conns.contains_key(user_id)
     }
 
@@ -79,8 +91,7 @@ impl Hub {
     /// Tells everyone else about a newly registered member, under one lock.
     /// If `id` is current and unannounced this is the user's arrival: sent
     /// with `online: true` and the entry is marked announced (returns true).
-    /// Otherwise the member still has to become known, so it is sent with
-    /// `online` = whatever the hub holds at this moment (returns false).
+    /// Otherwise it is [`Hub::upsert_member`] (returns false).
     pub fn announce_member(&self, id: ConnId, mut member: Member) -> bool {
         let mut g = self.inner.lock().unwrap();
         let arrival = match g.conns.get_mut(&member.user_id) {
@@ -90,10 +101,19 @@ impl Hub {
             }
             _ => false,
         };
-        member.online = arrival || g.conns.contains_key(&member.user_id);
+        member.online = arrival || g.online(&member.user_id);
         let user_id = member.user_id.clone();
         g.send_except(&user_id, &ServerMsg::MemberUpserted { member });
         arrival
+    }
+
+    /// Sends `MemberUpserted` to everyone else with `online` = [`Hub::is_online`]
+    /// read under the same lock; never announces an arrival.
+    pub fn upsert_member(&self, mut member: Member) {
+        let g = self.inner.lock().unwrap();
+        member.online = g.online(&member.user_id);
+        let user_id = member.user_id.clone();
+        g.send_except(&user_id, &ServerMsg::MemberUpserted { member });
     }
 
     /// Removes it only if `id` is still the current connection. Returns true if the user went offline.
@@ -155,7 +175,8 @@ mod tests {
         let (tx2, _rx2) = chan();
         let (_id1, old) = hub.attach("a", tx1);
         assert!(old.is_none());
-        assert!(hub.is_online("a"));
+        assert!(hub.is_attached("a"));
+        assert!(!hub.is_online("a"), "online for others only once announced");
         let (_id2, old) = hub.attach("a", tx2);
         let old = old.expect("first sender is handed back");
         old.send(ServerMsg::Pong { req: 9 }).unwrap();
@@ -170,11 +191,11 @@ mod tests {
         let (id1, _) = hub.attach("a", tx1);
         let (id2, _) = hub.attach("a", tx2);
         assert!(!hub.detach("a", id1));
-        assert!(hub.is_online("a"));
+        assert!(hub.is_attached("a"));
         hub.send_to("a", ServerMsg::Pong { req: 1 });
         assert_eq!(rx2.try_recv().unwrap(), ServerMsg::Pong { req: 1 });
         assert!(hub.detach("a", id2));
-        assert!(!hub.is_online("a"));
+        assert!(!hub.is_attached("a"));
         assert!(!hub.detach("a", id2));
     }
 
@@ -298,10 +319,56 @@ mod tests {
         let (a3, _) = hub.attach("a", t3);
         assert!(hub.announce("a", a3, &online("a")));
         assert!(hub.detach_offline("a", a3));
-        let _ = rw.try_recv();
-        let _ = rw.try_recv();
+        assert_eq!(rw.try_recv().unwrap(), online("a"));
+        assert_eq!(rw.try_recv().unwrap(), ServerMsg::Presence { user_id: "a".into(), online: false });
         assert!(!hub.announce_member(a2, member("a")));
         assert!(!upserted_online(&mut rw));
+        assert!(rw.try_recv().is_err());
+    }
+
+    /// Folds what a watcher received into its view of `user`'s presence.
+    fn view(rx: &mut mpsc::UnboundedReceiver<ServerMsg>, user: &str) -> Option<bool> {
+        let mut seen = None;
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                ServerMsg::MemberUpserted { member } if member.user_id == user => seen = Some(member.online),
+                ServerMsg::Presence { user_id, online } if user_id == user => seen = Some(online),
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    /// R registered, L logged in on top before announcing; R's upsert must
+    /// not count L's unannounced entry, or L's silent departure leaves the
+    /// others with the member online for good.
+    #[test]
+    fn unannounced_successor_does_not_count_as_online() {
+        let hub = Hub::new();
+        let (tw, mut rw) = chan();
+        hub.attach("w", tw);
+        let (tr, _rr) = chan();
+        let (tl, _rl) = chan();
+        let (r, _) = hub.attach("a", tr);
+        let (l, _) = hub.attach("a", tl);
+        assert!(!hub.announce_member(r, member("a")));
+        assert!(hub.detach_offline("a", l));
+        assert_eq!(view(&mut rw, "a"), Some(false));
+    }
+
+    /// R's Welcome failed while R is current: the member becomes known as
+    /// offline, stays unannounced, and its departure is silent.
+    #[test]
+    fn upsert_member_without_arrival_is_offline_and_silent() {
+        let hub = Hub::new();
+        let (tw, mut rw) = chan();
+        hub.attach("w", tw);
+        let (tr, _rr) = chan();
+        let (r, _) = hub.attach("a", tr);
+        hub.upsert_member(member("a"));
+        assert!(!upserted_online(&mut rw));
+        assert!(!hub.is_online("a"));
+        assert!(hub.detach_offline("a", r));
         assert!(rw.try_recv().is_err());
     }
 
