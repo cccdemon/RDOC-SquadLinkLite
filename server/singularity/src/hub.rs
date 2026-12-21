@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use singularity_protocol::{Member, ServerMsg};
+use singularity_protocol::{Member, ServerMsg, ERR_LEFT};
 use tokio::sync::mpsc;
 
 /// Identifies one connection, so a superseded connection's cleanup cannot
@@ -128,15 +128,30 @@ impl Hub {
         }
     }
 
-    /// The member left for good: sends `MemberLeft` to everyone else and marks
-    /// the entry as not announced, so the disconnect that follows does not
-    /// report the departed user as `Presence{false}`. One critical section.
-    pub fn member_left(&self, user_id: &str) {
+    /// The member left for good (called right after the departure committed):
+    /// removes the user's entry, so no later broadcast reaches it and the
+    /// disconnect that follows reports nothing (no `Presence{false}` after
+    /// `MemberLeft`), and sends `MemberLeft` to everyone else. If the entry is
+    /// not `own` (the leaving connection was superseded while its `Leave` was
+    /// in flight), that other connection is sent the terminal `left` error,
+    /// so it closes: a departed user keeps no authenticated socket. One
+    /// critical section.
+    pub fn member_left(&self, user_id: &str, own: ConnId) {
         let mut g = self.inner.lock().unwrap();
-        if let Some(e) = g.conns.get_mut(user_id) {
-            e.announced = false;
+        if let Some(e) = g.conns.remove(user_id) {
+            if e.id != own {
+                let _ = e.tx.send(ServerMsg::Error { req: None, code: ERR_LEFT.to_string(), text: "left the server".to_string() });
+            }
         }
         g.send_except(user_id, &ServerMsg::MemberLeft { user_id: user_id.to_string() });
+    }
+
+    /// Removes the entry if `id` is still current, announcing nothing even if
+    /// it was announced (or inherited the announcement). For a connection
+    /// refused because its user has left: the departure is reported once, by
+    /// [`Hub::member_left`]. Returns whether it removed the entry.
+    pub fn detach_silent(&self, user_id: &str, id: ConnId) -> bool {
+        Self::remove(&mut self.inner.lock().unwrap(), user_id, id).is_some()
     }
 
     /// Removes it only if `id` is still the current connection. Returns true if the user went offline.
@@ -449,10 +464,67 @@ mod tests {
         hub.announce("a", a, &ServerMsg::Pong { req: 0 });
         let _ = w.try_recv();
         let _ = a_rx.try_recv();
-        hub.member_left("a");
+        hub.member_left("a", a);
         assert_eq!(w.try_recv().unwrap(), ServerMsg::MemberLeft { user_id: "a".into() });
         assert!(a_rx.try_recv().is_err(), "the leaver gets no event about itself");
-        assert!(hub.detach_offline("a", a), "still reported as gone, for last_seen");
+        assert!(!hub.is_attached("a"), "the entry is gone at once");
+        assert!(!hub.detach_offline("a", a), "the leaver's own cleanup finds nothing");
         assert!(w.try_recv().is_err(), "no Presence after MemberLeft");
+        hub.broadcast(&ServerMsg::Pong { req: 1 });
+        assert!(a_rx.try_recv().is_err(), "a departed user receives no broadcast");
+    }
+
+    fn left_error(m: ServerMsg) -> bool {
+        matches!(m, ServerMsg::Error { req: None, code, .. } if code == ERR_LEFT)
+    }
+
+    /// Path A: A1 is superseded by A2 while A1's `Leave` is already being
+    /// handled. `member_left` from A1 must remove A2's entry and tell A2 to
+    /// close; A2's late announcement and cleanup do nothing.
+    #[test]
+    fn member_left_from_a_superseded_connection_kicks_the_successor() {
+        let hub = Hub::new();
+        let (tw, mut w) = chan();
+        let (wid, _) = hub.attach("w", tw);
+        hub.announce("w", wid, &ServerMsg::Pong { req: 0 });
+        let (t1, mut r1) = chan();
+        let (t2, mut r2) = chan();
+        let (a1, _) = hub.attach("a", t1);
+        assert!(hub.announce("a", a1, &online("a")));
+        assert_eq!(w.try_recv().unwrap(), online("a"));
+        let (a2, old) = hub.attach("a", t2);
+        assert!(old.is_some());
+        // A1's Leave committed; A1 reports the departure.
+        hub.member_left("a", a1);
+        assert!(left_error(r2.try_recv().unwrap()), "the successor is told it has left");
+        assert!(r1.try_recv().is_err(), "the leaving connection gets its reply elsewhere");
+        assert_eq!(w.try_recv().unwrap(), ServerMsg::MemberLeft { user_id: "a".into() });
+        assert!(!hub.is_attached("a"));
+        // A2 had not announced yet: it never does now, and its cleanup is silent.
+        assert!(!hub.announce("a", a2, &online("a")));
+        assert!(!hub.detach_offline("a", a2));
+        assert!(!hub.detach_offline("a", a1));
+        hub.broadcast(&ServerMsg::Pong { req: 5 });
+        assert!(r2.try_recv().is_err(), "no broadcast reaches the successor");
+        assert_eq!(w.try_recv().unwrap(), ServerMsg::Pong { req: 5 });
+        assert!(w.try_recv().is_err(), "the watcher saw exactly one MemberLeft and nothing more about a");
+    }
+
+    #[test]
+    fn detach_silent_never_announces() {
+        let hub = Hub::new();
+        let (tw, mut w) = chan();
+        hub.attach("w", tw);
+        let (t1, _r1) = chan();
+        let (t2, _r2) = chan();
+        let (a1, _) = hub.attach("a", t1);
+        assert!(hub.announce("a", a1, &online("a")));
+        let _ = w.try_recv();
+        let (a2, _) = hub.attach("a", t2);
+        assert!(hub.is_online("a"), "a2 inherited the announcement");
+        assert!(!hub.detach_silent("a", a1), "stale id");
+        assert!(hub.detach_silent("a", a2));
+        assert!(!hub.is_attached("a"));
+        assert!(w.try_recv().is_err(), "no Presence");
     }
 }

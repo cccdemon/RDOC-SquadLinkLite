@@ -1,11 +1,13 @@
 // The server-mode switch as App.tsx sees it: the persisted on/off flag
 // (localStorage "sa.servermode", default off), whether this build supports it
 // (`sg_supported`, the only sg_* command sent while the mode is off), and the
-// routing of `subraum://s/…` deep links.
+// routing of `subraum://s/…` deep links. Switching the mode off sends
+// `sg_lock` once: every server is disconnected and the vault locked again.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { parseServerLink, type ServerLink } from "../lib/singularity";
+import { errorText, parseServerLink, type ServerLink } from "../lib/singularity";
+import { asCode } from "./common";
 
 const KEY = "sa.servermode";
 export const NEEDS_SERVER_MODE = "Dieser Link braucht den Server-Modus (Einstellungen → Server-Modus).";
@@ -61,13 +63,36 @@ export function useServerMode(notice: (text: string) => void): ServerMode {
   const noticeRef = useRef(notice);
   noticeRef.current = notice;
 
+  const onRef = useRef(on);
+  onRef.current = on;
   const setOn = useCallback((v: boolean) => {
-    setOnState(v);
-    try {
-      localStorage.setItem(KEY, v ? "1" : "0");
-    } catch {
-      /* ignore */
+    const store = (x: boolean) => {
+      setOnState(x);
+      try {
+        localStorage.setItem(KEY, x ? "1" : "0");
+      } catch {
+        /* ignore */
+      }
+    };
+    if (v || !onRef.current) {
+      store(v);
+      return;
     }
+    // Switching off: disconnect every server and lock the vault first. If
+    // the shell refuses (an identity held only in memory cannot be written),
+    // the switch stays on and the reason is shown.
+    invoke("sg_lock")
+      .then(() => store(false))
+      .catch((e: unknown) => {
+        const code = asCode(e);
+        if (code === "unavailable") {
+          store(false); // nothing was ever running
+          return;
+        }
+        const text = errorText(code);
+        noticeRef.current(text);
+        setShellNotice(text);
+      });
   }, []);
 
   const route = useCallback((raw: string): boolean => {

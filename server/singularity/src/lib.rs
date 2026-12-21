@@ -57,6 +57,12 @@ pub struct Running {
     server: tokio::task::JoinHandle<std::io::Result<()>>,
     stop: watch::Sender<bool>,
     alive: mpsc::Receiver<()>,
+    /// The live hub and the pause points, so tests can force interleavings
+    /// and check who is attached.
+    #[cfg(test)]
+    pub(crate) hub: Hub,
+    #[cfg(test)]
+    pub(crate) hooks: Arc<ws::Hooks>,
 }
 
 impl Running {
@@ -157,9 +163,12 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     let (stop, stop_rx) = watch::channel(false);
     let (alive_tx, alive) = mpsc::channel(1);
     let gate = Gate::new();
+    let hub = Hub::new();
+    #[cfg(test)]
+    let hooks = Arc::new(ws::Hooks::default());
     let state = Arc::new(AppState {
         db: db.clone(),
-        hub: Hub::new(),
+        hub: hub.clone(),
         throttle: Throttle::new(IP_MAX_FAILURES, IP_WINDOW),
         gate: gate.clone(),
         password: cfg.server_password.clone(),
@@ -168,6 +177,8 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         limits,
         shutdown: stop_rx,
         _alive: alive_tx,
+        #[cfg(test)]
+        hooks: hooks.clone(),
     });
     let app = ws::router(state).into_make_service_with_connect_info::<SocketAddr>();
     let handle = axum_server::Handle::new();
@@ -187,6 +198,10 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         server,
         stop,
         alive,
+        #[cfg(test)]
+        hub,
+        #[cfg(test)]
+        hooks,
     })
 }
 

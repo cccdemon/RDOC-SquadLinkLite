@@ -3,7 +3,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { cleanName, errorPayload, errorText, type ChannelKind } from "../lib/singularity";
+import { cleanName, errorPayload, errorText, fileErrorText, type ChannelKind } from "../lib/singularity";
 
 /** The `call` of useSingularity: invoke wrapper that rejects with the shell's
  *  error string. */
@@ -22,12 +22,20 @@ export function groupHex(hex: string): string {
 /** One error (or the neutral `busy` hint) under a form. The payload of the
  *  prefixed forms is shown in mono below the sentence: the text of
  *  `error:<text>`, the grouped fingerprint of `cert-untrusted:` / `cert-changed:`. */
-export function ErrorLine({ code }: { code: string | null }) {
+/** What removing a server only from this device does (ServerMenu's
+ *  "Nur lokal entfernen" and the certificate notice's "Server entfernen"). */
+export const LOCAL_REMOVE_TEXT =
+  "Der Server wird nur aus deiner Liste entfernt. Deine Identität für diesen Server wird hier gelöscht; deine Mitgliedschaft auf dem Server bleibt bestehen. Ohne Export kommst du nicht mehr als dieselbe Person zurück.";
+
+/** `file`: the code comes from an identity file being imported or exported,
+ *  so the vault codes speak of the file (`fileErrorText`). */
+export function ErrorLine({ code, file }: { code: string | null; file?: boolean }) {
   if (!code) return null;
+  const text = file ? fileErrorText : errorText;
   if (isBusy(code)) {
     return (
       <div className="sg-hint" role="status">
-        {errorText(code)}
+        {text(code)}
       </div>
     );
   }
@@ -35,7 +43,7 @@ export function ErrorLine({ code }: { code: string | null }) {
   const isFp = code.startsWith("cert-");
   return (
     <div className="err sg-err" role="alert">
-      {errorText(code)}
+      {text(code)}
       {payload && <div className="sg-errdetail">{isFp ? groupHex(payload) : payload}</div>}
     </div>
   );

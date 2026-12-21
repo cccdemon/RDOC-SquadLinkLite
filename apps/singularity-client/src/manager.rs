@@ -5,6 +5,15 @@
 //! shared [`ServerView`]. Vault mutations are serialised (one lock around
 //! "change a copy → seal → write_atomic") and the in-memory state is replaced
 //! only after the write succeeded.
+//!
+//! Keystore note: `Manager::new`/`new_with`, `vault_status`, `vault_create`,
+//! `vault_unlock`, `vault_change_passphrase`, `vault_set_remember` and `lock`
+//! may call the OS keystore. On Linux the keystore (Secret Service via zbus)
+//! panics when it is called on a tokio runtime worker thread or inside
+//! `Handle::block_on` ("Cannot start a runtime from within a runtime"). Callers
+//! must run them off the runtime: on a blocking-pool thread with only the
+//! runtime handle entered, and async ones polled there by
+//! `futures::executor::block_on` (what the Tauri shell's `pooled` does).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -16,7 +25,9 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::Serialize;
-use singularity_protocol::{is_terminal, login_payload, ERR_LEFT, ERR_TOO_MANY_ATTEMPTS, register_payload, ClientFrame, ClientMsg, ServerMsg, Snapshot};
+use singularity_protocol::{
+    clean_name, is_terminal, login_payload, register_payload, ClientFrame, ClientMsg, ServerMsg, Snapshot, ERR_LEFT, ERR_TOO_MANY_ATTEMPTS,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -25,7 +36,7 @@ use zeroize::Zeroizing;
 use crate::conn::{backoff, msg_kind, open, ConnectError, Socket, PING_EVERY, REQUEST_TIMEOUT};
 use crate::identity::Identity;
 use crate::keystore::Keystore;
-use crate::tls::{parse_pin, server_url_ok};
+use crate::tls::{parse_pin, server_url_ok, url_host};
 use crate::vault::{self, ServerEntry, VaultData, VaultError, VAULT_FILE};
 
 /// How long a prepared join stays usable.
@@ -39,6 +50,12 @@ pub const ERR_BAD_IDENTITY: &str = "bad-identity";
 /// Delay before reconnecting after the server answered `too-many-attempts`
 /// (its throttle is temporary, so this is not a stop).
 pub const THROTTLED_RETRY: Duration = Duration::from_secs(60);
+/// At most one vault write per server for a changed server name in this
+/// interval (the latest name wins), so a server sending many `ServerRenamed`
+/// cannot make the client run Argon2 and rewrite the vault in a loop.
+pub const NAME_WRITE_EVERY: Duration = Duration::from_secs(5);
+/// Shown when neither the server's name nor the URL host is a valid name.
+const FALLBACK_NAME: &str = "Server";
 const CMD_QUEUE: usize = 32;
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
@@ -121,6 +138,13 @@ pub enum SgError {
 
 fn other(s: &str) -> SgError {
     SgError::Other(s.to_string())
+}
+
+/// The name to store and show for a server: the server-supplied `raw` only if
+/// it passes `clean_name` (the server is not trusted to have checked it),
+/// otherwise the host of `url`.
+pub fn display_name(raw: &str, url: &str) -> String {
+    clean_name(raw).or_else(|| url_host(url).and_then(|h| clean_name(&h))).unwrap_or_else(|| FALLBACK_NAME.to_string())
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -207,6 +231,17 @@ struct Shared {
     throttled_retry: Duration,
 }
 
+/// Debounce state of one server's name write.
+#[derive(Default)]
+struct NameSync {
+    /// The newest name not yet handed to a write.
+    latest: Option<String>,
+    /// A write task is waiting.
+    scheduled: bool,
+    /// When the last write was started.
+    last: Option<Instant>,
+}
+
 struct ServerHandle {
     tx: mpsc::Sender<Cmd>,
     shared: Arc<Shared>,
@@ -229,6 +264,12 @@ struct Inner {
     /// the next successful write.
     unsaved: Mutex<HashSet<String>>,
     throttled_retry: Mutex<Duration>,
+    /// Debounced server-name writes, per server_id.
+    names: Mutex<HashMap<String, NameSync>>,
+    name_every: Mutex<Duration>,
+    /// Successful vault writes by `mutate` (tests count them).
+    #[cfg(test)]
+    writes: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for Inner {
@@ -252,10 +293,13 @@ fn join_err(e: tokio::task::JoinError) -> SgError {
 }
 
 impl Manager {
+    /// Reads the keystore (whether a passphrase is remembered): see the
+    /// keystore note in the module docs, call it off the runtime.
     pub fn new(dir: PathBuf, keystore: Arc<dyn Keystore>, sink: Sink) -> Manager {
         Manager::new_with(dir, keystore, sink, PENDING_TTL)
     }
 
+    /// Like [`Manager::new`] (same keystore note), with the pending-join TTL.
     pub fn new_with(dir: PathBuf, keystore: Arc<dyn Keystore>, sink: Sink, pending_ttl: Duration) -> Manager {
         let state = match dir.join(VAULT_FILE).try_exists() {
             Ok(false) => VaultState::Absent,
@@ -277,6 +321,10 @@ impl Manager {
                 pending: Mutex::new(Pending::default()),
                 unsaved: Mutex::new(HashSet::new()),
                 throttled_retry: Mutex::new(THROTTLED_RETRY),
+                names: Mutex::new(HashMap::new()),
+                name_every: Mutex::new(NAME_WRITE_EVERY),
+                #[cfg(test)]
+                writes: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -317,6 +365,8 @@ impl Manager {
         };
         let r = f(&mut data)?;
         vault::write_atomic(&self.vault_path(), &vault::seal(&data, &pass))?;
+        #[cfg(test)]
+        self.inner.writes.fetch_add(1, Ordering::SeqCst);
         *lock(&self.inner.vault) = VaultState::Unlocked { pass, data };
         self.mark_saved();
         Ok(r)
@@ -353,6 +403,12 @@ impl Manager {
         *lock(&self.inner.throttled_retry) = d;
     }
 
+    /// Test knob: the server-name write interval.
+    #[cfg(test)]
+    fn set_name_every(&self, d: Duration) {
+        *lock(&self.inner.name_every) = d;
+    }
+
     /// `mutate` off the async threads (sealing runs Argon2).
     async fn mutate_async<R: Send + 'static>(&self, f: impl FnOnce(&mut VaultData) -> Result<R, SgError> + Send + 'static) -> Result<R, SgError> {
         let m = self.clone();
@@ -370,6 +426,8 @@ impl Manager {
         ok
     }
 
+    /// Asks the keystore whether it is available: keystore note in the module
+    /// docs.
     pub fn vault_status(&self) -> VaultStatus {
         let (exists, unlocked) = match &*lock(&self.inner.vault) {
             VaultState::Absent => (false, false),
@@ -385,7 +443,8 @@ impl Manager {
     }
 
     /// Creates an empty vault. Refuses if a vault file exists (or existed
-    /// when the manager started), whatever its state.
+    /// when the manager started), whatever its state. With `remember` it
+    /// writes the keystore: keystore note in the module docs.
     pub async fn vault_create(&self, passphrase: &str, remember: bool) -> Result<(), SgError> {
         if passphrase.is_empty() {
             return Err(other("passphrase must not be empty"));
@@ -414,7 +473,8 @@ impl Manager {
     }
 
     /// Opens the vault (`None`: with the remembered passphrase) and starts
-    /// a connection per server.
+    /// a connection per server. Reads/writes the keystore: keystore note in
+    /// the module docs.
     pub async fn vault_unlock(&self, passphrase: Option<&str>, remember: bool) -> Result<(), SgError> {
         let pass = match passphrase {
             Some(p) => Zeroizing::new(p.to_string()),
@@ -471,6 +531,8 @@ impl Manager {
         }
     }
 
+    /// Reseals under `new`; updates a remembered passphrase in the keystore:
+    /// keystore note in the module docs.
     pub async fn vault_change_passphrase(&self, old: &str, new: &str) -> Result<(), SgError> {
         if new.is_empty() {
             return Err(other("passphrase must not be empty"));
@@ -498,6 +560,7 @@ impl Manager {
         Ok(())
     }
 
+    /// Writes or clears the keystore entry: keystore note in the module docs.
     pub fn vault_set_remember(&self, on: bool) -> Result<(), SgError> {
         let pass = match &*lock(&self.inner.vault) {
             VaultState::Unlocked { pass, .. } => pass.clone(),
@@ -510,6 +573,65 @@ impl Manager {
         } else {
             Err(other("the keystore is not available"))
         }
+    }
+
+    /// Locks the vault again (server mode switched off): stops every server
+    /// task (their waiting requests fail with `Offline`), drops and zeroizes
+    /// the prepared joins, the in-memory passphrase and vault data, and goes
+    /// back to `Locked` (`Absent` if there is no vault file). Emits `Removed`
+    /// for every server, then one `Vault` event, so a UI folding the events
+    /// ends with an empty server list and a locked vault. The keystore entry
+    /// (a remembered passphrase) is left as it is.
+    ///
+    /// An identity held only in memory (`saved == false`) would be lost by
+    /// locking: the vault is written first, and if that fails the error is
+    /// returned and nothing is locked. Refused while a join is in flight (its
+    /// identity is not in the vault yet). A vault that is not unlocked stays
+    /// in its state; `Ok` either way.
+    ///
+    /// Blocking: may seal the vault (Argon2) and reads the keystore (keystore
+    /// note in the module docs); call it on a blocking thread.
+    pub fn lock(&self) -> Result<(), SgError> {
+        if !lock(&self.inner.pending).joining.is_empty() {
+            return Err(other("a join is in progress"));
+        }
+        let w = lock(&self.inner.write);
+        if !lock(&self.inner.unsaved).is_empty() {
+            let unlocked = match &*lock(&self.inner.vault) {
+                VaultState::Unlocked { pass, data } => Some((pass.clone(), data.clone())),
+                _ => None,
+            };
+            if let Some((pass, data)) = unlocked {
+                vault::write_atomic(&self.vault_path(), &vault::seal(&data, &pass))?;
+                self.mark_saved();
+            }
+        }
+        let servers: Vec<(String, ServerHandle)> = std::mem::take(&mut *lock(&self.inner.servers)).into_iter().collect();
+        let pending = std::mem::take(&mut lock(&self.inner.pending).entries);
+        lock(&self.inner.names).clear();
+        let old = {
+            let mut g = lock(&self.inner.vault);
+            if matches!(*g, VaultState::Unlocked { .. }) {
+                let next = match self.vault_path().try_exists() {
+                    Ok(false) => VaultState::Absent,
+                    _ => VaultState::Locked,
+                };
+                Some(std::mem::replace(&mut *g, next))
+            } else {
+                None
+            }
+        };
+        drop(w);
+        // Zeroized on drop: the passphrase (Zeroizing), every stored entry's
+        // keys (ServerEntry is ZeroizeOnDrop), the prepared identities.
+        drop(old);
+        drop(pending);
+        for (id, h) in servers {
+            stop(h);
+            self.emit(ClientEvent::Removed { server_id: id });
+        }
+        self.emit_vault();
+        Ok(())
     }
 
     pub fn state(&self) -> Vec<ServerView> {
@@ -528,11 +650,13 @@ impl Manager {
     /// Starts (or restarts) the task for `entry`; `first` hands over a socket
     /// that is already past `Welcome`.
     fn start_server(&self, entry: ServerEntry, first: Option<(Socket, Snapshot)>) -> Result<(), SgError> {
+        // A locked manager runs no connections (`lock` may have raced a caller).
+        self.check_unlocked()?;
         let view = ServerView {
             server_id: entry.server_id.clone(),
             url: entry.url.clone(),
             cert_sha256: entry.cert_sha256.clone(),
-            server_name: entry.server_name.clone(),
+            server_name: display_name(&entry.server_name, &entry.url),
             user_id: entry.user_id.clone(),
             conn: ConnState::Connecting,
             snapshot: None,
@@ -596,6 +720,7 @@ impl Manager {
         }
         let identity = Identity::generate();
         let fingerprint = identity.fingerprint();
+        let url_for_name = url.clone();
         let p = PendingJoin {
             url,
             pin: pin.clone(),
@@ -610,7 +735,7 @@ impl Manager {
             pending,
             fingerprint,
             server_id: ch.server_id,
-            server_name: ch.server_name,
+            server_name: display_name(&ch.server_name, &url_for_name),
             cert_sha256: pin,
             has_owner: ch.has_owner,
             password_required: ch.password_required,
@@ -706,7 +831,7 @@ impl Manager {
                     cert_sha256: p.pin.clone(),
                     server_id: p.server_id.clone(),
                     server_pub: p.server_pub.clone(),
-                    server_name: snapshot.server_name.clone(),
+                    server_name: display_name(&snapshot.server_name, &p.url),
                     user_id,
                     name: my_name,
                     sign_sk: (*sign_sk).clone(),
@@ -807,9 +932,15 @@ impl Manager {
     }
 
     /// Restarts the connection of a server that is `Stopped` (e.g. after
-    /// `superseded`) or `Offline` (including the wait after
-    /// `too-many-attempts`). No-op while `Connecting`/`Online`; a
-    /// `CertChanged` server needs `accept_cert`.
+    /// `superseded`), `Offline` (including the wait after
+    /// `too-many-attempts`) or `CertChanged`. No-op while
+    /// `Connecting`/`Online`.
+    ///
+    /// For `CertChanged` this is "try again", never "accept": the task restarts
+    /// with the UNCHANGED stored pin (or WebPKI), so a certificate that is fine
+    /// again (a captive portal or TLS-inspecting proxy gone) comes back online,
+    /// and one that is still wrong lands in `CertChanged` again. Trusting the
+    /// new certificate is only ever `accept_cert`.
     ///
     /// Takes the manager's locks only (no vault write), but is sync like the
     /// other management calls; from async code prefer `spawn_blocking`.
@@ -821,8 +952,7 @@ impl Manager {
         let conn = lock(&self.inner.servers).get(server_id).map(|h| lock(&h.shared.view).conn.clone());
         match conn {
             Some(ConnState::Connecting | ConnState::Online) => Ok(()),
-            Some(ConnState::CertChanged { .. }) => Err(other("the certificate changed: accept it first")),
-            Some(ConnState::Offline | ConnState::Stopped { .. }) | None => self.start_server(entry, None),
+            Some(ConnState::Offline | ConnState::Stopped { .. } | ConnState::CertChanged { .. }) | None => self.start_server(entry, None),
         }
     }
 
@@ -983,21 +1113,29 @@ impl Shared {
         self.emit_view();
     }
 
-    fn online(&self, snapshot: Snapshot, stored_name: &str) {
-        let name = snapshot.server_name.clone();
-        {
+    fn online(&self, mut snapshot: Snapshot, stored_name: &str) {
+        let name = {
             let mut v = lock(&self.view);
+            let name = display_name(&snapshot.server_name, &v.url);
+            snapshot.server_name = name.clone();
             v.conn = ConnState::Online;
             v.server_name = name.clone();
             v.snapshot = Some(snapshot);
-        }
+            name
+        };
         self.emit_view();
         if name != stored_name {
             self.persist_name(name);
         }
     }
 
-    fn apply(&self, msg: ServerMsg) {
+    fn apply(&self, mut msg: ServerMsg) {
+        // The server's name passes `clean_name` before it reaches the view,
+        // the UI (the Delta carries the cleaned name) or the vault.
+        if let ServerMsg::ServerRenamed { name } = &mut msg {
+            let url = lock(&self.view).url.clone();
+            *name = display_name(name, &url);
+        }
         let renamed = match &msg {
             ServerMsg::ServerRenamed { name } => Some(name.clone()),
             _ => None,
@@ -1019,22 +1157,51 @@ impl Shared {
         }
     }
 
-    /// Stores a new server name in the vault (in the background).
+    /// Stores a new server name in the vault, in the background and
+    /// debounced: at most one write per `NAME_WRITE_EVERY` per server, the
+    /// latest name wins, and a name equal to the stored one writes nothing.
     fn persist_name(&self, name: String) {
         let Some(inner) = self.mgr.upgrade() else { return };
-        let m = Manager { inner };
-        let id = self.server_id.clone();
-        tokio::task::spawn_blocking(move || {
-            let r = m.mutate(|d| match d.servers.iter_mut().find(|e| e.server_id == id) {
-                Some(e) if e.server_name != name => {
-                    e.server_name = name;
-                    Ok(())
-                }
-                _ => Err(SgError::Other("unchanged".into())),
-            });
-            if let Err(e) = r {
-                tracing::debug!("server name not stored: {e}");
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let delay = {
+            let every = *lock(&inner.name_every);
+            let mut names = lock(&inner.names);
+            let s = names.entry(self.server_id.clone()).or_default();
+            s.latest = Some(name);
+            if s.scheduled {
+                return;
             }
+            s.scheduled = true;
+            s.last.map(|t| (t + every).saturating_duration_since(Instant::now())).unwrap_or(Duration::ZERO)
+        };
+        let weak = Arc::downgrade(&inner);
+        drop(inner);
+        let id = self.server_id.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(inner) = weak.upgrade() else { return };
+            let name = {
+                let mut names = lock(&inner.names);
+                let Some(s) = names.get_mut(&id) else { return }; // cleared by `lock`
+                s.scheduled = false;
+                s.last = Some(Instant::now());
+                s.latest.take()
+            };
+            let Some(name) = name else { return };
+            let m = Manager { inner };
+            let _ = tokio::task::spawn_blocking(move || {
+                let r = m.mutate(|d| match d.servers.iter_mut().find(|e| e.server_id == id) {
+                    Some(e) if e.server_name != name => {
+                        e.server_name = name;
+                        Ok(())
+                    }
+                    _ => Err(SgError::Other("unchanged".into())),
+                });
+                if let Err(e) = r {
+                    tracing::debug!("server name not stored: {e}");
+                }
+            })
+            .await;
         });
     }
 }
@@ -1722,6 +1889,46 @@ mod tests {
         run.shutdown().await;
     }
 
+    /// "Erneut versuchen" on a certificate change retries with the stored pin
+    /// and never trusts anything: a still-wrong certificate stays a change,
+    /// the original one brings the server back.
+    #[tokio::test]
+    async fn reconnect_after_a_certificate_change_keeps_the_pin() {
+        let port = free_port();
+        let sd = tempfile::tempdir().unwrap();
+        let run = server_at(sd.path(), port, true).await;
+        let old = run.cert_sha256.clone().unwrap();
+        let mut t = unlocked().await;
+        let id = join_pinned(&mut t, &run, "Deimos", Some(old.clone())).await;
+        run.shutdown().await;
+        // Keep the original certificate aside, serve a new one.
+        let (cert, key) = (sd.path().join("tls-cert.pem"), sd.path().join("tls-key.pem"));
+        let (cert_pem, key_pem) = (std::fs::read(&cert).unwrap(), std::fs::read(&key).unwrap());
+        std::fs::remove_file(&cert).unwrap();
+        std::fs::remove_file(&key).unwrap();
+        let run = server_at(sd.path(), port, true).await;
+        let new = run.cert_sha256.clone().unwrap();
+        let want = ConnState::CertChanged { expected: old.clone(), presented: new.clone() };
+        wait_for(&mut t.rx, 10, |e| is_conn(e, |c| *c == want)).await;
+        // Retry while the certificate is still the new one: a change again, nothing pinned.
+        t.m.reconnect(&id).unwrap();
+        wait_for(&mut t.rx, 5, |e| is_conn(e, |c| *c == ConnState::Connecting)).await;
+        wait_for(&mut t.rx, 10, |e| is_conn(e, |c| *c == want)).await;
+        assert_eq!(t.m.state()[0].cert_sha256, Some(old.clone()), "the stored pin is unchanged");
+        let bytes = vault::read(&t.dir.path().join(VAULT_FILE)).unwrap().unwrap();
+        assert_eq!(vault::open(&bytes, "pw").unwrap().servers[0].cert_sha256, Some(old.clone()));
+        // The original certificate is back: retry comes online.
+        run.shutdown().await;
+        std::fs::write(&cert, &cert_pem).unwrap();
+        std::fs::write(&key, &key_pem).unwrap();
+        let run = server_at(sd.path(), port, true).await;
+        assert_eq!(run.cert_sha256.clone().unwrap(), old);
+        t.m.reconnect(&id).unwrap();
+        wait_for(&mut t.rx, 10, online).await;
+        assert_eq!(t.m.state()[0].cert_sha256, Some(old));
+        run.shutdown().await;
+    }
+
     #[tokio::test]
     async fn different_server_on_the_same_address_is_refused() {
         let port = free_port();
@@ -2083,6 +2290,162 @@ mod tests {
         u.m.vault_create("old", false).await.unwrap();
         u.m.vault_change_passphrase("old", "new").await.unwrap();
         assert_eq!(u.ks.get(), None);
+    }
+
+    fn is_presence(ev: &ClientEvent, who: &str, on: bool) -> bool {
+        matches!(ev, ClientEvent::Delta { msg: ServerMsg::Presence { user_id, online }, .. } if user_id == who && *online == on)
+    }
+
+    /// Switching server mode off: every connection ends (the server sees the
+    /// member go offline), nothing is left in `state()`, the vault is locked;
+    /// unlocking brings everything back.
+    #[tokio::test]
+    async fn lock_disconnects_and_unlock_restores() {
+        let (run, _sd) = server(false).await;
+        let mut w = unlocked().await;
+        let id = join(&mut w, &run, "Watcher").await;
+        let mut t = unlocked().await;
+        join(&mut t, &run, "Deimos").await;
+        let me = t.m.state()[0].user_id.clone();
+        // A prepared join of another server is dropped too.
+        let (run2, _sd2) = server(false).await;
+        t.m.prepare_join(&run2.local_url(), None).await.unwrap();
+        assert_eq!(t.m.pending_count(), 1);
+        let m = t.m.clone();
+        tokio::task::spawn_blocking(move || m.lock()).await.unwrap().unwrap();
+        wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::Removed { server_id } if *server_id == id)).await;
+        wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::Vault { status } if !status.unlocked && status.exists)).await;
+        assert!(t.m.state().is_empty());
+        assert_eq!(t.m.pending_count(), 0);
+        assert!(!t.m.vault_status().unlocked);
+        assert!(matches!(t.m.request(&id, ClientMsg::Ping).await, Err(SgError::Locked)));
+        wait_for(&mut w.rx, 5, |e| is_presence(e, &me, false)).await;
+        assert!(none_within(&mut t.rx, 500, |e| matches!(e, ClientEvent::View { .. })).await, "no task is left running");
+        // Locking again is harmless.
+        t.m.lock().unwrap();
+        t.m.vault_unlock(Some("pw"), false).await.unwrap();
+        wait_for(&mut t.rx, 5, online).await;
+        wait_for(&mut w.rx, 5, |e| is_presence(e, &me, true)).await;
+        assert_eq!(t.m.state().len(), 1);
+        run.shutdown().await;
+        run2.shutdown().await;
+    }
+
+    /// An identity only held in memory is written before locking; if that
+    /// write fails, nothing is locked.
+    #[tokio::test]
+    async fn lock_with_an_unsaved_entry_and_a_failing_write_refuses() {
+        let (run, _sd) = server(false).await;
+        let mut t = unlocked().await;
+        let vault_path = t.dir.path().join(VAULT_FILE);
+        let p = t.m.prepare_join(&run.local_url(), None).await.unwrap();
+        std::fs::remove_file(&vault_path).unwrap();
+        std::fs::create_dir(&vault_path).unwrap();
+        std::fs::write(vault_path.join("blocker"), b"x").unwrap();
+        let invite = run.mint_invite().await.unwrap();
+        assert!(t.m.join(p.pending, &invite, None, "Deimos").await.is_err());
+        wait_for(&mut t.rx, 5, online).await;
+        assert!(!t.m.state()[0].saved);
+        assert!(matches!(t.m.lock(), Err(SgError::Vault(VaultError::Io(_)))));
+        assert!(t.m.vault_status().unlocked, "still unlocked");
+        assert_eq!(t.m.state().len(), 1);
+        assert_eq!(t.m.state()[0].conn, ConnState::Online);
+        // The disk works again: the lock writes the entry first.
+        std::fs::remove_dir_all(&vault_path).unwrap();
+        t.m.lock().unwrap();
+        assert!(t.m.state().is_empty());
+        assert_eq!(vault_entries(t.dir.path(), "pw"), vec![run.server_id.clone()]);
+        run.shutdown().await;
+    }
+
+    #[test]
+    fn server_names_are_cleaned_with_the_host_as_fallback() {
+        assert_eq!(display_name(" Basis ", "wss://a.example/ws"), "Basis");
+        assert_eq!(display_name("", "wss://a.example:8443/ws"), "a.example");
+        assert_eq!(display_name("x\u{202E}y", "wss://a.example/ws"), "a.example");
+        assert_eq!(display_name(&"x".repeat(5000), "ws://127.0.0.1:9/ws"), "127.0.0.1");
+        assert_eq!(display_name("a\nb", "not a url"), FALLBACK_NAME);
+    }
+
+    /// Many `ServerRenamed` events: the view follows each (cleaned), the vault
+    /// is written at most once per interval with the latest name, and a name
+    /// equal to the stored one writes nothing.
+    #[tokio::test]
+    async fn server_renames_are_cleaned_and_debounced() {
+        let t = unlocked().await;
+        t.m.set_name_every(Duration::from_millis(500));
+        let entry = ServerEntry {
+            url: "wss://basis.example/ws".into(),
+            cert_sha256: None,
+            server_id: "sid".into(),
+            server_pub: String::new(),
+            server_name: "Alt".into(),
+            user_id: "u".into(),
+            name: "n".into(),
+            sign_sk: String::new(),
+            kem_sk: String::new(),
+        };
+        let stored = entry.clone();
+        let m = t.m.clone();
+        tokio::task::spawn_blocking(move || m.mutate(|d| {
+            d.servers.push(stored);
+            Ok(())
+        })).await.unwrap().unwrap();
+        let (tx, mut deltas) = mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(move |e| {
+            let _ = tx.send(e);
+        });
+        let shared = Shared {
+            server_id: "sid".into(),
+            view: Mutex::new(ServerView {
+                server_id: "sid".into(),
+                url: entry.url.clone(),
+                cert_sha256: None,
+                server_name: "Alt".into(),
+                user_id: "u".into(),
+                conn: ConnState::Online,
+                snapshot: None,
+                saved: true,
+            }),
+            removed: AtomicBool::new(false),
+            sink,
+            mgr: Arc::downgrade(&t.m.inner),
+            throttled_retry: THROTTLED_RETRY,
+        };
+        let stored_name = |dir: &Path| {
+            let bytes = vault::read(&dir.join(VAULT_FILE)).unwrap().unwrap();
+            vault::open(&bytes, "pw").unwrap().servers[0].server_name.clone()
+        };
+        let before = t.m.inner.writes.load(Ordering::SeqCst);
+        for i in 0..30 {
+            shared.apply(ServerMsg::ServerRenamed { name: format!("Name {i}") });
+        }
+        assert_eq!(lock(&shared.view).server_name, "Name 29");
+        let t0 = std::time::Instant::now();
+        while stored_name(t.dir.path()) != "Name 29" {
+            assert!(t0.elapsed() < Duration::from_secs(15), "the latest name never reached the vault");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let writes = t.m.inner.writes.load(Ordering::SeqCst) - before;
+        assert!((1..=2).contains(&writes), "{writes} writes for 30 renames");
+        // The same name again: no write.
+        shared.apply(ServerMsg::ServerRenamed { name: "Name 29".into() });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(t.m.inner.writes.load(Ordering::SeqCst) - before, writes);
+        // A hostile name never reaches the view, the UI or the vault as is.
+        shared.apply(ServerMsg::ServerRenamed { name: "\u{202E}evil".into() });
+        assert_eq!(lock(&shared.view).server_name, "basis.example");
+        let mut last = None;
+        while let Ok(ev) = deltas.try_recv() {
+            last = Some(ev);
+        }
+        assert!(matches!(last, Some(ClientEvent::Delta { msg: ServerMsg::ServerRenamed { name }, .. }) if name == "basis.example"));
+        let t0 = std::time::Instant::now();
+        while stored_name(t.dir.path()) != "basis.example" {
+            assert!(t0.elapsed() < Duration::from_secs(15), "the fallback name never reached the vault");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[test]

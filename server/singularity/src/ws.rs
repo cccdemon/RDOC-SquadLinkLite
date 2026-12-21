@@ -135,6 +135,42 @@ pub(crate) struct AppState {
     pub shutdown: watch::Receiver<bool>,
     /// Dropped with the state; `Running::shutdown` waits for that.
     pub _alive: mpsc::Sender<()>,
+    #[cfg(test)]
+    pub hooks: Arc<Hooks>,
+}
+
+/// A one-shot pause point for tests: armed with [`Hooks::arm`], the next task
+/// that passes it signals `reached` and waits for `go`.
+#[cfg(test)]
+pub(crate) type Pause = Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>;
+
+/// Test-only pause points, to force an interleaving of two sockets.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Hooks {
+    /// In `session`, after the login check and before `attach`.
+    pub before_attach: Pause,
+    /// In `leave`, before the departure is written.
+    pub before_leave: Pause,
+}
+
+#[cfg(test)]
+impl Hooks {
+    /// Arms `p`; returns (reached, go).
+    pub fn arm(p: &Pause) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+        *p.lock().unwrap() = Some((reached_tx, go_rx));
+        (reached_rx, go_tx)
+    }
+
+    async fn pass(p: &Pause) {
+        let armed = p.lock().unwrap().take();
+        if let Some((reached, go)) = armed {
+            let _ = reached.send(());
+            let _ = go.await;
+        }
+    }
 }
 
 /// Every route: `GET /ws` (upgrade), `GET /healthz`.
@@ -266,11 +302,13 @@ async fn handle_socket(socket: WebSocket, st: Arc<AppState>, ip: String, guard: 
 
 /// Steps 1–3: Hello, Challenge, Register/Login. Refusals are sent and the
 /// socket closed in here; None means "drop it".
+///
+/// The IP throttle is NOT checked before `Hello`: it counts guesses (invites,
+/// the server password, owner codes), and an Ed25519 login cannot be guessed.
+/// Blocking every socket would lock out every member behind a blocked address
+/// (behind a reverse proxy or a shared NAT that is everyone). `Register` and
+/// `ClaimOwner` check it themselves.
 async fn handshake(conn: &mut Conn, st: &AppState, ip: &str) -> Option<Joined> {
-    if st.throttle.blocked(ip, Instant::now()) {
-        conn.refuse(None, ERR_TOO_MANY_ATTEMPTS, "too many failed attempts").await;
-        return None;
-    }
     let first = conn.recv().await?;
     match serde_json::from_str::<ClientFrame>(&first) {
         Ok(ClientFrame { msg: ClientMsg::Hello { proto }, .. }) if proto == SINGULARITY_PROTOCOL_VERSION => {}
@@ -411,11 +449,29 @@ enum Refusal {
     Fatal(&'static str),
 }
 
+/// Order of the checks: the invite first (read only, not consumed), then the
+/// server password, so someone without a valid invite cannot probe the
+/// password; both failures count against the IP. Then the signature, then
+/// `register_user`, which checks the invite again as it consumes it.
 async fn register(st: &AppState, meta: &ServerMeta, nonce: &[u8], r: Registration) -> Result<Member, Refusal> {
     let decode = |s: &str, len: usize| B64.decode(s).ok().filter(|v| v.len() == len);
     let (Some(sign_pub), Some(kem_pub)) = (decode(&r.sign_pub, SIGN_PUB_LEN), decode(&r.kem_pub, KEM_PUB_LEN)) else {
         return Err(Refusal::Fatal(ERR_INVALID));
     };
+    let code = r.invite.clone();
+    let now = unix_now();
+    match st.db.call(move |c| Ok(store::check_invite(c, &code, now))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(StoreError::BadInvite)) => return Err(Refusal::Retry(ERR_BAD_INVITE)),
+        Ok(Err(e)) => {
+            tracing::warn!("register: {e}");
+            return Err(Refusal::Fatal(ERR_INVALID));
+        }
+        Err(e) => {
+            tracing::warn!("register: {e:#}");
+            return Err(Refusal::Fatal(ERR_INVALID));
+        }
+    }
     if let Some(expected) = &st.password {
         if !r.password.as_deref().is_some_and(|given| password_matches(expected, given)) {
             return Err(Refusal::Retry(ERR_BAD_PASSWORD));
@@ -425,7 +481,6 @@ async fn register(st: &AppState, meta: &ServerMeta, nonce: &[u8], r: Registratio
     if !verify(&sign_pub, &register_payload(nonce, &meta.server_id, &sign_pub, &kem_pub), &r.sig) {
         return Err(Refusal::Fatal(ERR_BAD_SIGNATURE));
     }
-    let now = unix_now();
     let (invite, name) = (r.invite, r.name);
     match st.db.call(move |c| Ok(store::register_user(c, &invite, &name, &sign_pub, &kem_pub, now))).await {
         Ok(Ok(m)) => Ok(m),
@@ -448,6 +503,9 @@ async fn register(st: &AppState, meta: &ServerMeta, nonce: &[u8], r: Registratio
 /// Per-connection context handed to [`dispatch`].
 pub(crate) struct Session {
     pub user_id: String,
+    /// This connection's hub id: `Leave` reports it, so a successor that
+    /// superseded this connection is told to close as well.
+    pub conn_id: ConnId,
     /// The client address the throttle counts against.
     pub ip: String,
     /// Failed `ClaimOwner` attempts on this connection.
@@ -481,6 +539,7 @@ impl Session {
         let uid = self.user_id.clone();
         match store_call(st, move |c| store::perms_of(c, &uid)).await {
             Ok(have) if have & needed == needed => true,
+            // A user who has left gets `left` (terminal) via `fail` below.
             Ok(_) | Err(StoreError::NotFound) => {
                 self.reply(error(Some(req), ERR_FORBIDDEN, "not allowed"));
                 false
@@ -507,6 +566,8 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
         Joined::Registered(m) => m.user_id.clone(),
         Joined::LoggedIn(id) => id.clone(),
     };
+    #[cfg(test)]
+    Hooks::pass(&st.hooks.before_attach).await;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (conn_id, old) = st.hub.attach(&user_id, tx.clone());
     if let Some(old) = old {
@@ -522,11 +583,33 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     // handshake, so it is bounded by its deadline.
     // Others count as online only once announced (`Hub::is_online`); the
     // connecting user is not announced yet but is online in its own view.
+    //
+    // The login check read `left` before `attach`; a `Leave` (of another
+    // socket of this user) may have committed in between and found no entry
+    // of ours to remove. So the same DB job that builds the snapshot checks
+    // again: a departure that commits after this check runs its
+    // `member_left` after our `attach` and removes us itself.
     let hub = st.hub.clone();
     let uid = user_id.clone();
-    let snap = st.db.call(move |c| Ok(store::snapshot(c, &uid, &|id| id == uid || hub.is_online(id))?)).await;
+    let snap = st
+        .db
+        .call(move |c| {
+            if store::user_for_login(c, &uid)?.left {
+                return Ok(None);
+            }
+            Ok(Some(store::snapshot(c, &uid, &|id| id == uid || hub.is_online(id))?))
+        })
+        .await;
     let welcomed = match snap {
-        Ok(snapshot) => conn.send(&ServerMsg::Welcome { user_id: user_id.clone(), snapshot }).await,
+        Ok(Some(snapshot)) => conn.send(&ServerMsg::Welcome { user_id: user_id.clone(), snapshot }).await,
+        Ok(None) => {
+            // Refused and gone without a trace: the departure is reported
+            // once, by the leaving socket's `member_left`.
+            st.hub.detach_silent(&user_id, conn_id);
+            conn.refuse(None, ERR_LEFT, "left the server").await;
+            drop(guard);
+            return;
+        }
         Err(e) => {
             tracing::warn!("snapshot: {e:#}");
             conn.refuse(None, ERR_INVALID, "internal error").await;
@@ -537,7 +620,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     if welcomed {
         guard.promote();
         announce(&st.hub, &user_id, conn_id, joined);
-        let mut s = Session { user_id: user_id.clone(), ip: ip.to_string(), failures: 0, tx };
+        let mut s = Session { user_id: user_id.clone(), conn_id, ip: ip.to_string(), failures: 0, tx };
         run(st, &mut s, &mut sink, &mut stream, &mut rx).await;
         close(&mut sink, &mut stream).await;
     } else {
@@ -810,14 +893,20 @@ async fn claim_owner(st: &AppState, s: &mut Session, req: u32, code: String) -> 
 }
 
 /// `Leave`: the reply, then the close. The others hear `MemberLeft` (the
-/// leaver is on its way out and gets no event about itself).
+/// leaver is on its way out and gets no event about itself). Any other
+/// connection of the user (one that superseded this one while the `Leave`
+/// was in flight) is told `left` and closed by `member_left`. A second
+/// `Leave` of the same user is refused with `left`, so the departure is
+/// reported once.
 async fn leave(st: &AppState, s: &mut Session, req: u32) -> Flow {
+    #[cfg(test)]
+    Hooks::pass(&st.hooks.before_leave).await;
     let _order = st.mutate.lock().await;
     let uid = s.user_id.clone();
     match store_call(st, move |c| store::leave(c, &uid, unix_now())).await {
         Ok(()) => {
             s.reply(ServerMsg::Ok { req });
-            st.hub.member_left(&s.user_id);
+            st.hub.member_left(&s.user_id, s.conn_id);
             Flow::Close
         }
         Err(e) => {
@@ -1008,26 +1097,60 @@ mod tests {
         c.expect_closed().await;
     }
 
-    #[tokio::test]
-    async fn ip_is_blocked_after_ten_failures() {
-        let (run, _d) = spawn(None).await;
+    /// Nine bad invites on three connections, then the tenth blocks the IP.
+    async fn block_ip_with_bad_invites(run: &Running) {
         for _ in 0..3 {
-            let (mut c, ch) = hello(&run).await;
+            let (mut c, ch) = hello(run).await;
             for _ in 0..2 {
                 assert_eq!(code_of(&c.register(&ch, "nope", None, "A").await), ERR_BAD_INVITE);
             }
             assert_eq!(code_of(&c.register(&ch, "nope", None, "A").await), ERR_TOO_MANY_ATTEMPTS);
             c.expect_closed().await;
         }
-        // The tenth failure blocks the IP, so it is answered with too-many-attempts.
-        let (mut c, ch) = hello(&run).await;
+        let (mut c, ch) = hello(run).await;
         assert_eq!(code_of(&c.register(&ch, "nope", None, "A").await), ERR_TOO_MANY_ATTEMPTS);
         c.expect_closed().await;
+    }
 
-        let mut c = connect(&run).await;
-        c.send(ClientMsg::Hello { proto: SINGULARITY_PROTOCOL_VERSION }).await;
-        assert_eq!(code(&c.next().await), ERR_TOO_MANY_ATTEMPTS);
+    #[tokio::test]
+    async fn ip_is_blocked_after_ten_failures() {
+        let (run, _d) = spawn(None).await;
+        block_ip_with_bad_invites(&run).await;
+        // Blocked: a Register is refused even with a valid invite, and it
+        // does not consume the invite ...
+        let code = invite(&run).await;
+        let (mut c, ch) = hello(&run).await;
+        assert_eq!(code_of(&c.register(&ch, &code, None, "A").await), ERR_TOO_MANY_ATTEMPTS);
         c.expect_closed().await;
+        let uses: Vec<u32> = run.db().call(|c| Ok(crate::store::list_invites(c)?)).await.unwrap().iter().map(|i| i.uses).collect();
+        assert!(uses.iter().all(|u| *u == 0), "{uses:?}");
+    }
+
+    /// The throttle counts guesses; an Ed25519 login is no guess. Every member
+    /// behind a blocked address (a reverse proxy, a shared NAT) still gets in.
+    #[tokio::test]
+    async fn a_blocked_ip_can_still_log_in() {
+        let (run, _d) = spawn(None).await;
+        let (a, a_id) = member(&run, "A").await;
+        let sign = a.sign.clone();
+        drop(a);
+        block_ip_with_bad_invites(&run).await;
+        let (_c, reply) = login(&run, &sign, &a_id).await;
+        assert!(matches!(reply, ServerMsg::Welcome { .. }), "{reply:?}");
+    }
+
+    /// The invite is checked before the server password: without a valid
+    /// invite the password cannot be probed, and a wrong password does not
+    /// consume the invite.
+    #[tokio::test]
+    async fn the_invite_is_checked_before_the_password() {
+        let (run, _d) = spawn(Some("geheim")).await;
+        let (mut c, ch) = hello(&run).await;
+        assert_eq!(code_of(&c.register(&ch, "nope", Some("geheim"), "A").await), ERR_BAD_INVITE);
+        let code = invite(&run).await;
+        assert_eq!(code_of(&c.register(&ch, &code, Some("falsch"), "A").await), ERR_BAD_PASSWORD);
+        let uses: Vec<u32> = run.db().call(|c| Ok(crate::store::list_invites(c)?)).await.unwrap().iter().map(|i| i.uses).collect();
+        assert_eq!(uses, vec![0], "a wrong password must not consume the invite");
     }
 
     #[tokio::test]
@@ -1525,9 +1648,10 @@ mod tests {
         let req = c.send(ClientMsg::ClaimOwner { code: "AAAA-AAAA-AAAA".into() }).await;
         assert_eq!(err_code(&next_skipping_members(c).await, req), ERR_TOO_MANY_ATTEMPTS, "the 10th failure on this IP blocks it");
         c.expect_closed().await;
-        let mut late = connect(&run).await;
-        late.send(ClientMsg::Hello { proto: SINGULARITY_PROTOCOL_VERSION }).await;
-        assert_eq!(code(&late.next().await), ERR_TOO_MANY_ATTEMPTS);
+        // The block holds for registrations from this IP ...
+        let code = invite(&run).await;
+        let (mut late, ch) = hello(&run).await;
+        assert_eq!(code_of(&late.register(&ch, &code, None, "Spät").await), ERR_TOO_MANY_ATTEMPTS);
     }
 
     #[tokio::test]
@@ -1891,6 +2015,89 @@ mod tests {
             ServerMsg::Welcome { snapshot, .. } => assert!(snapshot.members.iter().all(|x| x.user_id != mid)),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Path A: the member's first socket sends `Leave`, a second login
+    /// supersedes it while that `Leave` is in flight. The departure must
+    /// close the successor too: afterwards no socket of the user is attached,
+    /// and the others hear exactly one `MemberLeft`.
+    #[tokio::test]
+    async fn leave_from_a_superseded_socket_closes_the_successor() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, mut m1, mid) = owner_and_member(&run).await;
+        let sign = m1.sign.clone();
+        let (reached, go) = super::Hooks::arm(&run.hooks.before_leave);
+        let req = m1.send(ClientMsg::Leave).await;
+        reached.await.unwrap();
+        // The Leave is being handled; now the same user logs in again.
+        let (mut m2, reply) = login(&run, &sign, &mid).await;
+        assert!(matches!(reply, ServerMsg::Welcome { .. }), "{reply:?}");
+        go.send(()).unwrap();
+        // m1: superseded (queued first) and its Leave reply, then closed.
+        let mut seen = Vec::new();
+        while let Some(msg) = m1.next_opt().await {
+            seen.push(msg);
+        }
+        assert!(seen.contains(&ServerMsg::Ok { req }), "{seen:?}");
+        // m2: told it has left, then closed.
+        assert_eq!(code(&m2.next().await), ERR_LEFT);
+        m2.expect_closed().await;
+        assert_eq!(o.next().await, ServerMsg::MemberLeft { user_id: mid.clone() });
+        assert!(o.quiet(CLOSE_LINGER.as_millis() as u64 + 500).await, "nothing more about the user");
+        assert!(!run.hub.is_attached(&mid), "no socket of a departed user stays attached");
+        let (mut again, reply) = login(&run, &sign, &mid).await;
+        assert_eq!(code(&reply), ERR_LEFT);
+        again.expect_closed().await;
+    }
+
+    /// Path B: a login passed its `left` check, then the user's departure
+    /// committed (on another socket) before the login attached. The login
+    /// must be refused with `left`, announce nothing and stay detached.
+    #[tokio::test]
+    async fn a_login_overtaken_by_the_departure_is_refused() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, mut m1, mid) = owner_and_member(&run).await;
+        let sign = m1.sign.clone();
+        let (reached, go) = super::Hooks::arm(&run.hooks.before_attach);
+        let late_login = login(&run, &sign, &mid);
+        let leave_meanwhile = async {
+            reached.await.unwrap();
+            let req = m1.send(ClientMsg::Leave).await;
+            ok(&mut m1, req).await;
+            m1.expect_closed().await;
+            assert_eq!(o.next().await, ServerMsg::MemberLeft { user_id: mid.clone() });
+            go.send(()).unwrap();
+        };
+        let ((mut late, reply), ()) = tokio::join!(late_login, leave_meanwhile);
+        assert_eq!(code(&reply), ERR_LEFT);
+        late.expect_closed().await;
+        assert!(o.quiet(CLOSE_LINGER.as_millis() as u64 + 500).await, "nothing more about the user");
+        assert!(!run.hub.is_attached(&mid));
+    }
+
+    /// What a socket that outlived its user's departure would run into: on
+    /// the live server's database every write in the departed user's name
+    /// (`SetName`, `CreateInvite`, the permission read behind every managing
+    /// command) is refused with `Left` (terminal `left` on the wire), and
+    /// nothing is broadcast.
+    #[tokio::test]
+    async fn commands_of_a_departed_user_are_refused() {
+        let (run, _d) = spawn(None).await;
+        let (mut o, _, mut m, mid) = owner_and_member(&run).await;
+        let req = m.send(ClientMsg::Leave).await;
+        ok(&mut m, req).await;
+        m.expect_closed().await;
+        assert_eq!(o.next().await, ServerMsg::MemberLeft { user_id: mid.clone() });
+        let uid = mid.clone();
+        let name = run.db().call(move |c| Ok(crate::store::set_user_name(c, &uid, "Geist"))).await.unwrap();
+        assert!(matches!(name, Err(crate::store::StoreError::Left)));
+        let uid = mid.clone();
+        let invite = run.db().call(move |c| Ok(crate::store::create_invite(c, Some(&uid), None, None, 0))).await.unwrap();
+        assert!(matches!(invite, Err(crate::store::StoreError::Left)));
+        let uid = mid.clone();
+        let perms = run.db().call(move |c| Ok(crate::store::perms_of(c, &uid))).await.unwrap();
+        assert!(matches!(perms, Err(crate::store::StoreError::Left)));
+        assert!(o.quiet(300).await, "nothing broadcast");
     }
 
     #[tokio::test]

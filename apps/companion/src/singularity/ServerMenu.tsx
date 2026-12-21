@@ -7,7 +7,7 @@
 
 import { useRef, useState, type FormEvent } from "react";
 import { PERM, type ClientMsg, type ServerMsg, type ServerView, type VaultStatus } from "../lib/singularity";
-import { ErrorLine, Menu, Modal, NameDialog, asCode, isBusy, useAlive, type Call, type MenuItem } from "./common";
+import { ErrorLine, LOCAL_REMOVE_TEXT, Menu, Modal, NameDialog, asCode, isBusy, useAlive, type Call, type MenuItem } from "./common";
 import { InvitesDialog } from "./InvitesDialog";
 import { VaultDialog } from "./VaultDialog";
 
@@ -16,11 +16,13 @@ type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 type Dialog = "name" | "server-name" | "invites" | "owner" | "export" | "passphrase" | "leave" | "remove-local";
 
 const MIN_PASS = 8;
-const LEAVE_TEXT = "Deine Identität auf diesem Server wird gelöscht. Ohne Export kommst du nicht mehr als dieselbe Person zurück.";
+// Leaving is final in Part 1: the server answers every later login of this
+// identity with `left`, so an export would not bring anyone back.
+const LEAVE_TEXT =
+  "Du verlässt diesen Server endgültig. Mit dieser Identität kannst du nicht zurückkehren; für einen neuen Beitritt brauchst du eine neue Einladung.";
 const LAST_OWNER = "Du bist der einzige Besitzer und kannst den Server nicht verlassen.";
 const UNREACHABLE = "Server nicht erreichbar. Deine Mitgliedschaft dort bleibt bestehen.";
-const LOCAL_TEXT =
-  "Der Server wird nur aus deiner Liste entfernt. Deine Identität für diesen Server wird hier gelöscht; deine Mitgliedschaft auf dem Server bleibt bestehen. Ohne Export kommst du nicht mehr als dieselbe Person zurück.";
+const LOCAL_TEXT = LOCAL_REMOVE_TEXT;
 /** The shell accepts 1..=128 bytes; owner codes are base32 groups with "-". */
 const OWNER_CODE_MAX = 128;
 const OWNER_CODE_RE = /^[A-Za-z0-9 -]+$/;
@@ -37,7 +39,8 @@ export function ServerMenu(props: {
   const { view, vault, perms, call, request } = props;
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  // "Vorher exportieren": the leave dialog to return to once the export closes.
+  // "Vorher exportieren" in the local-removal dialog: return there once the
+  // export closes (the membership survives, so an exported identity works).
   const [returnTo, setReturnTo] = useState<Dialog | null>(null);
   const gear = useRef<HTMLButtonElement>(null);
   const online = view.conn.state === "online";
@@ -127,7 +130,7 @@ export function ServerMenu(props: {
           call={call}
           localOnly={dialog === "remove-local"}
           onExport={() => {
-            setReturnTo(dialog);
+            setReturnTo("remove-local");
             setDialog("export");
           }}
           onClose={close}
@@ -324,7 +327,7 @@ export function ExportDialog(props: { view: ServerView; call: Call; onClose(): v
               {local}
             </div>
           )}
-          <ErrorLine code={err} />
+          <ErrorLine code={err} file />
           <button className="btn primary sg-wide" type="submit" disabled={working}>
             {working ? "Bitte warten …" : "Speichern unter …"}
           </button>
@@ -340,9 +343,12 @@ export function ExportDialog(props: { view: ServerView; call: Call; onClose(): v
 }
 
 /** Leaving deletes the identity only after the server confirmed it (the shell
- *  guarantees that). If the server cannot be reached, removing the local entry
- *  is a separate, explicitly named action. `localOnly` opens that directly
- *  (the menu entry while the server is offline). Focus starts on "Abbrechen". */
+ *  guarantees that), and it is final: no export is offered, since the server
+ *  refuses the identity afterwards. If the server cannot be reached, removing
+ *  the local entry is a separate, explicitly named action. `localOnly` opens
+ *  that directly (the menu entry while the server is offline); only there is
+ *  "Vorher exportieren" offered, because the membership survives and an
+ *  exported identity works. Focus starts on "Abbrechen". */
 function LeaveDialog(props: { view: ServerView; call: Call; localOnly: boolean; onExport(): void; onClose(): void }) {
   const { view, call } = props;
   const [err, setErr] = useState<string | null>(null);
@@ -386,9 +392,11 @@ function LeaveDialog(props: { view: ServerView; call: Call; localOnly: boolean; 
       ) : (
         <ErrorLine code={err} />
       )}
-      <button type="button" className="btn primary sg-wide" onClick={props.onExport} disabled={working}>
-        Vorher exportieren
-      </button>
+      {props.localOnly && (
+        <button type="button" className="btn primary sg-wide" onClick={props.onExport} disabled={working}>
+          Vorher exportieren
+        </button>
+      )}
       <div className="sg-btnrow sg-gap">
         {!props.localOnly && (
           <button type="button" className="btn sm sg-danger" onClick={() => run("sg_leave")} disabled={working}>

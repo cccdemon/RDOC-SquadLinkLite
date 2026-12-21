@@ -375,7 +375,7 @@ const ERROR_TEXTS: Record<string, string> = {
   "unknown-user": "Der Server kennt dich nicht mehr. Du wurdest entfernt oder der Server wurde neu aufgesetzt.",
   superseded: "Du bist von einem anderen Gerät mit derselben Identität angemeldet worden.",
   left: "Du hast diesen Server verlassen.",
-  "too-many-attempts": "Zu viele Versuche. Warte eine Minute und versuche es dann erneut.",
+  "too-many-attempts": "Zu viele Fehlversuche. Bitte warte ein paar Minuten und versuche es dann erneut.",
   // request errors
   "bad-invite": "Die Einladung ist ungültig, abgelaufen oder aufgebraucht.",
   "bad-password": "Das Server-Passwort ist falsch.",
@@ -430,6 +430,20 @@ export function errorPayload(code: string): string | null {
 export function errorText(code: string): string {
   const key = errorPayload(code) !== null ? code.slice(0, code.indexOf(":")) : code;
   return Object.prototype.hasOwnProperty.call(ERROR_TEXTS, key) ? ERROR_TEXTS[key] : `Unbekannter Fehler (${code})`;
+}
+
+/** What the vault codes mean when they come from an identity FILE being
+ *  imported or exported, not from the user's own keychain. */
+const FILE_ERROR_TEXTS: Record<string, string> = {
+  "vault-corrupt": "Diese Datei ist beschädigt oder keine subraum-Identitätsdatei.",
+  "vault-newer": "Diese Datei stammt aus einer neueren subraum-Version.",
+  "wrong-passphrase": "Die Passphrase passt nicht zu dieser Datei.",
+};
+
+/** `errorText` for the import/export flows: the three vault codes speak of
+ *  the file; everything else reads as usual. */
+export function fileErrorText(code: string): string {
+  return Object.prototype.hasOwnProperty.call(FILE_ERROR_TEXTS, code) ? FILE_ERROR_TEXTS[code] : errorText(code);
 }
 
 // ----------------------------------------------------------------- fingerprint

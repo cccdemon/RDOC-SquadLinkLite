@@ -14,6 +14,12 @@
 //! `Handle::block_on`). The manager itself
 //! is built on the blocking pool, off the main thread, and a failure to build
 //! it is not fatal: every `sg_*` command then answers `"unavailable"`.
+//!
+//! Desktop only: `lib.rs` calls [`install`] (and registers the dialog plugin)
+//! under `cfg(desktop)`. The commands are registered on every target; they
+//! reach the state through `try_state`, so where it was never installed
+//! (mobile) they answer `"unavailable"` instead of failing extraction, and the
+//! two file dialogs compile to an `"unavailable"` stub there.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -29,6 +35,7 @@ use singularity_client::tls::server_url_ok;
 use singularity_client::vault::VaultError;
 use singularity_protocol::{clean_name, ClientMsg, ServerMsg};
 use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::watch;
 
@@ -87,7 +94,25 @@ impl Drop for FlightGuard {
     }
 }
 
+/// The managed state; `"unavailable"` where it was never installed (mobile).
+fn state(app: &AppHandle) -> Result<State<'_, Sg>, String> {
+    app.try_state::<Sg>().ok_or_else(|| UNAVAILABLE.to_string())
+}
+
+/// The manager of `sg`, or `"unavailable"` (no state, or the build failed).
+async fn mgr_of(sg: Option<&Sg>) -> Result<SgManager, String> {
+    match sg {
+        Some(sg) => sg.mgr().await,
+        None => Err(UNAVAILABLE.to_string()),
+    }
+}
+
+async fn mgr(app: &AppHandle) -> Result<SgManager, String> {
+    mgr_of(app.try_state::<Sg>().as_deref()).await
+}
+
 /// Builds the manager. Runs on the blocking pool (it reads the keystore).
+#[cfg_attr(mobile, allow(dead_code))]
 fn build_manager(dir: PathBuf, keystore: Arc<dyn Keystore>, sink: Sink) -> Result<SgManager, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("config dir {}: {e}", dir.display()))?;
     Ok(SgManager::new(dir, keystore, sink))
@@ -96,6 +121,7 @@ fn build_manager(dir: PathBuf, keystore: Arc<dyn Keystore>, sink: Sink) -> Resul
 /// Registers the managed state and builds the manager on the blocking pool.
 /// Never fails: if the manager cannot be built, the app runs without
 /// Singularity and every `sg_*` command answers `"unavailable"`.
+#[cfg_attr(mobile, allow(dead_code))]
 pub fn install(app: &AppHandle) {
     let (tx, rx) = watch::channel(Init::Pending);
     app.manage(Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()) });
@@ -282,73 +308,73 @@ pub fn sg_supported() -> bool {
 
 /// Pool: the first call probes the OS keystore.
 #[tauri::command]
-pub async fn sg_vault_status(sg: State<'_, Sg>) -> Result<VaultStatus, String> {
-    let m = sg.mgr().await?;
+pub async fn sg_vault_status(app: AppHandle) -> Result<VaultStatus, String> {
+    let m = mgr(&app).await?;
     blocking(move || Ok(m.vault_status())).await
 }
 
 /// Pool + single-flight: Argon2 and the keystore.
 #[tauri::command]
-pub async fn sg_vault_create(sg: State<'_, Sg>, passphrase: String, remember: bool) -> Result<(), String> {
+pub async fn sg_vault_create(app: AppHandle, passphrase: String, remember: bool) -> Result<(), String> {
     if !valid_passphrase(&passphrase) {
         return Err(bad("passphrase"));
     }
-    let m = sg.mgr().await?;
-    let _g = sg.kdf.try_enter().ok_or(BUSY)?;
+    let m = mgr(&app).await?;
+    let _g = state(&app)?.kdf.try_enter().ok_or(BUSY)?;
     pooled(move || async move { m.vault_create(&passphrase, remember).await }).await
 }
 
 /// Pool + single-flight: Argon2 and the keystore (`None` reads it).
 #[tauri::command]
-pub async fn sg_vault_unlock(sg: State<'_, Sg>, passphrase: Option<String>, remember: bool) -> Result<(), String> {
+pub async fn sg_vault_unlock(app: AppHandle, passphrase: Option<String>, remember: bool) -> Result<(), String> {
     if passphrase.as_deref().is_some_and(|p| !passphrase_entry_ok(p)) {
         return Err(bad("passphrase"));
     }
-    let m = sg.mgr().await?;
-    let _g = sg.kdf.try_enter().ok_or(BUSY)?;
+    let m = mgr(&app).await?;
+    let _g = state(&app)?.kdf.try_enter().ok_or(BUSY)?;
     pooled(move || async move { m.vault_unlock(passphrase.as_deref(), remember).await }).await
 }
 
 /// Pool + single-flight: Argon2 and the keystore.
 #[tauri::command]
-pub async fn sg_vault_change_passphrase(sg: State<'_, Sg>, old: String, new: String) -> Result<(), String> {
+pub async fn sg_vault_change_passphrase(app: AppHandle, old: String, new: String) -> Result<(), String> {
     if !passphrase_entry_ok(&old) || !valid_passphrase(&new) {
         return Err(bad("passphrase"));
     }
-    let m = sg.mgr().await?;
-    let _g = sg.kdf.try_enter().ok_or(BUSY)?;
+    let m = mgr(&app).await?;
+    let _g = state(&app)?.kdf.try_enter().ok_or(BUSY)?;
     pooled(move || async move { m.vault_change_passphrase(&old, &new).await }).await
 }
 
 /// Pool: keystore write.
 #[tauri::command]
-pub async fn sg_vault_set_remember(sg: State<'_, Sg>, on: bool) -> Result<(), String> {
-    let m = sg.mgr().await?;
+pub async fn sg_vault_set_remember(app: AppHandle, on: bool) -> Result<(), String> {
+    let m = mgr(&app).await?;
     blocking(move || m.vault_set_remember(on)).await
 }
 
 /// Async worker: only takes short in-memory locks.
 #[tauri::command]
-pub async fn sg_state(sg: State<'_, Sg>) -> Result<Vec<ServerView>, String> {
-    Ok(sg.mgr().await?.state())
+pub async fn sg_state(app: AppHandle) -> Result<Vec<ServerView>, String> {
+    Ok(mgr(&app).await?.state())
 }
 
 /// Async worker: network and key generation only.
 #[tauri::command]
-pub async fn sg_prepare_join(sg: State<'_, Sg>, url: String, cert_sha256: Option<String>) -> Result<Prepared, String> {
+pub async fn sg_prepare_join(app: AppHandle, url: String, cert_sha256: Option<String>) -> Result<Prepared, String> {
     if !valid_server_url(&url) {
         return Err(bad("url"));
     }
     if cert_sha256.as_deref().is_some_and(|c| !valid_sha256(c)) {
         return Err(bad("fingerprint"));
     }
-    sg.mgr().await?.prepare_join(&url, cert_sha256).await.map_err(|e| err_string(&e))
+    mgr(&app).await?.prepare_join(&url, cert_sha256).await.map_err(|e| err_string(&e))
 }
 
 /// Async worker: network; the vault seal inside the manager is offloaded by it.
 #[tauri::command]
 pub async fn sg_join(
-    sg: State<'_, Sg>,
+    app: AppHandle,
     pending: u32,
     invite: String,
     password: Option<String>,
@@ -361,13 +387,13 @@ pub async fn sg_join(
         return Err(bad("password"));
     }
     let name = clean_name(&name).ok_or_else(|| bad("name"))?;
-    sg.mgr().await?.join(pending, &invite, password, &name).await.map_err(|e| err_string(&e))
+    mgr(&app).await?.join(pending, &invite, password, &name).await.map_err(|e| err_string(&e))
 }
 
 /// Pool.
 #[tauri::command]
-pub async fn sg_cancel_join(sg: State<'_, Sg>, pending: u32) -> Result<(), String> {
-    let m = sg.mgr().await?;
+pub async fn sg_cancel_join(app: AppHandle, pending: u32) -> Result<(), String> {
+    let m = mgr(&app).await?;
     blocking(move || {
         m.cancel_join(pending);
         Ok(())
@@ -377,46 +403,46 @@ pub async fn sg_cancel_join(sg: State<'_, Sg>, pending: u32) -> Result<(), Strin
 
 /// Async worker: network.
 #[tauri::command]
-pub async fn sg_request(sg: State<'_, Sg>, server_id: String, msg: ClientMsg) -> Result<ServerMsg, String> {
+pub async fn sg_request(app: AppHandle, server_id: String, msg: ClientMsg) -> Result<ServerMsg, String> {
     if !valid_server_id(&server_id) {
         return Err(bad("server-id"));
     }
     if !valid_request(&msg) {
         return Err(bad("request"));
     }
-    sg.mgr().await?.request(&server_id, msg).await.map_err(|e| err_string(&e))
+    mgr(&app).await?.request(&server_id, msg).await.map_err(|e| err_string(&e))
 }
 
 /// Async worker: network; the vault seal inside the manager is offloaded by it.
 #[tauri::command]
-pub async fn sg_leave(sg: State<'_, Sg>, server_id: String) -> Result<(), String> {
+pub async fn sg_leave(app: AppHandle, server_id: String) -> Result<(), String> {
     if !valid_server_id(&server_id) {
         return Err(bad("server-id"));
     }
-    sg.mgr().await?.leave(&server_id).await.map_err(|e| err_string(&e))
+    mgr(&app).await?.leave(&server_id).await.map_err(|e| err_string(&e))
 }
 
 /// Pool: vault seal.
 #[tauri::command]
-pub async fn sg_remove_local(sg: State<'_, Sg>, server_id: String) -> Result<(), String> {
+pub async fn sg_remove_local(app: AppHandle, server_id: String) -> Result<(), String> {
     if !valid_server_id(&server_id) {
         return Err(bad("server-id"));
     }
-    let m = sg.mgr().await?;
+    let m = mgr(&app).await?;
     blocking(move || m.remove_local(&server_id)).await
 }
 
 /// Pool: vault seal. Only accepted for a server that is stopped on a changed
 /// certificate and only for the fingerprint it presented.
 #[tauri::command]
-pub async fn sg_accept_cert(sg: State<'_, Sg>, server_id: String, sha256: String) -> Result<(), String> {
+pub async fn sg_accept_cert(app: AppHandle, server_id: String, sha256: String) -> Result<(), String> {
     if !valid_server_id(&server_id) {
         return Err(bad("server-id"));
     }
     if !valid_sha256(&sha256) {
         return Err(bad("fingerprint"));
     }
-    let m = sg.mgr().await?;
+    let m = mgr(&app).await?;
     if !cert_change_matches(&m.state(), &server_id, &sha256) {
         return Err(bad("fingerprint"));
     }
@@ -425,12 +451,21 @@ pub async fn sg_accept_cert(sg: State<'_, Sg>, server_id: String, sha256: String
 
 /// Pool.
 #[tauri::command]
-pub async fn sg_reconnect(sg: State<'_, Sg>, server_id: String) -> Result<(), String> {
+pub async fn sg_reconnect(app: AppHandle, server_id: String) -> Result<(), String> {
     if !valid_server_id(&server_id) {
         return Err(bad("server-id"));
     }
-    let m = sg.mgr().await?;
+    let m = mgr(&app).await?;
     blocking(move || m.reconnect(&server_id)).await
+}
+
+/// Pool: server mode was switched off. Disconnects every server and locks the
+/// vault (`Manager::lock`); refused (and nothing locked) if an identity held
+/// only in memory cannot be written first.
+#[tauri::command]
+pub async fn sg_lock(app: AppHandle) -> Result<(), String> {
+    let m = mgr(&app).await?;
+    blocking(move || m.lock()).await
 }
 
 /// Pool + single-flight. Opens a native save dialog, then writes the export
@@ -438,7 +473,6 @@ pub async fn sg_reconnect(sg: State<'_, Sg>, server_id: String) -> Result<(), St
 #[tauri::command]
 pub async fn sg_export(
     app: AppHandle,
-    sg: State<'_, Sg>,
     passphrase: String,
     server_id: Option<String>,
 ) -> Result<bool, String> {
@@ -448,44 +482,60 @@ pub async fn sg_export(
     if server_id.as_deref().is_some_and(|s| !valid_server_id(s)) {
         return Err(bad("server-id"));
     }
-    let m = sg.mgr().await?;
-    let _g = sg.kdf.try_enter().ok_or(BUSY)?;
-    blocking(move || {
-        // Do not ask for a file when there is nothing to export yet.
-        if !m.vault_status().unlocked {
-            return Err(SgError::Locked);
-        }
-        let picked = app
-            .dialog()
-            .file()
-            .set_title("subraum")
-            .set_file_name("subraum-identitaet.vault")
-            .add_filter("subraum", &["vault"])
-            .blocking_save_file();
-        let Some(picked) = picked else { return Ok(false) };
-        let path = picked.into_path().map_err(|e| SgError::Other(e.to_string()))?;
-        m.export(&path, &passphrase, server_id.as_deref())?;
-        Ok(true)
-    })
-    .await
+    let m = mgr(&app).await?;
+    let _g = state(&app)?.kdf.try_enter().ok_or(BUSY)?;
+    // Do not ask for a file when there is nothing to export yet.
+    let m2 = m.clone();
+    if !blocking(move || Ok(m2.vault_status().unlocked)).await? {
+        return Err(err_string(&SgError::Locked));
+    }
+    let a2 = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || pick_save(&a2)).await.map_err(|e| format!("error:{e}"))??;
+    let Some(path) = picked else { return Ok(false) };
+    blocking(move || m.export(&path, &passphrase, server_id.as_deref())).await?;
+    Ok(true)
+}
+
+/// Native save dialog for an export; `None` = cancelled.
+#[cfg(desktop)]
+fn pick_save(app: &AppHandle) -> Result<Option<PathBuf>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("subraum")
+        .set_file_name("subraum-identitaet.vault")
+        .add_filter("subraum", &["vault"])
+        .blocking_save_file();
+    picked.map(|p| p.into_path().map_err(|e| format!("error:{e}"))).transpose()
+}
+
+/// Native open dialog for an import; `None` = cancelled.
+#[cfg(desktop)]
+fn pick_open(app: &AppHandle) -> Result<Option<PathBuf>, String> {
+    let picked = app.dialog().file().set_title("subraum").add_filter("subraum", &["vault"]).blocking_pick_file();
+    picked.map(|p| p.into_path().map_err(|e| format!("error:{e}"))).transpose()
+}
+
+/// No file dialogs off the desktop (the dialog plugin is not registered there).
+#[cfg(not(desktop))]
+fn pick_save(_app: &AppHandle) -> Result<Option<PathBuf>, String> {
+    Err(UNAVAILABLE.to_string())
+}
+
+#[cfg(not(desktop))]
+fn pick_open(_app: &AppHandle) -> Result<Option<PathBuf>, String> {
+    Err(UNAVAILABLE.to_string())
 }
 
 /// Opens a native open dialog and remembers the choice in Rust. Returns the
 /// file NAME only; `None` = cancelled (which also forgets an earlier pick).
 #[tauri::command]
-pub async fn sg_import_pick(app: AppHandle, sg: State<'_, Sg>) -> Result<Option<String>, String> {
-    sg.mgr().await?;
-    let sg: &Sg = &sg;
-    let picked = tauri::async_runtime::spawn_blocking(move || {
-        app.dialog().file().set_title("subraum").add_filter("subraum", &["vault"]).blocking_pick_file()
-    })
-    .await
-    .map_err(|e| format!("error:{e}"))?;
-    let path = match picked {
-        Some(p) => Some(p.into_path().map_err(|e| format!("error:{e}"))?),
-        None => None,
-    };
+pub async fn sg_import_pick(app: AppHandle) -> Result<Option<String>, String> {
+    mgr(&app).await?;
+    let a2 = app.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || pick_open(&a2)).await.map_err(|e| format!("error:{e}"))??;
     let name = path.as_deref().map(file_name_of);
+    let sg = state(&app)?;
     *sg.import_path.lock().unwrap_or_else(|e| e.into_inner()) = path;
     Ok(name)
 }
@@ -505,7 +555,8 @@ fn import_path_after(stored: Option<PathBuf>, used: &Path, replace: bool, had_co
 /// Forgets the file chosen by `sg_import_pick` (the user declined to replace
 /// conflicting identities, or left the import).
 #[tauri::command]
-pub async fn sg_import_cancel(sg: State<'_, Sg>) -> Result<(), String> {
+pub async fn sg_import_cancel(app: AppHandle) -> Result<(), String> {
+    let sg = state(&app)?;
     *sg.import_path.lock().unwrap_or_else(|e| e.into_inner()) = None;
     Ok(())
 }
@@ -514,11 +565,12 @@ pub async fn sg_import_cancel(sg: State<'_, Sg>) -> Result<(), String> {
 /// path is kept while the report has conflicts (the follow-up `replace: true`
 /// call reuses it) and forgotten otherwise; a newer pick is left alone.
 #[tauri::command]
-pub async fn sg_import(sg: State<'_, Sg>, passphrase: String, replace: bool) -> Result<ImportReport, String> {
+pub async fn sg_import(app: AppHandle, passphrase: String, replace: bool) -> Result<ImportReport, String> {
     if !passphrase_entry_ok(&passphrase) {
         return Err(bad("passphrase"));
     }
-    let m = sg.mgr().await?;
+    let m = mgr(&app).await?;
+    let sg = state(&app)?;
     let path = sg.import_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let path = path.ok_or_else(|| "error:no file chosen".to_string())?;
     let _g = sg.kdf.try_enter().ok_or(BUSY)?;
@@ -753,6 +805,16 @@ mod tests {
             assert_eq!(import_path_after(Some(b.clone()), &a, r, c), Some(b.clone()));
             assert_eq!(import_path_after(None, &a, r, c), None);
         }
+    }
+
+    /// Where `install` never ran (mobile) or the manager could not be built,
+    /// every command answers "unavailable"; nothing panics.
+    #[test]
+    fn absent_or_failed_state_is_unavailable() {
+        assert_eq!(futures::executor::block_on(mgr_of(None)).err().as_deref(), Some(UNAVAILABLE));
+        let (_tx, rx) = watch::channel(Init::Failed);
+        let sg = Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()) };
+        assert_eq!(futures::executor::block_on(mgr_of(Some(&sg))).err().as_deref(), Some(UNAVAILABLE));
     }
 
     #[test]

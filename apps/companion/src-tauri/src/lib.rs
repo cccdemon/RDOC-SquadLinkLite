@@ -1480,6 +1480,7 @@ pub fn run() {
             singularity::sg_remove_local,
             singularity::sg_accept_cert,
             singularity::sg_reconnect,
+            singularity::sg_lock,
             singularity::sg_export,
             singularity::sg_import_pick,
             singularity::sg_import,

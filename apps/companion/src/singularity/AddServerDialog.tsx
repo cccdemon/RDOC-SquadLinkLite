@@ -35,7 +35,10 @@ function dropsPending(code: string): boolean {
     code === "too-many-attempts" ||
     code === "already-member" ||
     code === "server-id-changed" ||
-    code.startsWith("cert-changed:")
+    code === "protocol-mismatch" ||
+    code === "bad-signature" ||
+    code.startsWith("cert-changed:") ||
+    code.startsWith("cert-untrusted:")
   );
 }
 
@@ -67,6 +70,8 @@ export function AddServerDialog(props: {
   const [linkText, setLinkText] = useState(props.prefill ? linkToText(props.prefill) : "");
   const [password, setPassword] = useState("");
   const [err, setErr] = useState<string | null>(null);
+  // Errors of the identity-file import: the vault codes there mean the file.
+  const [fileErr, setFileErr] = useState<string | null>(null);
   const [local, setLocal] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
@@ -121,6 +126,7 @@ export function AddServerDialog(props: {
 
   const reset = () => {
     setErr(null);
+    setFileErr(null);
     setLocal(null);
     setInfo(null);
   };
@@ -209,7 +215,7 @@ export function AddServerDialog(props: {
     try {
       file = await call<string | null>("sg_import_pick");
     } catch (e) {
-      if (live(t)) setErr(asCode(e));
+      if (live(t)) setFileErr(asCode(e));
       return;
     }
     if (file === null) return;
@@ -257,7 +263,7 @@ export function AddServerDialog(props: {
       setWorking(false);
       const code = asCode(e2);
       if (code !== "busy") setImportPass("");
-      setErr(code);
+      setFileErr(code);
       return;
     }
     // A dead ticket returns before touching `importHeld`: unmount/close
@@ -285,7 +291,7 @@ export function AddServerDialog(props: {
     } catch (e) {
       if (!live(t)) return;
       setWorking(false);
-      setErr(asCode(e));
+      setFileErr(asCode(e));
       return;
     }
     if (!live(t)) return; // see submitImport: a newer pick may own the flag
@@ -349,10 +355,18 @@ export function AddServerDialog(props: {
         return;
       }
       setWorking(false);
+      const untrusted = code.startsWith("cert-untrusted:") ? errorPayload(code) : null;
       if (code === "bad-invite" || code === "bad-password") {
         // The pending join was restored by the shell: fix step 1, keep it.
         setErr(code);
         setStep("link");
+      } else if (untrusted) {
+        // The certificate is not trusted (any more): the same check as in
+        // step 1. Trusting it prepares a fresh join; the name is kept.
+        cancelPending();
+        setPrepared(null);
+        setCert({ url: prepared.url, fp: untrusted, invite });
+        setStep("cert");
       } else if (dropsPending(code)) {
         cancelPending();
         setPrepared(null);
@@ -436,6 +450,7 @@ export function AddServerDialog(props: {
     <>
       {local && <div className="err sg-err" role="alert">{local}</div>}
       <ErrorLine code={err} />
+      <ErrorLine code={fileErr} file />
       {info && <div className="sg-hint" role="status">{info}</div>}
     </>
   );

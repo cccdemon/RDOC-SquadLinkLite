@@ -37,6 +37,9 @@ interface Hover {
 
 export function ChannelTree(props: {
   tree: TreeCategory[];
+  /** A snapshot exists. Without one (never connected yet, stopped, a
+   *  certificate change) nothing is known, so "no channels" is not said. */
+  loaded: boolean;
   canManage: boolean;
   selected: string | null;
   onSelect(channelId: string): void;
@@ -263,7 +266,7 @@ export function ChannelTree(props: {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) endDrag();
       }}
     >
-      {tree.length === 0 && <div className="sg-dim">Noch keine Kanäle.</div>}
+      {props.loaded && tree.length === 0 && <div className="sg-dim">Noch keine Kanäle.</div>}
       {tree.map((t, ci) => (
         <div key={t.category.id} className="sg-catblock">
           <div

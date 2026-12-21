@@ -113,6 +113,7 @@ export function ServerView({ view, vault, call }: { view: View; vault: VaultStat
       <div className="sg-main">
         <ChannelTree
           tree={tree}
+          loaded={snap !== null}
           canManage={online && (perms & PERM.MANAGE_CHANNELS) !== 0}
           selected={channel?.id ?? null}
           onSelect={(id) => {

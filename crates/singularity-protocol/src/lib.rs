@@ -34,7 +34,10 @@ pub const ERR_NOT_FOUND: &str = "not-found";
 pub const ERR_NOT_EMPTY: &str = "not-empty";
 pub const ERR_LAST_OWNER: &str = "last-owner";
 
-/// True for error codes after which the client must stop reconnecting.
+/// True for error codes after which the server closes the socket (after
+/// sending the error). It does not by itself mean "stop for good": the client
+/// treats `too-many-attempts` as "retry later" (the server's throttle is
+/// temporary) and stops reconnecting only for the others.
 pub fn is_terminal(code: &str) -> bool {
     matches!(
         code,

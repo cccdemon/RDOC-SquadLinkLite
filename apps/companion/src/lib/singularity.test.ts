@@ -8,6 +8,7 @@ import {
   dropTarget,
   errorPayload,
   errorText,
+  fileErrorText,
   fingerprintOf,
   hasOwner,
   inviteLink,
@@ -311,10 +312,29 @@ describe("errorText", () => {
     expect(errorText("busy")).toMatch(/gleich|Moment/);
     expect(errorText("busy")).not.toMatch(/fehl/i);
   });
+  it("too-many-attempts matches the server's ten-minute window", () => {
+    expect(errorText("too-many-attempts")).toBe(
+      "Zu viele Fehlversuche. Bitte warte ein paar Minuten und versuche es dann erneut.",
+    );
+  });
   it("invalid-fingerprint is true for malformed and mismatching values", () => {
     expect(errorText("invalid-fingerprint")).toBe(
       "Dieser Zertifikat-Fingerabdruck ist ungültig oder gehört nicht zum aktuellen Zertifikat des Servers.",
     );
+  });
+});
+
+describe("fileErrorText", () => {
+  it("speaks of the file for the vault codes", () => {
+    expect(fileErrorText("vault-corrupt")).toBe("Diese Datei ist beschädigt oder keine subraum-Identitätsdatei.");
+    expect(fileErrorText("vault-newer")).toBe("Diese Datei stammt aus einer neueren subraum-Version.");
+    expect(fileErrorText("wrong-passphrase")).toBe("Die Passphrase passt nicht zu dieser Datei.");
+    for (const c of ["vault-corrupt", "vault-newer", "wrong-passphrase"]) {
+      expect(fileErrorText(c)).not.toMatch(/Schlüsselbund/);
+    }
+  });
+  it("falls back to errorText", () => {
+    for (const c of ["vault-io", "busy", "locked", "error:x", "zzz"]) expect(fileErrorText(c)).toBe(errorText(c));
   });
 });
 

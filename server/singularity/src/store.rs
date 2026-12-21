@@ -8,7 +8,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use singularity_protocol::{
     clean_name, Category, Channel, ChannelKind, Invite, Member, Role, Snapshot, ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_INVALID,
-    ERR_LAST_OWNER, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND, KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, ROLE_MEMBER, ROLE_OWNER,
+    ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND, KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, ROLE_MEMBER, ROLE_OWNER,
     SIGN_PUB_LEN,
 };
 
@@ -24,6 +24,9 @@ pub enum StoreError {
     Invalid,
     NotEmpty,
     LastOwner,
+    /// The user named as actor has left the server: every write in its
+    /// name is refused, and the socket is closed (`left` is terminal).
+    Left,
     BadInvite,
     BadOwnerCode,
     Db(rusqlite::Error),
@@ -39,6 +42,7 @@ impl StoreError {
             StoreError::Invalid => ERR_INVALID,
             StoreError::NotEmpty => ERR_NOT_EMPTY,
             StoreError::LastOwner => ERR_LAST_OWNER,
+            StoreError::Left => ERR_LEFT,
             StoreError::BadInvite => ERR_BAD_INVITE,
             StoreError::BadOwnerCode => ERR_BAD_OWNER_CODE,
             StoreError::Db(_) => ERR_INVALID,
@@ -85,6 +89,19 @@ pub struct ServerMeta {
 pub struct LoginUser {
     pub sign_pub: Vec<u8>,
     pub left: bool,
+}
+
+/// Ok if `user_id` exists and has not left; `NotFound` / `Left` otherwise.
+/// Every write that names a user as actor or subject calls this inside its
+/// transaction, so a departure committed concurrently cannot be overtaken.
+fn require_live(c: &Connection, user_id: &str) -> R<()> {
+    let left_at: Option<Option<i64>> =
+        c.query_row("SELECT left_at FROM users WHERE id = ?1", params![user_id], |r| r.get(0)).optional()?;
+    match left_at {
+        None => Err(StoreError::NotFound),
+        Some(Some(_)) => Err(StoreError::Left),
+        Some(None) => Ok(()),
+    }
 }
 
 fn name_of(raw: &str) -> R<String> {
@@ -181,13 +198,10 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
 /// (id, expires_at, max_uses, uses, revoked)
 type InviteState = (String, Option<i64>, Option<i64>, i64, i64);
 
-pub fn register_user(c: &mut Connection, invite_code: &str, name: &str, sign_pub: &[u8], kem_pub: &[u8], now: i64) -> R<Member> {
-    let name = name_of(name)?;
-    if sign_pub.len() != SIGN_PUB_LEN || kem_pub.len() != KEM_PUB_LEN {
-        return Err(StoreError::Invalid);
-    }
-    let tx = begin(c)?;
-    let row: Option<InviteState> = tx
+/// The id of a usable invite (exists, not revoked, not expired, uses left),
+/// or `BadInvite`. Reads only: nothing is consumed.
+fn usable_invite(c: &Connection, invite_code: &str, now: i64) -> R<String> {
+    let row: Option<InviteState> = c
         .query_row(
             "SELECT id, expires_at, max_uses, uses, revoked FROM invites WHERE code_hash = ?1",
             params![hash_code(invite_code)],
@@ -198,6 +212,24 @@ pub fn register_user(c: &mut Connection, invite_code: &str, name: &str, sign_pub
     if revoked != 0 || expires_at.is_some_and(|e| e <= now) || max_uses.is_some_and(|m| uses >= m) {
         return Err(StoreError::BadInvite);
     }
+    Ok(invite_id)
+}
+
+/// Whether `invite_code` could register right now, without consuming it.
+/// The WebSocket layer checks this before the server password, so a caller
+/// without a valid invite learns nothing about the password.
+/// [`register_user`] checks again when it consumes the invite.
+pub fn check_invite(c: &Connection, invite_code: &str, now: i64) -> R<()> {
+    usable_invite(c, invite_code, now).map(|_| ())
+}
+
+pub fn register_user(c: &mut Connection, invite_code: &str, name: &str, sign_pub: &[u8], kem_pub: &[u8], now: i64) -> R<Member> {
+    let name = name_of(name)?;
+    if sign_pub.len() != SIGN_PUB_LEN || kem_pub.len() != KEM_PUB_LEN {
+        return Err(StoreError::Invalid);
+    }
+    let tx = begin(c)?;
+    let invite_id = usable_invite(&tx, invite_code, now)?;
     tx.execute("UPDATE invites SET uses = uses + 1 WHERE id = ?1", params![invite_id])?;
     let id = new_id();
     tx.execute(
@@ -219,12 +251,12 @@ pub fn user_for_login(c: &Connection, user_id: &str) -> R<LoginUser> {
     row.ok_or(StoreError::NotFound)
 }
 
+/// Refused with `Left` for a user who has left.
 pub fn set_user_name(c: &mut Connection, user_id: &str, name: &str) -> R<Member> {
     let name = name_of(name)?;
     let tx = begin(c)?;
-    if tx.execute("UPDATE users SET name = ?2 WHERE id = ?1", params![user_id, name])? == 0 {
-        return Err(StoreError::NotFound);
-    }
+    require_live(&tx, user_id)?;
+    tx.execute("UPDATE users SET name = ?2 WHERE id = ?1", params![user_id, name])?;
     let m = member(&tx, user_id)?;
     tx.commit()?;
     Ok(m)
@@ -244,15 +276,11 @@ fn live_owner_count(c: &Connection) -> R<i64> {
     )?)
 }
 
+/// Final: a second `leave` of the same user is refused with `Left`, so the
+/// departure is reported to the others exactly once.
 pub fn leave(c: &mut Connection, user_id: &str, now: i64) -> R<()> {
     let tx = begin(c)?;
-    let left_at: Option<Option<i64>> =
-        tx.query_row("SELECT left_at FROM users WHERE id = ?1", params![user_id], |r| r.get(0)).optional()?;
-    match left_at {
-        None => return Err(StoreError::NotFound),
-        Some(Some(_)) => return Ok(()),
-        Some(None) => {}
-    }
+    require_live(&tx, user_id)?;
     let is_owner: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM user_roles WHERE user_id = ?1 AND role_id = ?2)",
         params![user_id, ROLE_OWNER],
@@ -267,11 +295,10 @@ pub fn leave(c: &mut Connection, user_id: &str, now: i64) -> R<()> {
     Ok(())
 }
 
+/// `Left` for a user who has left: that is a refusal of the command, not
+/// merely "no permissions".
 pub fn perms_of(c: &Connection, user_id: &str) -> R<u64> {
-    let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1)", params![user_id], |r| r.get(0))?;
-    if !exists {
-        return Err(StoreError::NotFound);
-    }
+    require_live(c, user_id)?;
     let mut s = c.prepare("SELECT r.perms FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?1")?;
     let perms = s.query_map(params![user_id], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
     Ok(perms.into_iter().fold(0u64, |acc, p| acc | p as u64))
@@ -297,14 +324,7 @@ pub fn claim_owner(c: &mut Connection, user_id: &str, code: &str) -> R<Member> {
     if !password_matches(&stored, &hash_code(code)) {
         return Err(StoreError::BadOwnerCode);
     }
-    let live: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND left_at IS NULL)",
-        params![user_id],
-        |r| r.get(0),
-    )?;
-    if !live {
-        return Err(StoreError::NotFound);
-    }
+    require_live(&tx, user_id)?;
     tx.execute("INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![user_id, ROLE_OWNER])?;
     tx.execute("DELETE FROM meta WHERE key = ?1", params![OWNER_CODE_KEY])?;
     let m = member(&tx, user_id)?;
@@ -351,10 +371,16 @@ pub fn create_invite(
     }
     let id = new_id();
     let code = new_invite_code();
-    c.execute(
+    let tx = begin(c)?;
+    // `None` is the CLI; a named creator must still be a member.
+    if let Some(by) = created_by {
+        require_live(&tx, by)?;
+    }
+    tx.execute(
         "INSERT INTO invites (id, code_hash, created_by, created_at, expires_at, max_uses) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![id, hash_code(&code), created_by, now, expires_at, max_uses.map(i64::from)],
     )?;
+    tx.commit()?;
     let invite = Invite { id, created_by: created_by.map(str::to_string), created_at: now, expires_at, max_uses, uses: 0, revoked: false };
     Ok((invite, code))
 }
@@ -697,7 +723,41 @@ mod tests {
         claim_owner(&mut c, &b.user_id, &code).unwrap();
         leave(&mut c, &a.user_id, 9).unwrap();
         assert!(has_owner(&c).unwrap());
-        assert_eq!(perms_of(&c, &a.user_id).unwrap(), 0);
+        assert!(matches!(perms_of(&c, &a.user_id), Err(StoreError::Left)));
+    }
+
+    /// Every write that names a departed user as actor or subject is refused
+    /// with `Left` and changes nothing.
+    #[test]
+    fn a_left_user_can_write_nothing() {
+        let (_d, mut c) = db();
+        let a = user(&mut c, "A");
+        leave(&mut c, &a.user_id, 9).unwrap();
+        assert!(matches!(set_user_name(&mut c, &a.user_id, "Geist"), Err(StoreError::Left)));
+        assert_eq!(member(&c, &a.user_id).unwrap().name, "A");
+        assert!(matches!(leave(&mut c, &a.user_id, 10), Err(StoreError::Left)), "leaving is reported once");
+        let invites = count(&c, "invites");
+        assert!(matches!(create_invite(&mut c, Some(&a.user_id), None, None, 0), Err(StoreError::Left)));
+        assert_eq!(count(&c, "invites"), invites);
+        let code = new_owner_code();
+        set_owner_code(&mut c, &code).unwrap();
+        assert!(matches!(claim_owner(&mut c, &a.user_id, &code), Err(StoreError::Left)));
+        assert!(!has_owner(&c).unwrap());
+        assert!(matches!(perms_of(&c, &a.user_id), Err(StoreError::Left)));
+        assert!(matches!(perms_of(&c, "nobody"), Err(StoreError::NotFound)));
+        assert!(matches!(create_invite(&mut c, Some("nobody"), None, None, 0), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn check_invite_does_not_consume() {
+        let (_d, mut c) = db();
+        let (_inv, code) = create_invite(&mut c, None, None, Some(1), 0).unwrap();
+        check_invite(&c, &code, 1).unwrap();
+        check_invite(&c, &code, 1).unwrap();
+        assert_eq!(list_invites(&c).unwrap()[0].uses, 0);
+        assert!(matches!(check_invite(&c, "nonsense", 1), Err(StoreError::BadInvite)));
+        register_user(&mut c, &code, "A", &sp(), &kp(), 1).unwrap();
+        assert!(matches!(check_invite(&c, &code, 1), Err(StoreError::BadInvite)), "used up");
     }
 
     #[test]
@@ -851,6 +911,7 @@ mod tests {
         assert_eq!(StoreError::BadInvite.code(), ERR_BAD_INVITE);
         assert_eq!(StoreError::BadOwnerCode.code(), ERR_BAD_OWNER_CODE);
         assert_eq!(StoreError::LastOwner.code(), ERR_LAST_OWNER);
+        assert_eq!(StoreError::Left.code(), ERR_LEFT);
         assert_eq!(StoreError::Db(rusqlite::Error::QueryReturnedNoRows).code(), ERR_INVALID);
     }
 

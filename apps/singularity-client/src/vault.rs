@@ -36,6 +36,13 @@ const P_RANGE: std::ops::RangeInclusive<u32> = 1..=4;
 
 /// One server's identity as stored on disk. Keys are base64.
 /// Only ever serialized inside `seal`.
+///
+/// Format rule (this struct and [`VaultData`]): the JSON inside the sealed
+/// file IS the vault format. Any change to the serialized fields (adding,
+/// removing, renaming or retyping one) requires a new magic (`SRVAULT2`, ...)
+/// and an explicit migration from every older magic when the file is opened.
+/// An older app must refuse a newer vault, and does: `open` answers any other
+/// `SRVAULT?` magic with `UnsupportedVersion` and never writes over the file.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Zeroize, ZeroizeOnDrop)]
 pub struct ServerEntry {
     pub url: String,
