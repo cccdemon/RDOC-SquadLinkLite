@@ -43,8 +43,9 @@ same for src-tauri; `frontend` = tsc + vite build + vitest; `streamdeck` =
 `cargo clippy --all-targets -- -D warnings` clean in both cargo roots.
 `.github/workflows/test.yml` and `.gitlab-ci.yml` call these stages on push/PR.
 
-Rust workspace (from repo root — members: `crates/protocol`, `server/init`,
-`apps/companion-core`):
+Rust workspace (from repo root — members: `crates/protocol`,
+`crates/singularity-protocol`, `server/init`, `server/singularity`,
+`apps/companion-core`, `apps/singularity-client`):
 
 ```sh
 cargo test                       # all workspace tests
@@ -69,14 +70,16 @@ untracked local dirs, not stray files to clean up.
 Rust tests live in `#[cfg(test)]` modules inside the source files — there is
 no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
-it is out of the workspace). Counts as of the channel-talk-key work: companion-core 211,
-init 138, protocol 18, src-tauri 60. Where a function's env/IO access got in
+it is out of the workspace). Counts as of the channel-talk-key work plus
+Singularity part 1 (2026-12): companion-core 211, init 138, protocol 18,
+singularity-protocol 12, subraum-singularity 137, singularity-client 82,
+src-tauri 76. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 105). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 160). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -93,6 +96,9 @@ bash e2e/run.sh   # REAL 3-client mesh + server in containers: reproduces the
 bash e2e/desktop.sh   # REAL Linux desktop app (webkit2gtk) under Xvfb; probes
                       # the control API from inside (e2e/probe-control.py) —
                       # proves boot + webview
+bash e2e/singularity.sh   # Singularity server + sg-smoke client in containers:
+                          # pinned-cert join, owner claim, structure, restart
+                          # survives, wrong DATA_KEY refuses to start
 ```
 
 `docker build` re-copies the tree, so every edit means a cold build. For an
@@ -189,8 +195,9 @@ must be a dependency of `notify-pull` or its artifact silently misses the site
 
 The Windows workflow gates the build on `pnpm audit --audit-level moderate` — a
 **blocking** step, so any moderate transitive advisory fails CI before anything is
-built (fix via `pnpm.overrides` in `apps/companion/package.json`; `esbuild`,
-`postcss` and `nanoid` are pinned there today). `cargo audit` runs right after but is
+built (fix via `pnpm.overrides` in `apps/companion/package.json`; seven
+transitive deps are pinned there today, `esbuild`, `postcss`, `nanoid` and
+`vite` among them). `cargo audit` runs right after but is
 `|| true` — advisory only.
 
 ### Cutting a release
@@ -283,7 +290,7 @@ selection and mic gain versus a webview-based client).
     two-`RTCPeerConnection` DataChannel echo proves send/receive, a public STUN
     reflexive candidate proves outbound UDP works, plus a signaling reachability
     probe.
-- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~30 `#[tauri::command]`
+- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~35 `#[tauri::command]`
   handlers that validate input at the IPC boundary and drive the engine. Windows-only
   extras live here behind `#[cfg(windows)]` — Raw Input PTT (a `WH_KEYBOARD_LL` hook
   does *not* keep firing under a fullscreen/elevated game) and WASAPI per-session
@@ -314,8 +321,8 @@ selection and mic gain versus a webview-based client).
     SHA-256 fingerprint clients pin as `CERT_SHA256` stays stable across restarts.
   - `sessions.rs` — in-memory room/roster state.
   - `i18n.rs` — every string of the server-rendered site, hardcoded for **5
-    languages** (EN/DE/IT/ES/FR; `?lang=` > `Accept-Language` > English). It is
-    the biggest file in the server (~1k lines) — adding one page string means
+    languages** (EN/DE/IT/ES/FR; `?lang=` > `Accept-Language` > English).
+    ~1.5k lines, second only to `main.rs` — adding one page string means
     adding five `match` arms, not one.
   - `assets/` — brand assets compiled into the binary (`include_str!`/
     `include_bytes!`) and served at `/assets/logo.svg` + `/assets/og-image.png`,
@@ -323,6 +330,29 @@ selection and mic gain versus a webview-based client).
     from `og-image.svg` (scrapers don't render SVG) — regenerate with
     `rsvg-convert -w 1200 -h 630 og-image.svg -o og-image.png` and the
     JetBrains Mono font installed.
+
+- **`crates/singularity-protocol`** — wire types and pure rules shared by the
+  Singularity server and client (`ClientMsg`/`ServerMsg`, `Snapshot::apply`,
+  `clean_name`, `member_fingerprint`, the `perm` bits). It has its **own**
+  `SINGULARITY_PROTOCOL_VERSION` (currently 1), matched exactly via
+  `Hello { proto }` and independent of the mesh `PROTOCOL_VERSION` in
+  `crates/protocol` — bumping one never implies the other. Same no-shims rule:
+  no `#[serde(default)]` on wire types.
+- **`server/singularity`** — `subraum-singularity`, the persistent self-hosted
+  server (EXPERIMENTAL, "Singularity" part 1: members, roles, channel tree,
+  invites, owner code; no voice/text yet). axum WS, SQLCipher DB (`db.rs`, `store.rs`),
+  own self-signed TLS (`tls.rs`), per-IP throttling (`throttle.rs`). Subcommands
+  `owner-code` and `invite`. Deploy: `deploy/singularity/` (env table in its
+  README).
+- **`apps/singularity-client`** — client core used by src-tauri
+  (`src-tauri/src/singularity.rs`, the `sg_*` commands): per-server identities,
+  the passphrase vault (`vault.rs`) plus OS keystore for "remember"
+  (`keystore.rs`), the connection (`conn.rs`) with pinned TLS (`tls.rs`), and the
+  `Manager` that owns all servers and emits `ClientEvent`s. `bin/sg-smoke.rs` is
+  the headless client `e2e/singularity.sh` drives. The UI lives in
+  `apps/companion/src/singularity/` (pure logic in `src/lib/singularity.ts`),
+  behind the off-by-default `sa.servermode` switch — with it off, App renders
+  exactly as before.
 
 - **`streamdeck-plugin`** — the Stream Deck plugin, plain Node/JS (no Rust, no
   build step): `org.raumdock.subraum.sdPlugin` is the shipped folder —
@@ -381,6 +411,18 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
 - The InitConnection server is **fail-closed**: without `ROOM_AUTH_SECRET` it refuses
   to start unless `ALLOW_OPEN_AUTH=1` (dev only). Server env vars are tabulated in
   `README.md`.
+- `subraum-singularity` is **fail-closed** on its data key: without `DATA_KEY`
+  (at least 16 characters) it refuses to start unless `ALLOW_PLAINTEXT_DATA=1`
+  (dev only), and a wrong key is detected and the DB left untouched. Behind a
+  reverse proxy set `TRUSTED_PROXIES` (IPs/CIDRs) — otherwise every client
+  shares the proxy's IP for the per-IP limits; `X-Forwarded-For` is honoured
+  only from loopback and listed proxies, and an invalid entry is a start error.
+- **Pinned TLS: Singularity verifies, the mesh does not (known open issue).** The
+  Singularity client's pinned-cert verifier (`apps/singularity-client/src/tls.rs`)
+  checks the fingerprint **and** the handshake signature against the pinned
+  cert's key. `companion-core/src/signaling.rs`'s pinning verifier still does NOT
+  verify the handshake signature — don't copy it as a template, and fix it there
+  rather than here.
 - **TURN is not deployed.** Production `subraum-init` runs without
   `TURN_SECRET`/`TURN_URLS` and no coturn exists, so `ServerMsg::Turn` is never
   sent and the client's "TURN-Relay-Fallback" toggle does nothing (verified
