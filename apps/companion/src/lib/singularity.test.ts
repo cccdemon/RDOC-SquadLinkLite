@@ -1,0 +1,318 @@
+import { describe, expect, it } from "vitest";
+import {
+  NAME_MAX,
+  PERM,
+  applyDelta,
+  buildTree,
+  cleanName,
+  errorPayload,
+  errorText,
+  fingerprintOf,
+  hasOwner,
+  kindLabel,
+  parseServerLink,
+  permsOf,
+  reduce,
+  tabMark,
+  type Category,
+  type Channel,
+  type ClientEvent,
+  type Member,
+  type ServerMsg,
+  type ServerView,
+  type Snapshot,
+  type Views,
+} from "./singularity";
+
+const cat = (id: string, position: number): Category => ({ id, name: `cat-${id}`, position });
+const chan = (id: string, category_id: string, position = 0): Channel => ({
+  id,
+  category_id,
+  kind: "voice",
+  name: `ch-${id}`,
+  position,
+});
+const member = (user_id: string, roles: string[], online: boolean): Member => ({
+  user_id,
+  name: user_id,
+  sign_pub: "c2ln",
+  kem_pub: "a2Vt",
+  online,
+  roles,
+});
+const snap = (): Snapshot => ({
+  server_id: "sid",
+  server_name: "Srv",
+  me: "a",
+  categories: [cat("c1", 0)],
+  channels: [chan("h1", "c1")],
+  roles: [
+    { id: "owner", name: "Owner", perms: 32767, builtin: true },
+    { id: "member", name: "Member", perms: 3, builtin: true },
+  ],
+  members: [member("a", ["owner"], true), member("b", ["member"], false)],
+});
+const view = (s: Snapshot | null = snap(), conn: ServerView["conn"] = { state: "online" }): ServerView => ({
+  server_id: "sid",
+  url: "wss://a.example/ws",
+  cert_sha256: null,
+  server_name: "Srv",
+  user_id: "a",
+  conn,
+  snapshot: s,
+  saved: true,
+});
+
+function deepFreeze<T>(o: T): T {
+  if (o && typeof o === "object") {
+    Object.freeze(o);
+    for (const v of Object.values(o as object)) deepFreeze(v);
+  }
+  return o;
+}
+
+describe("PERM", () => {
+  it("matches the frozen Rust bits", () => {
+    expect(PERM.MANAGE_CHANNELS).toBe(64);
+    expect(PERM.MANAGE_SERVER).toBe(16384);
+    expect(NAME_MAX).toBe(64);
+  });
+});
+
+describe("parseServerLink", () => {
+  it("parses host, invite and fingerprint", () =>
+    expect(parseServerLink(" subraum://s/Raumdock.org/k7Qm-2a?fp=" + "AB".repeat(32) + " ")).toEqual({
+      url: "wss://raumdock.org/ws",
+      invite: "k7Qm-2a",
+      certSha256: "ab".repeat(32),
+    }));
+  it("has no fingerprint by default", () => expect(parseServerLink("SUBRAUM://s/a.example/abc")?.certSha256).toBeNull());
+  it("keeps the port", () => expect(parseServerLink("subraum://s/a.example:8443/abc")?.url).toBe("wss://a.example:8443/ws"));
+  it("uses ws for loopback only", () => {
+    expect(parseServerLink("subraum://s/127.0.0.1:9/abc")?.url).toBe("ws://127.0.0.1:9/ws");
+    expect(parseServerLink("subraum://s/localhost/abc")?.url).toBe("ws://localhost/ws");
+    expect(parseServerLink("subraum://s/[::1]:5/abc")?.url).toBe("ws://[::1]:5/ws");
+    expect(parseServerLink("subraum://s/127.0.0.1.evil.example/abc")?.url).toBe("wss://127.0.0.1.evil.example/ws");
+  });
+  it("rejects everything else", () => {
+    for (const s of [
+      "",
+      "subraum://j/abc",
+      "squadlink://s/a.example/abc",
+      "https://a.example/s/abc",
+      "subraum://s/a.example/",
+      "subraum://s/a.example/a b",
+      "subraum://s/a.example/abc?fp=xyz",
+      "subraum://s//abc",
+      "subraum://s/a.example/abc/extra",
+      "subraum://s/a.example/" + "x".repeat(65),
+      "subraum://s/user@a.example/abc",
+    ])
+      expect(parseServerLink(s), s).toBeNull();
+  });
+});
+
+describe("cleanName", () => {
+  it("trims", () => expect(cleanName("  Brücke ")).toBe("Brücke"));
+  it("rejects blank", () => expect(cleanName("   ")).toBeNull());
+  it("accepts 64 chars, rejects 65", () => {
+    expect(cleanName("x".repeat(64))).toBe("x".repeat(64));
+    expect(cleanName("x".repeat(65))).toBeNull();
+  });
+  it("counts code points, not bytes", () => expect(cleanName("ü".repeat(64))).toBe("ü".repeat(64)));
+  it("counts an astral char as one", () => expect(cleanName("😀".repeat(64))).toBe("😀".repeat(64)));
+  it("rejects control characters", () => expect(cleanName("a\nb")).toBeNull());
+  it("rejects bidi overrides and isolates", () => {
+    expect(cleanName("a\u202Eb")).toBeNull();
+    expect(cleanName("a\u2066b")).toBeNull();
+  });
+  it("keeps markup as text", () => expect(cleanName("<b>x</b>")).toBe("<b>x</b>"));
+});
+
+describe("buildTree", () => {
+  it("sorts by position and groups channels", () => {
+    const s = snap();
+    s.categories = [cat("late", 1), cat("early", 0)];
+    s.channels = [chan("b2", "early", 1), chan("l1", "late", 0), chan("orphan", "gone", 0), chan("b1", "early", 0)];
+    const tree = buildTree(deepFreeze(s));
+    expect(tree.map((t) => t.category.id)).toEqual(["early", "late"]);
+    expect(tree[0].channels.map((c) => c.id)).toEqual(["b1", "b2"]);
+    expect(tree[1].channels.map((c) => c.id)).toEqual(["l1"]);
+    expect(tree.flatMap((t) => t.channels).some((c) => c.id === "orphan")).toBe(false);
+  });
+});
+
+describe("applyDelta / reduce", () => {
+  it("mirrors the Rust reducer", () => {
+    let s: Snapshot = deepFreeze(snap());
+    const step = (m: ServerMsg) => {
+      s = deepFreeze(applyDelta(s, m));
+    };
+    step({ t: "category_upserted", category: cat("c2", 1) });
+    expect(s.categories.length).toBe(2);
+    const renamed = { ...cat("c1", 5), name: "new" };
+    step({ t: "category_upserted", category: renamed });
+    expect(s.categories.length).toBe(2);
+    expect(s.categories[0]).toEqual(renamed);
+    step({ t: "category_deleted", id: "c2" });
+    expect(s.categories.length).toBe(1);
+
+    const forum: Channel = { ...chan("h1", "c1"), kind: "forum" };
+    step({ t: "channel_upserted", channel: forum });
+    expect(s.channels).toEqual([forum]);
+    step({ t: "channel_upserted", channel: chan("h2", "c1") });
+    expect(s.channels.length).toBe(2);
+    step({ t: "channel_deleted", id: "h1" });
+    expect(s.channels.map((c) => c.id)).toEqual(["h2"]);
+
+    const bee = { ...member("b", ["member"], true), name: "Bee" };
+    step({ t: "member_upserted", member: bee });
+    expect(s.members.length).toBe(2);
+    expect(s.members[1]).toEqual(bee);
+    step({ t: "member_upserted", member: member("c", [], false) });
+    expect(s.members.length).toBe(3);
+    step({ t: "member_left", user_id: "c" });
+    expect(s.members.length).toBe(2);
+
+    step({ t: "presence", user_id: "b", online: false });
+    expect(s.members[1].online).toBe(false);
+    step({ t: "server_renamed", name: "Neu" });
+    expect(s.server_name).toBe("Neu");
+
+    const before = s;
+    expect(applyDelta(s, { t: "ok", req: 1 })).toBe(before);
+    expect(applyDelta(s, { t: "pong", req: 1 })).toBe(before);
+    // presence for an unknown member changes nothing
+    expect(applyDelta(s, { t: "presence", user_id: "ghost", online: true })).toEqual(before);
+  });
+
+  it("view replaces, delta patches, removed deletes", () => {
+    const v1 = view();
+    let views: Views = reduce({}, { t: "view", view: v1 });
+    expect(views.sid).toEqual(v1);
+    const v2 = view(snap(), { state: "offline" });
+    views = reduce(views, { t: "view", view: v2 });
+    expect(views.sid.conn).toEqual({ state: "offline" });
+
+    views = reduce(views, { t: "delta", server_id: "sid", msg: { t: "server_renamed", name: "X" } });
+    expect(views.sid.snapshot?.server_name).toBe("X");
+    expect(views.sid.server_name).toBe("Srv");
+
+    const unchanged = reduce(views, { t: "delta", server_id: "nope", msg: { t: "server_renamed", name: "Y" } });
+    expect(unchanged).toBe(views);
+
+    // a view without a snapshot ignores deltas
+    const bare: Views = { sid: view(null) };
+    expect(reduce(bare, { t: "delta", server_id: "sid", msg: { t: "server_renamed", name: "Y" } })).toBe(bare);
+
+    views = reduce(views, { t: "removed", server_id: "sid" });
+    expect("sid" in views).toBe(false);
+    expect(reduce(views, { t: "removed", server_id: "sid" })).toBe(views);
+  });
+
+  it("leaves views alone for vault events", () => {
+    const views: Views = { sid: view() };
+    const ev: ClientEvent = { t: "vault", status: { exists: true, unlocked: true, remember_available: false, remembered: false } };
+    expect(reduce(views, ev)).toBe(views);
+  });
+
+  it("does not mutate its input", () => {
+    const views: Views = deepFreeze({ sid: view() });
+    expect(() => {
+      reduce(views, { t: "delta", server_id: "sid", msg: { t: "channel_upserted", channel: chan("h9", "c1") } });
+      reduce(views, { t: "delta", server_id: "sid", msg: { t: "member_left", user_id: "b" } });
+      reduce(views, { t: "view", view: view() });
+      reduce(views, { t: "removed", server_id: "sid" });
+    }).not.toThrow();
+    expect(views.sid.snapshot?.channels.length).toBe(1);
+    const s = deepFreeze(snap());
+    expect(() => applyDelta(s, { t: "presence", user_id: "b", online: true })).not.toThrow();
+  });
+});
+
+describe("perms", () => {
+  it("computes the OR of the role perms", () => {
+    const s = snap();
+    expect(permsOf(s, "a")).toBe(32767);
+    expect(permsOf(s, "b")).toBe(3);
+    expect(permsOf(s, "b")).toBe(PERM.SEE_CHANNEL | PERM.JOIN);
+    expect(permsOf(s, "nobody")).toBe(0);
+  });
+  it("hasOwner flips after the owner left", () => {
+    const s = snap();
+    expect(hasOwner(s)).toBe(true);
+    expect(hasOwner(applyDelta(s, { t: "member_left", user_id: "a" }))).toBe(false);
+  });
+});
+
+describe("kindLabel", () => {
+  it("labels every kind", () => {
+    expect(kindLabel("voice")).toBe("FUNK");
+    expect(kindLabel("text")).toBe("TEXT");
+    expect(kindLabel("forum")).toBe("FORUM");
+  });
+});
+
+describe("tabMark", () => {
+  it("maps every connection state", () => {
+    expect(tabMark(view(snap(), { state: "online" }))).toBe("");
+    expect(tabMark(view(snap(), { state: "connecting" }))).toBe("…");
+    expect(tabMark(view(snap(), { state: "offline" }))).toBe("OFFLINE");
+    expect(tabMark(view(snap(), { state: "stopped", code: "left" }))).toBe("GESTOPPT");
+    expect(tabMark(view(snap(), { state: "cert_changed", expected: "a", presented: "b" }))).toBe("ZERT");
+  });
+});
+
+describe("errorText", () => {
+  const codes = [
+    "protocol-mismatch", "bad-signature", "unknown-user", "superseded", "left", "too-many-attempts",
+    "bad-invite", "bad-password", "bad-owner-code", "forbidden", "invalid", "limit", "not-found", "not-empty",
+    "last-owner", "locked", "wrong-passphrase", "vault-corrupt", "vault-newer", "vault-io", "already-member",
+    "offline", "timeout", "server-id-changed", "join-expired", "unavailable", "busy", "invalid-fingerprint",
+    "invalid-passphrase", "invalid-url", "invalid-invite", "invalid-password", "invalid-name", "invalid-server-id",
+    "invalid-request", "cert-untrusted:abc", "cert-changed:abc", "error:whatever",
+  ];
+  it("covers every code", () => {
+    for (const c of codes) {
+      const t = errorText(c);
+      expect(t, c).not.toContain("Unbekannter");
+      expect(t.length, c).toBeGreaterThan(5);
+    }
+    expect(errorText("zzz")).toBe("Unbekannter Fehler (zzz)");
+    expect(errorText("")).toBe("Unbekannter Fehler ()");
+    expect(errorText("weird:thing")).toBe("Unbekannter Fehler (weird:thing)");
+  });
+  it("maps prefixed forms by their prefix", () => {
+    expect(errorText("cert-untrusted:abc")).toBe(errorText("cert-untrusted:def"));
+    expect(errorText("cert-changed:abc")).toBe(errorText("cert-changed:"));
+    expect(errorText("error:unknown server")).toBe(errorText("error:x"));
+  });
+  it("busy reads as try again", () => {
+    expect(errorText("busy")).toMatch(/gleich|Moment/);
+    expect(errorText("busy")).not.toMatch(/fehl/i);
+  });
+});
+
+describe("errorPayload", () => {
+  it("returns the part after the first colon", () => {
+    expect(errorPayload("cert-untrusted:ab12")).toBe("ab12");
+    expect(errorPayload("cert-changed:ab12")).toBe("ab12");
+    expect(errorPayload("error:the certificate changed: accept it first")).toBe("the certificate changed: accept it first");
+  });
+  it("is null for plain codes", () => {
+    expect(errorPayload("busy")).toBeNull();
+    expect(errorPayload("")).toBeNull();
+  });
+});
+
+describe("fingerprintOf", () => {
+  const b64 = (n: number, v: number) => btoa(String.fromCharCode(...new Array(n).fill(v)));
+  it("matches the Rust format", async () => {
+    // Reference: SHA-256(32x0x01 || 1216x0x02), first 10 bytes, upper hex, groups of 4
+    // (computed independently with python3 hashlib and sha256sum in the subraum-test image).
+    expect(await fingerprintOf(b64(32, 1), b64(1216, 2))).toBe("0FE2 1EA9 84B2 92D8 7C2D");
+  });
+  it("differs when a key differs", async () => {
+    expect(await fingerprintOf(b64(32, 1), b64(1216, 3))).not.toBe("0FE2 1EA9 84B2 92D8 7C2D");
+  });
+});

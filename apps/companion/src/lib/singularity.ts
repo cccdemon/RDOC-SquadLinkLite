@@ -1,0 +1,441 @@
+// Singularity (persistent server) — pure frontend logic: wire/view types that
+// mirror the Rust JSON, the state reducer, tree builder, link parser, name
+// rules, error texts and the member fingerprint. No React, no Tauri here.
+//
+// Sources of truth: crates/singularity-protocol/src/lib.rs (wire types,
+// Snapshot::apply, clean_name, member_fingerprint) and
+// apps/singularity-client/src/manager.rs (ServerView, ConnState, ClientEvent).
+
+// ---------------------------------------------------------------- wire types
+
+export type ChannelKind = "voice" | "text" | "forum";
+
+export interface Category {
+  id: string;
+  name: string;
+  position: number;
+}
+
+export interface Channel {
+  id: string;
+  category_id: string;
+  kind: ChannelKind;
+  name: string;
+  position: number;
+}
+
+export interface Role {
+  id: string;
+  name: string;
+  perms: number;
+  builtin: boolean;
+}
+
+/** Keys are standard base64. */
+export interface Member {
+  user_id: string;
+  name: string;
+  sign_pub: string;
+  kem_pub: string;
+  online: boolean;
+  roles: string[];
+}
+
+export interface Invite {
+  id: string;
+  created_by: string | null;
+  created_at: number;
+  expires_at: number | null;
+  max_uses: number | null;
+  uses: number;
+  revoked: boolean;
+}
+
+export interface Snapshot {
+  server_id: string;
+  server_name: string;
+  me: string;
+  categories: Category[];
+  channels: Channel[];
+  roles: Role[];
+  members: Member[];
+}
+
+/** Server -> client, tagged by "t". */
+export type ServerMsg =
+  | { t: "challenge"; nonce: string; server_id: string; server_pub: string; server_name: string; has_owner: boolean; password_required: boolean }
+  | { t: "welcome"; user_id: string; snapshot: Snapshot }
+  | { t: "ok"; req: number }
+  | { t: "error"; req: number | null; code: string; text: string }
+  | { t: "invite_created"; req: number; invite: Invite; code: string }
+  | { t: "invites"; req: number; invites: Invite[] }
+  | { t: "pong"; req: number }
+  | { t: "server_renamed"; name: string }
+  | { t: "category_upserted"; category: Category }
+  | { t: "category_deleted"; id: string }
+  | { t: "channel_upserted"; channel: Channel }
+  | { t: "channel_deleted"; id: string }
+  | { t: "member_upserted"; member: Member }
+  | { t: "member_left"; user_id: string }
+  | { t: "presence"; user_id: string; online: boolean };
+
+/** Client -> server, tagged by "t" (the shell adds `req`). */
+export type ClientMsg =
+  | { t: "hello"; proto: number }
+  | { t: "register"; invite: string; password: string | null; name: string; sign_pub: string; kem_pub: string; sig: string }
+  | { t: "login"; user_id: string; sig: string }
+  | { t: "claim_owner"; code: string }
+  | { t: "set_name"; name: string }
+  | { t: "set_server_name"; name: string }
+  | { t: "create_category"; name: string }
+  | { t: "rename_category"; id: string; name: string }
+  | { t: "move_category"; id: string; position: number }
+  | { t: "delete_category"; id: string }
+  | { t: "create_channel"; category_id: string; kind: ChannelKind; name: string }
+  | { t: "rename_channel"; id: string; name: string }
+  | { t: "move_channel"; id: string; category_id: string; position: number }
+  | { t: "delete_channel"; id: string }
+  | { t: "create_invite"; expires_in_secs: number | null; max_uses: number | null }
+  | { t: "list_invites" }
+  | { t: "revoke_invite"; id: string }
+  | { t: "leave" }
+  | { t: "ping" };
+
+// --------------------------------------------------------------- client types
+
+export type ConnState =
+  | { state: "connecting" }
+  | { state: "online" }
+  | { state: "offline" }
+  | { state: "stopped"; code: string }
+  /** `expected` is "" when the entry relied on WebPKI. */
+  | { state: "cert_changed"; expected: string; presented: string };
+
+export interface ServerView {
+  server_id: string;
+  url: string;
+  /** The pin stored in the vault; null = WebPKI (or plain loopback). */
+  cert_sha256: string | null;
+  server_name: string;
+  user_id: string;
+  conn: ConnState;
+  snapshot: Snapshot | null;
+  /** false = identity only in memory because the vault write failed. */
+  saved: boolean;
+}
+
+export interface VaultStatus {
+  exists: boolean;
+  unlocked: boolean;
+  remember_available: boolean;
+  remembered: boolean;
+}
+
+export interface Prepared {
+  pending: number;
+  fingerprint: string;
+  server_id: string;
+  server_name: string;
+  cert_sha256: string | null;
+  has_owner: boolean;
+  password_required: boolean;
+}
+
+export interface ImportReport {
+  added: string[];
+  conflicts: string[];
+}
+
+export type ClientEvent =
+  | { t: "vault"; status: VaultStatus }
+  | { t: "view"; view: ServerView }
+  | { t: "delta"; server_id: string; msg: ServerMsg }
+  | { t: "removed"; server_id: string };
+
+// ------------------------------------------------------------------- constants
+
+/** Permission bitfield. Persisted on the server — never renumber. */
+export const PERM = {
+  SEE_CHANNEL: 1,
+  JOIN: 2,
+  SPEAK: 4,
+  WRITE: 8,
+  ATTACH: 16,
+  OPEN_THREAD: 32,
+  MANAGE_CHANNELS: 64,
+  MUTE_MEMBERS: 128,
+  KICK_MEMBERS: 256,
+  BAN_MEMBERS: 512,
+  MANAGE_ROLES: 1024,
+  WHISPER_CHANNEL: 2048,
+  CHANNEL_COMMANDER: 4096,
+  MANAGE_INVITES: 8192,
+  MANAGE_SERVER: 16384,
+} as const;
+
+export const NAME_MAX = 64;
+
+// --------------------------------------------------------------------- reducer
+
+export type Views = Record<string, ServerView>; // keyed by server_id
+
+function upsert<T>(list: readonly T[], item: T, id: (x: T) => string): T[] {
+  const i = list.findIndex((x) => id(x) === id(item));
+  if (i < 0) return [...list, item];
+  const out = list.slice();
+  out[i] = item;
+  return out;
+}
+
+/** Same rules as Snapshot::apply in Rust, but pure. Non-event messages return
+ *  the very same snapshot object. */
+export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
+  switch (msg.t) {
+    case "server_renamed":
+      return { ...s, server_name: msg.name };
+    case "category_upserted":
+      return { ...s, categories: upsert(s.categories, msg.category, (c) => c.id) };
+    case "category_deleted":
+      return { ...s, categories: s.categories.filter((c) => c.id !== msg.id) };
+    case "channel_upserted":
+      return { ...s, channels: upsert(s.channels, msg.channel, (c) => c.id) };
+    case "channel_deleted":
+      return { ...s, channels: s.channels.filter((c) => c.id !== msg.id) };
+    case "member_upserted":
+      return { ...s, members: upsert(s.members, msg.member, (m) => m.user_id) };
+    case "member_left":
+      return { ...s, members: s.members.filter((m) => m.user_id !== msg.user_id) };
+    case "presence":
+      if (!s.members.some((m) => m.user_id === msg.user_id)) return s;
+      return { ...s, members: s.members.map((m) => (m.user_id === msg.user_id ? { ...m, online: msg.online } : m)) };
+    case "challenge":
+    case "welcome":
+    case "ok":
+    case "error":
+    case "invite_created":
+    case "invites":
+    case "pong":
+      return s;
+    default: {
+      const _never: never = msg;
+      return _never;
+    }
+  }
+}
+
+/** Fold one engine event into the per-server views. "vault" events leave the
+ *  views unchanged (same object); so does a delta for an unknown server or one
+ *  without a snapshot. */
+export function reduce(views: Views, ev: ClientEvent): Views {
+  switch (ev.t) {
+    case "vault":
+      return views;
+    case "view":
+      return { ...views, [ev.view.server_id]: ev.view };
+    case "delta": {
+      const v = views[ev.server_id];
+      if (!v || !v.snapshot) return views;
+      const snapshot = applyDelta(v.snapshot, ev.msg);
+      if (snapshot === v.snapshot) return views;
+      return { ...views, [ev.server_id]: { ...v, snapshot } };
+    }
+    case "removed": {
+      if (!(ev.server_id in views)) return views;
+      const { [ev.server_id]: _gone, ...rest } = views;
+      return rest;
+    }
+    default: {
+      const _never: never = ev;
+      return _never;
+    }
+  }
+}
+
+// ----------------------------------------------------------------------- perms
+
+/** OR of the perms of the user's roles; 0 for an unknown user. */
+export function permsOf(s: Snapshot, userId: string): number {
+  const m = s.members.find((x) => x.user_id === userId);
+  if (!m) return 0;
+  return s.roles.filter((r) => m.roles.includes(r.id)).reduce((acc, r) => acc | r.perms, 0);
+}
+
+/** Any member holding the built-in owner role. */
+export function hasOwner(s: Snapshot): boolean {
+  return s.members.some((m) => m.roles.includes("owner"));
+}
+
+// ------------------------------------------------------------------------ tree
+
+export interface TreeCategory {
+  category: Category;
+  channels: Channel[];
+}
+
+/** Categories by position, channels by position inside them. Channels of an
+ *  unknown category are dropped. Sorting is stable, so equal positions keep
+ *  arrival order. */
+export function buildTree(s: Snapshot): TreeCategory[] {
+  const cats = [...s.categories].sort((a, b) => a.position - b.position);
+  return cats.map((category) => ({
+    category,
+    channels: s.channels.filter((c) => c.category_id === category.id).sort((a, b) => a.position - b.position),
+  }));
+}
+
+export function kindLabel(k: ChannelKind): "FUNK" | "TEXT" | "FORUM" {
+  switch (k) {
+    case "voice":
+      return "FUNK";
+    case "text":
+      return "TEXT";
+    case "forum":
+      return "FORUM";
+  }
+}
+
+/** Short mark for a server tab; "" while everything is fine. */
+export function tabMark(v: ServerView): "" | "…" | "OFFLINE" | "GESTOPPT" | "ZERT" {
+  switch (v.conn.state) {
+    case "online":
+      return "";
+    case "connecting":
+      return "…";
+    case "offline":
+      return "OFFLINE";
+    case "stopped":
+      return "GESTOPPT";
+    case "cert_changed":
+      return "ZERT";
+  }
+}
+
+// ----------------------------------------------------------------------- names
+
+/** Same rules as clean_name in Rust: trimmed, 1..=NAME_MAX code points, no
+ *  control characters, no bidi override/isolate characters. */
+export function cleanName(raw: string): string | null {
+  const t = raw.trim();
+  const n = [...t].length;
+  if (n === 0 || n > NAME_MAX) return null;
+  if (/[\p{Cc}\u202A-\u202E\u2066-\u2069]/u.test(t)) return null;
+  return t;
+}
+
+// ----------------------------------------------------------------------- links
+
+export interface ServerLink {
+  url: string;
+  invite: string;
+  certSha256: string | null;
+}
+
+const HOST_RE = /^(?:\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::\d{1,5})?$/;
+const LINK_RE = /^subraum:\/\/s\/([^/?#\s]+)\/([^/?#\s]+)(?:\?fp=([^\s]*))?$/i;
+
+/** `subraum://s/<host[:port]>/<invite>[?fp=<64 hex>]` -> ws(s) url + invite.
+ *  Only `subraum:` (not `squadlink:`). Loopback hosts get `ws://`, everything
+ *  else `wss://`. Any deviation yields null for the whole link. */
+export function parseServerLink(raw: string): ServerLink | null {
+  const m = LINK_RE.exec(raw.trim());
+  if (!m) return null;
+  const host = m[1].toLowerCase();
+  const invite = m[2];
+  if (!HOST_RE.test(host) || !/^[A-Za-z0-9-]{1,64}$/.test(invite)) return null;
+  let certSha256: string | null = null;
+  if (m[3] !== undefined) {
+    if (!/^[0-9a-f]{64}$/i.test(m[3])) return null;
+    certSha256 = m[3].toLowerCase();
+  }
+  const hostOnly = host.replace(/:\d+$/, "");
+  const loopback = hostOnly === "localhost" || hostOnly === "127.0.0.1" || hostOnly === "[::1]";
+  return { url: `${loopback ? "ws" : "wss"}://${host}/ws`, invite, certSha256 };
+}
+
+// ---------------------------------------------------------------------- errors
+
+const ERROR_TEXTS: Record<string, string> = {
+  // terminal server codes
+  "protocol-mismatch": "Server und App sprechen verschiedene Versionen. Aktualisiere die App oder den Server.",
+  "bad-signature": "Die Anmeldung wurde vom Server abgelehnt (ungültige Signatur).",
+  "unknown-user": "Der Server kennt dich nicht mehr. Du wurdest entfernt oder der Server wurde neu aufgesetzt.",
+  superseded: "Du bist von einem anderen Gerät mit derselben Identität angemeldet worden.",
+  left: "Du hast diesen Server verlassen.",
+  "too-many-attempts": "Zu viele Versuche. Warte eine Minute und versuche es dann erneut.",
+  // request errors
+  "bad-invite": "Die Einladung ist ungültig, abgelaufen oder aufgebraucht.",
+  "bad-password": "Das Server-Passwort ist falsch.",
+  "bad-owner-code": "Der Besitzer-Code ist falsch.",
+  forbidden: "Dafür fehlt dir die Berechtigung.",
+  invalid: "Die Eingabe ist ungültig.",
+  limit: "Das Limit des Servers ist erreicht.",
+  "not-found": "Das Element gibt es nicht mehr.",
+  "not-empty": "Das lässt sich nicht löschen, solange noch etwas darin ist.",
+  "last-owner": "Das geht nicht: Du bist der letzte Besitzer des Servers.",
+  // vault
+  locked: "Der Schlüsselbund ist gesperrt. Entsperre ihn zuerst.",
+  "wrong-passphrase": "Die Passphrase ist falsch.",
+  "vault-corrupt": "Der Schlüsselbund ist beschädigt und kann nicht gelesen werden.",
+  "vault-newer": "Der Schlüsselbund stammt von einer neueren App-Version.",
+  "vault-io": "Der Schlüsselbund konnte nicht gelesen oder gespeichert werden. Prüfe Speicherplatz und Rechte.",
+  // connection / shell
+  "already-member": "Du bist auf diesem Server schon Mitglied.",
+  offline: "Keine Verbindung zum Server.",
+  timeout: "Der Server antwortet nicht.",
+  "server-id-changed": "Unter dieser Adresse läuft jetzt ein anderer Server. Aus Sicherheitsgründen wird nicht verbunden.",
+  "join-expired": "Der Beitritt ist abgelaufen. Starte ihn bitte neu.",
+  unavailable: "Singularity ist nicht verfügbar, es konnte beim Start nicht eingerichtet werden.",
+  busy: "Es läuft gerade noch ein anderer Vorgang. Versuche es gleich noch einmal.",
+  "invalid-fingerprint": "Der Zertifikat-Fingerabdruck passt nicht.",
+  "invalid-passphrase": "Die Passphrase ist ungültig (mindestens 8 Zeichen).",
+  "invalid-url": "Die Serveradresse ist ungültig.",
+  "invalid-invite": "Der Einladungscode ist ungültig.",
+  "invalid-password": "Das Passwort ist ungültig.",
+  "invalid-name": "Der Name ist ungültig (1 bis 64 Zeichen, keine Steuerzeichen).",
+  "invalid-server-id": "Die Server-ID ist ungültig.",
+  "invalid-request": "Die Anfrage ist ungültig.",
+  // prefixed forms: matched by the part before the first ":"
+  "cert-untrusted": "Das Zertifikat des Servers ist nicht vertrauenswürdig. Du kannst den Fingerabdruck prüfen und ihm vertrauen.",
+  "cert-changed": "Das Zertifikat des Servers hat sich geändert. Prüfe den Fingerabdruck, bevor du ihm vertraust.",
+  error: "Es ist ein Fehler aufgetreten.",
+};
+
+const PREFIXED = new Set(["cert-untrusted", "cert-changed", "error"]);
+
+/** Part after the first ":" of `cert-untrusted:<sha256>`, `cert-changed:<sha256>`
+ *  and `error:<text>`; null for any other code. */
+export function errorPayload(code: string): string | null {
+  const i = code.indexOf(":");
+  if (i < 0 || !PREFIXED.has(code.slice(0, i))) return null;
+  return code.slice(i + 1);
+}
+
+/** German sentence for an error string of the shell (Task 9 table) or a server
+ *  code. The prefixed forms map by their prefix; read the payload with
+ *  `errorPayload`. Unknown codes are shown as such. */
+export function errorText(code: string): string {
+  const key = errorPayload(code) !== null ? code.slice(0, code.indexOf(":")) : code;
+  return Object.prototype.hasOwnProperty.call(ERROR_TEXTS, key) ? ERROR_TEXTS[key] : `Unbekannter Fehler (${code})`;
+}
+
+// ----------------------------------------------------------------- fingerprint
+
+function b64bytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** SHA-256(sign_pub || kem_pub), first 10 bytes, upper hex, groups of 4
+ *  ("4F2A 91C0 77DE B318 0A5C") — same as member_fingerprint in Rust. */
+export async function fingerprintOf(signPubB64: string, kemPubB64: string): Promise<string> {
+  const a = b64bytes(signPubB64);
+  const b = b64bytes(kemPubB64);
+  const buf = new Uint8Array(a.length + b.length);
+  buf.set(a, 0);
+  buf.set(b, a.length);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+  const hex = Array.from(digest.slice(0, 10), (x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
+  return hex.match(/.{4}/g)!.join(" ");
+}
