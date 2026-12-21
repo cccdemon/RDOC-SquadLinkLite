@@ -1,0 +1,38 @@
+[package]
+name = "singularity-client"
+version = "0.1.0"
+edition.workspace = true
+
+# Client side of Singularity: per-server identities, the passphrase-encrypted
+# vault that holds them, and the OS keystore that remembers the passphrase.
+
+[dependencies]
+singularity-protocol = { path = "../../crates/singularity-protocol" }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ml-kem = { version = "0.2", features = ["zeroize"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+sha2 = "0.10"
+thiserror = "1"
+tracing = "0.1"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", features = ["ring"] }
+webpki-roots = "0.26"
+futures = "0.3"
+hex = "0.4"
+
+[target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
+
+[dev-dependencies]
+tempfile = "3"
+subraum-singularity = { path = "../../server/singularity" }
+rcgen = "0.13"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

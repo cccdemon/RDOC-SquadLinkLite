@@ -176,6 +176,19 @@ Prod läuft hinter dem RDOC-Suite-Caddy auf `subraum.cc`
 Fail-Closed-Abbruch). Der Server serviert auch die mehrsprachige Website (EN/DE/IT/ES/FR):
 `/`, `/privacy`, `/legal`, `/license` und die Share-Landing `/j/:code`.
 
+## Singularity-Server (experimentell)
+
+Neben dem Mesh-Betrieb kann subraum sich mit einem selbst gehosteten
+**Singularity-Server** verbinden: ein dauerhafter Server für Mitgliederliste,
+Rollen, Kanalstruktur und Einladungen einer Gruppe. In der App ist das der
+**Server-Modus** (Einstellungen → Experte, standardmäßig aus). Funk und Text
+gibt es dort noch nicht. Funk wird Ende-zu-Ende verschlüsselt; Text wird für
+den Serverbetreiber lesbar sein.
+
+Betrieb, Einstellungen (`DATA_KEY` ist Pflicht, `TRUSTED_PROXIES` hinter einem
+Proxy), Besitzer-Code und erste Einladung:
+[`deploy/singularity/README.md`](deploy/singularity/README.md).
+
 ## License
 
 © head87x & justcallmedeimos — **PolyForm Noncommercial License 1.0.0** (see [LICENSE](LICENSE)).

@@ -1,0 +1,382 @@
+// Channel tree of a server: categories as mono headings, channels as bordered
+// rows with their kind tag (FUNK / TEXT / FORUM). With MANAGE_CHANNELS the
+// tree also offers creating, renaming, deleting and reordering — by drag and
+// drop and, for keyboard users, by "Nach oben" / "Nach unten" in the row menu.
+//
+// The tree only ever renders the server's state: a move or rename sends a
+// request and waits for the server's event; nothing is reordered locally.
+
+import { useEffect, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
+import {
+  dropTarget,
+  kindLabel,
+  type Category,
+  type Channel,
+  type ClientMsg,
+  type DragItem,
+  type ServerMsg,
+  type TreeCategory,
+} from "../lib/singularity";
+import { ErrorLine, Menu, Modal, NameDialog, asCode, useAlive, type MenuItem } from "./common";
+
+type Request = (msg: ClientMsg) => Promise<ServerMsg>;
+
+type Dialog =
+  | { k: "new-category" }
+  | { k: "new-channel"; category: Category }
+  | { k: "rename-category"; category: Category }
+  | { k: "rename-channel"; channel: Channel }
+  | { k: "delete"; item: DragItem; name: string };
+
+/** Drop indicator: which row and which edge. */
+interface Hover {
+  kind: DragItem["kind"];
+  id: string;
+  after: boolean;
+}
+
+export function ChannelTree(props: {
+  tree: TreeCategory[];
+  /** A snapshot exists. Without one (never connected yet, stopped, a
+   *  certificate change) nothing is known, so "no channels" is not said. */
+  loaded: boolean;
+  canManage: boolean;
+  selected: string | null;
+  onSelect(channelId: string): void;
+  request: Request;
+}) {
+  const { tree, canManage, selected, request } = props;
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [menu, setMenu] = useState<{
+    at: { x: number; y: number };
+    items: MenuItem[];
+    label: string;
+    anchor: HTMLElement | null;
+  } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [hover, setHover] = useState<Hover | null>(null);
+  const dragged = useRef<DragItem | null>(null);
+  const alive = useAlive();
+
+  // A menu was built from the tree and rights it was opened with: once either
+  // changes (the parent memoises `tree` per snapshot), its entries may be
+  // stale, so close it.
+  useEffect(() => setMenu(null), [tree, canManage]);
+  // Drag state never outlives the tree.
+  useEffect(
+    () => () => {
+      dragged.current = null;
+    },
+    [],
+  );
+  const endDrag = () => {
+    dragged.current = null;
+    setHover(null);
+  };
+
+  /** Fire-and-report for menu and drop actions; the tree follows the event. */
+  const send = (msg: ClientMsg) => {
+    setErr(null);
+    request(msg).catch((e) => {
+      if (alive.current) setErr(asCode(e));
+    });
+  };
+
+  // ------------------------------------------------------------------ menus
+
+  const categoryItems = (t: TreeCategory, i: number): MenuItem[] => {
+    const c = t.category;
+    const items: MenuItem[] = [
+      { label: "Kanal anlegen", onSelect: () => setDialog({ k: "new-channel", category: c }) },
+      { label: "Umbenennen", onSelect: () => setDialog({ k: "rename-category", category: c }) },
+    ];
+    if (i > 0) items.push({ label: "Nach oben", onSelect: () => send({ t: "move_category", id: c.id, position: i - 1 }) });
+    if (i < tree.length - 1) items.push({ label: "Nach unten", onSelect: () => send({ t: "move_category", id: c.id, position: i + 1 }) });
+    items.push({ label: "Löschen", danger: true, onSelect: () => setDialog({ k: "delete", item: { kind: "category", id: c.id }, name: c.name }) });
+    return items;
+  };
+
+  const channelItems = (ci: number, ch: Channel, j: number): MenuItem[] => {
+    const own = tree[ci].channels;
+    const items: MenuItem[] = [{ label: "Umbenennen", onSelect: () => setDialog({ k: "rename-channel", channel: ch }) }];
+    // Up and down stay inside the category; at its edge they cross into the
+    // neighbouring one, so every place is reachable without dragging.
+    if (j > 0) {
+      items.push({ label: "Nach oben", onSelect: () => send({ t: "move_channel", id: ch.id, category_id: ch.category_id, position: j - 1 }) });
+    } else if (ci > 0) {
+      const prev = tree[ci - 1];
+      items.push({
+        label: "Nach oben",
+        onSelect: () => send({ t: "move_channel", id: ch.id, category_id: prev.category.id, position: prev.channels.length }),
+      });
+    }
+    if (j < own.length - 1) {
+      items.push({ label: "Nach unten", onSelect: () => send({ t: "move_channel", id: ch.id, category_id: ch.category_id, position: j + 1 }) });
+    } else if (ci < tree.length - 1) {
+      const next = tree[ci + 1];
+      items.push({ label: "Nach unten", onSelect: () => send({ t: "move_channel", id: ch.id, category_id: next.category.id, position: 0 }) });
+    }
+    items.push({ label: "Löschen", danger: true, onSelect: () => setDialog({ k: "delete", item: { kind: "channel", id: ch.id }, name: ch.name }) });
+    return items;
+  };
+
+  /** The ⋯ button toggles: pressing it while its own menu is open closes it. */
+  const toggleMenu = (e: ReactMouseEvent<HTMLElement>, items: () => MenuItem[], label: string) => {
+    const anchor = e.currentTarget;
+    if (menu && menu.anchor === anchor) {
+      setMenu(null);
+      return;
+    }
+    const r = anchor.getBoundingClientRect();
+    setMenu({ at: { x: r.left, y: r.bottom + 2 }, items: items(), label, anchor });
+  };
+  const onContext = (e: ReactMouseEvent, items: () => MenuItem[], label: string) => {
+    if (!canManage) return;
+    e.preventDefault();
+    setMenu({ at: { x: e.clientX, y: e.clientY }, items: items(), label, anchor: null });
+  };
+
+  // ---------------------------------------------------------- drag and drop
+
+  const dragProps = (item: DragItem) =>
+    canManage
+      ? {
+          draggable: true,
+          onDragStart: (e: DragEvent) => {
+            dragged.current = item;
+            e.dataTransfer.effectAllowed = "move";
+            e.dataTransfer.setData("text/plain", "");
+            setErr(null);
+          },
+          onDragEnd: endDrag,
+          onDragOver: (e: DragEvent<HTMLElement>) => {
+            const d = dragged.current;
+            if (!d) return;
+            const r = e.currentTarget.getBoundingClientRect();
+            const after = e.clientY > r.top + r.height / 2;
+            if (!dropTarget(tree, d, item, after)) {
+              if (hover) setHover(null);
+              return;
+            }
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+            if (!hover || hover.id !== item.id || hover.kind !== item.kind || hover.after !== after) {
+              setHover({ kind: item.kind, id: item.id, after });
+            }
+          },
+          onDrop: (e: DragEvent<HTMLElement>) => {
+            e.preventDefault();
+            const d = dragged.current;
+            dragged.current = null;
+            setHover(null);
+            // Only drags that started in this tree (the ref is set by our own
+            // onDragStart, never by a foreign drag) and whose item still
+            // exists in the current tree (dropTarget is null otherwise).
+            if (!d) return;
+            const r = e.currentTarget.getBoundingClientRect();
+            const target = dropTarget(tree, d, item, e.clientY > r.top + r.height / 2);
+            if (!target) return;
+            if (d.kind === "category") send({ t: "move_category", id: d.id, position: target.position });
+            else if (target.categoryId !== null) send({ t: "move_channel", id: d.id, category_id: target.categoryId, position: target.position });
+          },
+        }
+      : {};
+
+  const dropClass = (kind: DragItem["kind"], id: string) =>
+    hover && hover.kind === kind && hover.id === id ? (hover.after ? " drop-after" : " drop-before") : "";
+
+  // ---------------------------------------------------------------- dialogs
+
+  let dialogEl: JSX.Element | null = null;
+  const close = () => setDialog(null);
+  if (dialog) {
+    switch (dialog.k) {
+      case "new-category":
+        dialogEl = (
+          <NameDialog
+            title="Kategorie anlegen"
+            label="Name"
+            submitLabel="Anlegen"
+            onSubmit={(name) => request({ t: "create_category", name })}
+            onClose={close}
+          />
+        );
+        break;
+      case "new-channel": {
+        const category_id = dialog.category.id;
+        dialogEl = (
+          <NameDialog
+            title="Kanal anlegen"
+            note={
+              <>
+                In <bdi>{dialog.category.name}</bdi>
+              </>
+            }
+            label="Name"
+            submitLabel="Anlegen"
+            withKind
+            onSubmit={(name, kind) => request({ t: "create_channel", category_id, kind, name })}
+            onClose={close}
+          />
+        );
+        break;
+      }
+      case "rename-category": {
+        const id = dialog.category.id;
+        dialogEl = (
+          <NameDialog
+            title="Kategorie umbenennen"
+            label="Name"
+            initial={dialog.category.name}
+            submitLabel="Umbenennen"
+            onSubmit={(name) => request({ t: "rename_category", id, name })}
+            onClose={close}
+          />
+        );
+        break;
+      }
+      case "rename-channel": {
+        const id = dialog.channel.id;
+        dialogEl = (
+          <NameDialog
+            title="Kanal umbenennen"
+            label="Name"
+            initial={dialog.channel.name}
+            submitLabel="Umbenennen"
+            onSubmit={(name) => request({ t: "rename_channel", id, name })}
+            onClose={close}
+          />
+        );
+        break;
+      }
+      case "delete":
+        dialogEl = <DeleteDialog item={dialog.item} name={dialog.name} request={request} onClose={close} />;
+        break;
+    }
+  }
+
+  // ----------------------------------------------------------------- render
+
+  return (
+    <nav
+      className="sg-tree"
+      aria-label="Kanäle"
+      onDragLeave={(e) => {
+        // Left the tree as a whole (not just moved between its rows).
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) endDrag();
+      }}
+    >
+      {props.loaded && tree.length === 0 && <div className="sg-dim">Noch keine Kanäle.</div>}
+      {tree.map((t, ci) => (
+        <div key={t.category.id} className="sg-catblock">
+          <div
+            className={`sg-cat${dropClass("category", t.category.id)}`}
+            {...dragProps({ kind: "category", id: t.category.id })}
+            onContextMenu={(e) => onContext(e, () => categoryItems(t, ci), t.category.name)}
+          >
+            <bdi className="sg-catname">{t.category.name}</bdi>
+            {canManage && (
+              <>
+                <button
+                  type="button"
+                  className="sg-ibtn"
+                  title="Kanal anlegen"
+                  aria-label="Kanal anlegen"
+                  onClick={() => setDialog({ k: "new-channel", category: t.category })}
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  className="sg-ibtn"
+                  title="Mehr"
+                  aria-label="Mehr"
+                  aria-haspopup="menu"
+                  onClick={(e) => toggleMenu(e, () => categoryItems(t, ci), t.category.name)}
+                >
+                  ⋯
+                </button>
+              </>
+            )}
+          </div>
+          {t.channels.map((ch, j) => (
+            <div
+              key={ch.id}
+              className={`sg-ch${ch.id === selected ? " sel" : ""}${dropClass("channel", ch.id)}`}
+              {...dragProps({ kind: "channel", id: ch.id })}
+              onContextMenu={(e) => onContext(e, () => channelItems(ci, ch, j), ch.name)}
+            >
+              <button type="button" className="sg-chbtn" aria-current={ch.id === selected} onClick={() => props.onSelect(ch.id)}>
+                <span className="sg-kind">{kindLabel(ch.kind)}</span>
+                <bdi className="sg-chname">{ch.name}</bdi>
+              </button>
+              {canManage && (
+                <button
+                  type="button"
+                  className="sg-ibtn"
+                  title="Mehr"
+                  aria-label="Mehr"
+                  aria-haspopup="menu"
+                  onClick={(e) => toggleMenu(e, () => channelItems(ci, ch, j), ch.name)}
+                >
+                  ⋯
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      ))}
+      {canManage && (
+        <button type="button" className="btn alt sm sg-addcat" onClick={() => setDialog({ k: "new-category" })}>
+          + Kategorie
+        </button>
+      )}
+      <ErrorLine code={err} />
+      {menu && <Menu at={menu.at} items={menu.items} label={menu.label} anchor={menu.anchor} onClose={() => setMenu(null)} />}
+      {dialogEl}
+    </nav>
+  );
+}
+
+/** Confirmation for deleting a category or channel. `not-empty` and every
+ *  other refusal stay in the dialog. Focus starts on "Abbrechen". */
+function DeleteDialog(props: { item: DragItem; name: string; request: Request; onClose(): void }) {
+  const [err, setErr] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const alive = useAlive();
+  const what = props.item.kind === "category" ? "Kategorie" : "Kanal";
+  const del = async () => {
+    setErr(null);
+    setWorking(true);
+    try {
+      await props.request(
+        props.item.kind === "category" ? { t: "delete_category", id: props.item.id } : { t: "delete_channel", id: props.item.id },
+      );
+      if (alive.current) props.onClose();
+    } catch (e) {
+      if (!alive.current) return;
+      setErr(asCode(e));
+      setWorking(false);
+    }
+  };
+  return (
+    <Modal label={`${what} löschen`} onClose={props.onClose}>
+      <h4>{what} löschen</h4>
+      <div className="sg-s sg-s0">
+        <b className="sg-name">
+          <bdi>{props.name}</bdi>
+        </b>{" "}
+        wird für alle gelöscht.
+      </div>
+      <ErrorLine code={err} />
+      <div className="sg-btnrow sg-gap">
+        <button type="button" className="btn sm sg-danger" onClick={del} disabled={working}>
+          {working ? "Bitte warten …" : "Löschen"}
+        </button>
+        <button type="button" className="sg-link" autoFocus onClick={props.onClose}>
+          Abbrechen
+        </button>
+      </div>
+    </Modal>
+  );
+}

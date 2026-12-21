@@ -1,0 +1,830 @@
+//! Tauri bridge for the Singularity client manager: `sg_*` commands with
+//! validation at the IPC boundary, and the `"singularity"` event stream.
+//! No feature logic lives here.
+//!
+//! Secrets never cross IPC: no command returns key material or the
+//! passphrase, and the event stream carries only `ClientEvent`. The webview
+//! never supplies a filesystem path; the file dialogs for export/import are
+//! opened from Rust and the chosen import path stays in Rust state.
+//!
+//! Threading: every command is `async` (Tauri runs sync commands on the main
+//! thread). Anything that can reach the OS keystore or run Argon2 runs on
+//! Tauri's blocking pool (`spawn_blocking`); async manager methods that touch
+//! the keystore are driven there by `pooled` (see its note on why not
+//! `Handle::block_on`). The manager itself
+//! is built on the blocking pool, off the main thread, and a failure to build
+//! it is not fatal: every `sg_*` command then answers `"unavailable"`.
+//!
+//! Desktop only: `lib.rs` calls [`install`] (and registers the dialog plugin)
+//! under `cfg(desktop)`. The commands are registered on every target; they
+//! reach the state through `try_state`, so where it was never installed
+//! (mobile) they answer `"unavailable"` instead of failing extraction, and the
+//! two file dialogs compile to an `"unavailable"` stub there.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use singularity_client::conn::ConnectError;
+use singularity_client::keystore::{Keystore, OsKeystore};
+use singularity_client::manager::{
+    ConnState, ImportReport, Manager as SgManager, Prepared, ServerView, SgError, Sink, VaultStatus,
+};
+use singularity_client::tls::server_url_ok;
+use singularity_client::vault::VaultError;
+use singularity_protocol::{clean_name, ClientMsg, ServerMsg};
+use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(desktop)]
+use tauri_plugin_dialog::DialogExt;
+use tokio::sync::watch;
+
+/// Event name the webview listens on; the payload is a `ClientEvent`.
+pub const EVENT: &str = "singularity";
+const MAX_URL: usize = 300;
+const MAX_INVITE_SECS: u64 = 365 * 24 * 60 * 60;
+const MAX_ID: usize = 64;
+const UNAVAILABLE: &str = "unavailable";
+const BUSY: &str = "busy";
+
+/// Lifecycle of the manager, which is built asynchronously after start-up.
+enum Init {
+    Pending,
+    Ready(SgManager),
+    Failed,
+}
+
+/// Managed state: the manager (once built), the import file chosen in the last
+/// `sg_import_pick` (a path that never leaves Rust) and the KDF single-flight.
+pub struct Sg {
+    init: watch::Receiver<Init>,
+    import_path: Mutex<Option<PathBuf>>,
+    kdf: Arc<Flight>,
+}
+
+impl Sg {
+    /// The manager, waiting for start-up to finish; `"unavailable"` if it
+    /// could not be built.
+    async fn mgr(&self) -> Result<SgManager, String> {
+        let mut rx = self.init.clone();
+        let st = rx.wait_for(|s| !matches!(s, Init::Pending)).await.map_err(|_| UNAVAILABLE.to_string())?;
+        match &*st {
+            Init::Ready(m) => Ok(m.clone()),
+            _ => Err(UNAVAILABLE.to_string()),
+        }
+    }
+}
+
+/// Single-flight guard: at most one KDF-bearing command at a time, so a
+/// script cannot pile up Argon2 runs on the blocking pool.
+#[derive(Default)]
+struct Flight(AtomicBool);
+
+struct FlightGuard(Arc<Flight>);
+
+impl Flight {
+    fn try_enter(self: &Arc<Self>) -> Option<FlightGuard> {
+        self.0.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok().map(|_| FlightGuard(self.clone()))
+    }
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        self.0 .0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The managed state; `"unavailable"` where it was never installed (mobile).
+fn state(app: &AppHandle) -> Result<State<'_, Sg>, String> {
+    app.try_state::<Sg>().ok_or_else(|| UNAVAILABLE.to_string())
+}
+
+/// The manager of `sg`, or `"unavailable"` (no state, or the build failed).
+async fn mgr_of(sg: Option<&Sg>) -> Result<SgManager, String> {
+    match sg {
+        Some(sg) => sg.mgr().await,
+        None => Err(UNAVAILABLE.to_string()),
+    }
+}
+
+async fn mgr(app: &AppHandle) -> Result<SgManager, String> {
+    mgr_of(app.try_state::<Sg>().as_deref()).await
+}
+
+/// Builds the manager. Runs on the blocking pool (it reads the keystore).
+#[cfg_attr(mobile, allow(dead_code))]
+fn build_manager(dir: PathBuf, keystore: Arc<dyn Keystore>, sink: Sink) -> Result<SgManager, String> {
+    std::fs::create_dir_all(&dir).map_err(|e| format!("config dir {}: {e}", dir.display()))?;
+    Ok(SgManager::new(dir, keystore, sink))
+}
+
+/// Registers the managed state and builds the manager on the blocking pool.
+/// Never fails: if the manager cannot be built, the app runs without
+/// Singularity and every `sg_*` command answers `"unavailable"`.
+#[cfg_attr(mobile, allow(dead_code))]
+pub fn install(app: &AppHandle) {
+    let (tx, rx) = watch::channel(Init::Pending);
+    app.manage(Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()) });
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let built = app.path().app_config_dir().map_err(|e| e.to_string()).and_then(|dir| {
+            let handle = app.clone();
+            let sink: Sink = Arc::new(move |ev| {
+                let _ = handle.emit(EVENT, ev);
+            });
+            build_manager(dir, Arc::new(OsKeystore::new()), sink)
+        });
+        match built {
+            Ok(m) => {
+                let _ = tx.send(Init::Ready(m));
+            }
+            Err(e) => {
+                eprintln!("singularity: disabled: {e}");
+                let _ = tx.send(Init::Failed);
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Pure validators (IPC boundary)
+// ---------------------------------------------------------------------------
+
+fn valid_passphrase(s: &str) -> bool {
+    (8..=256).contains(&s.chars().count())
+}
+
+/// An existing passphrase being typed in: only bounded, so a wrong short one
+/// still reports `wrong-passphrase` instead of a validation error.
+fn passphrase_entry_ok(s: &str) -> bool {
+    (1..=256).contains(&s.chars().count())
+}
+
+fn valid_server_url(s: &str) -> bool {
+    if s.len() > MAX_URL || s != s.trim() || !server_url_ok(s) {
+        return false;
+    }
+    let Some((_, rest)) = s.split_once("://") else { return false };
+    // Split authority from the rest exactly like `url_host` does.
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    !authority.contains('@') && tail == "/ws"
+}
+
+fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_server_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn valid_invite(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn valid_password(s: &str) -> bool {
+    (1..=256).contains(&s.chars().count()) && !s.chars().any(|c| c.is_control())
+}
+
+fn valid_invite_request(expires_in_secs: Option<u64>, max_uses: Option<u32>) -> bool {
+    expires_in_secs.is_none_or(|s| s <= MAX_INVITE_SECS) && max_uses != Some(0)
+}
+
+fn valid_id(s: &str) -> bool {
+    (1..=MAX_ID).contains(&s.len())
+}
+
+fn name_ok(s: &str) -> bool {
+    clean_name(s).is_some()
+}
+
+/// Vets a request coming from the webview. The handshake and `Leave` frames
+/// are the manager's own business (it rejects them too).
+fn valid_request(msg: &ClientMsg) -> bool {
+    use ClientMsg::*;
+    match msg {
+        Hello { .. } | Register { .. } | Login { .. } | Leave => false,
+        Ping | ListInvites => true,
+        ClaimOwner { code } => (1..=128).contains(&code.len()),
+        SetName { name } | SetServerName { name } | CreateCategory { name } => name_ok(name),
+        RenameCategory { id, name } | RenameChannel { id, name } => valid_id(id) && name_ok(name),
+        MoveCategory { id, .. } | DeleteCategory { id } | DeleteChannel { id } | RevokeInvite { id } => valid_id(id),
+        CreateChannel { category_id, name, .. } => valid_id(category_id) && name_ok(name),
+        MoveChannel { id, category_id, .. } => valid_id(id) && valid_id(category_id),
+        CreateInvite { expires_in_secs, max_uses } => valid_invite_request(*expires_in_secs, *max_uses),
+    }
+}
+
+/// True only if `server_id` is currently stopped on a certificate change and
+/// `sha256` is exactly the certificate it presented: re-pinning is only ever
+/// the answer to a change the user is being shown.
+fn cert_change_matches(views: &[ServerView], server_id: &str, sha256: &str) -> bool {
+    views.iter().any(|v| {
+        v.server_id == server_id
+            && matches!(&v.conn, ConnState::CertChanged { presented, .. } if presented.eq_ignore_ascii_case(sha256))
+    })
+}
+
+/// Last path component only, lossy UTF-8: all the webview ever learns about
+/// the chosen import file.
+fn file_name_of(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Error codes the UI maps to text. Exhaustive on purpose (no wildcard): a new
+/// client-crate variant must be given a code here.
+fn err_string(e: &SgError) -> String {
+    match e {
+        SgError::Locked => "locked".into(),
+        SgError::Vault(v) => match v {
+            VaultError::WrongPassphrase => "wrong-passphrase".into(),
+            VaultError::Corrupt => "vault-corrupt".into(),
+            VaultError::UnsupportedVersion => "vault-newer".into(),
+            VaultError::Io(_) => "vault-io".into(),
+        },
+        SgError::Connect(c) => match c {
+            ConnectError::UntrustedCert { sha256 } => format!("cert-untrusted:{sha256}"),
+            ConnectError::CertChanged { sha256 } => format!("cert-changed:{sha256}"),
+            ConnectError::Refused { code, .. } => code.clone(),
+            ConnectError::ServerIdChanged => "server-id-changed".into(),
+            ConnectError::Io(text) => format!("error:{text}"),
+        },
+        SgError::Server { code, .. } => code.clone(),
+        SgError::AlreadyMember => "already-member".into(),
+        SgError::Offline => "offline".into(),
+        SgError::Timeout => "timeout".into(),
+        SgError::Other(text) if text == "join expired" => "join-expired".into(),
+        SgError::Other(text) => format!("error:{text}"),
+    }
+}
+
+fn bad(what: &str) -> String {
+    format!("invalid-{what}")
+}
+
+/// Runs a synchronous manager call on Tauri's blocking pool.
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, SgError> + Send + 'static,
+{
+    match tauri::async_runtime::spawn_blocking(f).await {
+        Ok(r) => r.map_err(|e| err_string(&e)),
+        Err(e) => Err(format!("error:{e}")),
+    }
+}
+
+/// Runs an async manager call on the blocking pool, for methods that reach the
+/// OS keystore or run Argon2 outside their own `spawn_blocking`.
+///
+/// The future is driven by `futures::executor::block_on` with only the tokio
+/// handle entered (so the manager's `spawn_blocking` and timers still work).
+/// Not `Handle::block_on`: that marks the thread as inside a runtime, and the
+/// Linux keystore (zbus) then panics with "Cannot start a runtime from within
+/// a runtime" (verified in the test image).
+async fn pooled<T, Fut, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, SgError>>,
+    F: FnOnce() -> Fut + Send + 'static,
+{
+    let handle = tokio::runtime::Handle::current();
+    blocking(move || {
+        let _entered = handle.enter();
+        futures::executor::block_on(f())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn sg_supported() -> bool {
+    cfg!(desktop)
+}
+
+/// Pool: the first call probes the OS keystore.
+#[tauri::command]
+pub async fn sg_vault_status(app: AppHandle) -> Result<VaultStatus, String> {
+    let m = mgr(&app).await?;
+    blocking(move || Ok(m.vault_status())).await
+}
+
+/// Pool + single-flight: Argon2 and the keystore.
+#[tauri::command]
+pub async fn sg_vault_create(app: AppHandle, passphrase: String, remember: bool) -> Result<(), String> {
+    if !valid_passphrase(&passphrase) {
+        return Err(bad("passphrase"));
+    }
+    let m = mgr(&app).await?;
+    let _g = state(&app)?.kdf.try_enter().ok_or(BUSY)?;
+    pooled(move || async move { m.vault_create(&passphrase, remember).await }).await
+}
+
+/// Pool + single-flight: Argon2 and the keystore (`None` reads it).
+#[tauri::command]
+pub async fn sg_vault_unlock(app: AppHandle, passphrase: Option<String>, remember: bool) -> Result<(), String> {
+    if passphrase.as_deref().is_some_and(|p| !passphrase_entry_ok(p)) {
+        return Err(bad("passphrase"));
+    }
+    let m = mgr(&app).await?;
+    let _g = state(&app)?.kdf.try_enter().ok_or(BUSY)?;
+    pooled(move || async move { m.vault_unlock(passphrase.as_deref(), remember).await }).await
+}
+
+/// Pool + single-flight: Argon2 and the keystore.
+#[tauri::command]
+pub async fn sg_vault_change_passphrase(app: AppHandle, old: String, new: String) -> Result<(), String> {
+    if !passphrase_entry_ok(&old) || !valid_passphrase(&new) {
+        return Err(bad("passphrase"));
+    }
+    let m = mgr(&app).await?;
+    let _g = state(&app)?.kdf.try_enter().ok_or(BUSY)?;
+    pooled(move || async move { m.vault_change_passphrase(&old, &new).await }).await
+}
+
+/// Pool: keystore write.
+#[tauri::command]
+pub async fn sg_vault_set_remember(app: AppHandle, on: bool) -> Result<(), String> {
+    let m = mgr(&app).await?;
+    blocking(move || m.vault_set_remember(on)).await
+}
+
+/// Async worker: only takes short in-memory locks.
+#[tauri::command]
+pub async fn sg_state(app: AppHandle) -> Result<Vec<ServerView>, String> {
+    Ok(mgr(&app).await?.state())
+}
+
+/// Async worker: network and key generation only.
+#[tauri::command]
+pub async fn sg_prepare_join(app: AppHandle, url: String, cert_sha256: Option<String>) -> Result<Prepared, String> {
+    if !valid_server_url(&url) {
+        return Err(bad("url"));
+    }
+    if cert_sha256.as_deref().is_some_and(|c| !valid_sha256(c)) {
+        return Err(bad("fingerprint"));
+    }
+    mgr(&app).await?.prepare_join(&url, cert_sha256).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: network; the vault seal inside the manager is offloaded by it.
+#[tauri::command]
+pub async fn sg_join(
+    app: AppHandle,
+    pending: u32,
+    invite: String,
+    password: Option<String>,
+    name: String,
+) -> Result<String, String> {
+    if !valid_invite(&invite) {
+        return Err(bad("invite"));
+    }
+    if password.as_deref().is_some_and(|p| !valid_password(p)) {
+        return Err(bad("password"));
+    }
+    let name = clean_name(&name).ok_or_else(|| bad("name"))?;
+    mgr(&app).await?.join(pending, &invite, password, &name).await.map_err(|e| err_string(&e))
+}
+
+/// Pool.
+#[tauri::command]
+pub async fn sg_cancel_join(app: AppHandle, pending: u32) -> Result<(), String> {
+    let m = mgr(&app).await?;
+    blocking(move || {
+        m.cancel_join(pending);
+        Ok(())
+    })
+    .await
+}
+
+/// Async worker: network.
+#[tauri::command]
+pub async fn sg_request(app: AppHandle, server_id: String, msg: ClientMsg) -> Result<ServerMsg, String> {
+    if !valid_server_id(&server_id) {
+        return Err(bad("server-id"));
+    }
+    if !valid_request(&msg) {
+        return Err(bad("request"));
+    }
+    mgr(&app).await?.request(&server_id, msg).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: network; the vault seal inside the manager is offloaded by it.
+#[tauri::command]
+pub async fn sg_leave(app: AppHandle, server_id: String) -> Result<(), String> {
+    if !valid_server_id(&server_id) {
+        return Err(bad("server-id"));
+    }
+    mgr(&app).await?.leave(&server_id).await.map_err(|e| err_string(&e))
+}
+
+/// Pool: vault seal.
+#[tauri::command]
+pub async fn sg_remove_local(app: AppHandle, server_id: String) -> Result<(), String> {
+    if !valid_server_id(&server_id) {
+        return Err(bad("server-id"));
+    }
+    let m = mgr(&app).await?;
+    blocking(move || m.remove_local(&server_id)).await
+}
+
+/// Pool: vault seal. Only accepted for a server that is stopped on a changed
+/// certificate and only for the fingerprint it presented.
+#[tauri::command]
+pub async fn sg_accept_cert(app: AppHandle, server_id: String, sha256: String) -> Result<(), String> {
+    if !valid_server_id(&server_id) {
+        return Err(bad("server-id"));
+    }
+    if !valid_sha256(&sha256) {
+        return Err(bad("fingerprint"));
+    }
+    let m = mgr(&app).await?;
+    if !cert_change_matches(&m.state(), &server_id, &sha256) {
+        return Err(bad("fingerprint"));
+    }
+    blocking(move || m.accept_cert(&server_id, &sha256)).await
+}
+
+/// Pool.
+#[tauri::command]
+pub async fn sg_reconnect(app: AppHandle, server_id: String) -> Result<(), String> {
+    if !valid_server_id(&server_id) {
+        return Err(bad("server-id"));
+    }
+    let m = mgr(&app).await?;
+    blocking(move || m.reconnect(&server_id)).await
+}
+
+/// Pool: server mode was switched off. Disconnects every server and locks the
+/// vault (`Manager::lock`); refused (and nothing locked) if an identity held
+/// only in memory cannot be written first.
+#[tauri::command]
+pub async fn sg_lock(app: AppHandle) -> Result<(), String> {
+    let m = mgr(&app).await?;
+    blocking(move || m.lock()).await
+}
+
+/// Pool + single-flight. Opens a native save dialog, then writes the export
+/// there. `false` = the user cancelled.
+#[tauri::command]
+pub async fn sg_export(
+    app: AppHandle,
+    passphrase: String,
+    server_id: Option<String>,
+) -> Result<bool, String> {
+    if !valid_passphrase(&passphrase) {
+        return Err(bad("passphrase"));
+    }
+    if server_id.as_deref().is_some_and(|s| !valid_server_id(s)) {
+        return Err(bad("server-id"));
+    }
+    let m = mgr(&app).await?;
+    let _g = state(&app)?.kdf.try_enter().ok_or(BUSY)?;
+    // Do not ask for a file when there is nothing to export yet.
+    let m2 = m.clone();
+    if !blocking(move || Ok(m2.vault_status().unlocked)).await? {
+        return Err(err_string(&SgError::Locked));
+    }
+    let a2 = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || pick_save(&a2)).await.map_err(|e| format!("error:{e}"))??;
+    let Some(path) = picked else { return Ok(false) };
+    blocking(move || m.export(&path, &passphrase, server_id.as_deref())).await?;
+    Ok(true)
+}
+
+/// Native save dialog for an export; `None` = cancelled.
+#[cfg(desktop)]
+fn pick_save(app: &AppHandle) -> Result<Option<PathBuf>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("subraum")
+        .set_file_name("subraum-identitaet.vault")
+        .add_filter("subraum", &["vault"])
+        .blocking_save_file();
+    picked.map(|p| p.into_path().map_err(|e| format!("error:{e}"))).transpose()
+}
+
+/// Native open dialog for an import; `None` = cancelled.
+#[cfg(desktop)]
+fn pick_open(app: &AppHandle) -> Result<Option<PathBuf>, String> {
+    let picked = app.dialog().file().set_title("subraum").add_filter("subraum", &["vault"]).blocking_pick_file();
+    picked.map(|p| p.into_path().map_err(|e| format!("error:{e}"))).transpose()
+}
+
+/// No file dialogs off the desktop (the dialog plugin is not registered there).
+#[cfg(not(desktop))]
+fn pick_save(_app: &AppHandle) -> Result<Option<PathBuf>, String> {
+    Err(UNAVAILABLE.to_string())
+}
+
+#[cfg(not(desktop))]
+fn pick_open(_app: &AppHandle) -> Result<Option<PathBuf>, String> {
+    Err(UNAVAILABLE.to_string())
+}
+
+/// Opens a native open dialog and remembers the choice in Rust. Returns the
+/// file NAME only; `None` = cancelled (which also forgets an earlier pick).
+#[tauri::command]
+pub async fn sg_import_pick(app: AppHandle) -> Result<Option<String>, String> {
+    mgr(&app).await?;
+    let a2 = app.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || pick_open(&a2)).await.map_err(|e| format!("error:{e}"))??;
+    let name = path.as_deref().map(file_name_of);
+    let sg = state(&app)?;
+    *sg.import_path.lock().unwrap_or_else(|e| e.into_inner()) = path;
+    Ok(name)
+}
+
+/// What the remembered import path becomes after an import of `used`
+/// succeeded. It is kept while conflicts wait for the user's "replace?"
+/// answer (so the replace call imports exactly the file that was reviewed),
+/// and forgotten once there was nothing to ask or the replace call ran. A
+/// newer pick (`stored != used`) is never touched.
+fn import_path_after(stored: Option<PathBuf>, used: &Path, replace: bool, had_conflicts: bool) -> Option<PathBuf> {
+    match stored {
+        Some(p) if p == used && (replace || !had_conflicts) => None,
+        other => other,
+    }
+}
+
+/// Forgets the file chosen by `sg_import_pick` (the user declined to replace
+/// conflicting identities, or left the import).
+#[tauri::command]
+pub async fn sg_import_cancel(app: AppHandle) -> Result<(), String> {
+    let sg = state(&app)?;
+    *sg.import_path.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(())
+}
+
+/// Pool + single-flight. Imports the file chosen by `sg_import_pick`. The
+/// path is kept while the report has conflicts (the follow-up `replace: true`
+/// call reuses it) and forgotten otherwise; a newer pick is left alone.
+#[tauri::command]
+pub async fn sg_import(app: AppHandle, passphrase: String, replace: bool) -> Result<ImportReport, String> {
+    if !passphrase_entry_ok(&passphrase) {
+        return Err(bad("passphrase"));
+    }
+    let m = mgr(&app).await?;
+    let sg = state(&app)?;
+    let path = sg.import_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let path = path.ok_or_else(|| "error:no file chosen".to_string())?;
+    let _g = sg.kdf.try_enter().ok_or(BUSY)?;
+    let used = path.clone();
+    let report = blocking(move || m.import(&path, &passphrase, replace)).await?;
+    let mut slot = sg.import_path.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = import_path_after(slot.take(), &used, replace, !report.conflicts.is_empty());
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use singularity_client::manager::{ClientEvent, ConnState};
+    use singularity_protocol::ClientMsg;
+
+    #[test]
+    fn passphrase_bounds() {
+        assert!(!valid_passphrase("1234567"));
+        assert!(valid_passphrase("12345678"));
+        assert!(valid_passphrase(&"x".repeat(256)));
+        assert!(!valid_passphrase(&"x".repeat(257)));
+    }
+
+    #[test]
+    fn server_url_rules() {
+        assert!(valid_server_url("wss://a.example/ws"));
+        assert!(valid_server_url("wss://a.example:8443/ws"));
+        assert!(valid_server_url("ws://127.0.0.1:9/ws"));
+        assert!(!valid_server_url("ws://a.example/ws"));
+        assert!(!valid_server_url("wss://a.example/other"));
+        assert!(!valid_server_url("wss://a.example"));
+        assert!(!valid_server_url("wss://a.example/ws?x=1"));
+        assert!(!valid_server_url(" wss://a.example/ws"));
+        assert!(!valid_server_url("wss://a.example?x/ws"));
+        assert!(!valid_server_url("wss://a.example#/ws"));
+        assert!(!valid_server_url("wss://a.example/ws?x"));
+        assert!(!valid_server_url("wss://a.example/ws#x"));
+        assert!(!valid_server_url("wss://user:pw@a.example/ws"));
+        assert!(!valid_server_url("wss://a.example/ws/"));
+        assert!(!valid_server_url(&format!("wss://{}/ws", "a".repeat(400))));
+    }
+
+    #[test]
+    fn sha256_and_server_id_shape() {
+        let h = "ab".repeat(32);
+        assert!(valid_sha256(&h));
+        assert!(valid_sha256(&h.to_uppercase()));
+        assert!(!valid_sha256(&h[..63]));
+        assert!(!valid_sha256(&format!("{h}a")));
+        assert!(!valid_sha256(&format!("{}g", &h[..63])));
+        assert!(valid_server_id(&h));
+        assert!(!valid_server_id(&h.to_uppercase()));
+        assert!(!valid_server_id(&h[..63]));
+        assert!(!valid_server_id(&format!("{}g", &h[..63])));
+    }
+
+    #[test]
+    fn invite_charset() {
+        assert!(valid_invite("abc234-xyz"));
+        assert!(!valid_invite(""));
+        assert!(!valid_invite("a b"));
+        assert!(!valid_invite("a_b"));
+        assert!(valid_invite(&"a".repeat(64)));
+        assert!(!valid_invite(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn password_rules() {
+        assert!(valid_password("x"));
+        assert!(!valid_password(""));
+        assert!(!valid_password("a\nb"));
+        assert!(!valid_password(&"x".repeat(257)));
+    }
+
+    #[test]
+    fn error_strings() {
+        assert_eq!(err_string(&SgError::Locked), "locked");
+        assert_eq!(err_string(&SgError::Vault(VaultError::WrongPassphrase)), "wrong-passphrase");
+        assert_eq!(err_string(&SgError::Vault(VaultError::Corrupt)), "vault-corrupt");
+        assert_eq!(err_string(&SgError::Vault(VaultError::UnsupportedVersion)), "vault-newer");
+        assert_eq!(err_string(&SgError::Vault(VaultError::Io("disk".into()))), "vault-io");
+        assert_eq!(err_string(&SgError::Server { code: "forbidden".into(), text: "x".into() }), "forbidden");
+        assert_eq!(err_string(&SgError::Connect(ConnectError::UntrustedCert { sha256: "ab".into() })), "cert-untrusted:ab");
+        assert_eq!(err_string(&SgError::Connect(ConnectError::CertChanged { sha256: "ab".into() })), "cert-changed:ab");
+        assert_eq!(err_string(&SgError::Connect(ConnectError::Refused { code: "bad-invite".into(), text: "t".into() })), "bad-invite");
+        assert_eq!(err_string(&SgError::Connect(ConnectError::ServerIdChanged)), "server-id-changed");
+        assert_eq!(err_string(&SgError::Connect(ConnectError::Io("refused".into()))), "error:refused");
+        assert_eq!(err_string(&SgError::AlreadyMember), "already-member");
+        assert_eq!(err_string(&SgError::Offline), "offline");
+        assert_eq!(err_string(&SgError::Timeout), "timeout");
+        assert_eq!(err_string(&SgError::Other("join expired".into())), "join-expired");
+        assert_eq!(err_string(&SgError::Other("unknown server".into())), "error:unknown server");
+    }
+
+    #[test]
+    fn secrets_do_not_serialize() {
+        let view = ServerView {
+            server_id: "s".into(),
+            url: "wss://a/ws".into(),
+            cert_sha256: None,
+            server_name: "n".into(),
+            user_id: "u".into(),
+            conn: ConnState::Online,
+            snapshot: None,
+            saved: true,
+        };
+        let prepared = Prepared {
+            pending: 1,
+            fingerprint: "AAAA".into(),
+            server_id: "s".into(),
+            server_name: "n".into(),
+            cert_sha256: None,
+            has_owner: true,
+            password_required: false,
+        };
+        let events = [
+            ClientEvent::Vault { status: VaultStatus { exists: true, unlocked: true, remember_available: false, remembered: false } },
+            ClientEvent::View { view: view.clone() },
+            ClientEvent::Delta { server_id: "s".into(), msg: ServerMsg::Ok { req: 1 } },
+            ClientEvent::Removed { server_id: "s".into() },
+        ];
+        let mut all: Vec<String> = events.iter().map(|e| serde_json::to_string(e).unwrap()).collect();
+        all.push(serde_json::to_string(&view).unwrap());
+        all.push(serde_json::to_string(&prepared).unwrap());
+        for s in all {
+            for needle in ["sign_sk", "kem_sk", "passphrase"] {
+                assert!(!s.contains(needle), "{needle} leaked in {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn invite_request_bounds() {
+        assert!(valid_invite_request(None, None));
+        assert!(valid_invite_request(Some(31_536_000), Some(1)));
+        assert!(!valid_invite_request(Some(31_536_001), None));
+        assert!(!valid_invite_request(Some(u64::MAX), None));
+        assert!(!valid_invite_request(None, Some(0)));
+    }
+
+    #[test]
+    fn import_pick_exposes_only_the_file_name() {
+        assert_eq!(file_name_of(std::path::Path::new("/home/u/secret dir/id.vault")), "id.vault");
+        assert_eq!(file_name_of(std::path::Path::new("/")), "");
+    }
+
+    #[test]
+    fn no_command_takes_a_path() {
+        // The needle is built at runtime so this test does not match itself.
+        let needle = ["path", ": String"].concat();
+        assert!(!include_str!("singularity.rs").contains(&needle));
+    }
+
+    #[test]
+    fn request_validation() {
+        let ok = |m: ClientMsg| valid_request(&m);
+        assert!(ok(ClientMsg::Ping));
+        assert!(ok(ClientMsg::ListInvites));
+        assert!(ok(ClientMsg::CreateCategory { name: "Einsatz".into() }));
+        assert!(!ok(ClientMsg::CreateCategory { name: "  ".into() }));
+        assert!(!ok(ClientMsg::SetName { name: "a\nb".into() }));
+        assert!(!ok(ClientMsg::SetServerName { name: "x".repeat(65) }));
+        assert!(!ok(ClientMsg::RenameChannel { id: "c".into(), name: "".into() }));
+        assert!(ok(ClientMsg::CreateInvite { expires_in_secs: Some(60), max_uses: Some(3) }));
+        assert!(!ok(ClientMsg::CreateInvite { expires_in_secs: None, max_uses: Some(0) }));
+        assert!(!ok(ClientMsg::CreateInvite { expires_in_secs: Some(u64::MAX), max_uses: None }));
+        assert!(!ok(ClientMsg::Hello { proto: 1 }));
+        assert!(!ok(ClientMsg::Leave));
+        assert!(!ok(ClientMsg::Login { user_id: "u".into(), sig: "s".into() }));
+        assert!(!ok(ClientMsg::Register {
+            invite: "i".into(),
+            password: None,
+            name: "n".into(),
+            sign_pub: "a".into(),
+            kem_pub: "b".into(),
+            sig: "c".into()
+        }));
+        assert!(!ok(ClientMsg::DeleteChannel { id: "x".repeat(65) }));
+    }
+
+    fn view(id: &str, conn: ConnState) -> ServerView {
+        ServerView {
+            server_id: id.into(),
+            url: "wss://a/ws".into(),
+            cert_sha256: None,
+            server_name: "n".into(),
+            user_id: "u".into(),
+            conn,
+            snapshot: None,
+            saved: true,
+        }
+    }
+
+    #[test]
+    fn accept_cert_only_for_the_presented_fingerprint() {
+        let pres = "ab".repeat(32);
+        let changed = ConnState::CertChanged { expected: "cd".repeat(32), presented: pres.clone() };
+        let views = vec![view("s1", changed), view("s2", ConnState::Online)];
+        assert!(cert_change_matches(&views, "s1", &pres));
+        assert!(cert_change_matches(&views, "s1", &pres.to_uppercase()));
+        assert!(!cert_change_matches(&views, "s1", &"ef".repeat(32)));
+        assert!(!cert_change_matches(&views, "s2", &pres), "online server must not be re-pinned");
+        assert!(!cert_change_matches(&views, "nope", &pres));
+        assert!(!cert_change_matches(&[], "s1", &pres));
+    }
+
+    #[test]
+    fn kdf_single_flight() {
+        let f = Arc::new(Flight::default());
+        let g = f.try_enter().expect("first acquire");
+        assert!(f.try_enter().is_none());
+        drop(g);
+        let g2 = f.try_enter().expect("acquire after release");
+        assert!(f.try_enter().is_none());
+        drop(g2);
+    }
+
+    #[test]
+    fn import_path_keep_or_clear() {
+        let a = PathBuf::from("/x/a.vault");
+        let b = PathBuf::from("/x/b.vault");
+        // no conflicts: forgotten
+        assert_eq!(import_path_after(Some(a.clone()), &a, false, false), None);
+        // conflicts waiting for the answer: kept for the replace call
+        assert_eq!(import_path_after(Some(a.clone()), &a, false, true), Some(a.clone()));
+        // the replace call ran: forgotten, conflicts or not
+        assert_eq!(import_path_after(Some(a.clone()), &a, true, true), None);
+        assert_eq!(import_path_after(Some(a.clone()), &a, true, false), None);
+        // a newer pick is never touched; nothing stored stays nothing
+        for (r, c) in [(false, false), (false, true), (true, true), (true, false)] {
+            assert_eq!(import_path_after(Some(b.clone()), &a, r, c), Some(b.clone()));
+            assert_eq!(import_path_after(None, &a, r, c), None);
+        }
+    }
+
+    /// Where `install` never ran (mobile) or the manager could not be built,
+    /// every command answers "unavailable"; nothing panics.
+    #[test]
+    fn absent_or_failed_state_is_unavailable() {
+        assert_eq!(futures::executor::block_on(mgr_of(None)).err().as_deref(), Some(UNAVAILABLE));
+        let (_tx, rx) = watch::channel(Init::Failed);
+        let sg = Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()) };
+        assert_eq!(futures::executor::block_on(mgr_of(Some(&sg))).err().as_deref(), Some(UNAVAILABLE));
+    }
+
+    #[test]
+    fn unusable_config_dir_is_an_error_not_a_panic() {
+        use singularity_client::keystore::MemKeystore;
+        let file = std::env::temp_dir().join(format!("sg-not-a-dir-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let sink: Sink = Arc::new(|_| {});
+        let r = build_manager(file.join("cfg"), Arc::new(MemKeystore::new(true)), sink);
+        let _ = std::fs::remove_file(&file);
+        assert!(r.is_err());
+    }
+}

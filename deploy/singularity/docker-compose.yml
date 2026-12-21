@@ -1,0 +1,24 @@
+# Singularity server: the server terminates TLS itself (self-signed
+# certificate, its fingerprint goes into the invite link).
+# Hinter einem eigenen Reverse-Proxy: docker-compose.proxy.yml.
+#
+# Start:  cp .env.example .env   # DATA_KEY setzen!
+#         docker compose up -d --build
+# Build-Kontext ist das Repo-Root.
+
+services:
+  singularity:
+    build:
+      context: ../..
+      dockerfile: server/singularity/Dockerfile
+    image: subraum-singularity
+    env_file: .env
+    ports:
+      - "8443:8443/tcp"
+      - "8443:8443/udp"
+    volumes:
+      - singularity-data:/data
+    restart: unless-stopped
+
+volumes:
+  singularity-data:

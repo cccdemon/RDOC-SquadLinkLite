@@ -1,0 +1,218 @@
+/* Singularity server mode: the tab shell and its dialogs. Same rules as
+   style.css — palette variables only, Copper only on the one primary action of
+   a view (the dialog's main button), Patina for selection, mono for machine
+   text, no shadow/gradient. Every coloured state carries its own word.
+   Deliberately not a chat-app look: no icon rail, no avatars, no "#". */
+
+/* Shell: tab bar on top, the rest below. The mesh's own .screen uses 100vh,
+   which inside the shell has to become "the space that is left". */
+.sg-shell { height: 100vh; display: flex; flex-direction: column; }
+.sg-shell .screen { height: 100%; }
+
+.sg-head {
+  display: flex; align-items: center; gap: 14px; flex: none;
+  padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--bg);
+}
+.sg-brand { font-size: 17px; }
+.sg-tabs { display: flex; gap: 6px; flex: 1; min-width: 0; overflow-x: auto; align-items: center; }
+.sg-tab {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  padding: 6px 12px; color: var(--dim); font-weight: 600; font-size: 12px;
+  white-space: nowrap; cursor: pointer; font-family: var(--sans);
+}
+.sg-tab:hover { border-color: var(--patina); color: var(--txt); }
+.sg-tab.on { color: var(--patina); border-color: var(--patina); background: var(--fill); }
+/* State mark (OFFLINE / GESTOPPT / ZERT): a word, so Warning only repeats it. */
+.sg-tab i { font-style: normal; font-weight: 400; color: var(--warn); font-family: var(--mono); font-size: 10px; margin-left: 6px; }
+.sg-tab i.wait { color: inherit; }
+.sg-unavail { color: var(--warn); font-size: 12px; }
+.sg-unavail .btn.sg-retry { margin: 0 0 0 8px; }
+/* Dismissible notice under the tab bar (link notices). */
+.sg-noticebar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: none;
+  padding: 6px 14px; border-bottom: 1px solid var(--warn); font-size: 12px; color: var(--txt);
+}
+
+.sg-body { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+.sg-pane { height: 100%; }
+.sg-center { height: 100%; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px; }
+
+/* Dialog card, after the mockup's .dlg. */
+.sg-dlg {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  padding: 20px; width: min(380px, 100%); font-size: 13px; line-height: 1.4;
+}
+.sg-dlg h4 { margin: 0 0 4px; font-size: 14px; font-weight: 600; }
+.sg-dlg label {
+  display: block; font-family: var(--mono); font-size: 11px; text-transform: uppercase;
+  letter-spacing: 0.07em; color: var(--dim); margin: 12px 0 4px;
+}
+.sg-dlg input:not([type="checkbox"]) { width: 100%; }
+.sg-dlg label.sg-ck {
+  display: flex; align-items: center; gap: 6px; text-transform: none; letter-spacing: 0;
+  font-family: var(--sans); font-size: 12px; color: var(--txt); accent-color: var(--patina); cursor: pointer;
+}
+.sg-opt { color: var(--patina); text-transform: none; letter-spacing: 0; }
+.sg-s { color: var(--dim); font-size: 11px; margin-top: 8px; line-height: 1.45; }
+.sg-s0 { margin-top: 0; }
+.sg-mono { font-family: var(--mono); }
+.sg-dim { color: var(--dim); font-size: 11px; }
+.sg-name { font-weight: 600; color: var(--txt); }
+/* Certificate fingerprint: machine text, Patina, grouped in fours. */
+.sg-fp {
+  font-family: var(--mono); font-size: 12px; color: var(--patina); line-height: 1.6;
+  border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; word-spacing: 0.2em;
+}
+.sg-dlg input.sg-fpin { color: var(--patina); }
+.btn.sg-wide { width: 100%; margin-top: 16px; }
+.sg-row { display: flex; justify-content: space-between; gap: 12px; margin-top: 10px; }
+/* Text action: visibly an action, but neither Copper nor a Patina button. */
+.sg-link {
+  background: none; border: none; padding: 0; cursor: pointer;
+  color: var(--dim); font-family: var(--sans); font-size: 11px;
+  text-decoration: underline; text-underline-offset: 2px;
+}
+.sg-link:hover:not(:disabled) { color: var(--txt); }
+.sg-link:disabled { opacity: 0.5; cursor: default; }
+.err.sg-err { margin-top: 12px; }
+.sg-errdetail { color: var(--dim); font-size: 11px; margin-top: 2px; word-break: break-all; }
+/* Neutral hint ("busy", "nothing imported"): not an error, so Info. */
+.sg-hint { margin-top: 12px; font-size: 12px; color: var(--txt); border-left: 2px solid var(--info); padding-left: 8px; }
+
+/* Notices (connection state, unsaved identity). */
+.sg-notice {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  border: 1px solid var(--line); border-radius: 6px; padding: 9px 11px;
+  background: var(--panel); font-size: 12px;
+}
+.sg-notice.warn { border-color: var(--warn); }
+.sg-notice.bad { border-color: var(--err); }
+.sg-notice .btn.sm { margin-top: 0; }
+.sg-notice .err.sg-err { margin-top: 0; }
+
+/* ── Server view, after the mockup: status line, 250 px tree, right pane,
+   footer. Rows are bordered like .peer; no avatars, no "#", no bubbles. ── */
+.sg-view { height: 100%; display: flex; flex-direction: column; }
+.sg-status {
+  display: flex; align-items: center; gap: 16px; flex: none;
+  font-family: var(--mono); font-size: 11px; color: var(--dim);
+  padding: 5px 14px; border-bottom: 1px solid var(--line); min-width: 0;
+}
+.sg-status > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sg-status b { color: var(--patina); font-weight: 400; }
+.sg-status .sg-statusend { margin-left: auto; overflow: visible; }
+.sg-notices { display: flex; flex-direction: column; gap: 8px; padding: 8px 14px; flex: none; border-bottom: 1px solid var(--line); }
+.sg-main { flex: 1; min-height: 0; display: flex; }
+
+.sg-tree {
+  width: 250px; flex: none; border-right: 1px solid var(--line); padding: 10px;
+  display: flex; flex-direction: column; gap: 5px; overflow-y: auto;
+}
+.sg-catblock { display: flex; flex-direction: column; gap: 5px; }
+.sg-cat {
+  position: relative; display: flex; align-items: center; gap: 4px;
+  font-family: var(--mono); font-size: 10px; letter-spacing: 0.07em; text-transform: uppercase;
+  color: var(--dim); margin: 8px 0 1px; min-height: 20px;
+}
+.sg-catblock:first-child .sg-cat { margin-top: 0; }
+.sg-catname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg-ch {
+  position: relative; display: flex; align-items: center; gap: 4px;
+  border: 1px solid var(--line); border-radius: 6px; padding: 0 4px 0 0;
+}
+.sg-ch:hover { border-color: var(--steel); }
+.sg-ch.sel { border-color: var(--patina); background: var(--fill); }
+.sg-chbtn {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
+  background: none; border: none; color: var(--txt); padding: 6px 0 6px 9px;
+  font-family: var(--sans); font-size: 13px; text-align: left; cursor: pointer;
+}
+.sg-chname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg-kind {
+  font-family: var(--mono); font-size: 9px; letter-spacing: 0.05em; color: var(--dim);
+  border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; width: 44px; text-align: center; flex: none;
+}
+.sg-ch.sel .sg-kind { color: var(--txt); border-color: var(--steel); }
+/* Drop position while dragging: a Patina line on the edge it will land on. */
+.sg-ch.drop-before::before, .sg-ch.drop-after::after, .sg-cat.drop-before::before, .sg-cat.drop-after::after {
+  content: ""; position: absolute; left: 0; right: 0; height: 2px; background: var(--patina);
+}
+.sg-ch.drop-before::before, .sg-cat.drop-before::before { top: -4px; }
+.sg-ch.drop-after::after, .sg-cat.drop-after::after { bottom: -4px; }
+.btn.sm.sg-addcat { align-self: flex-start; margin-top: 10px; }
+/* Small icon buttons: + and ⋯ in the tree, ⚙ in the status line. */
+.sg-ibtn {
+  flex: none; background: none; border: 1px solid transparent; border-radius: 4px;
+  color: var(--dim); cursor: pointer; font-size: 12px; line-height: 1; padding: 3px 6px; font-family: var(--sans);
+}
+.sg-ibtn:hover { border-color: var(--line); color: var(--txt); }
+.sg-gear { font-size: 14px; }
+
+.sg-right { flex: 1; min-width: 0; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.sg-ttl { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.sg-ttl b { font-weight: 600; overflow-wrap: anywhere; }
+
+.sg-members { display: flex; flex-direction: column; gap: 6px; }
+.sg-members .hsec { margin-bottom: 4px; }
+.sg-members .hsec .sg-dim { text-transform: none; letter-spacing: 0; margin-left: 6px; }
+.sg-member.off .sg-mname { color: var(--dim); font-weight: 400; }
+.sg-mname { min-width: 0; overflow-wrap: anywhere; }
+.badge.sg-role { color: var(--patina); border: 1px solid var(--patina); }
+.sg-mfp { margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--patina); white-space: nowrap; }
+.badge.sg-role + .sg-mfp { margin-left: 8px; }
+
+/* Certificate change: both fingerprints, labelled, grouped in fours. */
+.sg-fpgrid { display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; align-items: center; width: 100%; }
+.sg-btnrow { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.sg-btnrow .btn { margin-top: 0; }
+.sg-gap { margin-top: 12px; }
+/* Destructive but not the primary action: an Error outline, never filled. */
+.btn.sg-danger { background: transparent; color: var(--err); border-color: var(--err); }
+.btn.sg-danger:hover:not(:disabled) { background: var(--fill); }
+.btn.sg-danger:disabled { opacity: 0.5; cursor: default; }
+
+/* Dialogs over the server view: Space scrim, no shadow. Modal and Menu are
+   portalled to <body>; the reset below also makes them self-contained, so no
+   ancestor can leak mono / nowrap / dim text into them again. */
+.sg-modal, .sg-menu, .sg-dlg {
+  white-space: normal; font-family: var(--sans); color: var(--txt); font-weight: normal;
+  letter-spacing: normal; text-transform: none; text-align: left;
+}
+.sg-modal {
+  position: fixed; inset: 0; z-index: 60; background: rgba(18, 20, 22, 0.78);
+  display: flex; align-items: flex-start; justify-content: center; padding: 8vh 16px; overflow: auto;
+}
+.sg-modal > .sg-dlg { width: min(420px, 100%); }
+/* VaultDialog is its own card; inside a modal card it is just the content. */
+.sg-dlg .sg-dlg { border: none; padding: 0; width: auto; background: none; }
+.sg-kinds { border: none; padding: 0; margin: 4px 0 0; display: flex; gap: 14px; }
+.sg-kinds legend {
+  font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em;
+  color: var(--dim); margin: 12px 0 4px; padding: 0;
+}
+.sg-dlg .sg-kinds label.sg-ck { margin: 0; }
+
+/* Own context menu: Graphite sheet, Steel hairline, entries as buttons. */
+.sg-menu {
+  position: fixed; z-index: 70; min-width: 200px; background: var(--fill);
+  border: 1px solid var(--steel); border-radius: 6px; padding: 4px; display: flex; flex-direction: column;
+}
+.sg-menu button {
+  display: flex; justify-content: space-between; gap: 12px; align-items: center;
+  background: none; border: none; border-radius: 4px; color: var(--txt); text-align: left;
+  padding: 7px 10px; font-family: var(--sans); font-size: 12px; cursor: pointer;
+}
+.sg-menu button:hover, .sg-menu button:focus-visible { background: var(--bg); }
+.sg-menu button.danger { color: var(--err); }
+.sg-menu button i { font-style: normal; font-family: var(--mono); font-size: 10px; color: var(--patina); }
+
+/* Invites. */
+.sg-created { border: 1px solid var(--patina); border-radius: 6px; padding: 2px 10px 10px; margin: 10px 0 4px; }
+.sg-created .sg-btnrow { margin-top: 8px; }
+.sg-invform { display: flex; gap: 10px; }
+.sg-invform > div { flex: 1; min-width: 0; }
+.sg-invlist { display: flex; flex-direction: column; gap: 6px; max-height: 40vh; overflow-y: auto; }
+.sg-inv { display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; }
+.sg-inv.off { color: var(--dim); }
+.sg-invmeta { flex: 1; min-width: 0; display: flex; flex-direction: column; font-family: var(--mono); font-size: 11px; }
+.sg-invstate { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.07em; }

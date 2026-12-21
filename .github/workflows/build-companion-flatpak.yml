@@ -21,6 +21,7 @@ on:
     paths:
       - "apps/companion/**"
       - "apps/companion-core/**"
+      - "apps/singularity-client/**"
       - "crates/**"
       - ".github/workflows/build-companion-flatpak.yml"
   workflow_dispatch:

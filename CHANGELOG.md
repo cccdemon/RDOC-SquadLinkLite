@@ -39,6 +39,16 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   im Raum bekommt weiterhin alle Pakete und den Raum-Schlüssel.
 - Noch nicht dabei: Stream-Deck-/Steuer-API-Befehle für gezieltes Sprechen und
   das gleichzeitige Hören mehrerer Kanäle.
+- **Server-Modus (experimentell)** für selbst gehostete Singularity-Server.
+  Er ist standardmäßig aus und lässt sich unter Einstellungen → Experte →
+  „Server-Modus (experimentell)“ einschalten. Dann bekommt subraum Reiter: der
+  gewohnte Mesh-Betrieb bleibt unverändert, daneben gibt es pro Server einen
+  Reiter mit Kanalstruktur, Mitgliederliste, Einladungen und Besitzer-Verwaltung.
+  Die Identitäten für die Server liegen in einem mit Passphrase geschützten
+  Schlüsselbund und lassen sich exportieren und importieren. **Funk und Text
+  gibt es dort noch nicht** — sie folgen in späteren Ausbauschritten. Funk
+  wird Ende-zu-Ende verschlüsselt; Text wird für den Serverbetreiber lesbar
+  sein. Ohne eingeschalteten Server-Modus ändert sich nichts.
 
 ### Intern
 - **Abhängigkeiten mit Sicherheitshinweisen aktualisiert** (Dependabot-Fund
