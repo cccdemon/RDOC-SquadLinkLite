@@ -14,6 +14,8 @@ pub fn config(dir: &Path, port: u16, tls: bool) -> Config {
         data_dir: dir.to_path_buf(),
         port,
         voice_port: 0,
+        voice_public_port: 0,
+        voice_channel_max: 100,
         tls: if tls { TlsMode::SelfSigned { sans: Vec::new() } } else { TlsMode::Plain },
         server_password: None,
         data_key: Some(DATA_KEY.into()),

@@ -233,6 +233,8 @@ pub(crate) mod test_util {
             data_dir: dir.path().to_path_buf(),
             port: 0,
             voice_port: 0,
+            voice_public_port: 0,
+            voice_channel_max: 100,
             tls: TlsMode::Plain,
             server_password: password.map(String::from),
             data_key: Some("0123456789abcdef".into()),

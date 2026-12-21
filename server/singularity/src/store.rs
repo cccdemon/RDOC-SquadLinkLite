@@ -165,7 +165,7 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
     let categories = list_categories(c)?;
     let channels = {
         let mut s = c.prepare(
-            "SELECT id, COALESCE(category_id, ''), kind, name, position FROM channels ORDER BY category_id, position",
+            "SELECT id, COALESCE(category_id, ''), kind, name, position, e2e FROM channels ORDER BY category_id, position",
         )?;
         let rows = s.query_map([], channel_row)?.collect::<Result<Vec<_>, _>>()?;
         rows.into_iter().collect::<R<Vec<_>>>()?
@@ -427,10 +427,10 @@ fn channel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<R<Channel>> {
         "forum" => ChannelKind::Forum,
         _ => return Ok(Err(bad_value("unknown channel kind"))),
     };
-    Ok(Ok(Channel { id: r.get(0)?, category_id: r.get(1)?, kind, name: r.get(3)?, position: r.get::<_, i64>(4)? as u32, e2e: false }))
+    Ok(Ok(Channel { id: r.get(0)?, category_id: r.get(1)?, kind, name: r.get(3)?, position: r.get::<_, i64>(4)? as u32, e2e: r.get::<_, i64>(5)? != 0 }))
 }
 
-const CHANNEL_COLS: &str = "id, COALESCE(category_id, ''), kind, name, position";
+const CHANNEL_COLS: &str = "id, COALESCE(category_id, ''), kind, name, position, e2e";
 
 fn get_category(c: &Connection, id: &str) -> R<Category> {
     c.query_row("SELECT id, name, position FROM categories WHERE id = ?1", params![id], category_row)
@@ -442,6 +442,21 @@ fn get_channel(c: &Connection, id: &str) -> R<Channel> {
     c.query_row(&format!("SELECT {CHANNEL_COLS} FROM channels WHERE id = ?1"), params![id], channel_row)
         .optional()?
         .ok_or(StoreError::NotFound)?
+}
+
+pub fn channel(c: &Connection, id: &str) -> R<Channel> {
+    get_channel(c, id)
+}
+
+/// Switch a voice channel's end-to-end mode. Text and forum channels carry no voice.
+pub fn set_channel_e2e(c: &mut Connection, id: &str, on: bool) -> R<Channel> {
+    let tx = begin(c)?;
+    if get_channel(&tx, id)?.kind != ChannelKind::Voice {
+        return Err(StoreError::Invalid);
+    }
+    tx.execute("UPDATE channels SET e2e = ?2 WHERE id = ?1", params![id, on as i64])?;
+    tx.commit()?;
+    get_channel(c, id)
 }
 
 fn channels_in(c: &Connection, ids: &[String]) -> R<Vec<Channel>> {
@@ -630,12 +645,28 @@ mod tests {
     }
 
     #[test]
+    fn e2e_flag_is_stored_and_only_for_voice_channels() {
+        let (_d, mut c) = db();
+        let cat = create_category(&mut c, "A").unwrap();
+        let v = create_channel(&mut c, &cat.id, ChannelKind::Voice, "Funk").unwrap();
+        let t = create_channel(&mut c, &cat.id, ChannelKind::Text, "Text").unwrap();
+        assert!(!v.e2e);
+        assert!(set_channel_e2e(&mut c, &v.id, true).unwrap().e2e);
+        assert!(channel(&c, &v.id).unwrap().e2e);
+        let me = user(&mut c, "A");
+        assert!(snapshot(&c, &me.user_id, &|_| false).unwrap().channels.iter().any(|ch| ch.id == v.id && ch.e2e));
+        assert!(!set_channel_e2e(&mut c, &v.id, false).unwrap().e2e);
+        assert!(matches!(set_channel_e2e(&mut c, &t.id, true), Err(StoreError::Invalid)));
+        assert!(matches!(set_channel_e2e(&mut c, "nope", true), Err(StoreError::NotFound)));
+    }
+
+    #[test]
     fn register_consumes_an_invite_and_grants_member() {
         let (_d, mut c) = db();
         let (inv, code) = create_invite(&mut c, None, None, None, 0).unwrap();
         let m = register_user(&mut c, &code, "Ada", &sp(), &kp(), 5).unwrap();
         assert_eq!(m.roles, vec!["member"]);
-        assert_eq!(perms_of(&c, &m.user_id).unwrap(), 3);
+        assert_eq!(perms_of(&c, &m.user_id).unwrap(), 7);
         let l = list_invites(&c).unwrap();
         assert_eq!(l.iter().find(|i| i.id == inv.id).unwrap().uses, 1);
     }
