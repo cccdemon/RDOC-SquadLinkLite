@@ -20,6 +20,10 @@ anyhow = "1"
 base64 = "0.22"
 ed25519-dalek = "2"
 rand = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+uuid = { version = "1", features = ["v4"] }
+subtle = "2"
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
 tokio = { version = "1", features = ["rt", "sync", "macros"] }
 

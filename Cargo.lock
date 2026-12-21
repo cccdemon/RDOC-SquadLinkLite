@@ -2720,11 +2720,15 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "ed25519-dalek",
+ "hex",
  "rand",
  "rusqlite",
+ "sha2",
  "singularity-protocol",
+ "subtle",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

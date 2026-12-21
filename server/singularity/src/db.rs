@@ -171,6 +171,8 @@ fn meta_put(conn: &Connection, key: &str, value: &str) -> Result<()> {
 
 /// Generates the server's Ed25519 identity once; later opens keep it.
 fn ensure_identity(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let conn = &*tx;
     if meta_get(conn, "server_sk")?.is_none() {
         let mut seed = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut seed);
@@ -183,6 +185,7 @@ fn ensure_identity(conn: &Connection) -> Result<()> {
     if meta_get(conn, "server_name")?.is_none() {
         meta_put(conn, "server_name", "subraum")?;
     }
+    tx.commit()?;
     Ok(())
 }
 
