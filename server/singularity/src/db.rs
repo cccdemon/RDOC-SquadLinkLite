@@ -23,6 +23,10 @@ const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("migrations/0001_init.sql"
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
+/// Handle to the single DB thread. Cloneable.
+///
+/// The final drop blocks until queued jobs have finished and the connection is
+/// closed, so it should happen at shutdown, not inside an async task mid-run.
 #[derive(Clone)]
 pub struct Db {
     inner: Arc<Inner>,
@@ -56,9 +60,7 @@ impl Db {
             .send(job)
             .map_err(|_| anyhow!("DB thread is gone"))
     }
-}
 
-impl Db {
     /// Opens (or creates) `<data_dir>/singularity.db`, applies the key,
     /// verifies it, sets WAL, runs migrations.
     pub fn open(data_dir: &Path, data_key: Option<&str>) -> Result<Db> {
@@ -90,6 +92,7 @@ impl Db {
     }
 
     /// Like [`Db::call`] but blocks the calling thread; for CLI subcommands.
+    /// Calling it from inside a job deadlocks the single DB thread.
     pub fn call_blocking<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
@@ -111,8 +114,13 @@ fn prepare(path: &Path, data_key: Option<&str>) -> Result<Connection> {
     if let Some(key) = data_key {
         conn.pragma_update(None, "key", key).context("applying DATA_KEY")?;
     }
-    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
-        .map_err(|_| anyhow!(WRONG_KEY))?;
+    match conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)) {
+        Ok(_) => {}
+        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::NotADatabase => {
+            bail!(WRONG_KEY)
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     migrate(&mut conn)?;
@@ -239,16 +247,63 @@ mod tests {
         assert_eq!(n, 1);
     }
 
+    /// Every file in the dir with its bytes, to prove a failed open changes nothing.
+    fn snapshot(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap())
+            })
+            .collect()
+    }
+
     #[test]
     fn wrong_data_key_is_refused_and_file_untouched() {
         let dir = tempfile::tempdir().unwrap();
         drop(Db::open(dir.path(), Some(KEY_A)).unwrap());
-        let path = dir.path().join(DB_FILE);
-        let before = std::fs::read(&path).unwrap();
+        let before = snapshot(dir.path());
         let err = Db::open(dir.path(), Some(KEY_B)).err().expect("wrong key must fail").to_string();
         assert!(err.contains("DATA_KEY"), "{err}");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(snapshot(dir.path()), before, "no changed bytes, no new -wal/-shm files");
         Db::open(dir.path(), Some(KEY_A)).unwrap();
+    }
+
+    #[test]
+    fn mismatch_with_plaintext_leaves_the_dir_untouched() {
+        let keyed = tempfile::tempdir().unwrap();
+        drop(Db::open(keyed.path(), Some(KEY_A)).unwrap());
+        let before = snapshot(keyed.path());
+        assert!(Db::open(keyed.path(), None).is_err());
+        assert_eq!(snapshot(keyed.path()), before);
+
+        let plain = tempfile::tempdir().unwrap();
+        drop(Db::open(plain.path(), None).unwrap());
+        let before = snapshot(plain.path());
+        assert!(Db::open(plain.path(), Some(KEY_A)).is_err());
+        assert_eq!(snapshot(plain.path()), before);
+    }
+
+    #[test]
+    fn free_form_keys_work_and_near_misses_are_refused() {
+        for key in ["it's-a-long-key!!", "with some spaces in it", "schl\u{fc}ssel-\u{e4}\u{f6}-\u{1f511}-long", "q\"uote;--drop"] {
+            let dir = tempfile::tempdir().unwrap();
+            drop(Db::open(dir.path(), Some(key)).unwrap());
+            drop(Db::open(dir.path(), Some(key)).unwrap_or_else(|e| panic!("{key:?}: {e}")));
+            let near = format!("{key}x");
+            let err = Db::open(dir.path(), Some(&near)).err().expect("near-miss must fail").to_string();
+            assert!(err.contains("DATA_KEY"), "{key:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn non_key_errors_are_not_reported_as_wrong_key() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the database file should be: an I/O-level failure.
+        std::fs::create_dir(dir.path().join(DB_FILE)).unwrap();
+        let err = format!("{:#}", Db::open(dir.path(), Some(KEY_A)).err().expect("must fail"));
+        assert!(!err.contains("DATA_KEY does not match"), "{err}");
+        assert!(err.contains(DB_FILE), "{err}");
     }
 
     #[test]
