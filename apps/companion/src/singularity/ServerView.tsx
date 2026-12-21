@@ -9,6 +9,7 @@
 import { useMemo, useState } from "react";
 import {
   buildTree,
+  encFooterText,
   kindLabel,
   permsOf,
   PERM,
@@ -41,6 +42,7 @@ export function ServerView({
   call,
   funk,
   onVoice,
+  onPeerVolume,
 }: {
   view: View;
   vault: VaultStatus | null;
@@ -48,6 +50,7 @@ export function ServerView({
   /** My voice session if it is on this server. */
   funk: Funk | null;
   onVoice(channelId: string): void;
+  onPeerVolume(userId: string, percent: number): void;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
@@ -147,13 +150,13 @@ export function ServerView({
             setMenuErr(null);
             onVoice(id);
           }}
+          me={view.user_id}
+          onPeerVolume={onPeerVolume}
           request={request}
         />
         <div className="sg-right">{right}</div>
       </div>
-      <div className="encfoot">
-        Funk <b>Ende-zu-Ende verschlüsselt</b> · Text <b>für Serverbetreiber lesbar</b>
-      </div>
+      <div className="encfoot">{encFooterText(funk !== null && snap?.channels.find((c) => c.id === funk.channelId)?.e2e === true)}</div>
       {exporting && <ExportDialog view={view} call={call} onClose={() => setExporting(false)} />}
     </div>
   );

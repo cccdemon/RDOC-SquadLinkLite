@@ -137,7 +137,12 @@ export function useSingularity(enabled: boolean): Singularity {
   const [funkEnded, setFunkEnded] = useState<string | null>(null);
 
   // One join at a time. `joinSeq` moves on with every join and every leave,
-  // so a join that resolves after the user already left is undone.
+  // so a join that resolves after the user already left is undone. Voice
+  // events carry no session identity; the reducer drops them while the join
+  // is on its way (they may belong to the session being left) and "commit"
+  // starts the new session clean. This relies on the shell resolving
+  // `sg_voice_join` only after the previous session's events were emitted,
+  // and on it emitting `transport` after each join.
   const joinSeq = useRef(0);
   const joinInFlight = useRef(false);
 
@@ -156,14 +161,12 @@ export function useSingularity(enabled: boolean): Singularity {
         if (joinSeq.current !== seq) return;
         await call("sg_voice_join", { serverId, channelId, ...storedDevices() });
         if (joinSeq.current !== seq) {
-          // Left while the join was on its way: undo it.
-          call("sg_voice_leave").catch(() => {});
+          // Left while the join was on its way: undo it, and only then let
+          // the next join start.
+          await call("sg_voice_leave").catch(() => {});
           return;
         }
-        const f = funkRef.current;
-        if (f && f.serverId === serverId && f.channelId === channelId && f.state === "joining") {
-          dispatchFunk({ t: "voice", serverId, ev: { t: "joined", channel_id: channelId } });
-        }
+        dispatchFunk({ t: "commit", serverId, channelId });
       } catch (e) {
         if (joinSeq.current === seq) dispatchFunk({ t: "join_failed" });
         throw e;
@@ -197,14 +200,12 @@ export function useSingularity(enabled: boolean): Singularity {
       seeding.current?.push(ev);
       setViews((v) => reduce(v, ev));
       if (ev.t === "voice") {
-        if (ev.ev.t === "left") {
-          // My own leave of the previous session while switching channels.
-          if (joinInFlight.current && ev.ev.reason === "left") return;
-          const f = funkRef.current;
-          const why = voiceLeftText(ev.ev.reason);
-          if (f && f.serverId === ev.server_id && why) setFunkEnded(why);
-        }
+        const before = funkRef.current;
         dispatchFunk({ t: "voice", serverId: ev.server_id, ev: ev.ev });
+        if (ev.ev.t === "left" && before && !funkRef.current) {
+          const why = voiceLeftText(ev.ev.reason);
+          if (why) setFunkEnded(why);
+        }
       } else if (ev.t === "removed") {
         dispatchFunk({ t: "removed", serverId: ev.server_id });
       }
@@ -219,8 +220,7 @@ export function useSingularity(enabled: boolean): Singularity {
         .then((cur) => {
           if (!alive || !cur || funkRef.current || joinInFlight.current) return;
           const [serverId, channelId] = cur;
-          dispatchFunk({ t: "join", serverId, channelId });
-          dispatchFunk({ t: "voice", serverId, ev: { t: "joined", channel_id: channelId } });
+          dispatchFunk({ t: "commit", serverId, channelId });
         })
         .catch(() => {});
     });

@@ -256,3 +256,9 @@
 .btn.sg-talk:disabled { opacity: 0.5; cursor: default; }
 .sg-notice.sg-notice-row { flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; }
 .sg-notice.sg-notice-row .err.sg-err { margin-top: 0; }
+/* Latched ("Dauersenden"): filled like sending, Patina edge like the mesh button. */
+.btn.sg-talk.latched, .btn.sg-talk.latched:hover:not(:disabled) { background: var(--copper); border-color: var(--patina); color: var(--space); }
+.sg-kind.sg-funke2e { display: inline-block; margin-left: 6px; vertical-align: 1px; }
+.sg-ibtn.sg-occmore { margin-left: auto; padding: 0 5px; font-size: 11px; }
+.sg-volrow { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+.sg-volrow input[type="range"] { flex: 1; accent-color: var(--patina); }

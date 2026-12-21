@@ -27,6 +27,7 @@ import {
   type TreeCategory,
 } from "../lib/singularity";
 import { ErrorLine, Menu, Modal, NameDialog, asCode, useAlive, type MenuItem } from "./common";
+import { VolumeDialog } from "./FunkBar";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 
@@ -35,7 +36,8 @@ type Dialog =
   | { k: "new-channel"; category: Category }
   | { k: "rename-category"; category: Category }
   | { k: "rename-channel"; channel: Channel }
-  | { k: "delete"; item: DragItem; name: string };
+  | { k: "delete"; item: DragItem; name: string }
+  | { k: "volume"; serverId: string; userId: string; name: string };
 
 /** Drop indicator: which row and which edge. */
 interface Hover {
@@ -61,6 +63,10 @@ export function ChannelTree(props: {
   funk: Funk | null;
   /** A click on a voice row. */
   onVoice(channelId: string): void;
+  /** My user id (my own occupant line has no volume). */
+  me: string;
+  /** Per-person volume in my voice channel, percent 0..=200. */
+  onPeerVolume(userId: string, percent: number): void;
   request: Request;
 }) {
   const { tree, canManage, perms, selected, request, funk } = props;
@@ -284,6 +290,11 @@ export function ChannelTree(props: {
       case "delete":
         dialogEl = <DeleteDialog item={dialog.item} name={dialog.name} request={request} onClose={close} />;
         break;
+      case "volume":
+        dialogEl = (
+          <VolumeDialog serverId={dialog.serverId} userId={dialog.userId} name={dialog.name} onChange={props.onPeerVolume} onClose={close} />
+        );
+        break;
     }
   }
 
@@ -376,8 +387,26 @@ export function ChannelTree(props: {
                     {occ.map(({ member, state }) => {
                       const speaking = mf !== null && member.user_id in mf.speaking;
                       const keyMissing = mf !== null && member.user_id in mf.keyMissing;
+                      const vol =
+                        mf !== null && member.user_id !== props.me
+                          ? (): MenuItem[] => [
+                              {
+                                label: "Lautstärke…",
+                                onSelect: () => setDialog({ k: "volume", serverId: mf.serverId, userId: member.user_id, name: member.name }),
+                              },
+                            ]
+                          : null;
                       return (
-                        <li key={member.user_id} className={`sg-occ${speaking ? " spk" : ""}`}>
+                        <li
+                          key={member.user_id}
+                          className={`sg-occ${speaking ? " spk" : ""}`}
+                          onContextMenu={(e) => {
+                            // My own line and other channels' lines fall through to the row menu.
+                            if (!vol) return;
+                            e.stopPropagation();
+                            onContext(e, vol, member.name);
+                          }}
+                        >
                           <span className="sg-occmark" aria-hidden="true">
                             ▸
                           </span>
@@ -392,6 +421,18 @@ export function ChannelTree(props: {
                               {tag}
                             </span>
                           ))}
+                          {vol && (
+                            <button
+                              type="button"
+                              className="sg-ibtn sg-occmore"
+                              title="Mehr"
+                              aria-label="Mehr"
+                              aria-haspopup="menu"
+                              onClick={(e) => toggleMenu(e, vol, member.name)}
+                            >
+                              ⋯
+                            </button>
+                          )}
                         </li>
                       );
                     })}

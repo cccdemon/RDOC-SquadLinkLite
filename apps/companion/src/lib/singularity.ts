@@ -679,6 +679,9 @@ export interface Funk {
 export type FunkAction =
   | { t: "join"; serverId: string; channelId: string }
   | { t: "join_failed" }
+  /** `sg_voice_join` for this channel resolved: I am in, whatever the state
+   *  was meanwhile. */
+  | { t: "commit"; serverId: string; channelId: string }
   | { t: "voice"; serverId: string; ev: VoiceEvent }
   | { t: "removed"; serverId: string }
   /** The user closed the notice at `index` of `notices`. */
@@ -702,6 +705,11 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       };
     case "join_failed":
       return null;
+    case "commit":
+      return {
+        serverId: a.serverId, channelId: a.channelId, state: "in", udp: null,
+        speaking: {}, keyMissing: {}, lossBad: false, notices: [],
+      };
     case "removed":
       return f && f.serverId === a.serverId ? null : f;
     case "dismiss_notice":
@@ -709,6 +717,10 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       return { ...f, notices: f.notices.filter((_, i) => i !== a.index) };
     case "voice": {
       if (!f || f.serverId !== a.serverId) return f;
+      // Events carry no session identity: while a join is on its way they may
+      // still belong to the session being left, so all are dropped; "commit"
+      // starts the new session from a clean state.
+      if (f.state === "joining") return f;
       const ev = a.ev;
       switch (ev.t) {
         case "joined":
@@ -771,4 +783,39 @@ export function occupantTags(state: VoiceStateInfo, keyMissing: boolean): string
  *  explained, every other failure reads as before (`String(e)`). */
 export function meshConnectErrorText(e: unknown): string {
   return e === "funk-active" ? errorText("funk-active") : String(e);
+}
+
+/** Whether a change of my voice session must stop transmitting: it ended,
+ *  moved to another channel or server, or was interrupted. */
+export function funkEndsTransmit(prev: Funk | null, next: Funk | null): boolean {
+  if (!prev) return false;
+  if (!next) return true;
+  if (next.serverId !== prev.serverId || next.channelId !== prev.channelId) return true;
+  return next.state === "interrupted" && prev.state !== "interrupted";
+}
+
+/** Footer of a server view; `inE2e` = I am in a channel of this server that
+ *  is in the encrypted mode. */
+export function encFooterText(inE2e: boolean): string {
+  return inE2e
+    ? "Funk in diesem Kanal Ende-zu-Ende verschlüsselt · Text für Serverbetreiber lesbar"
+    : "Funk Standard: Server kann mithören · E2E-Kanäle: Server kann nicht mithören · Text für Serverbetreiber lesbar";
+}
+
+/** localStorage key of one person's Funk volume on one server. */
+export function peerVolKey(serverId: string, userId: string): string {
+  return `sa.sgvol.${serverId}.${userId}`;
+}
+
+/** Percent, 0..=200 like the mesh roster slider; 100 for garbage. */
+export function clampPeerVol(v: number): number {
+  if (!Number.isFinite(v)) return 100;
+  return Math.min(200, Math.max(0, Math.round(v)));
+}
+
+/** A stored volume, or null when none (or nothing readable) is stored. */
+export function parsePeerVol(raw: string | null): number | null {
+  if (raw === null) return null;
+  const n = Number(raw);
+  return raw.trim() === "" || !Number.isFinite(n) ? null : clampPeerVol(n);
 }
