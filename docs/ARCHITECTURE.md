@@ -106,6 +106,24 @@ cpal capture ─► [PTT-Gate] ─► Opus encode (1×) ─► RTP-Packetize
 Opus-Encode passiert **einmal** pro 20ms-Frame; nur die SRTP-Verschlüsselung ist pro Peer.
 Spart CPU gegenüber „pro PeerConnection neu encodieren".
 
+**Audio-Frame mit Ziel-Header** (Protokoll 3). Vor den Opus-Bytes jedes Frames steht ein
+Zieleintrag, der mit versiegelt wird; der Empfänger entscheidet daran, ob er den Frame abspielt:
+```
+gesiegelt:  AUDIO_SEALED(1) ‖ gen(4) ‖ nonce(12) ‖ seal( header ‖ opus ) ‖ tag(16)
+vor Key:    AUDIO_RAW(1)    ‖ header ‖ opus          (nur bis zum ersten Raumschlüssel akzeptiert)
+
+header = byte0 ‖ tag₁ ‖ … ‖ tagₙ
+byte0  : Bit 0 HOME · Bit 1 ALL · Bits 2–5 Anzahl n der Tags (0–8) · Bits 6–7 = 0
+tagᵢ   : 4 Byte = erste 4 Byte von SHA-256(kanonischer Kanalname)
+```
+Das Ziel wird beim Encodieren festgelegt (`audio::TxPrefix`) und reist mit dem Frame; der
+Siegel-Schritt bleibt „einmal versiegeln, an alle verteilen". Der Empfangs-Filter
+(`mesh.rs::admit_payload`) läuft **nach** dem Entsiegeln: entsiegeln → Header lesen →
+`ChanState::admit`. Vorrang beim Empfänger: HOME und derselbe Kanal → Heimat; sonst Tag des
+eigenen Kanals vorhanden → Kanal; sonst ALL → alle. Kanäle sind damit ein **Empfangsfilter,
+keine Vertraulichkeitsgrenze** — jeder im Raum bekommt jedes Paket und den Raumschlüssel. Der
+serverlose 1:1-Modus kennt keinen Header.
+
 > **BESTÄTIGT (Spike 0):** webrtc-rs teilt einen `TrackLocalStaticRTP` über mehrere
 > PeerConnections — ein `write_rtp()` fan-outet an alle Bindings, PT/SSRC werden pro Binding
 > rewritten, SRTP pro Peer von der Lib gemacht. Encode-once ist also trivial: einmal

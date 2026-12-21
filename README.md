@@ -36,6 +36,26 @@ Die App hat einen **eingebauten Update-Checker** (meldet neue Releases + Changel
   **Selbst-Stummschaltung** (Mikro) und **Deafen** (Ton aus).
 - **Audio-Aufbereitung** (Experte): Noise Gate, Kompressor, Limiter — je an/aus + konfigurierbar;
   RNNoise-Rauschunterdrückung. **Mikrofon-Selbsttest** (Eigenwiedergabe).
+- **Kanäle gezielt ansprechen:** Rechtsklick auf einen Kanal in der Kanalleiste →
+  „Sprechtaste zuweisen…“ (Taste, Maus- oder Gamepad-Taste; global nur unter Windows).
+  Solange sie gehalten wird, hört dich dieser Kanal — du bleibst in deinem Heimat-Kanal
+  und hörst ihn weiter. Der Chip „📢 Alle“ ist die Talk-to-all-Taste, und ein 🎙-Knopf
+  an jedem Kanal-Chip (Maus/Touch, auf allen Plattformen) tut dasselbe ohne Hotkey.
+  Wer hört dich:
+
+  | Gehalten | Wer hört dich |
+  | --- | --- |
+  | PTT | dein Heimat-Kanal |
+  | Taste von Kanal B | nur B |
+  | Taste von B + Taste von C | B und C |
+  | PTT + Taste von B | Heimat-Kanal und B |
+  | „Alle“ | alle im Raum |
+
+  Kanal- und Alle-Tasten sind reine Halte-Tasten (kein Einrasten); Mikro stumm sperrt sie.
+  Der Empfänger sieht in der Teilnehmerliste „➜ an euren Kanal“ bzw. „📢 an alle“.
+  **Kanäle sind ein Empfangsfilter, keine Vertraulichkeitsgrenze:** Jeder im Raum bekommt
+  weiterhin alle Pakete und den Raum-Schlüssel; der Filter sitzt beim Empfänger.
+  Stream-Deck-Befehle für gezieltes Sprechen gibt es noch nicht.
 - **Lautstärke** gesamt + pro Teilnehmer; Audio-Geräteauswahl.
 - **Session-Verschlüsselung neu** (Key-Rotation) per Knopfdruck, room-weit.
 - **Robustes Signaling:** WS-Keepalive + **automatischer Reconnect** mit Backoff; ein

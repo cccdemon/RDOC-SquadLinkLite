@@ -69,14 +69,14 @@ untracked local dirs, not stray files to clean up.
 Rust tests live in `#[cfg(test)]` modules inside the source files — there is
 no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
-it is out of the workspace). Counts as of 0.4.0: companion-core 175,
-init 138, protocol 18, src-tauri 50. Where a function's env/IO access got in
+it is out of the workspace). Counts as of the channel-talk-key work: companion-core 207,
+init 138, protocol 18, src-tauri 59. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 74). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 99). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -221,7 +221,7 @@ selection and mic gain versus a webview-based client).
   Single source of truth for the wire format; both the server and the client depend
   on it, so a change here is a protocol change on both sides at once.
   **No cross-version compatibility, by decision (0.4.0):** `ClientMsg::Join`
-  carries `proto` = `PROTOCOL_VERSION`; the server refuses anything else with
+  carries `proto` = `PROTOCOL_VERSION` (currently 3); the server refuses anything else with
   the terminal `protocol-mismatch` error and closes the socket, and a join
   frame that does not even deserialize is classified by its `"t":"join"` tag
   and refused the same way. Any wire change bumps the constant — no
@@ -245,7 +245,17 @@ selection and mic gain versus a webview-based client).
     its half-built PC and answers. Keep any new offer path glare-aware.
   - `audio.rs` — cpal capture/playback, resampling (device rate ↔ 48 kHz — mandatory,
     WASAPI shared mode forces the device mix rate), RNNoise, DSP chain, the 20 ms
-    mixer clock.
+    mixer clock. The encoder prepends the target header via `TxPrefix`: the
+    talk target is **fixed at encode time** and travels with the frame, so the
+    seal task stays target-agnostic.
+  - `target.rs` — codec for the per-frame target header in front of the Opus
+    bytes (byte 0: HOME bit, ALL bit, tag count 0–8; then n × 4-byte tags =
+    first 4 bytes of SHA-256 of the canonical channel name). It rides **inside**
+    the sealed payload (`AUDIO_SEALED ‖ gen ‖ seal(header ‖ opus)`; pre-key
+    `AUDIO_RAW ‖ header ‖ opus`), so the RX gate (`mesh.rs::admit_payload`) runs
+    **after** unsealing: unseal → parse header → `ChanState::admit`. Channels
+    are a receive filter, not a confidentiality boundary — everyone in the room
+    gets every packet and the room key. Serverless 1:1 mode has no header.
   - `crypto.rs` — hybrid post-quantum session handshake (ML-KEM-768 + X25519 → HKDF →
     ChaCha20-Poly1305), layered *on top of* DTLS over the DataChannel. Two
     symmetric layers ride on it: per-peer pairwise `Session`s seal chat and ship

@@ -457,7 +457,7 @@ fn room_aad(sender: &str) -> Vec<u8> {
 }
 
 /// Audio payload framing tags (first byte of the RTP payload we write).
-const AUDIO_RAW: u8 = 0; // plaintext Opus (pre-key fallback so audio isn't lost)
+const AUDIO_RAW: u8 = 0; // target header ‖ Opus, unsealed (pre-key fallback so audio isn't lost)
 const AUDIO_SEALED: u8 = 1; // AUDIO_SEALED ‖ gen(4) ‖ nonce(12) ‖ ct+tag
 
 /// How many superseded room-key generations stay open-capable besides the

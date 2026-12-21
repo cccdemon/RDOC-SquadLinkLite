@@ -5,6 +5,41 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 
 ## Unveröffentlicht
 
+### Breaking
+- **Neues Protokoll (Generation 3): alle Teilnehmer müssen aktualisieren,
+  der Server wird gemeinsam mit dem Client-Release ausgerollt.** Jedes
+  Audiopaket trägt jetzt einen kleinen Zieleintrag; ein Client oder Server
+  mit Protokoll 2 passt nicht mehr dazu und wird beim Beitritt mit „Diese
+  subraum-Version passt nicht zum Server“ abgewiesen. Wie seit 0.4.0 gibt es
+  keine Übergangsphase.
+
+### Neu
+- **Sprechtasten für Kanäle.** Rechtsklick auf einen Kanal in der Kanalleiste
+  → „Sprechtaste zuweisen…“ (globale Tasten nur unter Windows). Solange die
+  Taste gehalten wird, hört dieser Kanal dich — du bleibst in deinem
+  Heimat-Kanal und hörst ihn weiter. Dein Heimat-Kanal hört dich dabei nicht
+  mit, es sei denn, du hältst zusätzlich PTT. Mehrere Tasten gleichzeitig
+  senden an die Vereinigung der Ziele (bis zu 16 Sprechtasten).
+- **An alle sprechen.** Der Chip „📢 Alle“ in der Kanalleiste (ebenfalls per
+  Rechtsklick belegbar) lässt dich von jedem im Raum hören, egal in welchem
+  Kanal.
+- **Halte-Knöpfe auf allen Plattformen.** Der „📢 Alle“-Chip und ein 🎙-Knopf
+  an jedem Kanal-Chip funktionieren per Maus oder Touch, auch ohne globale
+  Tasten (Linux, macOS, Android).
+- **Anzeige beim Empfänger.** Spricht jemand von außerhalb in deinen Kanal
+  oder an alle, zeigt die Teilnehmerliste „➜ an euren Kanal“ bzw. „📢 an alle“
+  an. Der Funk-Klick ertönt jetzt, sobald Ton tatsächlich hörbar wird, nicht
+  schon beim Tastendruck.
+- Sprechtasten sind reine Halte-Tasten (kein Einrasten), die Mikro-
+  Stummschaltung sperrt sie alle. Dieselbe Grundtaste kann nur einmal belegt
+  werden, unabhängig von Modifiern: PTT hat Vorrang, jede andere Belegung wird
+  mit Hinweis übernommen. Eine einfache linke Maustaste ist als Sprechtaste
+  nicht möglich.
+- Kanäle sind ein Filter beim Empfänger, keine Vertraulichkeitsgrenze: Jeder
+  im Raum bekommt weiterhin alle Pakete und den Raum-Schlüssel.
+- Noch nicht dabei: Stream-Deck-/Steuer-API-Befehle für gezieltes Sprechen und
+  das gleichzeitige Hören mehrerer Kanäle.
+
 ### Intern
 - **Abhängigkeiten mit Sicherheitshinweisen aktualisiert** (Dependabot-Fund
   nach dem 0.4.0-Push): `rustls` 0.23.46 (u. a. ein Downgrade des
