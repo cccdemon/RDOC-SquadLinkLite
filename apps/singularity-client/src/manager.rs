@@ -6,7 +6,7 @@
 //! "change a copy → seal → write_atomic") and the in-memory state is replaced
 //! only after the write succeeded.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +16,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::Serialize;
-use singularity_protocol::{is_terminal, login_payload, register_payload, ClientFrame, ClientMsg, ServerMsg, Snapshot};
+use singularity_protocol::{is_terminal, login_payload, ERR_LEFT, ERR_TOO_MANY_ATTEMPTS, register_payload, ClientFrame, ClientMsg, ServerMsg, Snapshot};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -36,6 +36,9 @@ pub const MAX_PENDING: usize = 8;
 pub const ERR_SERVER_ID_CHANGED: &str = "server-id-changed";
 /// `ConnState::Stopped` code when a stored identity cannot be decoded.
 pub const ERR_BAD_IDENTITY: &str = "bad-identity";
+/// Delay before reconnecting after the server answered `too-many-attempts`
+/// (its throttle is temporary, so this is not a stop).
+pub const THROTTLED_RETRY: Duration = Duration::from_secs(60);
 const CMD_QUEUE: usize = 32;
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
@@ -70,6 +73,9 @@ pub struct ServerView {
     pub user_id: String,
     pub conn: ConnState,
     pub snapshot: Option<Snapshot>,
+    /// False while this server's identity exists only in memory because the
+    /// vault write failed; the next successful vault write stores it.
+    pub saved: bool,
 }
 
 #[derive(Clone, Serialize, Debug)]
@@ -179,12 +185,13 @@ impl Drop for PendingJoin {
 struct Pending {
     next: u32,
     entries: BTreeMap<u32, PendingJoin>,
+    /// server_ids whose pending entry is out on a `join` right now.
+    joining: HashSet<String>,
 }
 
 enum Cmd {
     Request { msg: ClientMsg, reply: oneshot::Sender<Result<ServerMsg, SgError>> },
     Leave { reply: oneshot::Sender<Result<(), SgError>> },
-    AcceptCert { sha256: String },
     Stop,
 }
 
@@ -196,6 +203,8 @@ struct Shared {
     removed: AtomicBool,
     sink: Sink,
     mgr: Weak<Inner>,
+    /// Delay before retrying after `too-many-attempts`.
+    throttled_retry: Duration,
 }
 
 struct ServerHandle {
@@ -216,6 +225,10 @@ struct Inner {
     vault: Mutex<VaultState>,
     servers: Mutex<HashMap<String, ServerHandle>>,
     pending: Mutex<Pending>,
+    /// Joined servers held in memory whose vault write failed; persisted by
+    /// the next successful write.
+    unsaved: Mutex<HashSet<String>>,
+    throttled_retry: Mutex<Duration>,
 }
 
 impl Drop for Inner {
@@ -262,6 +275,8 @@ impl Manager {
                 vault: Mutex::new(state),
                 servers: Mutex::new(HashMap::new()),
                 pending: Mutex::new(Pending::default()),
+                unsaved: Mutex::new(HashSet::new()),
+                throttled_retry: Mutex::new(THROTTLED_RETRY),
             }),
         }
     }
@@ -303,7 +318,39 @@ impl Manager {
         let r = f(&mut data)?;
         vault::write_atomic(&self.vault_path(), &vault::seal(&data, &pass))?;
         *lock(&self.inner.vault) = VaultState::Unlocked { pass, data };
+        self.mark_saved();
         Ok(r)
+    }
+
+    /// After a successful write of the whole vault: every entry held only in
+    /// memory is now on disk. Caller holds the write lock.
+    fn mark_saved(&self) {
+        let ids: Vec<String> = lock(&self.inner.unsaved).drain().collect();
+        for id in ids {
+            let shared = lock(&self.inner.servers).get(&id).map(|h| h.shared.clone());
+            if let Some(s) = shared {
+                lock(&s.view).saved = true;
+                s.emit_view();
+            }
+        }
+    }
+
+    /// Keeps a joined entry whose vault write failed: in memory (so later
+    /// writes include it) and marked unsaved, never dropped.
+    fn adopt_unsaved(&self, entry: &ServerEntry) {
+        let _w = lock(&self.inner.write);
+        if let VaultState::Unlocked { data, .. } = &mut *lock(&self.inner.vault) {
+            if !data.servers.iter().any(|e| e.server_id == entry.server_id) {
+                data.servers.push(entry.clone());
+            }
+        }
+        lock(&self.inner.unsaved).insert(entry.server_id.clone());
+    }
+
+    /// Test knob: the delay after `too-many-attempts` for servers started later.
+    #[cfg(test)]
+    fn set_throttled_retry(&self, d: Duration) {
+        *lock(&self.inner.throttled_retry) = d;
     }
 
     /// `mutate` off the async threads (sealing runs Argon2).
@@ -439,6 +486,7 @@ impl Manager {
             };
             vault::write_atomic(&m.vault_path(), &vault::seal(&data, &new_p))?;
             *lock(&m.inner.vault) = VaultState::Unlocked { pass: new_p, data };
+            m.mark_saved();
             Ok(())
         })
         .await
@@ -488,6 +536,7 @@ impl Manager {
             user_id: entry.user_id.clone(),
             conn: ConnState::Connecting,
             snapshot: None,
+            saved: !lock(&self.inner.unsaved).contains(&entry.server_id),
         };
         let shared = Arc::new(Shared {
             server_id: entry.server_id.clone(),
@@ -495,6 +544,7 @@ impl Manager {
             removed: AtomicBool::new(false),
             sink: self.inner.sink.clone(),
             mgr: Arc::downgrade(&self.inner),
+            throttled_retry: *lock(&self.inner.throttled_retry),
         });
         let (tx, rx) = mpsc::channel(CMD_QUEUE);
         let (go_tx, go_rx) = oneshot::channel::<()>();
@@ -573,6 +623,11 @@ impl Manager {
         let mut evicted = Vec::new();
         let id = {
             let mut g = lock(&self.inner.pending);
+            // One identity per server: a second pending join would register a
+            // second member whose keys the vault could not keep.
+            if g.joining.contains(&p.server_id) || g.entries.values().any(|e| e.server_id == p.server_id) {
+                return Err(other("a join for this server is already pending"));
+            }
             g.next = g.next.wrapping_add(1).max(1);
             let id = g.next;
             // The timer's removal takes this lock, so it cannot run before the insert.
@@ -625,9 +680,23 @@ impl Manager {
 
     /// Registers the prepared identity on a new connection; on `Welcome`
     /// stores it and keeps that socket as the server's live connection.
+    ///
+    /// If the vault write after `Welcome` fails, the identity (already
+    /// registered on the server) is kept in memory, the connection runs, the
+    /// view says `saved: false` and the write error is returned; the next
+    /// successful vault write stores the entry.
     pub async fn join(&self, pending: u32, invite: &str, password: Option<String>, name: &str) -> Result<String, SgError> {
         self.check_unlocked()?;
-        let p = lock(&self.inner.pending).entries.remove(&pending).ok_or_else(|| other("join expired"))?;
+        let p = {
+            let mut g = lock(&self.inner.pending);
+            let p = g.entries.remove(&pending).ok_or_else(|| other("join expired"))?;
+            g.joining.insert(p.server_id.clone());
+            p
+        };
+        let _joining = Joining { inner: self.inner.clone(), server_id: p.server_id.clone() };
+        if self.has_server(&p.server_id) {
+            return Err(SgError::AlreadyMember);
+        }
         match register(&p, invite, password, name).await {
             Ok((sock, user_id, snapshot)) => {
                 let (sign_sk, kem_sk) = p.identity.to_b64();
@@ -647,20 +716,19 @@ impl Manager {
                 let stored = entry.clone();
                 let saved = self
                     .mutate_async(move |d| {
-                        if d.servers.iter().any(|e| e.server_id == stored.server_id) {
-                            return Err(SgError::AlreadyMember);
+                        if !d.servers.iter().any(|e| e.server_id == stored.server_id) {
+                            d.servers.push(stored);
                         }
-                        d.servers.push(stored);
                         Ok(())
                     })
                     .await;
-                if let Err(e) = saved {
-                    sock.close().await;
-                    return Err(e);
+                if saved.is_err() {
+                    // Registered on the server: never throw these keys away.
+                    self.adopt_unsaved(&entry);
                 }
                 let server_id = entry.server_id.clone();
                 self.start_server(entry, Some((sock, snapshot)))?;
-                Ok(server_id)
+                saved.map(|()| server_id)
             }
             Err(JoinFail::Keep(e)) => {
                 self.restore_pending(pending, p);
@@ -706,6 +774,9 @@ impl Manager {
     }
 
     /// Forgets a server locally, without asking it.
+    ///
+    /// Blocking: seals the vault (Argon2) and writes it on the caller's thread;
+    /// call it via `spawn_blocking` from async code.
     pub fn remove_local(&self, server_id: &str) -> Result<(), SgError> {
         self.mutate(|d| {
             let before = d.servers.len();
@@ -719,26 +790,46 @@ impl Manager {
         Ok(())
     }
 
-    /// Re-pins `server_id` to `sha256` after `CertChanged`, then reconnects.
+    /// Re-pins `server_id` to `sha256` after `CertChanged`, then restarts its
+    /// connection with the new pin.
+    ///
+    /// Blocking: seals the vault (Argon2) and writes it on the caller's thread;
+    /// call it via `spawn_blocking` from async code.
     pub fn accept_cert(&self, server_id: &str, sha256: &str) -> Result<(), SgError> {
         self.check_unlocked()?;
         let fp = hex::encode(parse_pin(sha256).ok_or_else(|| other("invalid certificate fingerprint"))?);
-        let pin = fp.clone();
-        self.mutate(|d| {
+        let entry = self.mutate(|d| {
             let e = d.servers.iter_mut().find(|e| e.server_id == server_id).ok_or_else(|| other("unknown server"))?;
-            e.cert_sha256 = Some(pin);
-            Ok(())
+            e.cert_sha256 = Some(fp);
+            Ok(e.clone())
         })?;
-        if let Some(h) = lock(&self.inner.servers).get(server_id) {
-            lock(&h.shared.view).cert_sha256 = Some(fp.clone());
-            if h.tx.try_send(Cmd::AcceptCert { sha256: fp }).is_err() {
-                tracing::warn!("could not hand the new pin to the connection");
-            }
+        self.start_server(entry, None)
+    }
+
+    /// Restarts the connection of a server that is `Stopped` (e.g. after
+    /// `superseded`) or `Offline` (including the wait after
+    /// `too-many-attempts`). No-op while `Connecting`/`Online`; a
+    /// `CertChanged` server needs `accept_cert`.
+    ///
+    /// Takes the manager's locks only (no vault write), but is sync like the
+    /// other management calls; from async code prefer `spawn_blocking`.
+    pub fn reconnect(&self, server_id: &str) -> Result<(), SgError> {
+        let entry = match &*lock(&self.inner.vault) {
+            VaultState::Unlocked { data, .. } => data.servers.iter().find(|e| e.server_id == server_id).cloned().ok_or_else(|| other("unknown server"))?,
+            other => return Err(other.refusal()),
+        };
+        let conn = lock(&self.inner.servers).get(server_id).map(|h| lock(&h.shared.view).conn.clone());
+        match conn {
+            Some(ConnState::Connecting | ConnState::Online) => Ok(()),
+            Some(ConnState::CertChanged { .. }) => Err(other("the certificate changed: accept it first")),
+            Some(ConnState::Offline | ConnState::Stopped { .. }) | None => self.start_server(entry, None),
         }
-        Ok(())
     }
 
     /// Writes all entries (`None`) or exactly one, sealed under `passphrase`.
+    ///
+    /// Blocking: runs Argon2 and file I/O on the caller's thread; call it via
+    /// `spawn_blocking` from async code.
     pub fn export(&self, path: &Path, passphrase: &str, server_id: Option<&str>) -> Result<(), SgError> {
         let data = match &*lock(&self.inner.vault) {
             VaultState::Unlocked { data, .. } => data.clone(),
@@ -771,6 +862,10 @@ impl Manager {
 
     /// Adds the entries of an exported file. Existing server_ids are
     /// conflicts, unless `replace`.
+    ///
+    /// Blocking: opens the file and reseals the vault (Argon2 twice) and
+    /// writes it on the caller's thread; call it via `spawn_blocking` from
+    /// async code.
     pub fn import(&self, path: &Path, passphrase: &str, replace: bool) -> Result<ImportReport, SgError> {
         self.check_unlocked()?;
         let bytes = vault::read(path)?.ok_or_else(|| other("file not found"))?;
@@ -802,6 +897,18 @@ impl Manager {
             self.start_server(e, None)?;
         }
         Ok(report)
+    }
+}
+
+/// Releases the "join in flight" mark for a server_id, on every exit of `join`.
+struct Joining {
+    inner: Arc<Inner>,
+    server_id: String,
+}
+
+impl Drop for Joining {
+    fn drop(&mut self) {
+        lock(&self.inner.pending).joining.remove(&self.server_id);
     }
 }
 
@@ -934,15 +1041,28 @@ impl Shared {
 
 enum Fail {
     Retry,
+    /// `too-many-attempts`: the server's throttle is temporary; retry later.
+    Throttled,
     Terminal(String),
     CertChanged(String),
 }
 
 enum End {
     Dropped,
+    Throttled,
     Terminal(String),
     Stop,
-    Left,
+    /// The server confirmed `Leave`; the reply goes out once the state is set.
+    Left(oneshot::Sender<Result<(), SgError>>),
+}
+
+/// How the client reacts to an error code that makes the server close the socket.
+fn end_for(code: String) -> End {
+    if code == ERR_TOO_MANY_ATTEMPTS {
+        End::Throttled
+    } else {
+        End::Terminal(code)
+    }
 }
 
 enum Waiter {
@@ -964,7 +1084,7 @@ impl Waiter {
 }
 
 /// Answers a command while there is no authenticated socket. Returns false on Stop.
-fn idle_cmd(c: Option<Cmd>, entry: &mut ServerEntry) -> bool {
+fn idle_cmd(c: Option<Cmd>) -> bool {
     match c {
         None | Some(Cmd::Stop) => false,
         Some(Cmd::Request { reply, .. }) => {
@@ -975,44 +1095,24 @@ fn idle_cmd(c: Option<Cmd>, entry: &mut ServerEntry) -> bool {
             let _ = reply.send(Err(SgError::Offline));
             true
         }
-        Some(Cmd::AcceptCert { sha256 }) => {
-            entry.cert_sha256 = Some(sha256);
-            true
-        }
     }
 }
 
 /// Sleeps `d` while answering commands. False on Stop.
-async fn wait_backoff(rx: &mut mpsc::Receiver<Cmd>, entry: &mut ServerEntry, d: Duration) -> bool {
+async fn wait_backoff(rx: &mut mpsc::Receiver<Cmd>, d: Duration) -> bool {
     let until = Instant::now() + d;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(until) => return true,
-            c = rx.recv() => if !idle_cmd(c, entry) { return false },
+            c = rx.recv() => if !idle_cmd(c) { return false },
         }
     }
 }
 
-/// Waits for `AcceptCert`. False on Stop.
-async fn wait_accept(rx: &mut mpsc::Receiver<Cmd>, entry: &mut ServerEntry) -> bool {
-    loop {
-        match rx.recv().await {
-            Some(Cmd::AcceptCert { sha256 }) => {
-                entry.cert_sha256 = Some(sha256);
-                return true;
-            }
-            c => {
-                if !idle_cmd(c, entry) {
-                    return false;
-                }
-            }
-        }
-    }
-}
-
-/// Stopped for good: answer commands until Stop.
-async fn park(rx: &mut mpsc::Receiver<Cmd>, entry: &mut ServerEntry) {
-    while idle_cmd(rx.recv().await, entry) {}
+/// Parked (Stopped or CertChanged): answer commands until Stop. The manager
+/// restarts the task (`reconnect`, `accept_cert`) to leave this state.
+async fn park(rx: &mut mpsc::Receiver<Cmd>) {
+    while idle_cmd(rx.recv().await) {}
 }
 
 /// Opens, checks the server's identity, logs in.
@@ -1024,6 +1124,7 @@ async fn connect_login(url: String, pin: Option<String>, server_id: String, user
         Ok(x) => x,
         Err(ConnectError::CertChanged { sha256 } | ConnectError::UntrustedCert { sha256 }) => return Err(Fail::CertChanged(sha256)),
         Err(ConnectError::ServerIdChanged) => return Err(Fail::Terminal(ERR_SERVER_ID_CHANGED.into())),
+        Err(ConnectError::Refused { code, .. }) if code == ERR_TOO_MANY_ATTEMPTS => return Err(Fail::Throttled),
         Err(ConnectError::Refused { code, .. }) if is_terminal(&code) => return Err(Fail::Terminal(code)),
         Err(e) => {
             tracing::debug!("connect {url}: {e}");
@@ -1042,6 +1143,10 @@ async fn connect_login(url: String, pin: Option<String>, server_id: String, user
     }
     match sock.recv_timeout().await {
         Ok(ServerMsg::Welcome { snapshot, .. }) => Ok((sock, snapshot)),
+        Ok(ServerMsg::Error { code, .. }) if code == ERR_TOO_MANY_ATTEMPTS => {
+            sock.close().await;
+            Err(Fail::Throttled)
+        }
         Ok(ServerMsg::Error { code, .. }) if is_terminal(&code) => {
             sock.close().await;
             Err(Fail::Terminal(code))
@@ -1054,8 +1159,9 @@ async fn connect_login(url: String, pin: Option<String>, server_id: String, user
 }
 
 /// The single owner of one server's socket.
-async fn run(mut entry: ServerEntry, first: Option<(Socket, Snapshot)>, mut rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
+async fn run(entry: ServerEntry, first: Option<(Socket, Snapshot)>, mut rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
     let mut first = first;
+    // Failed attempts since the last connection that stayed up for PING_EVERY.
     let mut attempt: u32 = 0;
     loop {
         let (sock, snapshot) = match first.take() {
@@ -1073,7 +1179,7 @@ async fn run(mut entry: ServerEntry, first: Option<(Socket, Snapshot)>, mut rx: 
                 let res = loop {
                     tokio::select! {
                         r = &mut fut => break Some(r),
-                        c = rx.recv() => if !idle_cmd(c, &mut entry) { break None },
+                        c = rx.recv() => if !idle_cmd(c) { break None },
                     }
                 };
                 match res {
@@ -1081,20 +1187,24 @@ async fn run(mut entry: ServerEntry, first: Option<(Socket, Snapshot)>, mut rx: 
                     Some(Ok(x)) => x,
                     Some(Err(Fail::Terminal(code))) => {
                         shared.set_conn(ConnState::Stopped { code });
-                        park(&mut rx, &mut entry).await;
+                        park(&mut rx).await;
                         return;
                     }
                     Some(Err(Fail::CertChanged(presented))) => {
                         shared.set_conn(ConnState::CertChanged { expected: entry.cert_sha256.clone().unwrap_or_default(), presented });
-                        if !wait_accept(&mut rx, &mut entry).await {
+                        park(&mut rx).await;
+                        return;
+                    }
+                    Some(Err(Fail::Throttled)) => {
+                        shared.set_conn(ConnState::Offline);
+                        if !wait_backoff(&mut rx, shared.throttled_retry).await {
                             return;
                         }
-                        attempt = 0;
                         continue;
                     }
                     Some(Err(Fail::Retry)) => {
                         shared.set_conn(ConnState::Offline);
-                        if !wait_backoff(&mut rx, &mut entry, backoff(attempt)).await {
+                        if !wait_backoff(&mut rx, backoff(attempt)).await {
                             return;
                         }
                         attempt = attempt.saturating_add(1);
@@ -1104,22 +1214,39 @@ async fn run(mut entry: ServerEntry, first: Option<(Socket, Snapshot)>, mut rx: 
             }
         };
         shared.online(snapshot, &entry.server_name);
-        match connected(sock, &mut rx, &shared, &mut entry).await {
-            End::Stop | End::Left => return,
+        let up = Instant::now();
+        match connected(sock, &mut rx, &shared).await {
+            End::Stop => return,
+            End::Left(reply) => {
+                // State first, so a failed vault write in `leave` leaves no
+                // "Online" view behind a finished task.
+                shared.set_conn(ConnState::Stopped { code: ERR_LEFT.into() });
+                let _ = reply.send(Ok(()));
+                park(&mut rx).await;
+                return;
+            }
             End::Terminal(code) => {
                 shared.set_conn(ConnState::Stopped { code });
-                park(&mut rx, &mut entry).await;
+                park(&mut rx).await;
                 return;
+            }
+            End::Throttled => {
+                shared.set_conn(ConnState::Offline);
+                if !wait_backoff(&mut rx, shared.throttled_retry).await {
+                    return;
+                }
             }
             End::Dropped => {
                 shared.set_conn(ConnState::Offline);
-                // A Welcome resets the backoff: the first retry comes after
-                // backoff(0), so even a server that welcomes and drops at once
-                // is retried at most once a second.
-                if !wait_backoff(&mut rx, &mut entry, backoff(0)).await {
+                // Only a connection that stayed up resets the backoff, so a
+                // server that welcomes and drops at once is not hammered.
+                if up.elapsed() >= PING_EVERY {
+                    attempt = 0;
+                }
+                if !wait_backoff(&mut rx, backoff(attempt)).await {
                     return;
                 }
-                attempt = 1;
+                attempt = attempt.saturating_add(1);
             }
         }
     }
@@ -1135,7 +1262,7 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
 }
 
 /// Serves an authenticated socket until it ends.
-async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shared, entry: &mut ServerEntry) -> End {
+async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shared) -> End {
     let mut req: u32 = 0;
     let mut waiters: HashMap<u32, Waiter> = HashMap::new();
     let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
@@ -1154,10 +1281,6 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
             c = rx.recv() => {
                 let (msg, waiter) = match c {
                     None | Some(Cmd::Stop) => break End::Stop,
-                    Some(Cmd::AcceptCert { sha256 }) => {
-                        entry.cert_sha256 = Some(sha256);
-                        continue;
-                    }
                     Some(Cmd::Request { msg, reply }) => (msg, Waiter::Req(reply)),
                     Some(Cmd::Leave { reply }) => (ClientMsg::Leave, Waiter::Leave(reply)),
                 };
@@ -1189,7 +1312,7 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
 /// Handles one frame on an authenticated socket; `Some` ends the connection.
 fn on_message(msg: ServerMsg, waiters: &mut HashMap<u32, Waiter>, shared: &Shared) -> Option<End> {
     if let Some(r) = reply_req(&msg) {
-        let terminal = match &msg {
+        let closing = match &msg {
             ServerMsg::Error { code, .. } if is_terminal(code) => Some(code.clone()),
             _ => None,
         };
@@ -1203,21 +1326,18 @@ fn on_message(msg: ServerMsg, waiters: &mut HashMap<u32, Waiter>, shared: &Share
             (Some(Waiter::Leave(tx)), ServerMsg::Error { code, text, .. }) => {
                 let _ = tx.send(Err(SgError::Server { code, text }));
             }
-            (Some(Waiter::Leave(tx)), ServerMsg::Ok { .. }) => {
-                let _ = tx.send(Ok(()));
-                return Some(End::Left);
-            }
+            (Some(Waiter::Leave(tx)), ServerMsg::Ok { .. }) => return Some(End::Left(tx)),
             (Some(Waiter::Leave(tx)), m) => {
                 let _ = tx.send(Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))));
             }
             (None, _) => {} // a keepalive Pong, or a reply nobody waits for any more
         }
-        return terminal.map(End::Terminal);
+        return closing.map(end_for);
     }
     match msg {
         ServerMsg::Error { code, text, .. } => {
             if is_terminal(&code) {
-                return Some(End::Terminal(code));
+                return Some(end_for(code));
             }
             tracing::debug!("server error without request: {code}: {text}");
         }
@@ -1431,6 +1551,7 @@ mod tests {
         assert_eq!(p.fingerprint, member_fingerprint(&B64.decode(&me.sign_pub).unwrap(), &B64.decode(&me.kem_pub).unwrap()));
         assert_eq!(t.m.state().len(), 1);
         assert_eq!(t.m.state()[0].conn, ConnState::Online);
+        assert!(t.m.state()[0].saved);
         assert_eq!(vault_entries(t.dir.path(), "pw"), vec![id]);
         run.shutdown().await;
     }
@@ -1569,6 +1690,10 @@ mod tests {
         assert!(none_within(&mut b.rx, 10, |e| is_conn(e, |c| *c != ConnState::Online)).await);
         assert_eq!(b.m.state()[0].conn, ConnState::Online);
         assert!(matches!(a.m.request(&id, ClientMsg::Ping).await, Err(SgError::Offline)));
+        // The user takes it back on this device: reconnect restarts a stopped server.
+        a.m.reconnect(&id).unwrap();
+        wait_for(&mut a.rx, 5, online).await;
+        wait_for(&mut b.rx, 5, |e| is_conn(e, |c| *c == ConnState::Stopped { code: "superseded".into() })).await;
         run.shutdown().await;
     }
 
@@ -1701,19 +1826,134 @@ mod tests {
 
     #[tokio::test]
     async fn ninth_pending_join_evicts_the_oldest() {
-        let (run, _sd) = server(false).await;
+        // One pending join per server, so nine servers.
+        let mut runs = Vec::new();
+        for _ in 0..9 {
+            runs.push(server(false).await);
+        }
         let mut t = unlocked().await;
         let mut ids = Vec::new();
-        for _ in 0..9 {
+        for (run, _) in &runs {
             ids.push(t.m.prepare_join(&run.local_url(), None).await.unwrap().pending);
-            wait_unauth(&run, 0).await;
         }
         assert_eq!(t.m.pending_count(), 8);
-        let invite = run.mint_invite().await.unwrap();
+        let invite = runs[0].0.mint_invite().await.unwrap();
         assert!(matches!(t.m.join(ids[0], &invite, None, "x").await, Err(SgError::Other(s)) if s == "join expired"));
+        let invite = runs[8].0.mint_invite().await.unwrap();
         t.m.join(ids[8], &invite, None, "x").await.unwrap();
         wait_for(&mut t.rx, 5, online).await;
         assert_eq!(t.m.pending_count(), 7);
+        for (run, _) in runs {
+            run.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn one_pending_join_per_server() {
+        let (run, _sd) = server(false).await;
+        let mut t = unlocked().await;
+        let p = t.m.prepare_join(&run.local_url(), None).await.unwrap();
+        // A second prepare for the same server would register a second identity.
+        assert!(matches!(t.m.prepare_join(&run.local_url(), None).await, Err(SgError::Other(s)) if s.contains("already pending")));
+        assert_eq!(t.m.pending_count(), 1);
+        // Also while the first one is out on a join.
+        let invite = run.mint_invite().await.unwrap();
+        let (m, url) = (t.m.clone(), run.local_url());
+        let joining = tokio::spawn(async move { m.join(p.pending, &invite, None, "A").await });
+        let second = t.m.prepare_join(&url, None).await;
+        assert!(matches!(second, Err(SgError::Other(_)) | Err(SgError::AlreadyMember)), "{second:?}");
+        let id = joining.await.unwrap().unwrap();
+        wait_for(&mut t.rx, 5, online).await;
+        assert!(matches!(t.m.prepare_join(&run.local_url(), None).await, Err(SgError::AlreadyMember)));
+        // The server knows exactly one member.
+        assert_eq!(snapshot_of(&t.m, &id).members.len(), 1);
+        // Cancelling frees the slot for a server we are not a member of.
+        let (run2, _sd2) = server(false).await;
+        let p2 = t.m.prepare_join(&run2.local_url(), None).await.unwrap();
+        t.m.cancel_join(p2.pending);
+        t.m.prepare_join(&run2.local_url(), None).await.unwrap();
+        run.shutdown().await;
+        run2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_vault_write_after_welcome_keeps_the_identity() {
+        let (run, _sd) = server(false).await;
+        let (run2, _sd2) = server(false).await;
+        let mut t = unlocked().await;
+        let vault_path = t.dir.path().join(VAULT_FILE);
+        let p = t.m.prepare_join(&run.local_url(), None).await.unwrap();
+        // Make the write fail deterministically (also as root): a non-empty
+        // directory where the vault file is, so the final rename fails.
+        std::fs::remove_file(&vault_path).unwrap();
+        std::fs::create_dir(&vault_path).unwrap();
+        std::fs::write(vault_path.join("blocker"), b"x").unwrap();
+        let invite = run.mint_invite().await.unwrap();
+        let r = t.m.join(p.pending, &invite, None, "Deimos").await;
+        assert!(matches!(r, Err(SgError::Vault(VaultError::Io(_)))), "{r:?}");
+        // The connection runs and the view says it is not stored yet.
+        let ev = wait_for(&mut t.rx, 5, online).await;
+        let ClientEvent::View { view } = ev else { unreachable!() };
+        assert!(!view.saved);
+        let id = view.server_id.clone();
+        assert_eq!(id, run.server_id);
+        assert!(matches!(t.m.request(&id, ClientMsg::Ping).await, Ok(ServerMsg::Pong { .. })));
+        // A second join attempt for it is refused: the identity is kept, not doubled.
+        assert!(matches!(t.m.prepare_join(&run.local_url(), None).await, Err(SgError::AlreadyMember)));
+
+        // Disk works again: the next successful write stores both.
+        std::fs::remove_dir_all(&vault_path).unwrap();
+        let p2 = t.m.prepare_join(&run2.local_url(), None).await.unwrap();
+        let invite2 = run2.mint_invite().await.unwrap();
+        t.m.join(p2.pending, &invite2, None, "Deimos").await.unwrap();
+        // The write announces that the kept entry is stored now.
+        wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::View { view } if view.server_id == id && view.saved)).await;
+        let mut stored = vault_entries(t.dir.path(), "pw");
+        stored.sort();
+        let mut want = vec![id.clone(), run2.server_id.clone()];
+        want.sort();
+        assert_eq!(stored, want);
+        assert!(t.m.state().iter().all(|v| v.saved));
+        run.shutdown().await;
+        run2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn too_many_attempts_goes_offline_not_stopped_and_reconnect_recovers() {
+        let (run, _sd) = server(false).await;
+        let mut t = unlocked().await;
+        let id = join(&mut t, &run, "Deimos").await;
+        for (i, want) in ["bad-owner-code", "bad-owner-code", "too-many-attempts"].iter().enumerate() {
+            match t.m.request(&id, ClientMsg::ClaimOwner { code: "WRONG-CODE-0000".into() }).await {
+                Err(SgError::Server { code, .. }) => assert_eq!(code, *want, "attempt {i}"),
+                other => panic!("attempt {i}: {other:?}"),
+            }
+        }
+        wait_for(&mut t.rx, 5, offline).await;
+        assert!(none_within(&mut t.rx, 500, |e| is_conn(e, |c| matches!(c, ConnState::Stopped { .. }))).await);
+        assert_eq!(t.m.state()[0].conn, ConnState::Offline);
+        // Waiting THROTTLED_RETRY (60 s) is not needed: reconnect restarts it.
+        t.m.reconnect(&id).unwrap();
+        wait_for(&mut t.rx, 5, online).await;
+        assert_eq!(vault_entries(t.dir.path(), "pw"), vec![id.clone()]);
+        // Online: reconnect is a no-op.
+        t.m.reconnect(&id).unwrap();
+        assert!(none_within(&mut t.rx, 300, |e| is_conn(e, |c| *c == ConnState::Connecting)).await);
+        assert!(t.m.reconnect("unknown").is_err());
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn too_many_attempts_retries_on_its_own_after_the_delay() {
+        let (run, _sd) = server(false).await;
+        let mut t = unlocked().await;
+        t.m.set_throttled_retry(Duration::from_millis(300));
+        let id = join(&mut t, &run, "Deimos").await;
+        for _ in 0..3 {
+            let _ = t.m.request(&id, ClientMsg::ClaimOwner { code: "WRONG-CODE-0000".into() }).await;
+        }
+        wait_for(&mut t.rx, 5, offline).await;
+        wait_for(&mut t.rx, 5, online).await;
         run.shutdown().await;
     }
 
@@ -1855,10 +2095,12 @@ mod tests {
             user_id: "u".into(),
             conn: ConnState::CertChanged { expected: "a".into(), presented: "b".into() },
             snapshot: None,
+            saved: true,
         };
         let j = serde_json::to_value(ClientEvent::View { view: v }).unwrap();
         assert_eq!(j["t"], "view");
         assert_eq!(j["view"]["conn"]["state"], "cert_changed");
+        assert_eq!(j["view"]["saved"], true);
         let j = serde_json::to_value(ConnState::Stopped { code: "left".into() }).unwrap();
         assert_eq!(j, serde_json::json!({"state": "stopped", "code": "left"}));
         let fields: Vec<String> = serde_json::to_value(VaultStatus { exists: true, unlocked: true, remember_available: true, remembered: false })

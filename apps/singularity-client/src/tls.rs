@@ -3,7 +3,8 @@
 //! `url_host`, `is_loopback`, `server_url_ok` and the pinned verifier are
 //! copied from `apps/companion-core/src/signaling.rs` (same rule: `ws://` only
 //! to a loopback host, otherwise `wss://`), extended so every verifier records
-//! the certificate it refused.
+//! the certificate it refused, and so the pinned verifier checks the handshake
+//! signature (the companion-core original accepts any).
 
 use std::sync::{Arc, Mutex};
 
@@ -24,10 +25,8 @@ pub enum Pin {
     /// Standard CA validation against the webpki roots.
     WebPki,
     /// Exactly this certificate, by SHA-256 of its DER (hex, any case).
+    /// The handshake signature is still verified against its key.
     Sha256(String),
-    /// Accepts any certificate and records its SHA-256. Only for reading a
-    /// fingerprint: a connection made this way must never carry credentials.
-    Observe(Seen),
 }
 
 /// Lowercased host of a ws(s):// URL. Handles `user@host:port`, `[::1]:port`,
@@ -82,10 +81,6 @@ fn record(seen: &Seen, cert: &CertificateDer<'_>) {
     }
 }
 
-fn schemes() -> Vec<SignatureScheme> {
-    rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
-}
-
 /// Trusts exactly one certificate, matched by its SHA-256; records any other.
 #[derive(Debug)]
 pub(crate) struct PinnedCert {
@@ -109,44 +104,17 @@ impl ServerCertVerifier for PinnedCert {
             Err(rustls::Error::General("certificate pin mismatch".into()))
         }
     }
-    // The certificate itself is pinned, so its handshake signatures are accepted.
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+    // Only the hostname and the chain are skipped. The certificate is public
+    // (it travels in clear in every handshake), so the peer must still prove
+    // it holds the certificate's key: CertificateVerify is checked here.
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &provider().signature_verification_algorithms)
     }
-    fn verify_tls13_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        schemes()
-    }
-}
-
-/// Accepts every certificate and records it.
-#[derive(Debug)]
-pub(crate) struct Observer {
-    pub(crate) seen: Seen,
-}
-
-impl ServerCertVerifier for Observer {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        record(&self.seen, end_entity);
-        Ok(ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-    fn verify_tls13_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &provider().signature_verification_algorithms)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        schemes()
+        provider().signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -200,7 +168,7 @@ pub fn parse_pin(pin: &str) -> Option<[u8; 32]> {
 }
 
 /// A rustls connector for `pin`, plus the slot that receives the fingerprint
-/// of a refused certificate (`Observe`: of every certificate).
+/// of a refused certificate.
 pub fn connector(pin: &Pin) -> Result<(Connector, Seen), String> {
     let (verifier, seen): (Arc<dyn ServerCertVerifier>, Seen) = match pin {
         Pin::WebPki => {
@@ -212,7 +180,6 @@ pub fn connector(pin: &Pin) -> Result<(Connector, Seen), String> {
             let seen = Seen::default();
             (Arc::new(PinnedCert { sha256, seen: seen.clone() }), seen)
         }
-        Pin::Observe(seen) => (Arc::new(Observer { seen: seen.clone() }), seen.clone()),
     };
     let config = rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -268,7 +235,6 @@ mod tests {
         assert!(connector(&Pin::Sha256("ab".repeat(33))).is_err());
         assert!(connector(&Pin::Sha256(format!("  {}  ", "AB".repeat(32)))).is_ok());
         assert!(connector(&Pin::WebPki).is_ok());
-        assert!(connector(&Pin::Observe(Default::default())).is_ok());
     }
 
     fn fp(cert: &CertificateDer<'_>) -> String {
@@ -287,16 +253,6 @@ mod tests {
         assert!(pin.verify_server_cert(&other, &[], &name, &[], UnixTime::now()).is_err());
         assert_eq!(seen.lock().unwrap().clone(), Some(fp(&other)));
         assert!(!pin.supported_verify_schemes().is_empty());
-    }
-
-    #[test]
-    fn observer_accepts_anything_and_records_it() {
-        let cert = CertificateDer::from(b"whatever".to_vec());
-        let seen = Seen::default();
-        let o = Observer { seen: seen.clone() };
-        let name = ServerName::try_from("x.example").unwrap();
-        assert!(o.verify_server_cert(&cert, &[], &name, &[], UnixTime::now()).is_ok());
-        assert_eq!(seen.lock().unwrap().clone(), Some(fp(&cert)));
     }
 
     #[test]

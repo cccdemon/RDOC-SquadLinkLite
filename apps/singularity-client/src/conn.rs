@@ -275,6 +275,60 @@ mod tests {
         assert!(matches!(r, Err(ConnectError::Io(_))));
     }
 
+    use std::sync::Arc;
+
+    /// Serves `cert` but signs the handshake with an unrelated key.
+    #[derive(Debug)]
+    struct Impostor(Arc<rustls::sign::CertifiedKey>);
+    impl rustls::server::ResolvesServerCert for Impostor {
+        fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stolen_certificate_without_its_key_is_refused_before_hello() {
+        use rustls::pki_types::PrivateKeyDer;
+        use sha2::{Digest, Sha256};
+        // The genuine certificate (public: it travels in clear) and its pin.
+        let genuine = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()]).unwrap();
+        let cert = genuine.cert.der().clone();
+        let pin = hex::encode(Sha256::digest(cert.as_ref()));
+        // The attacker's own key.
+        let other = rcgen::KeyPair::generate().unwrap();
+        let key = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(other.serialize_der().into())).unwrap();
+        let ck = Arc::new(rustls::sign::CertifiedKey::new(vec![cert], key));
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Impostor(ck)));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = l.accept().await {
+                let (acceptor, got_tx) = (acceptor.clone(), got_tx.clone());
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else { return };
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else { return };
+                    while let Some(Ok(m)) = ws.next().await {
+                        if let Message::Text(t) = m {
+                            let _ = got_tx.send(t);
+                        }
+                    }
+                });
+            }
+        });
+        let r = open_with(&format!("wss://127.0.0.1:{port}/ws"), Some(&pin), Duration::from_secs(2)).await;
+        assert!(r.is_err(), "a server without the certificate's key was accepted");
+        assert!(got_rx.try_recv().is_err(), "the client sent application data to the impostor");
+        // Give a late frame a moment to show up, then check again.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(got_rx.try_recv().is_err(), "the client sent application data to the impostor");
+    }
+
     #[tokio::test]
     async fn frames_round_trip() {
         let (run, _dir) = server(false).await;
