@@ -104,6 +104,112 @@ fn refresh_chan_bound() {
     CHAN_ANY_BOUND.store(any, Ordering::Relaxed);
 }
 
+// ── Talk keys: one global key per channel (or "all"), edges go to the webview ─
+// The shell owns no talk logic. It keeps a dynamic list of bindings, tells the
+// webview when one goes down / up (`talk-key`), and the webview decides what a
+// held key means and forwards the resulting target via `set_talk_targets`.
+const MAX_TALK_KEYS: usize = 16;
+
+#[derive(Debug, PartialEq)]
+struct TalkKey {
+    id: String,
+    code: String,
+    /// The base key (without modifiers) is physically down.
+    base_down: bool,
+    /// Last reported state: base down AND required modifiers held.
+    active: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct TalkKeyIn {
+    id: String,
+    code: String,
+}
+
+static TALK_KEYS: Mutex<Vec<TalkKey>> = Mutex::new(Vec::new());
+// True iff at least one talk key is bound; lets `handle_raw` skip the block.
+static TALK_ANY_BOUND: AtomicBool = AtomicBool::new(false);
+// Id of the talk key being captured, if any.
+static TALK_CAPTURE: Mutex<Option<String>> = Mutex::new(None);
+
+/// "all" or "c:<1..=MAX_CHANNEL_LEN chars, no control chars>".
+fn valid_talk_id(id: &str) -> bool {
+    id == "all" || id.strip_prefix("c:").is_some_and(valid_channel)
+}
+
+/// Validate + cap the list from the webview: invalid ids / codes are dropped,
+/// the first of a duplicated id wins.
+fn clean_talk_keys(keys: Vec<TalkKeyIn>) -> Vec<TalkKey> {
+    let mut out: Vec<TalkKey> = Vec::new();
+    for k in keys {
+        if !valid_talk_id(&k.id) || binding_code(Some(k.code.clone())).is_none() || out.iter().any(|o| o.id == k.id) {
+            continue;
+        }
+        out.push(TalkKey { id: k.id, code: k.code, base_down: false, active: false });
+        if out.len() == MAX_TALK_KEYS {
+            break;
+        }
+    }
+    out
+}
+
+/// Swap the list. An id with an unchanged code keeps its held state; the
+/// others start fresh. Returns the ids that were active and are gone or
+/// re-coded, so the caller can emit their release.
+fn replace_talk_keys(cur: &mut Vec<TalkKey>, mut next: Vec<TalkKey>) -> Vec<String> {
+    let mut released = Vec::new();
+    for old in cur.iter() {
+        match next.iter_mut().find(|n| n.id == old.id && n.code == old.code) {
+            Some(n) => {
+                n.base_down = old.base_down;
+                n.active = old.active;
+            }
+            None if old.active => released.push(old.id.clone()),
+            None => {}
+        }
+    }
+    *cur = next;
+    released
+}
+
+/// One raw edge. Returns (id, now_active) for every key whose state flipped.
+/// Active = base key down AND required modifiers held; recomputed for every
+/// key on every edge, so releasing a modifier releases a chord.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn talk_edges(keys: &mut [TalkKey], code: &str, down: bool, held: Mods) -> Vec<(String, bool)> {
+    let mut flips = Vec::new();
+    for k in keys.iter_mut() {
+        let (req, base) = parse_binding(&k.code);
+        if base == code {
+            k.base_down = down;
+        }
+        let active = k.base_down && mods_ok(req, held);
+        if active != k.active {
+            k.active = active;
+            flips.push((k.id.clone(), active));
+        }
+    }
+    flips
+}
+
+/// Validate the target channel list from the webview: at most `MAX_TARGET_TAGS`
+/// names, each trimmed and `valid_channel`. `None` = drop the whole call.
+fn clean_talk_targets(channels: Vec<String>) -> Option<Vec<String>> {
+    if channels.len() > companion_core::target::MAX_TARGET_TAGS {
+        return None;
+    }
+    channels
+        .into_iter()
+        .map(|c| Some(c.trim().to_string()).filter(|c| valid_channel(c)))
+        .collect()
+}
+
+fn emit_talk_key(id: &str, down: bool) {
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit("talk-key", serde_json::json!({ "id": id, "down": down }));
+    }
+}
+
 // ── Modifier chords (Ctrl / Alt / Shift / Meta + a base key) ──────────────────
 // Live modifier state, updated from every keyboard edge. A binding may be a plain
 // key ("F8") or a chord ("Shift+KeyT", "Ctrl+Shift+Mouse:Left"); a chord fires
@@ -247,6 +353,21 @@ fn handle_raw(code: String, down: bool) {
         }
         return;
     }
+    // Talk-key capture: reported to the webview, NOT stored here — the webview
+    // resolves collisions and answers with `set_talk_keys`. Esc cancels (code null).
+    {
+        let mut tcap = TALK_CAPTURE.lock().unwrap();
+        if tcap.is_some() {
+            if down && !is_mod {
+                let id = tcap.take().unwrap_or_default();
+                let combo = if code == "Escape" { None } else { Some(build_combo(&code, held_mods())) };
+                if let Some(app) = APP_HANDLE.get() {
+                    let _ = app.emit("talk-bound", serde_json::json!({ "id": id, "code": combo }));
+                }
+            }
+            return;
+        }
+    }
 
     let held = held_mods();
 
@@ -291,6 +412,14 @@ fn handle_raw(code: String, down: bool) {
                     }
                 }
             }
+        }
+    }
+
+    // ── Talk keys: report held/released edges (modifier edges included). ──────
+    if TALK_ANY_BOUND.load(Ordering::Relaxed) {
+        let mut keys = TALK_KEYS.lock().unwrap();
+        for (id, active) in talk_edges(&mut keys, &code, down, held) {
+            emit_talk_key(&id, active);
         }
     }
 }
@@ -767,6 +896,54 @@ fn start_chan_capture(slot: usize) {
     if slot < 2 {
         CHAN_CAPTURE_SLOT.store(slot as i32, Ordering::SeqCst);
     }
+}
+
+/// Replace the whole talk-key list. Keys that were held and are gone or
+/// re-coded get a release edge so the webview never keeps a stuck target.
+#[tauri::command]
+fn set_talk_keys(keys: Vec<TalkKeyIn>) {
+    let released = {
+        let mut cur = TALK_KEYS.lock().unwrap();
+        let released = replace_talk_keys(&mut cur, clean_talk_keys(keys));
+        TALK_ANY_BOUND.store(!cur.is_empty(), Ordering::Relaxed);
+        released
+    };
+    for id in released {
+        emit_talk_key(&id, false);
+    }
+}
+
+/// Arm capture: the next global key/button press is reported as `talk-bound`
+/// for `id`. The shell does not store it — the webview answers `set_talk_keys`.
+#[tauri::command]
+fn start_talk_capture(id: String) {
+    if valid_talk_id(&id) {
+        *TALK_CAPTURE.lock().unwrap() = Some(id);
+    }
+}
+
+#[tauri::command]
+fn cancel_talk_capture() {
+    *TALK_CAPTURE.lock().unwrap() = None;
+}
+
+/// Where the transmitted voice goes while a talk key is held. Invalid input
+/// drops the whole call; a no-op in serverless mode (no channels there).
+#[tauri::command]
+fn set_talk_targets(state: State<AppState>, all: bool, channels: Vec<String>) {
+    let Some(channels) = clean_talk_targets(channels) else { return };
+    if state.serverless.lock().unwrap().is_some() {
+        return;
+    }
+    if let Some(e) = state.engine.lock().unwrap().as_ref() {
+        e.set_talk_targets(all, channels);
+    }
+}
+
+/// Whether global (out-of-focus) hotkeys exist on this platform.
+#[tauri::command]
+fn has_global_hotkeys() -> bool {
+    cfg!(windows)
 }
 
 fn make_sink(app: &AppHandle) -> Sink {
@@ -1456,6 +1633,11 @@ pub fn run() {
             start_ptt_capture,
             set_chan_binding,
             start_chan_capture,
+            set_talk_keys,
+            start_talk_capture,
+            cancel_talk_capture,
+            set_talk_targets,
+            has_global_hotkeys,
             set_ducking,
             set_duck_amount,
             set_earcon,
@@ -1782,6 +1964,94 @@ mod binding_state_tests {
         start_ptt_capture(0);
         assert_eq!(PTT_CAPTURE_SLOT.load(Ordering::SeqCst), 0);
         PTT_CAPTURE_SLOT.store(-1, Ordering::SeqCst);
+    }
+
+    // The talk-key tests go through the pure helpers only (no TALK_* statics), so
+    // they are safe to run in parallel with everything else.
+    fn k(id: &str, code: &str) -> TalkKeyIn {
+        TalkKeyIn { id: id.into(), code: code.into() }
+    }
+    const NONE: Mods = Mods { shift: false, ctrl: false, alt: false, meta: false };
+
+    #[test]
+    fn talk_id_shapes() {
+        assert!(valid_talk_id("all"));
+        assert!(valid_talk_id("c:alpha"));
+        assert!(valid_talk_id("c:all"));
+        for bad in ["", "alpha", "c:", "ALL", "c:\u{7}x"] {
+            assert!(!valid_talk_id(bad), "{bad}");
+        }
+        assert!(!valid_talk_id(&format!("c:{}", "x".repeat(companion_core::MAX_CHANNEL_LEN + 1))));
+        assert!(valid_talk_id(&format!("c:{}", "x".repeat(companion_core::MAX_CHANNEL_LEN))));
+    }
+
+    #[test]
+    fn clean_drops_invalid_entries_and_caps_at_sixteen() {
+        let mut v: Vec<TalkKeyIn> = (0..20).map(|i| k(&format!("c:ch{i}"), &format!("F{i}"))).collect();
+        v.push(k("bogus", "F1"));
+        v.push(k("all", ""));
+        assert_eq!(clean_talk_keys(v).len(), 16);
+        let v = vec![k("all", "F9"), k("bogus", "F1"), k("c:a", ""), k("c:b", &"x".repeat(65)), k("all", "F10")];
+        let cleaned = clean_talk_keys(v);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!((cleaned[0].id.as_str(), cleaned[0].code.as_str()), ("all", "F9"), "first duplicate id wins");
+    }
+
+    #[test]
+    fn edges_fire_on_change_only() {
+        let mut keys = clean_talk_keys(vec![k("all", "F9"), k("c:alpha", "F5")]);
+        assert_eq!(talk_edges(&mut keys, "F9", true, NONE), vec![("all".to_string(), true)]);
+        assert_eq!(talk_edges(&mut keys, "F9", true, NONE), vec![], "auto-repeat");
+        assert_eq!(talk_edges(&mut keys, "KeyX", true, NONE), vec![]);
+        assert_eq!(talk_edges(&mut keys, "F9", false, NONE), vec![("all".to_string(), false)]);
+    }
+
+    #[test]
+    fn two_keys_held_together_are_both_active() {
+        let mut keys = clean_talk_keys(vec![k("all", "F9"), k("c:alpha", "F5")]);
+        assert_eq!(talk_edges(&mut keys, "F9", true, NONE), vec![("all".to_string(), true)]);
+        assert_eq!(talk_edges(&mut keys, "F5", true, NONE), vec![("c:alpha".to_string(), true)]);
+        assert!(keys.iter().all(|k| k.active));
+        assert_eq!(talk_edges(&mut keys, "F9", false, NONE), vec![("all".to_string(), false)]);
+        assert!(keys[1].active, "the other key stays held");
+    }
+
+    #[test]
+    fn chord_needs_its_modifier_and_drops_when_it_is_released() {
+        let mut keys = clean_talk_keys(vec![k("c:alpha", "Ctrl+F5")]);
+        let ctrl = Mods { ctrl: true, ..NONE };
+        assert_eq!(talk_edges(&mut keys, "F5", true, NONE), vec![]);
+        assert_eq!(talk_edges(&mut keys, "ControlLeft", true, ctrl), vec![("c:alpha".to_string(), true)]);
+        assert_eq!(talk_edges(&mut keys, "ControlLeft", false, NONE), vec![("c:alpha".to_string(), false)]);
+    }
+
+    #[test]
+    fn replacing_keys_releases_dropped_active_ids() {
+        let mut keys = clean_talk_keys(vec![k("all", "F9"), k("c:alpha", "F5")]);
+        talk_edges(&mut keys, "F9", true, NONE);
+        talk_edges(&mut keys, "F5", true, NONE);
+        // "all" removed, "c:alpha" moved to another key, both were active
+        let gone = replace_talk_keys(&mut keys, clean_talk_keys(vec![k("c:alpha", "F6")]));
+        assert_eq!(gone, vec!["all".to_string(), "c:alpha".to_string()]);
+        assert!(!keys[0].active && !keys[0].base_down, "a re-coded key starts fresh");
+        // unchanged binding keeps its held state
+        let mut keys = clean_talk_keys(vec![k("all", "F9")]);
+        talk_edges(&mut keys, "F9", true, NONE);
+        assert!(replace_talk_keys(&mut keys, clean_talk_keys(vec![k("all", "F9"), k("c:b", "F4")])).is_empty());
+        assert_eq!(talk_edges(&mut keys, "F9", false, NONE), vec![("all".to_string(), false)]);
+    }
+
+    #[test]
+    fn talk_targets_are_validated() {
+        let eight: Vec<String> = (0..8).map(|i| format!("ch{i}")).collect();
+        assert_eq!(clean_talk_targets(eight.clone()), Some(eight.clone()));
+        let mut nine = eight;
+        nine.push("ch8".into());
+        assert_eq!(clean_talk_targets(nine), None);
+        assert_eq!(clean_talk_targets(vec!["ok".into(), "a\u{7}b".into()]), None);
+        assert_eq!(clean_talk_targets(vec!["   ".into()]), None, "blank after trim");
+        assert_eq!(clean_talk_targets(vec!["  alpha ".into()]), Some(vec!["alpha".to_string()]));
+        assert_eq!(clean_talk_targets(vec![]), Some(vec![]));
     }
 
     #[test]
