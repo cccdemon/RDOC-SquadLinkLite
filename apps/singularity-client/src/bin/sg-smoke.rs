@@ -1,0 +1,262 @@
+//! Headless driver for the Singularity client core, used by `e2e/singularity.sh`
+//! and for poking a real deployment. Each run prints exactly one JSON line to
+//! stdout (public data only: never keys or the passphrase) and exits 0 on
+//! success, 1 on failure (message on stderr), 2 on bad usage.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use singularity_client::conn::ConnectError;
+use singularity_client::keystore::MemKeystore;
+use singularity_client::manager::{ConnState, Manager, ServerView, SgError};
+use singularity_protocol::{ChannelKind, ClientMsg, ServerMsg, Snapshot};
+
+const USAGE: &str = "\
+usage: sg-smoke --dir <vault dir> [--pass <passphrase>] <command> [options]
+
+The passphrase comes from --pass, or from the environment variable SG_PASS
+when --pass is absent. The vault is created on first use, otherwise unlocked.
+
+commands:
+  join            --url <wss://host:port/ws> [--fp <sha256 hex>] --invite <code> --name <name>
+                  without --fp the certificate is validated against the web PKI;
+                  a self-signed server then fails with \"untrusted certificate\"
+                  and the observed fingerprint is printed to stderr
+  claim           --code <owner code>
+  create-category --name <name>
+  create-channel  --category <category name> --kind voice|text|forum --name <name>
+  snapshot        print the snapshot of the single server in the vault
+  status          print {server_id,server_name,conn,members,categories,channels,
+                  has_owner,saved}; exit 0 only when the server is Online
+
+Prints one JSON line on stdout. Exit codes: 0 ok, 1 failure, 2 usage.";
+
+const ONLINE_WAIT: Duration = Duration::from_secs(15);
+const SETTLE_WAIT: Duration = Duration::from_secs(5);
+
+enum Failure {
+    Usage(String),
+    Run(String),
+}
+
+impl<E: std::fmt::Display> From<E> for Failure {
+    fn from(e: E) -> Failure {
+        Failure::Run(e.to_string())
+    }
+}
+
+fn usage<T>(msg: impl Into<String>) -> Result<T, Failure> {
+    Err(Failure::Usage(msg.into()))
+}
+
+fn run_err<T>(msg: impl Into<String>) -> Result<T, Failure> {
+    Err(Failure::Run(msg.into()))
+}
+
+struct Args {
+    dir: PathBuf,
+    pass: String,
+    cmd: String,
+    opts: Vec<(String, String)>,
+}
+
+impl Args {
+    fn opt(&self, name: &str) -> Option<&str> {
+        self.opts.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    fn need(&self, name: &str) -> Result<&str, Failure> {
+        match self.opt(name) {
+            Some(v) => Ok(v),
+            None => usage(format!("{} needs --{name}", self.cmd)),
+        }
+    }
+}
+
+fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
+    Some(match cmd {
+        "join" => &["url", "fp", "invite", "name"],
+        "claim" => &["code"],
+        "create-category" => &["name"],
+        "create-channel" => &["category", "kind", "name"],
+        "snapshot" | "status" => &[],
+        _ => return None,
+    })
+}
+
+fn parse(argv: Vec<String>) -> Result<Args, Failure> {
+    let (mut dir, mut pass, mut cmd) = (None, None, None);
+    let mut opts: Vec<(String, String)> = Vec::new();
+    let mut it = argv.into_iter();
+    while let Some(a) = it.next() {
+        if let Some(name) = a.strip_prefix("--") {
+            let Some(value) = it.next() else { return usage(format!("--{name} needs a value")) };
+            match name {
+                "dir" => dir = Some(value),
+                "pass" => pass = Some(value),
+                _ if opts.iter().any(|(k, _)| k == name) => return usage(format!("--{name} given twice")),
+                _ => opts.push((name.to_string(), value)),
+            }
+        } else if cmd.is_none() {
+            cmd = Some(a);
+        } else {
+            return usage(format!("unexpected argument {a:?}"));
+        }
+    }
+    let Some(cmd) = cmd else { return usage("no command given") };
+    let Some(keys) = allowed(&cmd) else { return usage(format!("unknown command {cmd:?}")) };
+    if let Some((k, _)) = opts.iter().find(|(k, _)| !keys.contains(&k.as_str())) {
+        return usage(format!("unknown option --{k} for {cmd}"));
+    }
+    let Some(dir) = dir else { return usage("--dir is required") };
+    let pass = match pass.or_else(|| std::env::var("SG_PASS").ok()).filter(|p| !p.is_empty()) {
+        Some(p) => p,
+        None => return usage("a passphrase is required: --pass or SG_PASS"),
+    };
+    Ok(Args { dir: dir.into(), pass, cmd, opts })
+}
+
+/// Polls the single server's view until `ok` holds; returns the matching view.
+async fn wait_view(m: &Manager, within: Duration, what: &str, ok: impl Fn(&ServerView) -> bool) -> Result<ServerView, Failure> {
+    let end = Instant::now() + within;
+    loop {
+        let views = m.state();
+        match views.as_slice() {
+            [] => return run_err("the vault holds no server (join first)"),
+            [v] => {
+                if ok(v) {
+                    return Ok(v.clone());
+                }
+                if let ConnState::Stopped { code } = &v.conn {
+                    return run_err(format!("connection stopped: {code}"));
+                }
+                if let ConnState::CertChanged { expected, presented } = &v.conn {
+                    return run_err(format!("certificate changed (expected {expected}, presented {presented})"));
+                }
+            }
+            _ => return run_err("the vault holds more than one server"),
+        }
+        if Instant::now() >= end {
+            return run_err(format!("timed out after {} s waiting for {what}", within.as_secs()));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn online(v: &ServerView) -> bool {
+    matches!(v.conn, ConnState::Online) && v.snapshot.is_some()
+}
+
+fn snap(v: &ServerView) -> &Snapshot {
+    v.snapshot.as_ref().expect("online views carry a snapshot")
+}
+
+async fn send(m: &Manager, server_id: &str, msg: ClientMsg) -> Result<(), Failure> {
+    match m.request(server_id, msg).await {
+        Ok(ServerMsg::Ok { .. }) => Ok(()),
+        Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+        Err(SgError::Server { code, text }) => run_err(format!("server refused: {code} ({text})")),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn print_json<T: serde::Serialize>(v: &T) -> Result<(), Failure> {
+    println!("{}", serde_json::to_string(v)?);
+    Ok(())
+}
+
+async fn run(args: Args) -> Result<(), Failure> {
+    std::fs::create_dir_all(&args.dir)?;
+    let m = Manager::new(args.dir.clone(), Arc::new(MemKeystore::new(false)), Arc::new(|_| {}));
+    if m.vault_status().exists {
+        m.vault_unlock(Some(&args.pass), false).await?;
+    } else {
+        m.vault_create(&args.pass, false).await?;
+    }
+
+    if args.cmd == "join" {
+        let url = args.need("url")?;
+        let (invite, name) = (args.need("invite")?, args.need("name")?);
+        let fp = args.opt("fp").map(str::to_string);
+        let prepared = match m.prepare_join(url, fp).await {
+            Ok(p) => p,
+            Err(SgError::Connect(ConnectError::UntrustedCert { sha256 })) => {
+                return run_err(format!("untrusted certificate (observed fingerprint: {sha256}); pass it as --fp to pin it"));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        m.join(prepared.pending, invite, None, name).await?;
+    }
+
+    let v = wait_view(&m, ONLINE_WAIT, "the server to go online", online).await?;
+    let sid = v.server_id.clone();
+    match args.cmd.as_str() {
+        "join" | "snapshot" => {}
+        "claim" => {
+            send(&m, &sid, ClientMsg::ClaimOwner { code: args.need("code")?.to_string() }).await?;
+            wait_view(&m, SETTLE_WAIT, "the owner role", |v| v.snapshot.as_ref().is_some_and(Snapshot::has_owner)).await?;
+        }
+        "create-category" => {
+            let name = args.need("name")?.to_string();
+            send(&m, &sid, ClientMsg::CreateCategory { name: name.clone() }).await?;
+            wait_view(&m, SETTLE_WAIT, "the new category", |v| v.snapshot.as_ref().is_some_and(|s| s.categories.iter().any(|c| c.name == name))).await?;
+        }
+        "create-channel" => {
+            let (cat, name) = (args.need("category")?.to_string(), args.need("name")?.to_string());
+            let kind = match args.need("kind")? {
+                "voice" => ChannelKind::Voice,
+                "text" => ChannelKind::Text,
+                "forum" => ChannelKind::Forum,
+                other => return usage(format!("--kind must be voice, text or forum, not {other:?}")),
+            };
+            let Some(category) = snap(&v).categories.iter().find(|c| c.name == cat) else {
+                return run_err(format!("no category named {cat:?}"));
+            };
+            send(&m, &sid, ClientMsg::CreateChannel { category_id: category.id.clone(), kind, name: name.clone() }).await?;
+            wait_view(&m, SETTLE_WAIT, "the new channel", |v| v.snapshot.as_ref().is_some_and(|s| s.channels.iter().any(|c| c.name == name))).await?;
+        }
+        "status" => {
+            let s = snap(&v);
+            return print_json(&serde_json::json!({
+                "server_id": v.server_id,
+                "server_name": v.server_name,
+                "conn": v.conn,
+                "members": s.members.len(),
+                "categories": s.categories.len(),
+                "channels": s.channels.len(),
+                "has_owner": s.has_owner(),
+                "saved": v.saved,
+            }));
+        }
+        _ => unreachable!("validated in parse"),
+    }
+    let v = m.state().into_iter().next().ok_or_else(|| Failure::Run("server vanished".into()))?;
+    print_json(snap(&v))
+}
+
+#[tokio::main]
+async fn main() {
+    let code = match parse(std::env::args().skip(1).collect()) {
+        Err(Failure::Usage(e)) => {
+            eprintln!("sg-smoke: {e}\n\n{USAGE}");
+            2
+        }
+        Err(Failure::Run(e)) => {
+            eprintln!("sg-smoke: {e}");
+            1
+        }
+        Ok(a) => match run(a).await {
+            Ok(()) => 0,
+            Err(Failure::Usage(e)) => {
+                eprintln!("sg-smoke: {e}\n\n{USAGE}");
+                2
+            }
+            Err(Failure::Run(e)) => {
+                eprintln!("sg-smoke: {e}");
+                1
+            }
+        },
+    };
+    std::process::exit(code);
+}

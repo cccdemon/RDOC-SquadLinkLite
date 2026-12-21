@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# End-to-end test of the Singularity server and client core in Docker: join with
+# a pinned self-signed certificate, claim ownership, build structure, restart the
+# server, and check that the state survived. Also checks that a server started
+# on the same data volume with the wrong DATA_KEY refuses to run.
+#
+#   bash e2e/singularity.sh      # from anywhere; needs Docker (Linux engine)
+#
+# The client is `sg-smoke` (apps/singularity-client/src/bin/sg-smoke.rs). It is
+# built with the subraum-test image into the shared cargo target volume rather
+# than in e2e/Dockerfile, so the mesh e2e build stays untouched and the
+# incremental cache is reused. Everything this script creates carries the
+# per-run prefix $RUN and is removed on exit, success or failure.
+set -euo pipefail
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+
+DOCKER="${DOCKER:-docker}"
+if ! command -v "$DOCKER" >/dev/null; then
+  # Docker Desktop on Windows: the CLI lives here but may be missing from PATH.
+  export PATH="$PATH:/c/Program Files/Docker/Docker/resources/bin"
+  DOCKER="docker.exe"
+fi
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+RUN="sg-e2e-$$"
+NET="$RUN-net"
+DATA="$RUN-data"      # server data volume
+VAULT="$RUN-vault"    # client vault volume
+SRV="$RUN-server"
+SRV2="$RUN-server-wrongkey"
+SERVER_IMG="subraum-singularity:e2e"
+TEST_IMG="${IMG:-subraum-test}"
+TARGET_VOL="${TARGET_VOL:-subraum-target}"
+KEY_A="e2e-data-key-0123456789"
+KEY_B="e2e-other-key-9876543210"
+PASS="e2e-vault-passphrase"
+URL="wss://sg-server:8443/ws"
+
+cleanup() {
+  "$DOCKER" rm -f "$SRV" "$SRV2" >/dev/null 2>&1 || true
+  "$DOCKER" network rm "$NET" >/dev/null 2>&1 || true
+  "$DOCKER" volume rm "$DATA" "$VAULT" >/dev/null 2>&1 || true
+}
+on_error() {
+  echo "singularity e2e: FAILED" >&2
+  echo "-- server log (last 30 lines) --" >&2
+  "$DOCKER" logs --tail 30 "$SRV" >&2 2>&1 || true
+}
+trap cleanup EXIT
+trap on_error ERR
+cleanup
+
+fail() { echo "FAIL: $*" >&2; on_error; trap - ERR; exit 1; }
+
+# Wait until $1's log matches the extended regex $2, up to $3 seconds; prints the match.
+wait_log() {
+  local m
+  for _ in $(seq 1 "$3"); do
+    m=$("$DOCKER" logs "$1" 2>&1 | grep -oE "$2" | head -n1 || true)
+    if [ -n "$m" ]; then printf '%s\n' "$m"; return 0; fi
+    sleep 1
+  done
+  fail "$1 never logged /$2/ within $3 s"
+}
+
+# sg-smoke inside a throwaway container on the e2e network, with the vault volume.
+sg() { "$DOCKER" run --rm --network "$NET" -e SG_PASS="$PASS" \
+  -v "$TARGET_VOL:/target:ro" -v "$VAULT:/vault" "$TEST_IMG" /target/debug/sg-smoke --dir /vault "$@"; }
+
+echo "== build =="
+"$DOCKER" build -q -t "$SERVER_IMG" -f server/singularity/Dockerfile . >/dev/null
+if ! "$DOCKER" image inspect "$TEST_IMG" >/dev/null 2>&1; then
+  "$DOCKER" build -q -t "$TEST_IMG" -f e2e/Dockerfile.test e2e >/dev/null
+fi
+"$DOCKER" run --rm -v "$ROOT:/work" -v "$TARGET_VOL:/target" -w /work "$TEST_IMG" \
+  cargo build -q -p singularity-client --bin sg-smoke
+
+echo "== server =="
+"$DOCKER" network create "$NET" >/dev/null
+"$DOCKER" volume create "$DATA" >/dev/null
+"$DOCKER" volume create "$VAULT" >/dev/null
+"$DOCKER" run -d --name "$SRV" --network "$NET" --network-alias sg-server \
+  -v "$DATA:/data" -e DATA_KEY="$KEY_A" -e TLS_SAN=sg-server "$SERVER_IMG" >/dev/null
+OWNER_CODE=$(wait_log "$SRV" 'OWNER CODE: [A-Z0-9-]+' 20 | sed 's/^OWNER CODE: //')
+FP=$(wait_log "$SRV" 'TLS fingerprint \(SHA-256\): [0-9a-fA-F]+' 20 | sed 's/^.*: //')
+[ -n "$OWNER_CODE" ] && [ -n "$FP" ] || fail "no owner code or fingerprint in the server log"
+INVITE=$("$DOCKER" exec "$SRV" subraum-singularity invite | tr -d '[:space:]')
+[ -n "$INVITE" ] || fail "no invite code"
+
+echo "== client: a self-signed server without a pin is refused =="
+if out=$("$DOCKER" run --rm --network "$NET" -e SG_PASS="$PASS" -v "$TARGET_VOL:/target:ro" "$TEST_IMG" \
+  /target/debug/sg-smoke --dir /tmp/nopin join --url "$URL" --invite "$INVITE" --name Nobody 2>&1); then
+  fail "join without --fp unexpectedly succeeded"
+fi
+grep -q "untrusted certificate" <<<"$out" || fail "expected an untrusted-certificate error, got: $out"
+
+echo "== client: join, claim, create structure =="
+sg join --url "$URL" --fp "$FP" --invite "$INVITE" --name Kommandant >/dev/null
+sg claim --code "$OWNER_CODE" >/dev/null
+sg create-category --name Einsatz >/dev/null
+sg create-channel --category Einsatz --kind voice --name Brücke >/dev/null
+
+echo "== restart the server =="
+"$DOCKER" restart "$SRV" >/dev/null
+# the first start's line is still in the log: wait for the second one
+for _ in $(seq 1 20); do
+  [ "$("$DOCKER" logs "$SRV" 2>&1 | grep -c 'listening on')" -ge 2 ] && break
+  sleep 1
+done
+[ "$("$DOCKER" logs "$SRV" 2>&1 | grep -c 'listening on')" -ge 2 ] || fail "server did not come back after the restart"
+
+echo "== state survived the restart =="
+SNAP=$(sg snapshot)
+grep -qF '"name":"Einsatz"' <<<"$SNAP" || fail "category Einsatz missing"
+grep -qF '"kind":"voice","name":"Brücke"' <<<"$SNAP" || fail "voice channel Brücke missing"
+grep -qE '"roles":\[[^]]*"owner"' <<<"$SNAP" || fail "no member holds the owner role"
+STATUS=$(sg status)
+echo "$STATUS"
+grep -qF '"members":1,' <<<"$STATUS" || fail "expected exactly one member"
+grep -qF '"has_owner":true' <<<"$STATUS" || fail "status reports no owner"
+grep -qF '"saved":true' <<<"$STATUS" || fail "identity not saved in the vault"
+
+echo "== wrong DATA_KEY refuses to start =="
+"$DOCKER" stop "$SRV" >/dev/null
+"$DOCKER" run -d --name "$SRV2" --network "$NET" -v "$DATA:/data" \
+  -e DATA_KEY="$KEY_B" -e TLS_SAN=sg-server "$SERVER_IMG" >/dev/null
+CODE=$("$DOCKER" wait "$SRV2")
+[ "$CODE" != "0" ] || fail "server with the wrong DATA_KEY exited 0"
+"$DOCKER" logs "$SRV2" 2>&1 | grep -q "DATA_KEY" || fail "wrong-key log does not mention DATA_KEY"
+
+echo "singularity e2e: OK"
