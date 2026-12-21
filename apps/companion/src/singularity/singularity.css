@@ -26,6 +26,12 @@
 .sg-tab i { font-style: normal; font-weight: 400; color: var(--warn); font-family: var(--mono); font-size: 10px; margin-left: 6px; }
 .sg-tab i.wait { color: inherit; }
 .sg-unavail { color: var(--warn); font-size: 12px; }
+.sg-unavail .btn.sg-retry { margin: 0 0 0 8px; }
+/* Dismissible notice under the tab bar (link notices). */
+.sg-noticebar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: none;
+  padding: 6px 14px; border-bottom: 1px solid var(--warn); font-size: 12px; color: var(--txt);
+}
 
 .sg-body { flex: 1; min-height: 0; position: relative; overflow: hidden; }
 .sg-pane { height: 100%; }

@@ -27,6 +27,10 @@ export interface ServerMode {
   /** A server link waiting for the shell's "+" tab. */
   link: ServerLink | null;
   consumeLink(): void;
+  /** A link notice for the shell too (the mesh log line is hidden while a
+   *  server tab is open). */
+  notice: string | null;
+  dismissNotice(): void;
   /** Handles `raw` if it is a server link (true) — else the caller handles it. */
   route(raw: string): boolean;
 }
@@ -43,6 +47,7 @@ export function useServerMode(notice: (text: string) => void): ServerMode {
   // the mode on does not see the window jump once the answer arrives.
   const [supported, setSupported] = useState<boolean | null>(null);
   const [link, setLink] = useState<ServerLink | null>(null);
+  const [shellNotice, setShellNotice] = useState<string | null>(null);
 
   useEffect(() => {
     invoke<boolean>("sg_supported")
@@ -72,12 +77,28 @@ export function useServerMode(notice: (text: string) => void): ServerMode {
       return true;
     }
     const l = parseServerLink(raw);
-    if (!l) noticeRef.current(BAD_SERVER_LINK);
-    else setLink(l);
+    if (!l) {
+      noticeRef.current(BAD_SERVER_LINK);
+      setShellNotice(BAD_SERVER_LINK);
+    } else {
+      setShellNotice(null);
+      setLink(l);
+    }
     return true;
   }, []);
 
   const consumeLink = useCallback(() => setLink(null), []);
+  const dismissNotice = useCallback(() => setShellNotice(null), []);
 
-  return { supported: supported === true, on, active, setOn, link, consumeLink, route };
+  return {
+    supported: supported === true,
+    on,
+    active,
+    setOn,
+    link,
+    consumeLink,
+    notice: shellNotice,
+    dismissNotice,
+    route,
+  };
 }

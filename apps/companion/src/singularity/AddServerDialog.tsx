@@ -5,6 +5,12 @@
 //   3. only on a server without owner: owner code -> claim_owner.
 // Leaving before step 2 completed cancels the prepared join.
 //
+// Request discipline: every awaited call takes a ticket (`begin()`). Closing
+// the dialog, unmounting it or starting a newer request invalidates older
+// tickets; an answer for a dead ticket updates no state and stores no handle —
+// a pending join it produced is cancelled on the spot, so a late answer can
+// never block the server for the pending TTL.
+//
 // Passphrase and owner code live only in this component's state.
 
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
@@ -16,12 +22,22 @@ import {
   type ImportReport,
   type Prepared,
   type ServerLink,
-  type Views,
 } from "../lib/singularity";
 import { ErrorLine, asCode, groupHex, type Call } from "./common";
 import { BAD_SERVER_LINK } from "./useServerMode";
 
 type Step = "link" | "cert" | "import-pass" | "import-replace" | "who" | "owner";
+
+/** sg_join errors after which the shell has dropped the prepared join. */
+function dropsPending(code: string): boolean {
+  return (
+    code === "join-expired" ||
+    code === "too-many-attempts" ||
+    code === "already-member" ||
+    code === "server-id-changed" ||
+    code.startsWith("cert-changed:")
+  );
+}
 
 /** Back to the text a user would paste, for prefilling from a deep link. */
 export function linkToText(l: ServerLink): string {
@@ -42,7 +58,6 @@ function meshName(): string {
 
 export function AddServerDialog(props: {
   call: Call;
-  views: Views;
   prefill: ServerLink | null;
   onJoined(serverId: string): void;
   onClose(): void;
@@ -67,16 +82,42 @@ export function AddServerDialog(props: {
   const [importPass, setImportPass] = useState("");
   const [firstReport, setFirstReport] = useState<ImportReport | null>(null);
 
-  // The prepared join that has not been consumed by sg_join yet.
-  const pendingRef = useRef<number | null>(null);
   const callRef = useRef(call);
   callRef.current = call;
+  const fire = (cmd: string, args?: Record<string, unknown>) => {
+    callRef.current(cmd, args).catch(() => {});
+  };
+
+  // Tickets: see the header comment.
+  const mounted = useRef(true);
+  const gen = useRef(0);
+  const begin = () => ++gen.current;
+  const live = (t: number) => mounted.current && gen.current === t;
+
+  // The prepared join not yet consumed by sg_join.
+  const pendingRef = useRef<number | null>(null);
   const cancelPending = () => {
     const p = pendingRef.current;
     pendingRef.current = null;
-    if (p !== null) callRef.current("sg_cancel_join", { pending: p }).catch(() => {});
+    if (p !== null) fire("sg_cancel_join", { pending: p });
   };
-  useEffect(() => cancelPending, []);
+  // A file picked for import that the shell still remembers.
+  const importHeld = useRef(false);
+  const cancelImport = () => {
+    if (!importHeld.current) return;
+    importHeld.current = false;
+    fire("sg_import_cancel");
+  };
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      gen.current++;
+      cancelPending();
+      cancelImport();
+    };
+  }, []);
 
   const reset = () => {
     setErr(null);
@@ -85,25 +126,27 @@ export function AddServerDialog(props: {
   };
 
   const close = () => {
+    gen.current++;
     cancelPending();
+    cancelImport();
     setPassword("");
     setImportPass("");
     setOwnerCode("");
+    setWorking(false);
     props.onClose();
   };
 
   // ---------------------------------------------------------------- step 1
 
   const prepare = async (url: string, fp: string | null, inv: string) => {
+    const t = begin();
     setWorking(true);
+    let p: Prepared;
     try {
-      const p = await call<Prepared>("sg_prepare_join", { url, certSha256: fp });
-      pendingRef.current = p.pending;
-      setPrepared({ ...p, url });
-      setInvite(inv);
-      setCert(null);
-      setStep("who");
+      p = await call<Prepared>("sg_prepare_join", { url, certSha256: fp });
     } catch (e) {
+      if (!live(t)) return;
+      setWorking(false);
       const code = asCode(e);
       const presented = code.startsWith("cert-untrusted:") ? errorPayload(code) : null;
       if (presented) {
@@ -113,9 +156,19 @@ export function AddServerDialog(props: {
         setErr(code);
         setStep("link");
       }
-    } finally {
-      setWorking(false);
+      return;
     }
+    if (!live(t)) {
+      // Closed or superseded meanwhile: nobody will use this join.
+      fire("sg_cancel_join", { pending: p.pending });
+      return;
+    }
+    setWorking(false);
+    pendingRef.current = p.pending;
+    setPrepared({ ...p, url });
+    setInvite(inv);
+    setCert(null);
+    setStep("who");
   };
 
   const submitLink = async (e?: FormEvent) => {
@@ -147,20 +200,24 @@ export function AddServerDialog(props: {
 
   // ---------------------------------------------------------------- import
 
-  const pickImport = async () => {
-    if (working) return null;
-    reset();
-    try {
-      return await call<string | null>("sg_import_pick");
-    } catch (e) {
-      setErr(asCode(e));
-      return null;
-    }
-  };
-
   const startImport = async () => {
-    const file = await pickImport();
+    if (working) return;
+    reset();
+    cancelImport();
+    const t = begin();
+    let file: string | null;
+    try {
+      file = await call<string | null>("sg_import_pick");
+    } catch (e) {
+      if (live(t)) setErr(asCode(e));
+      return;
+    }
     if (file === null) return;
+    if (!live(t)) {
+      fire("sg_import_cancel");
+      return;
+    }
+    importHeld.current = true;
     setImportName(file);
     setImportPass("");
     setFirstReport(null);
@@ -178,58 +235,76 @@ export function AddServerDialog(props: {
     setInfo("Es wurde keine Identität importiert.");
   };
 
+  const leaveImport = () => {
+    cancelImport();
+    reset();
+    setImportPass("");
+    setFirstReport(null);
+    setStep("link");
+  };
+
   const submitImport = async (e?: FormEvent) => {
     e?.preventDefault();
     if (working) return;
     reset();
+    const t = begin();
     setWorking(true);
+    let r: ImportReport;
     try {
-      const r = await call<ImportReport>("sg_import", { passphrase: importPass, replace: false });
-      if (r.conflicts.length > 0) {
-        setFirstReport(r);
-        setStep("import-replace");
-      } else {
-        finishImport(r.added);
-      }
+      r = await call<ImportReport>("sg_import", { passphrase: importPass, replace: false });
     } catch (e2) {
+      if (!live(t)) return;
+      setWorking(false);
       const code = asCode(e2);
       if (code !== "busy") setImportPass("");
       setErr(code);
-    } finally {
-      setWorking(false);
+      return;
+    }
+    // With conflicts the shell keeps the file for the replace call.
+    if (r.conflicts.length === 0) importHeld.current = false;
+    if (!live(t)) return; // unmount/close already released a held file
+    setWorking(false);
+    if (r.conflicts.length > 0) {
+      setFirstReport(r);
+      setStep("import-replace");
+    } else {
+      finishImport(r.added);
     }
   };
 
   const replaceImport = async () => {
     if (working) return;
     reset();
+    const t = begin();
     setWorking(true);
+    let r: ImportReport;
     try {
-      let r: ImportReport;
-      try {
-        r = await call<ImportReport>("sg_import", { passphrase: importPass, replace: true });
-      } catch (e) {
-        // The shell forgets the chosen file after the first import; ask for it again.
-        if (asCode(e) !== "error:no file chosen") throw e;
-        setInfo("Bitte wähle die Datei zum Ersetzen noch einmal aus.");
-        const file = await call<string | null>("sg_import_pick");
-        if (file === null) {
-          finishImport(firstReport?.added ?? []);
-          return;
-        }
-        setImportName(file);
-        r = await call<ImportReport>("sg_import", { passphrase: importPass, replace: true });
-      }
-      setInfo(null);
-      finishImport([...(firstReport?.added ?? []), ...r.added]);
+      r = await call<ImportReport>("sg_import", { passphrase: importPass, replace: true });
     } catch (e) {
-      setErr(asCode(e));
-    } finally {
+      if (!live(t)) return;
       setWorking(false);
+      setErr(asCode(e));
+      return;
     }
+    importHeld.current = false; // the shell forgets the file after a replace
+    if (!live(t)) return;
+    setWorking(false);
+    finishImport([...(firstReport?.added ?? []), ...r.added]);
+  };
+
+  const keepImport = () => {
+    cancelImport();
+    finishImport(firstReport?.added ?? []);
   };
 
   // ---------------------------------------------------------------- step 2
+
+  const joined = (id: string, hasOwner: boolean) => {
+    setPassword("");
+    setJoinedId(id);
+    if (!hasOwner) setStep("owner");
+    else props.onJoined(id);
+  };
 
   const submitJoin = async (e?: FormEvent) => {
     e?.preventDefault();
@@ -240,41 +315,45 @@ export function AddServerDialog(props: {
       setLocal(errorText("invalid-name"));
       return;
     }
-    const pending = prepared.pending;
+    const { pending, server_id, has_owner } = prepared;
+    const t = begin();
     setWorking(true);
     try {
       const id = await call<string>("sg_join", { pending, invite, password: password === "" ? null : password, name: clean });
       pendingRef.current = null;
-      joined(id);
+      if (!live(t)) return; // a member now; the server's tab appears anyway
+      setWorking(false);
+      joined(id, has_owner);
     } catch (e2) {
       const code = asCode(e2);
+      if (code === "vault-io") {
+        // Registered and connected; only the vault write failed. The entry
+        // runs unsaved and its tab warns about it — the join itself is done.
+        pendingRef.current = null;
+        if (!live(t)) return;
+        setWorking(false);
+        joined(server_id, has_owner);
+        return;
+      }
+      if (!live(t)) {
+        // The shell may have restored the pending join; nobody will use it.
+        fire("sg_cancel_join", { pending });
+        return;
+      }
+      setWorking(false);
       if (code === "bad-invite" || code === "bad-password") {
         // The pending join was restored by the shell: fix step 1, keep it.
         setErr(code);
         setStep("link");
-      } else if (code === "join-expired") {
-        pendingRef.current = null;
+      } else if (dropsPending(code)) {
+        cancelPending();
         setPrepared(null);
         setErr(code);
         setStep("link");
-      } else if (props.views[prepared.server_id]) {
-        // Registered, but the vault write failed: the server runs with
-        // saved=false and its tab carries the warning.
-        pendingRef.current = null;
-        joined(prepared.server_id);
       } else {
         setErr(code);
       }
-    } finally {
-      setWorking(false);
     }
-  };
-
-  const joined = (id: string) => {
-    setPassword("");
-    setJoinedId(id);
-    if (prepared && !prepared.has_owner) setStep("owner");
-    else props.onJoined(id);
   };
 
   // ---------------------------------------------------------------- step 3
@@ -285,44 +364,59 @@ export function AddServerDialog(props: {
     reset();
     const code = ownerCode.trim();
     if (!code) {
-      setLocal(errorText("bad-owner-code"));
+      setLocal("Bitte gib den Besitzer-Code ein.");
       return;
     }
+    const t = begin();
     setWorking(true);
     try {
       await call("sg_request", { serverId: joinedId, msg: { t: "claim_owner", code } });
-      setOwnerCode("");
-      props.onJoined(joinedId);
     } catch (e2) {
-      setErr(asCode(e2));
-    } finally {
+      if (!live(t)) return;
       setWorking(false);
+      setErr(asCode(e2));
+      return;
     }
+    if (!live(t)) return;
+    setWorking(false);
+    setOwnerCode("");
+    props.onJoined(joinedId);
   };
 
   const skipOwner = () => {
+    gen.current++;
+    setWorking(false);
     setOwnerCode("");
     if (joinedId) props.onJoined(joinedId);
   };
 
   // ---------------------------------------------------------------- render
 
+  const backToLink = () => {
+    gen.current++;
+    setWorking(false);
+    reset();
+    setStep("link");
+  };
+
   const onKey = (e: KeyboardEvent) => {
     if (e.key !== "Escape") return;
     e.preventDefault();
-    reset();
     switch (step) {
       case "link":
         close();
         break;
       case "cert":
       case "who":
-        setStep("link");
+        backToLink();
         break;
       case "import-pass":
+        gen.current++;
+        setWorking(false);
+        leaveImport();
+        break;
       case "import-replace":
-        setImportPass("");
-        setStep("link");
+        if (!working) keepImport();
         break;
       case "owner":
         skipOwner();
@@ -365,7 +459,7 @@ export function AddServerDialog(props: {
           </button>
           <div className="sg-row">
             <button type="button" className="sg-link" onClick={startImport} disabled={working}>
-              Oder: Identität importieren
+              Identität importieren
             </button>
             <button type="button" className="sg-link" onClick={close}>
               Abbrechen
@@ -376,6 +470,8 @@ export function AddServerDialog(props: {
       break;
 
     case "cert":
+      // Trusting is the styled action, but never the default: focus starts on
+      // "Abbrechen" and there is no form, so Enter only presses what has focus.
       body = (
         <div>
           <h4>Zertifikat prüfen</h4>
@@ -384,18 +480,11 @@ export function AddServerDialog(props: {
           <div className="sg-fp">{groupHex(cert?.fp ?? "")}</div>
           <div className="sg-s">Vergleiche ihn mit dem Fingerabdruck aus dem Server-Log.</div>
           {messages}
-          <button className="btn primary sg-wide" type="button" autoFocus onClick={trustCert} disabled={working}>
+          <button className="btn primary sg-wide" type="button" onClick={trustCert} disabled={working}>
             {working ? "Verbinde …" : "Vertrauen und fortfahren"}
           </button>
           <div className="sg-row">
-            <button
-              type="button"
-              className="sg-link"
-              onClick={() => {
-                reset();
-                setStep("link");
-              }}
-            >
+            <button type="button" className="sg-link" autoFocus onClick={backToLink}>
               Abbrechen
             </button>
           </div>
@@ -428,9 +517,9 @@ export function AddServerDialog(props: {
               type="button"
               className="sg-link"
               onClick={() => {
-                reset();
-                setImportPass("");
-                setStep("link");
+                gen.current++;
+                setWorking(false);
+                leaveImport();
               }}
             >
               Abbrechen
@@ -441,6 +530,7 @@ export function AddServerDialog(props: {
       break;
 
     case "import-replace":
+      // Replacing overwrites keys: the safe "Behalten" has the focus.
       body = (
         <div>
           <h4>Vorhandene Identität ersetzen?</h4>
@@ -449,11 +539,11 @@ export function AddServerDialog(props: {
             überschreibt sie mit der aus der Datei.
           </div>
           {messages}
-          <button className="btn primary sg-wide" type="button" autoFocus onClick={replaceImport} disabled={working}>
+          <button className="btn primary sg-wide" type="button" onClick={replaceImport} disabled={working}>
             {working ? "Bitte warten …" : "Ersetzen"}
           </button>
           <div className="sg-row">
-            <button type="button" className="sg-link" onClick={() => finishImport(firstReport?.added ?? [])} disabled={working}>
+            <button type="button" className="sg-link" autoFocus onClick={keepImport} disabled={working}>
               Behalten
             </button>
           </div>
@@ -477,18 +567,10 @@ export function AddServerDialog(props: {
             {working ? "Trete bei …" : "Beitreten"}
           </button>
           <div className="sg-row">
-            <button
-              type="button"
-              className="sg-link"
-              onClick={() => {
-                reset();
-                setStep("link");
-              }}
-              disabled={working}
-            >
+            <button type="button" className="sg-link" onClick={backToLink} disabled={working}>
               Zurück
             </button>
-            <button type="button" className="sg-link" onClick={close} disabled={working}>
+            <button type="button" className="sg-link" onClick={close}>
               Abbrechen
             </button>
           </div>
@@ -517,7 +599,7 @@ export function AddServerDialog(props: {
             {working ? "Bitte warten …" : "Besitz übernehmen"}
           </button>
           <div className="sg-row">
-            <button type="button" className="sg-link" onClick={skipOwner} disabled={working}>
+            <button type="button" className="sg-link" onClick={skipOwner}>
               Überspringen, ich bin nur Mitglied
             </button>
           </div>

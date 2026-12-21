@@ -490,8 +490,29 @@ pub async fn sg_import_pick(app: AppHandle, sg: State<'_, Sg>) -> Result<Option<
     Ok(name)
 }
 
-/// Pool + single-flight. Imports the file chosen by `sg_import_pick`; the
-/// path is forgotten on success unless a newer pick replaced it meanwhile.
+/// What the remembered import path becomes after an import of `used`
+/// succeeded. It is kept while conflicts wait for the user's "replace?"
+/// answer (so the replace call imports exactly the file that was reviewed),
+/// and forgotten once there was nothing to ask or the replace call ran. A
+/// newer pick (`stored != used`) is never touched.
+fn import_path_after(stored: Option<PathBuf>, used: &Path, replace: bool, had_conflicts: bool) -> Option<PathBuf> {
+    match stored {
+        Some(p) if p == used && (replace || !had_conflicts) => None,
+        other => other,
+    }
+}
+
+/// Forgets the file chosen by `sg_import_pick` (the user declined to replace
+/// conflicting identities, or left the import).
+#[tauri::command]
+pub async fn sg_import_cancel(sg: State<'_, Sg>) -> Result<(), String> {
+    *sg.import_path.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(())
+}
+
+/// Pool + single-flight. Imports the file chosen by `sg_import_pick`. The
+/// path is kept while the report has conflicts (the follow-up `replace: true`
+/// call reuses it) and forgotten otherwise; a newer pick is left alone.
 #[tauri::command]
 pub async fn sg_import(sg: State<'_, Sg>, passphrase: String, replace: bool) -> Result<ImportReport, String> {
     if !passphrase_entry_ok(&passphrase) {
@@ -504,9 +525,7 @@ pub async fn sg_import(sg: State<'_, Sg>, passphrase: String, replace: bool) -> 
     let used = path.clone();
     let report = blocking(move || m.import(&path, &passphrase, replace)).await?;
     let mut slot = sg.import_path.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref() == Some(&used) {
-        *slot = None;
-    }
+    *slot = import_path_after(slot.take(), &used, replace, !report.conflicts.is_empty());
     Ok(report)
 }
 
@@ -716,6 +735,24 @@ mod tests {
         let g2 = f.try_enter().expect("acquire after release");
         assert!(f.try_enter().is_none());
         drop(g2);
+    }
+
+    #[test]
+    fn import_path_keep_or_clear() {
+        let a = PathBuf::from("/x/a.vault");
+        let b = PathBuf::from("/x/b.vault");
+        // no conflicts: forgotten
+        assert_eq!(import_path_after(Some(a.clone()), &a, false, false), None);
+        // conflicts waiting for the answer: kept for the replace call
+        assert_eq!(import_path_after(Some(a.clone()), &a, false, true), Some(a.clone()));
+        // the replace call ran: forgotten, conflicts or not
+        assert_eq!(import_path_after(Some(a.clone()), &a, true, true), None);
+        assert_eq!(import_path_after(Some(a.clone()), &a, true, false), None);
+        // a newer pick is never touched; nothing stored stays nothing
+        for (r, c) in [(false, false), (false, true), (true, true), (true, false)] {
+            assert_eq!(import_path_after(Some(b.clone()), &a, r, c), Some(b.clone()));
+            assert_eq!(import_path_after(None, &a, r, c), None);
+        }
     }
 
     #[test]

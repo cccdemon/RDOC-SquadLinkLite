@@ -17,9 +17,9 @@ export function groupHex(hex: string): string {
   return (hex.match(/.{1,4}/g) ?? []).join(" ");
 }
 
-/** One error (or the neutral `busy` hint) under a form. The payload of
- *  `error:<text>` is shown in mono below the sentence; fingerprints of the
- *  `cert-*` forms are rendered by the views that need them. */
+/** One error (or the neutral `busy` hint) under a form. The payload of the
+ *  prefixed forms is shown in mono below the sentence: the text of
+ *  `error:<text>`, the grouped fingerprint of `cert-untrusted:` / `cert-changed:`. */
 export function ErrorLine({ code }: { code: string | null }) {
   if (!code) return null;
   if (isBusy(code)) {
@@ -29,11 +29,12 @@ export function ErrorLine({ code }: { code: string | null }) {
       </div>
     );
   }
-  const payload = code.startsWith("error:") ? errorPayload(code) : null;
+  const payload = errorPayload(code);
+  const isFp = code.startsWith("cert-");
   return (
     <div className="err sg-err" role="alert">
       {errorText(code)}
-      {payload && <div className="sg-errdetail">{payload}</div>}
+      {payload && <div className="sg-errdetail">{isFp ? groupHex(payload) : payload}</div>}
     </div>
   );
 }

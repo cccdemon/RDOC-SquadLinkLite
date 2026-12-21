@@ -1507,7 +1507,17 @@ PIN: ${sessionInfo.pin}`);
     ) : null;
 
   const sgShell = (mesh: JSX.Element) =>
-    sgMode.active ? <ServerShell mesh={mesh} pendingLink={sgMode.link} onLinkConsumed={sgMode.consumeLink} /> : mesh;
+    sgMode.active ? (
+      <ServerShell
+        mesh={mesh}
+        pendingLink={sgMode.link}
+        onLinkConsumed={sgMode.consumeLink}
+        notice={sgMode.notice}
+        onNoticeDismissed={sgMode.dismissNotice}
+      />
+    ) : (
+      mesh
+    );
 
   if (!connected) {
     return sgShell(

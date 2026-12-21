@@ -50,9 +50,16 @@ function ServerBody({ view, call }: { view: ServerView; call: Call }) {
   );
 }
 
-export function ServerShell(props: { mesh: ReactNode; pendingLink: ServerLink | null; onLinkConsumed(): void }) {
+export function ServerShell(props: {
+  mesh: ReactNode;
+  pendingLink: ServerLink | null;
+  onLinkConsumed(): void;
+  /** A link notice from useServerMode (e.g. an invalid server link). */
+  notice?: string | null;
+  onNoticeDismissed?(): void;
+}) {
   const sg = useSingularity(true);
-  const { vault, views, call, failure } = sg;
+  const { vault, vaultError, views, call, failure } = sg;
 
   const [tab, setTabState] = useState<string>(storedTab);
   const setTab = (t: string) => {
@@ -67,13 +74,26 @@ export function ServerShell(props: { mesh: ReactNode; pendingLink: ServerLink | 
   // A subraum://s/… deep link: open "+" with the link filled in. The seq
   // remounts the dialog so a second link starts a fresh flow.
   const [prefill, setPrefill] = useState<{ link: ServerLink; seq: number } | null>(null);
+  // A link while the feature is unavailable cannot be followed; say so here,
+  // the mesh log line is not visible from every tab.
+  const [linkNotice, setLinkNotice] = useState<string | null>(null);
   const { pendingLink, onLinkConsumed } = props;
   useEffect(() => {
     if (!pendingLink) return;
-    setPrefill((p) => ({ link: pendingLink, seq: (p?.seq ?? 0) + 1 }));
-    setTab(ADD);
+    if (failure) {
+      setLinkNotice(errorText(failure));
+    } else {
+      setLinkNotice(null);
+      setPrefill((p) => ({ link: pendingLink, seq: (p?.seq ?? 0) + 1 }));
+      setTab(ADD);
+    }
     onLinkConsumed();
-  }, [pendingLink, onLinkConsumed]);
+  }, [pendingLink, onLinkConsumed, failure]);
+  const notice = linkNotice ?? props.notice ?? null;
+  const dismissNotice = () => {
+    setLinkNotice(null);
+    props.onNoticeDismissed?.();
+  };
 
   // Remembered passphrase: unlock silently once. A failure falls back to the
   // "Entsperren" tab, which shows what went wrong (e.g. a damaged file).
@@ -125,7 +145,6 @@ export function ServerShell(props: { mesh: ReactNode; pendingLink: ServerLink | 
           <AddServerDialog
             key={prefill?.seq ?? 0}
             call={call}
-            views={views}
             prefill={prefill?.link ?? null}
             onJoined={(id) => setTab(id)}
             onClose={() => setTab(MESH)}
@@ -173,6 +192,13 @@ export function ServerShell(props: { mesh: ReactNode; pendingLink: ServerLink | 
             <span className="sg-unavail" role="status">
               {errorText(failure)}
             </span>
+          ) : vaultError && !vault ? (
+            <span className="sg-unavail" role="alert">
+              {errorText(vaultError)}{" "}
+              <button type="button" className="btn alt sm sg-retry" onClick={sg.refreshVault}>
+                Erneut versuchen
+              </button>
+            </span>
           ) : vault ? (
             <>
               {locked
@@ -183,6 +209,14 @@ export function ServerShell(props: { mesh: ReactNode; pendingLink: ServerLink | 
           ) : null}
         </div>
       </div>
+      {notice && (
+        <div className="sg-noticebar" role="status">
+          <span>{notice}</span>
+          <button type="button" className="sg-link" onClick={dismissNotice}>
+            Schließen
+          </button>
+        </div>
+      )}
       <div className="sg-body">
         <div className="sg-pane" hidden={shown !== MESH}>
           {props.mesh}

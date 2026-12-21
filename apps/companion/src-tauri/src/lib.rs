@@ -1482,7 +1482,8 @@ pub fn run() {
             singularity::sg_reconnect,
             singularity::sg_export,
             singularity::sg_import_pick,
-            singularity::sg_import
+            singularity::sg_import,
+            singularity::sg_import_cancel
         ])
         .run(tauri::generate_context!())
         .expect("error running tauri app");
