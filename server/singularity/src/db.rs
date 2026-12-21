@@ -134,13 +134,17 @@ fn prepare(path: &Path, data_key: Option<&str>) -> Result<Connection> {
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
-    let has_meta: bool = conn.query_row(
+    // The version is read inside the write transaction: a racing start (or the
+    // CLI) waits here and then sees the finished migration instead of
+    // running it a second time.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_meta: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
         [],
         |r| r.get(0),
     )?;
     let current: i64 = if has_meta {
-        conn.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get::<_, String>(0))
+        tx.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get::<_, String>(0))
             .optional()?
             .map(|v| v.parse())
             .transpose()
@@ -152,7 +156,6 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current > SCHEMA_VERSION {
         bail!("database schema {current} is newer than this server supports ({SCHEMA_VERSION})");
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v > current) {
         tx.execute_batch(sql).with_context(|| format!("migration {version}"))?;
         tx.execute(

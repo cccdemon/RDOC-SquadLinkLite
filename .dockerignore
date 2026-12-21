@@ -10,3 +10,8 @@ store-art
 msi
 nsis
 *.streamDeckPlugin
+
+# Secrets: never into a build stage (deploy/singularity/.env holds DATA_KEY).
+**/.env
+**/.env.*
+!**/.env.example

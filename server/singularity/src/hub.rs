@@ -116,6 +116,29 @@ impl Hub {
         g.send_except(&user_id, &ServerMsg::MemberUpserted { member });
     }
 
+    /// Sends `MemberUpserted` to every attached connection, the member's own
+    /// included, with `online` = [`Hub::is_online`] read under the same lock
+    /// (never a value the hub has not announced).
+    pub fn broadcast_member(&self, mut member: Member) {
+        let g = self.inner.lock().unwrap();
+        member.online = g.online(&member.user_id);
+        let msg = ServerMsg::MemberUpserted { member };
+        for e in g.conns.values() {
+            let _ = e.tx.send(msg.clone());
+        }
+    }
+
+    /// The member left for good: sends `MemberLeft` to everyone else and marks
+    /// the entry as not announced, so the disconnect that follows does not
+    /// report the departed user as `Presence{false}`. One critical section.
+    pub fn member_left(&self, user_id: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = g.conns.get_mut(user_id) {
+            e.announced = false;
+        }
+        g.send_except(user_id, &ServerMsg::MemberLeft { user_id: user_id.to_string() });
+    }
+
     /// Removes it only if `id` is still the current connection. Returns true if the user went offline.
     /// Tests only: it never announces, so a production caller would drop an
     /// announced user silently. Production code uses [`Hub::detach_offline`].
@@ -384,5 +407,52 @@ mod tests {
         let (id, _) = hub.attach("a", ta);
         assert!(hub.detach_offline("a", id), "still reported as gone, for last_seen");
         assert!(rw.try_recv().is_err(), "nobody was told it was online");
+    }
+
+    #[test]
+    fn broadcast_member_reports_only_announced_presence_and_reaches_everyone() {
+        let hub = Hub::new();
+        let (tx_w, mut w) = mpsc::unbounded_channel();
+        let (tx_a, mut a_rx) = mpsc::unbounded_channel();
+        hub.attach("w", tx_w);
+        let (a1, _) = hub.attach("a", tx_a);
+        let member = |online| Member { user_id: "a".into(), name: "A".into(), sign_pub: String::new(), kem_pub: String::new(), online, roles: vec![] };
+        let online_of = |m: ServerMsg| match m {
+            ServerMsg::MemberUpserted { member } => member.online,
+            other => panic!("{other:?}"),
+        };
+        // Attached but not announced: reported offline whatever the caller passes, to everyone incl. the member.
+        hub.broadcast_member(member(true));
+        assert!(!online_of(w.try_recv().unwrap()));
+        assert!(!online_of(a_rx.try_recv().unwrap()));
+        // Announced: online. A successor that attached but has not announced inherits the flag.
+        assert!(hub.announce("a", a1, &ServerMsg::Pong { req: 0 }));
+        let _ = w.try_recv();
+        hub.broadcast_member(member(false));
+        assert!(online_of(w.try_recv().unwrap()));
+        assert!(online_of(a_rx.try_recv().unwrap()));
+        // Gone: nobody to tell about presence of an entry that does not exist.
+        hub.detach_offline("a", a1);
+        let _ = w.try_recv();
+        hub.broadcast_member(member(true));
+        assert!(!online_of(w.try_recv().unwrap()));
+    }
+
+    #[test]
+    fn member_left_is_not_followed_by_offline_presence() {
+        let hub = Hub::new();
+        let (tx_w, mut w) = mpsc::unbounded_channel();
+        let (tx_a, mut a_rx) = mpsc::unbounded_channel();
+        let (wid, _) = hub.attach("w", tx_w);
+        let (a, _) = hub.attach("a", tx_a);
+        hub.announce("w", wid, &ServerMsg::Pong { req: 0 });
+        hub.announce("a", a, &ServerMsg::Pong { req: 0 });
+        let _ = w.try_recv();
+        let _ = a_rx.try_recv();
+        hub.member_left("a");
+        assert_eq!(w.try_recv().unwrap(), ServerMsg::MemberLeft { user_id: "a".into() });
+        assert!(a_rx.try_recv().is_err(), "the leaver gets no event about itself");
+        assert!(hub.detach_offline("a", a), "still reported as gone, for last_seen");
+        assert!(w.try_recv().is_err(), "no Presence after MemberLeft");
     }
 }

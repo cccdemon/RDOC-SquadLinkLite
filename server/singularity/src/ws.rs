@@ -642,7 +642,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
             match store_call(st, move |c| store::set_user_name(c, &uid, &name)).await {
                 Ok(m) => {
                     s.reply(ServerMsg::Ok { req });
-                    st.hub.broadcast(&ServerMsg::MemberUpserted { member: Member { online: true, ..m } });
+                    st.hub.broadcast_member(m);
                 }
                 Err(e) => s.fail(req, e),
             }
@@ -695,12 +695,30 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             }
             store_call(st, move |c| store::revoke_invite(c, &id)).await.map(|()| Vec::new())
         }
-        msg => {
+        msg @ (ClientMsg::CreateCategory { .. }
+        | ClientMsg::RenameCategory { .. }
+        | ClientMsg::MoveCategory { .. }
+        | ClientMsg::DeleteCategory { .. }
+        | ClientMsg::CreateChannel { .. }
+        | ClientMsg::RenameChannel { .. }
+        | ClientMsg::MoveChannel { .. }
+        | ClientMsg::DeleteChannel { .. }) => {
             if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
                 return;
             }
             structure(st, msg).await
         }
+        // `dispatch` handles these itself. Listed (no catch-all) so a new
+        // `ClientMsg` variant is a compile error here, not a silent
+        // MANAGE_CHANNELS command.
+        ClientMsg::Hello { .. }
+        | ClientMsg::Register { .. }
+        | ClientMsg::Login { .. }
+        | ClientMsg::ClaimOwner { .. }
+        | ClientMsg::SetName { .. }
+        | ClientMsg::ListInvites
+        | ClientMsg::Leave
+        | ClientMsg::Ping => Err(StoreError::Invalid),
     };
     match events {
         Ok(events) => {
@@ -743,8 +761,17 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
             ev.extend(chan_up(renumbered));
             ev
         }
-        // `dispatch` routes only the commands above here.
-        _ => return Err(StoreError::Invalid),
+        ClientMsg::Hello { .. }
+        | ClientMsg::Register { .. }
+        | ClientMsg::Login { .. }
+        | ClientMsg::ClaimOwner { .. }
+        | ClientMsg::SetName { .. }
+        | ClientMsg::SetServerName { .. }
+        | ClientMsg::CreateInvite { .. }
+        | ClientMsg::ListInvites
+        | ClientMsg::RevokeInvite { .. }
+        | ClientMsg::Leave
+        | ClientMsg::Ping => return Err(StoreError::Invalid),
     })
 }
 
@@ -762,7 +789,7 @@ async fn claim_owner(st: &AppState, s: &mut Session, req: u32, code: String) -> 
     match store_call(st, move |c| store::claim_owner(c, &uid, &code)).await {
         Ok(member) => {
             s.reply(ServerMsg::Ok { req });
-            st.hub.broadcast(&ServerMsg::MemberUpserted { member: Member { online: true, ..member } });
+            st.hub.broadcast_member(member);
             Flow::Continue
         }
         Err(StoreError::BadOwnerCode) => {
@@ -790,7 +817,7 @@ async fn leave(st: &AppState, s: &mut Session, req: u32) -> Flow {
     match store_call(st, move |c| store::leave(c, &uid, unix_now())).await {
         Ok(()) => {
             s.reply(ServerMsg::Ok { req });
-            st.hub.broadcast_except(&s.user_id, &ServerMsg::MemberLeft { user_id: s.user_id.clone() });
+            st.hub.member_left(&s.user_id);
             Flow::Close
         }
         Err(e) => {
@@ -1852,6 +1879,8 @@ mod tests {
         ok(&mut m, req).await;
         m.expect_closed().await;
         assert_eq!(o.next().await, ServerMsg::MemberLeft { user_id: mid.clone() });
+        // Give the leaver's disconnect cleanup time to run: nothing more about that user.
+        assert!(o.quiet(CLOSE_LINGER.as_millis() as u64 + 500).await, "no Presence after MemberLeft");
         let (mut again, reply) = login(&run, &sign, &mid).await;
         assert_eq!(code(&reply), ERR_LEFT);
         again.expect_closed().await;
