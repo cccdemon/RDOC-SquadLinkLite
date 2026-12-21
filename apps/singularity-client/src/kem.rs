@@ -2,7 +2,10 @@
 //!
 //! Public key: x25519 public (32) ‖ ML-KEM-768 encapsulation key (1184), the
 //! same layout as `Identity::kem_pub`. Ciphertext: x25519 ephemeral public
-//! (32) ‖ ML-KEM-768 ciphertext (1088). Shared secret: ss_x ‖ ss_kem (64).
+//! (32) ‖ ML-KEM-768 ciphertext (1088). Shared secret (32), X-Wing style:
+//! HKDF-SHA256(ikm = ss_kem ‖ ss_x ‖ eph_x_pub ‖ recipient_x_pub,
+//! info = "subraum-singularity-voice-kem-combine-v1"). The ML-KEM ciphertext
+//! is not hashed in: ML-KEM-768 is ciphertext-binding via its FO transform.
 //! Every function here faces the network: malformed input yields `None`,
 //! never a panic.
 
@@ -21,6 +24,7 @@ type Ek = <MlKem768 as KemCore>::EncapsulationKey;
 
 const X_LEN: usize = 32;
 const PAIR_INFO: &[u8] = b"subraum-singularity-voice-pair-v1";
+const COMBINE_INFO: &[u8] = b"subraum-singularity-voice-kem-combine-v1";
 
 /// A key pair for one voice session. Never serialized; deliberately no
 /// `Debug` or `Clone`. Both fields zeroize themselves on drop
@@ -48,7 +52,7 @@ impl SessionKem {
     /// `None` if `ct` is not `KEM_CT_LEN` bytes or the x25519 result is all zero.
     /// A well-sized but foreign ciphertext yields an unrelated secret
     /// (ML-KEM implicit rejection), never an error.
-    pub fn decapsulate(&self, ct: &[u8]) -> Option<Zeroizing<[u8; 64]>> {
+    pub fn decapsulate(&self, ct: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
         if ct.len() != KEM_CT_LEN {
             return None;
         }
@@ -56,7 +60,18 @@ impl SessionKem {
         let ss_x = self.x.diffie_hellman(&PublicKey::from(eph));
         let ct_k = Ciphertext::<MlKem768>::try_from(&ct[X_LEN..]).ok()?;
         let ss_k = self.dk.decapsulate(&ct_k).ok()?;
-        combine(&ss_x, ss_k)
+        let recipient = PublicKey::from(&self.x);
+        combine(&ss_x, ss_k, &eph, recipient.as_bytes())
+    }
+
+    /// Same ML-KEM key, a different x25519 key: lets tests isolate the
+    /// x25519 binding.
+    #[cfg(test)]
+    fn with_new_x25519(&self) -> SessionKem {
+        let mut enc = self.dk.as_bytes();
+        let dk = Dk::from_bytes(&enc);
+        enc.as_mut_slice().zeroize();
+        SessionKem { x: StaticSecret::random_from_rng(OsRng), dk }
     }
 }
 
@@ -64,7 +79,7 @@ impl SessionKem {
 /// Returns `(ciphertext, shared secret)`; `None` unless `peer_pub` is
 /// `KEM_PUB_LEN` bytes, its ML-KEM half is canonically encoded and the
 /// x25519 result is not all zero.
-pub fn encapsulate(peer_pub: &[u8]) -> Option<(Vec<u8>, Zeroizing<[u8; 64]>)> {
+pub fn encapsulate(peer_pub: &[u8]) -> Option<(Vec<u8>, Zeroizing<[u8; 32]>)> {
     if peer_pub.len() != KEM_PUB_LEN {
         return None;
     }
@@ -80,22 +95,32 @@ pub fn encapsulate(peer_pub: &[u8]) -> Option<(Vec<u8>, Zeroizing<[u8; 64]>)> {
     let eph_pub = PublicKey::from(&eph);
     let ss_x = eph.diffie_hellman(&PublicKey::from(peer_x));
     let (ct_k, ss_k) = ek.encapsulate(&mut OsRng).ok()?;
-    let shared = combine(&ss_x, ss_k)?;
+    let shared = combine(&ss_x, ss_k, eph_pub.as_bytes(), &peer_x)?;
     let mut ct = Vec::with_capacity(KEM_CT_LEN);
     ct.extend_from_slice(eph_pub.as_bytes());
     ct.extend_from_slice(&ct_k);
     Some((ct, shared))
 }
 
-/// `ss_x ‖ ss_kem`; `None` for a non-contributory (low-order) x25519 result.
+/// HKDF-SHA256(ikm = ss_kem ‖ ss_x ‖ eph_x_pub ‖ recipient_x_pub,
+/// info = COMBINE_INFO) -> 32 bytes; `None` for a non-contributory
+/// (low-order) x25519 result. Every intermediate secret is zeroized.
 fn combine(
     ss_x: &SharedSecret,
     mut ss_k: ml_kem::SharedKey<MlKem768>,
-) -> Option<Zeroizing<[u8; 64]>> {
+    eph_x_pub: &[u8; X_LEN],
+    recipient_x_pub: &[u8; X_LEN],
+) -> Option<Zeroizing<[u8; 32]>> {
     let out = if ss_x.was_contributory() {
-        let mut out = Zeroizing::new([0u8; 64]);
-        out[..32].copy_from_slice(ss_x.as_bytes());
-        out[32..].copy_from_slice(&ss_k);
+        let mut ikm = Zeroizing::new([0u8; 4 * 32]);
+        ikm[..32].copy_from_slice(&ss_k);
+        ikm[32..64].copy_from_slice(ss_x.as_bytes());
+        ikm[64..96].copy_from_slice(eph_x_pub);
+        ikm[96..].copy_from_slice(recipient_x_pub);
+        let mut out = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(None, ikm.as_slice())
+            .expand(COMBINE_INFO, out.as_mut_slice())
+            .expect("32 bytes is a valid HKDF-SHA256 output length");
         Some(out)
     } else {
         None
@@ -106,7 +131,7 @@ fn combine(
 
 /// HKDF-SHA256(salt = from_sid ‖ to_sid, ikm = shared,
 /// info = "subraum-singularity-voice-pair-v1") -> 32 bytes.
-pub fn pair_key(shared: &[u8; 64], from_sid: &[u8; 8], to_sid: &[u8; 8]) -> Zeroizing<[u8; 32]> {
+pub fn pair_key(shared: &[u8; 32], from_sid: &[u8; 8], to_sid: &[u8; 8]) -> Zeroizing<[u8; 32]> {
     let mut salt = [0u8; 16];
     salt[..8].copy_from_slice(from_sid);
     salt[8..].copy_from_slice(to_sid);
@@ -189,12 +214,31 @@ mod tests {
     }
 
     #[test]
+    fn secret_is_bound_to_the_ephemeral_and_recipient_keys() {
+        let b = SessionKem::generate();
+        let (ct, s1) = encapsulate(&b.public()).unwrap();
+        // One flipped bit in the x25519 ephemeral public key.
+        let mut bad = ct.clone();
+        bad[0] ^= 0x01;
+        if let Some(s) = b.decapsulate(&bad) {
+            assert_ne!(*s, *s1);
+        }
+        // Same ML-KEM key, different x25519 key: the ML-KEM half still
+        // decapsulates correctly, the combined secret must not match.
+        let c = b.with_new_x25519();
+        assert_eq!(c.public()[32..], b.public()[32..]);
+        assert_ne!(c.public()[..32], b.public()[..32]);
+        assert_ne!(*c.decapsulate(&ct).unwrap(), *s1);
+        assert_eq!(*b.decapsulate(&ct).unwrap(), *s1);
+    }
+
+    #[test]
     fn pair_key_binds_both_sessions_and_the_direction() {
-        let s = [9u8; 64];
+        let s = [9u8; 32];
         assert_ne!(*pair_key(&s, &[1; 8], &[2; 8]), *pair_key(&s, &[2; 8], &[1; 8]));
         assert_ne!(*pair_key(&s, &[1; 8], &[2; 8]), *pair_key(&s, &[1; 8], &[3; 8]));
         assert_eq!(*pair_key(&s, &[1; 8], &[2; 8]), *pair_key(&s, &[1; 8], &[2; 8]));
-        assert_ne!(*pair_key(&s, &[1; 8], &[2; 8]), *pair_key(&[8u8; 64], &[1; 8], &[2; 8]));
+        assert_ne!(*pair_key(&s, &[1; 8], &[2; 8]), *pair_key(&[8u8; 32], &[1; 8], &[2; 8]));
     }
 
     #[test]
