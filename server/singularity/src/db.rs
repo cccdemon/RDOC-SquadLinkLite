@@ -1,0 +1,292 @@
+//! Encrypted SQLite store. One thread owns the connection and runs closures
+//! sent to it, so callers never contend on the file.
+
+use std::path::Path;
+use std::sync::{mpsc, Arc};
+use std::thread;
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use ed25519_dalek::SigningKey;
+use rand::RngCore;
+use rusqlite::{params, Connection, OptionalExtension};
+use singularity_protocol::server_id_of;
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+const DB_FILE: &str = "singularity.db";
+const WRONG_KEY: &str = "DATA_KEY does not match the existing database \
+(wrong key, or the database is encrypted/unencrypted the other way round); refusing to touch it";
+
+/// Numbered migrations, applied in order above the stored `schema_version`.
+const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("migrations/0001_init.sql"))];
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+#[derive(Clone)]
+pub struct Db {
+    inner: Arc<Inner>,
+}
+
+/// Dropping the last `Db` closes the channel and waits for the DB thread, so
+/// the connection (and its WAL) is closed by the time the drop returns.
+struct Inner {
+    tx: Option<mpsc::Sender<Job>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.thread.take() {
+            // Never join ourselves (last handle dropped inside a job).
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Db {
+    fn send(&self, job: Job) -> Result<()> {
+        self.inner
+            .tx
+            .as_ref()
+            .expect("sender lives until drop")
+            .send(job)
+            .map_err(|_| anyhow!("DB thread is gone"))
+    }
+}
+
+impl Db {
+    /// Opens (or creates) `<data_dir>/singularity.db`, applies the key,
+    /// verifies it, sets WAL, runs migrations.
+    pub fn open(data_dir: &Path, data_key: Option<&str>) -> Result<Db> {
+        std::fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
+        let mut conn = prepare(&data_dir.join(DB_FILE), data_key)?;
+        let (tx, rx) = mpsc::channel::<Job>();
+        let handle = thread::Builder::new()
+            .name("singularity-db".into())
+            .spawn(move || {
+                for job in rx {
+                    job(&mut conn);
+                }
+            })
+            .context("spawning the DB thread")?;
+        Ok(Db { inner: Arc::new(Inner { tx: Some(tx), thread: Some(handle) }) })
+    }
+
+    /// Runs `f` on the single DB thread.
+    pub async fn call<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        let (otx, orx) = tokio::sync::oneshot::channel();
+        self.send(Box::new(move |c| {
+            let _ = otx.send(f(c));
+        }))?;
+        orx.await.map_err(|_| anyhow!("DB thread dropped the request"))?
+    }
+
+    /// Like [`Db::call`] but blocks the calling thread; for CLI subcommands.
+    pub fn call_blocking<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        let (otx, orx) = mpsc::channel();
+        self.send(Box::new(move |c| {
+            let _ = otx.send(f(c));
+        }))?;
+        orx.recv().map_err(|_| anyhow!("DB thread dropped the request"))?
+    }
+}
+
+/// Open, key, verify, WAL, migrate, ensure the server identity. The key is
+/// verified with a read before anything is written, so a wrong key can never
+/// modify the file.
+fn prepare(path: &Path, data_key: Option<&str>) -> Result<Connection> {
+    let mut conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    if let Some(key) = data_key {
+        conn.pragma_update(None, "key", key).context("applying DATA_KEY")?;
+    }
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+        .map_err(|_| anyhow!(WRONG_KEY))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    migrate(&mut conn)?;
+    ensure_identity(&conn)?;
+    Ok(conn)
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    let current: i64 = if has_meta {
+        conn.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get::<_, String>(0))
+            .optional()?
+            .map(|v| v.parse())
+            .transpose()
+            .context("stored schema_version is not a number")?
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if current > SCHEMA_VERSION {
+        bail!("database schema {current} is newer than this server supports ({SCHEMA_VERSION})");
+    }
+    let tx = conn.transaction()?;
+    for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v > current) {
+        tx.execute_batch(sql).with_context(|| format!("migration {version}"))?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![version.to_string()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
+}
+
+fn meta_put(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", params![key, value])?;
+    Ok(())
+}
+
+/// Generates the server's Ed25519 identity once; later opens keep it.
+fn ensure_identity(conn: &Connection) -> Result<()> {
+    if meta_get(conn, "server_sk")?.is_none() {
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        let sk = SigningKey::from_bytes(&seed);
+        let public = sk.verifying_key().to_bytes();
+        meta_put(conn, "server_sk", &B64.encode(seed))?;
+        meta_put(conn, "server_pub", &B64.encode(public))?;
+        meta_put(conn, "server_id", &server_id_of(&public))?;
+    }
+    if meta_get(conn, "server_name")?.is_none() {
+        meta_put(conn, "server_name", "subraum")?;
+    }
+    Ok(())
+}
+
+/// A keyed, migrated connection in a temp dir, built through the same path as
+/// [`Db::open`]. Keep the `TempDir` alive as long as the connection.
+#[cfg(test)]
+pub(crate) fn test_conn() -> (tempfile::TempDir, Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = prepare(&dir.path().join(DB_FILE), Some("0123456789abcdef")).unwrap();
+    (dir, conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY_A: &str = "0123456789abcdef";
+    const KEY_B: &str = "fedcba9876543210";
+
+    fn meta(db: &Db, key: &'static str) -> String {
+        db.call_blocking(move |c| Ok(meta_get(c, key)?.unwrap())).unwrap()
+    }
+
+    #[test]
+    fn fresh_db_is_migrated_and_has_a_server_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), Some(KEY_A)).unwrap();
+        let id = meta(&db, "server_id");
+        assert_eq!(id.len(), 64);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        let public = B64.decode(meta(&db, "server_pub")).unwrap();
+        assert_eq!(id, server_id_of(&public));
+        let roles: Vec<String> = db
+            .call_blocking(|c| {
+                let mut s = c.prepare("SELECT id FROM roles ORDER BY id")?;
+                let rows = s.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert_eq!(roles, vec!["member", "owner"]);
+        assert_eq!(meta(&db, "schema_version"), "1");
+        assert_eq!(meta(&db, "server_name"), "subraum");
+    }
+
+    #[test]
+    fn identity_and_data_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = {
+            let db = Db::open(dir.path(), Some(KEY_A)).unwrap();
+            db.call_blocking(|c| {
+                c.execute("INSERT INTO categories (id, name, position) VALUES ('c1', 'Lobby', 0)", [])?;
+                Ok(())
+            })
+            .unwrap();
+            meta(&db, "server_id")
+        };
+        let db = Db::open(dir.path(), Some(KEY_A)).unwrap();
+        assert_eq!(meta(&db, "server_id"), first);
+        let n: i64 = db
+            .call_blocking(|c| Ok(c.query_row("SELECT count(*) FROM categories WHERE id = 'c1'", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn wrong_data_key_is_refused_and_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Db::open(dir.path(), Some(KEY_A)).unwrap());
+        let path = dir.path().join(DB_FILE);
+        let before = std::fs::read(&path).unwrap();
+        let err = Db::open(dir.path(), Some(KEY_B)).err().expect("wrong key must fail").to_string();
+        assert!(err.contains("DATA_KEY"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        Db::open(dir.path(), Some(KEY_A)).unwrap();
+    }
+
+    #[test]
+    fn keyed_db_cannot_be_opened_as_plaintext_and_vice_versa() {
+        let keyed = tempfile::tempdir().unwrap();
+        drop(Db::open(keyed.path(), Some(KEY_A)).unwrap());
+        let err = Db::open(keyed.path(), None).err().expect("must fail").to_string();
+        assert!(err.contains("DATA_KEY"), "{err}");
+
+        let plain = tempfile::tempdir().unwrap();
+        drop(Db::open(plain.path(), None).unwrap());
+        let err = Db::open(plain.path(), Some(KEY_A)).err().expect("must fail").to_string();
+        assert!(err.contains("DATA_KEY"), "{err}");
+    }
+
+    #[test]
+    fn file_is_not_plain_sqlite_when_keyed() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Db::open(dir.path(), Some(KEY_A)).unwrap());
+        let bytes = std::fs::read(dir.path().join(DB_FILE)).unwrap();
+        assert_ne!(&bytes[..16], b"SQLite format 3\0");
+    }
+
+    #[test]
+    fn test_conn_is_migrated() {
+        let (_dir, conn) = test_conn();
+        let n: i64 = conn.query_row("SELECT count(*) FROM roles", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[tokio::test]
+    async fn call_runs_on_one_thread_and_returns_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), Some(KEY_A)).unwrap();
+        let a = db.call(|_| Ok(thread::current().id())).await.unwrap();
+        let b = db.call(|_| Ok(thread::current().id())).await.unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, thread::current().id());
+        assert!(db.call(|_| -> Result<()> { bail!("boom") }).await.is_err());
+    }
+}

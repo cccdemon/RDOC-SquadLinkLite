@@ -1,0 +1,27 @@
+[package]
+name = "subraum-singularity"
+version = "0.1.0"
+edition.workspace = true
+
+# Singularity — persistent community server (roster, channels, roles) with an
+# encrypted SQLite store. Voice stays peer-to-peer; this crate never sees media.
+
+[lib]
+name = "subraum_singularity"
+path = "src/lib.rs"
+
+[[bin]]
+name = "subraum-singularity"
+path = "src/main.rs"
+
+[dependencies]
+singularity-protocol = { path = "../../crates/singularity-protocol" }
+anyhow = "1"
+base64 = "0.22"
+ed25519-dalek = "2"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
+tokio = { version = "1", features = ["rt", "sync", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol", "crates/singularity-protocol", "server/init", "apps/companion-core"]
+members = ["crates/protocol", "crates/singularity-protocol", "server/init", "server/singularity", "apps/companion-core"]
 # Spikes are standalone throwaway crates — keep them out of the workspace.
 exclude = ["spikes/track-fanout", "spikes/audio-roundtrip", "apps/companion/src-tauri"]
 
