@@ -4674,6 +4674,7 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "hex",
+ "hkdf",
  "keyring",
  "ml-kem",
  "rand_core",
