@@ -4,7 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 
 # Singularity — persistent community server (roster, channels, roles) with an
-# encrypted SQLite store. Voice stays peer-to-peer; this crate never sees media.
+# encrypted SQLite store. Voice (Part 2) is routed through this server as
+# end-to-end sealed packets: it forwards them and cannot listen in, but it
+# sees the metadata (who sends to whom, when).
 
 [lib]
 name = "subraum_singularity"
