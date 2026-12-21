@@ -10,16 +10,22 @@ import {
   errorText,
   fileErrorText,
   fingerprintOf,
+  funkReducer,
   hasOwner,
   inviteLink,
   kindLabel,
+  modeNotice,
+  occupantsOf,
   parseServerLink,
   permsOf,
   reduce,
   tabMark,
+  voiceLeftText,
   type Category,
   type Channel,
   type ClientEvent,
+  type Funk,
+  type VoiceEvent,
   type Member,
   type ServerMsg,
   type ServerView,
@@ -35,6 +41,7 @@ const chan = (id: string, category_id: string, position = 0): Channel => ({
   kind: "voice",
   name: `ch-${id}`,
   position,
+  e2e: false,
 });
 const member = (user_id: string, roles: string[], online: boolean): Member => ({
   user_id,
@@ -55,6 +62,7 @@ const snap = (): Snapshot => ({
     { id: "member", name: "Member", perms: 3, builtin: true },
   ],
   members: [member("a", ["owner"], true), member("b", ["member"], false)],
+  voice: [],
 });
 const view = (s: Snapshot | null = snap(), conn: ServerView["conn"] = { state: "online" }): ServerView => ({
   server_id: "sid",
@@ -291,7 +299,8 @@ describe("errorText", () => {
     "last-owner", "locked", "wrong-passphrase", "vault-corrupt", "vault-newer", "vault-io", "already-member",
     "offline", "timeout", "server-id-changed", "join-expired", "unavailable", "busy", "invalid-fingerprint",
     "invalid-passphrase", "invalid-url", "invalid-invite", "invalid-password", "invalid-name", "invalid-server-id",
-    "invalid-request", "cert-untrusted:abc", "cert-changed:abc", "error:whatever",
+    "invalid-request", "channel-full", "not-in-voice", "mesh-active", "funk-active", "audio", "voice-busy", "bad-kem-signature",
+    "cert-untrusted:abc", "cert-changed:abc", "error:whatever",
   ];
   it("covers every code", () => {
     for (const c of codes) {
@@ -425,4 +434,118 @@ describe("inviteLink", () => {
       expect(parseServerLink(link!)).toEqual({ url, invite: code, certSha256: fp });
     });
   }
+});
+
+// ------------------------------------------------------------------- funk
+
+const vs = (user_id: string, channel_id: string) => ({ user_id, channel_id, muted: false, deafened: false });
+const nameOf = (id: string) => (id === "a" ? "Anna" : id === "b" ? "Bert" : id);
+
+describe("voice state in the snapshot", () => {
+  it("tracks who is in which voice channel", () => {
+    let s = deepFreeze(snap());
+    s = applyDelta(s, { t: "voice_state", user_id: "a", state: vs("a", "h1") });
+    s = applyDelta(s, { t: "voice_state", user_id: "b", state: vs("b", "h1") });
+    expect(s.voice.map((v) => v.user_id)).toEqual(["a", "b"]);
+    s = applyDelta(s, { t: "voice_state", user_id: "a", state: { ...vs("a", "h2"), muted: true } });
+    expect(s.voice.find((v) => v.user_id === "a")).toEqual({ ...vs("a", "h2"), muted: true });
+    expect(s.voice.length).toBe(2);
+    s = applyDelta(s, { t: "voice_state", user_id: "a", state: null });
+    expect(s.voice.map((v) => v.user_id)).toEqual(["b"]);
+    s = applyDelta(s, { t: "member_left", user_id: "b" });
+    expect(s.voice).toEqual([]);
+    s = applyDelta(s, { t: "voice_state", user_id: "a", state: vs("a", "h1") });
+    s = applyDelta(s, { t: "channel_deleted", id: "h1" });
+    expect(s.voice).toEqual([]);
+  });
+  it("leaves voice-internal messages alone and reduce ignores voice events", () => {
+    const s = deepFreeze(snap());
+    expect(applyDelta(s, { t: "voice_peer_left", user_id: "b" })).toBe(s);
+    expect(applyDelta(s, { t: "voice_ended", reason: "superseded" })).toBe(s);
+    const views: Views = { sid: view(s) };
+    expect(reduce(views, { t: "voice", server_id: "sid", ev: { t: "interrupted" } })).toBe(views);
+  });
+  it("lists occupants sorted by name", () => {
+    const s = snap();
+    s.members = [member("a", [], true), member("b", [], true), member("c", [], true)];
+    s.members[0].name = "Zed";
+    s.members[1].name = "Anna";
+    s.members[2].name = "Mia";
+    s.voice = [vs("a", "h1"), vs("b", "h1"), vs("c", "h2")];
+    expect(occupantsOf(s, "h1").map((o) => o.member.name)).toEqual(["Anna", "Zed"]);
+    expect(occupantsOf(s, "h1")[0].state).toEqual(vs("b", "h1"));
+    expect(occupantsOf(s, "none")).toEqual([]);
+  });
+});
+
+describe("funkReducer", () => {
+  const ev = (e: VoiceEvent) => ({ t: "voice", serverId: "S", ev: e }) as const;
+  const joined = (): Funk => {
+    let f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1" }), nameOf);
+    return f!;
+  };
+  it("join → joined → interrupted → joined → left", () => {
+    let f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
+    expect(f).toEqual({
+      serverId: "S", channelId: "h1", state: "joining", udp: null, speaking: {}, keyMissing: {}, lossBad: false, notices: [],
+    });
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1" }), nameOf);
+    expect(f?.state).toBe("in");
+    f = funkReducer(f, ev({ t: "speaking", user_id: "b", on: true }), nameOf);
+    f = funkReducer(f, ev({ t: "interrupted" }), nameOf);
+    expect(f?.state).toBe("interrupted");
+    expect(f?.speaking).toEqual({});
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1" }), nameOf);
+    expect(f?.state).toBe("in");
+    f = funkReducer(f, ev({ t: "speaking", user_id: "b", on: true }), nameOf);
+    f = funkReducer(f, ev({ t: "left", reason: "left" }), nameOf);
+    expect(f).toBeNull();
+  });
+  it("speaking and key-missing follow the events", () => {
+    let f: Funk | null = joined();
+    f = funkReducer(f, ev({ t: "speaking", user_id: "b", on: true }), nameOf);
+    f = funkReducer(f, ev({ t: "key_missing", user_id: "c", missing: true }), nameOf);
+    f = funkReducer(f, ev({ t: "transport", udp: true }), nameOf);
+    f = funkReducer(f, ev({ t: "loss", bad: true }), nameOf);
+    expect(f).toMatchObject({ speaking: { b: true }, keyMissing: { c: true }, udp: true, lossBad: true });
+    f = funkReducer(f, ev({ t: "speaking", user_id: "b", on: false }), nameOf);
+    f = funkReducer(f, ev({ t: "key_missing", user_id: "c", missing: false }), nameOf);
+    f = funkReducer(f, ev({ t: "loss", bad: false }), nameOf);
+    expect(f).toMatchObject({ speaking: {}, keyMissing: {}, lossBad: false });
+    const again = funkReducer(f, ev({ t: "joined", channel_id: "h1" }), nameOf);
+    expect(again?.keyMissing).toEqual({});
+  });
+  it("ignores events of another server", () => {
+    const f = joined();
+    expect(funkReducer(f, { t: "voice", serverId: "OTHER", ev: { t: "left", reason: "left" } }, nameOf)).toBe(f);
+    expect(funkReducer(f, { t: "removed", serverId: "OTHER" }, nameOf)).toBe(f);
+    expect(funkReducer(null, ev({ t: "joined", channel_id: "h1" }), nameOf)).toBeNull();
+  });
+  it("mode change adds a notice with the member's name, at most five kept", () => {
+    let f: Funk | null = joined();
+    for (let i = 0; i < 7; i++) {
+      f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h1", e2e: i % 2 === 0, by: i === 6 ? "b" : "a" }), nameOf);
+    }
+    expect(f?.notices.length).toBe(5);
+    expect(f?.notices[4]).toBe(modeNotice(true, "Bert"));
+    expect(f?.notices[3]).toBe(modeNotice(false, "Anna"));
+  });
+  it("a failed join returns to null", () => {
+    const f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
+    expect(funkReducer(f, { t: "join_failed" }, nameOf)).toBeNull();
+    expect(funkReducer(joined(), { t: "removed", serverId: "S" }, nameOf)).toBeNull();
+  });
+  it("mode notices use the exact wording", () => {
+    expect(modeNotice(true, "Anna")).toBe("Anna hat den verschlüsselten Modus eingeschaltet. Der Server kann diesen Kanal nicht mehr mithören.");
+    expect(modeNotice(false, "Anna")).toBe("Anna hat den verschlüsselten Modus ausgeschaltet. Der Server kann diesen Kanal jetzt mithören.");
+  });
+  it("voiceLeftText", () => {
+    expect(voiceLeftText("left")).toBeNull();
+    expect(voiceLeftText("channel-deleted")).toBe("Der Kanal wurde gelöscht.");
+    expect(voiceLeftText("superseded")).toBe("Du hast dich an einem anderen Gerät angemeldet.");
+    expect(voiceLeftText("reset")).toBe("Der Kanal wurde neu gestartet. Bitte erneut betreten.");
+    expect(voiceLeftText("audio")).toBe(errorText("audio"));
+    expect(PERM.MANAGE_VOICE_ENCRYPTION).toBe(32768);
+  });
 });
