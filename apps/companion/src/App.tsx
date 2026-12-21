@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, emitTo } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
@@ -53,6 +53,36 @@ import {
   type OverlayPos,
   type OverlaySize,
 } from "./lib/overlay";
+import {
+  TALK_ALL,
+  assignBinding,
+  baseOf,
+  holdReducer,
+  loadTalkKeys,
+  removeTalkKey,
+  stolenNotice,
+  talkId,
+  talkTarget,
+  type Bindings,
+  type Slot,
+} from "./lib/talkkeys";
+
+// Fixed binding slots, their storage keys and how the shell is told about them.
+const FIXED_SLOTS: Slot[] = ["ptt", "ptt2", "chanPrev", "chanNext"];
+const SLOT_STORAGE: Record<Slot, string> = {
+  ptt: "sa.ptt",
+  ptt2: "sa.ptt2",
+  chanPrev: "sa.chanprev",
+  chanNext: "sa.channext",
+};
+function pushSlot(s: Slot, code: string) {
+  if (s === "ptt" || s === "ptt2") {
+    invoke("set_ptt_binding", { slot: s === "ptt" ? 0 : 1, code: code || null }).catch(() => {});
+  } else {
+    invoke("set_chan_binding", { slot: s === "chanPrev" ? 0 : 1, code: code || null }).catch(() => {});
+  }
+}
+const CAPTURE_HINT = "Drücke Taste / Maus / Gamepad…";
 
 const REPO = "cccdemon/RDOC-SquadLinkLite";
 
@@ -91,6 +121,9 @@ type Participant = {
   /// False while the peer-to-peer link to this member is down: no audio, no
   /// chat, no channel announces. Shown explicitly instead of a silently mute row.
   linked: boolean;
+  /// How I hear this member right now: via my home channel, because they talk
+  /// into my channel from outside, or because they talk to everyone.
+  heard: "home" | "channel" | "all" | null;
 };
 type ChatLine = { from: string; text: string };
 
@@ -378,6 +411,93 @@ export default function App() {
   });
   // null = idle; 0 or 1 = currently capturing a new binding for that slot.
   const [capturingSlot, setCapturingSlot] = useState<number | null>(null);
+  // Talk keys: talk id ("all" / "c:<canon>") → binding code. Persisted; the
+  // shell gets the whole list via `set_talk_keys` (effect below).
+  const [talk, setTalk] = useState<Record<string, string>>(() => {
+    try {
+      return loadTalkKeys(localStorage.getItem("sa.talkkeys"));
+    } catch {
+      return {};
+    }
+  });
+  // Held talk keys and chip hold buttons → the talk target sent to the engine.
+  const [holds, dispatchHold] = useReducer(holdReducer, { keys: [], chips: [] });
+  // Talk id whose key is being captured right now (null = none armed).
+  const [capturingTalk, setCapturingTalk] = useState<string | null>(null);
+  const capturingTalkRef = useRef<string | null>(null);
+  // Right-click menu on a channel chip / the "📢 Alle" chip.
+  const [talkMenu, setTalkMenu] = useState<{
+    id: string;
+    label: string;
+    x: number;
+    y: number;
+    deletable: boolean;
+    canon: string;
+  } | null>(null);
+  const talkMenuRef = useRef<HTMLDivElement>(null);
+  // Global hotkeys exist (Windows only) → offer key assignment at all.
+  const [globalHotkeys, setGlobalHotkeys] = useState(false);
+  // Current bindings for the once-registered listeners (no stale closures).
+  // Updated on every render AND immediately by applyBindings, so two binding
+  // events in a row never see the pre-first-event state.
+  const bindingsRef = useRef<Bindings>({ ptt: "", ptt2: "", chanPrev: "", chanNext: "", talk: {} });
+  bindingsRef.current = { ptt: pttBinding, ptt2: pttBinding2, chanPrev, chanNext, talk };
+  const SLOT_SETTER: Record<Slot, (v: string) => void> = {
+    ptt: setPttBinding,
+    ptt2: setPttBinding2,
+    chanPrev: setChanPrev,
+    chanNext: setChanNext,
+  };
+  // The one place bindings change: state, storage and shell for every fixed
+  // slot that differs; talk keys go to state, the `talk` effect pushes them.
+  const applyBindings = (prev: Bindings, next: Bindings) => {
+    bindingsRef.current = next;
+    for (const s of FIXED_SLOTS) {
+      if (prev[s] === next[s]) continue;
+      SLOT_SETTER[s](next[s]);
+      try {
+        if (next[s]) localStorage.setItem(SLOT_STORAGE[s], next[s]);
+        else localStorage.removeItem(SLOT_STORAGE[s]);
+      } catch { /* ignore */ }
+      pushSlot(s, next[s]);
+    }
+    if (JSON.stringify(prev.talk) !== JSON.stringify(next.talk)) setTalk(next.talk);
+  };
+  // Bind `code` to a fixed slot or a talk id through the collision rules. For
+  // a fixed slot the shell already stored `code` itself, so a refusal has to
+  // push the previous value back.
+  const assignKey = (target: Slot | string, code: string) => {
+    const prev = bindingsRef.current;
+    const r = assignBinding(prev, target, code);
+    if (!r.ok) {
+      if ((FIXED_SLOTS as string[]).includes(target)) pushSlot(target as Slot, prev[target as Slot]);
+      setLog(
+        r.reason === "ptt"
+          ? "Diese Taste gehört zur Sprechtaste (PTT) und kann nicht doppelt belegt werden."
+          : "Höchstens 16 Sprechtasten."
+      );
+      return;
+    }
+    applyBindings(prev, r.next);
+    const notice = stolenNotice(r.stolen);
+    if (notice) setLog(notice);
+  };
+  const assignKeyRef = useRef(assignKey);
+  assignKeyRef.current = assignKey;
+  // End a talk-key capture that bound nothing (menu gone, click elsewhere,
+  // Esc, disconnect, unmount) — an armed capture swallows the next key press.
+  const cancelTalkCapture = () => {
+    if (capturingTalkRef.current === null) return;
+    capturingTalkRef.current = null;
+    setCapturingTalk(null);
+    invoke("cancel_talk_capture").catch(() => {});
+  };
+  const startTalkCapture = (id: string) => {
+    setTalkMenu(null);
+    capturingTalkRef.current = id;
+    setCapturingTalk(id);
+    invoke("start_talk_capture", { id }).catch(() => {});
+  };
   // Auto-duck other apps (game etc.) while subraum voice is active (Windows).
   const [duckOthers, setDuckOthers] = useState<boolean>(() => {
     try {
@@ -456,6 +576,9 @@ export default function App() {
       if (nv) {
         setLatched(false);
         invoke("set_transmit", { on: false }).catch(() => {});
+        // Mute locks every talk key too; a key still down after unmute stays
+        // silent until it is pressed again.
+        dispatchHold({ t: "mute" });
       }
       return nv;
     });
@@ -654,16 +777,12 @@ export default function App() {
       lastDown = now;
       invoke("set_transmit", { on: true }).catch(() => {});
     });
+    // The shell has already stored the new code; assignKey checks collisions
+    // and pushes the old value back on refusal.
     const offBound = listen<{ slot: number; code: string }>("ptt-bound", (e) => {
       const { slot, code } = e.payload;
       setCapturingSlot(null);
-      if (slot === 1) {
-        setPttBinding2(code);
-        try { localStorage.setItem("sa.ptt2", code); } catch { /* ignore */ }
-      } else {
-        setPttBinding(code);
-        try { localStorage.setItem("sa.ptt", code); } catch { /* ignore */ }
-      }
+      assignKeyRef.current(slot === 1 ? "ptt2" : "ptt", code);
     });
     return () => {
       offPtt.then((f) => f());
@@ -803,9 +922,8 @@ export default function App() {
     const offCycle = listen<number>("chan-cycle", (e) => cycleRef.current(e.payload));
     const offBound = listen<{ slot: number; code: string }>("chan-bound", (e) => {
       const { slot, code } = e.payload;
-      if (slot === 0) { setChanPrev(code); try { localStorage.setItem("sa.chanprev", code); } catch { /* ignore */ } }
-      else { setChanNext(code); try { localStorage.setItem("sa.channext", code); } catch { /* ignore */ } }
       setCapturingChan(null);
+      assignKeyRef.current(slot === 0 ? "chanPrev" : "chanNext", code);
     });
     // A freshly-created overlay window announces itself → send current state.
     const offReady = listen("overlay-ready", () => {
@@ -876,20 +994,168 @@ export default function App() {
     invoke("start_chan_capture", { slot }).catch(() => {});
   };
   const clearChan = (slot: number) => {
-    if (slot === 0) { setChanPrev(""); try { localStorage.removeItem("sa.chanprev"); } catch { /* ignore */ } }
-    else { setChanNext(""); try { localStorage.removeItem("sa.channext"); } catch { /* ignore */ } }
+    const prev = bindingsRef.current;
+    applyBindings(prev, { ...prev, [slot === 0 ? "chanPrev" : "chanNext"]: "" });
     setCapturingChan(null);
-    invoke("set_chan_binding", { slot, code: null }).catch(() => {});
   };
   const rebindPtt = (slot: number) => {
     setCapturingSlot(slot);
     invoke("start_ptt_capture", { slot }).catch(() => {});
   };
   const clearPtt2 = () => {
-    setPttBinding2("");
+    const prev = bindingsRef.current;
+    applyBindings(prev, { ...prev, ptt2: "" });
     setCapturingSlot(null);
-    invoke("set_ptt_binding", { slot: 1, code: null }).catch(() => {});
-    try { localStorage.removeItem("sa.ptt2"); } catch { /* ignore */ }
+  };
+
+  // ── Talk keys: talk into another channel / to everyone ──────────────────────
+  useEffect(() => {
+    invoke<boolean>("has_global_hotkeys").then(setGlobalHotkeys).catch(() => {});
+  }, []);
+  // The shell keeps no talk keys of its own: push the whole list on start and
+  // on every change, and persist it.
+  useEffect(() => {
+    invoke("set_talk_keys", { keys: Object.entries(talk).map(([id, code]) => ({ id, code })) }).catch(() => {});
+    try { localStorage.setItem("sa.talkkeys", JSON.stringify(talk)); } catch { /* ignore */ }
+  }, [talk]);
+  useEffect(() => {
+    const offKey = listen<{ id: string; down: boolean }>("talk-key", (e) => {
+      const { id, down } = e.payload;
+      // Muted: talk keys are locked, like PTT. Releases always pass.
+      if (down && micMutedRef.current) return;
+      dispatchHold({ t: "key", id, down });
+    });
+    const offBound = listen<{ id: string; code: string | null }>("talk-bound", (e) => {
+      const { id, code } = e.payload;
+      // A capture we already cancelled (click elsewhere raced the key) binds nothing.
+      if (capturingTalkRef.current !== id) return;
+      capturingTalkRef.current = null;
+      setCapturingTalk(null);
+      if (code === null) return; // Esc
+      // A plain left click is "click elsewhere", never a talk key: it would
+      // make every click in the app talk.
+      if (baseOf(code) === "Mouse:Left") return;
+      assignKeyRef.current(id, code);
+    });
+    // Chip holds die with focus (pointer-up may never arrive); held global
+    // keys keep working, they are reported by the shell.
+    const onBlur = () => {
+      dispatchHold({ t: "blur" });
+      setTalkMenu(null);
+    };
+    window.addEventListener("blur", onBlur);
+    return () => {
+      offKey.then((f) => f());
+      offBound.then((f) => f());
+      window.removeEventListener("blur", onBlur);
+      // Unmount must not leave a capture armed in the shell.
+      if (capturingTalkRef.current !== null) {
+        capturingTalkRef.current = null;
+        invoke("cancel_talk_capture").catch(() => {});
+      }
+    };
+  }, []);
+  // Chip hold buttons: pointer id → talk id. A window-level release (below)
+  // catches a button that unmounted or got disabled while held.
+  const chipPointers = useRef(new Map<number, string>());
+  // Every (re)connect and every disconnect starts from no holds; a disconnect
+  // also drops the menu and any armed capture.
+  useEffect(() => {
+    dispatchHold({ t: "reset" });
+    chipPointers.current.clear();
+    if (!connected) {
+      setTalkMenu(null);
+      cancelTalkCapture();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected]);
+  // The effective target: also decides which chips light up, so a muted or
+  // dormant hold (channel not in this session) does not.
+  const effTarget = talkTarget(holds, dedupeChannels([...sessionChannels, myChannel]), micMuted);
+  const lastTargetRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!connected) {
+      lastTargetRef.current = null; // first target after connect is always sent
+      return;
+    }
+    const json = JSON.stringify(effTarget);
+    if (json === lastTargetRef.current) return;
+    lastTargetRef.current = json;
+    invoke("set_talk_targets", effTarget).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [holds, sessionChannels, myChannel, micMuted, connected]);
+  useEffect(() => {
+    const release = (e: PointerEvent) => {
+      const id = chipPointers.current.get(e.pointerId);
+      if (id === undefined) return;
+      chipPointers.current.delete(e.pointerId);
+      dispatchHold({ t: "chip", id, down: false });
+    };
+    window.addEventListener("pointerup", release);
+    window.addEventListener("pointercancel", release);
+    return () => {
+      window.removeEventListener("pointerup", release);
+      window.removeEventListener("pointercancel", release);
+    };
+  }, []);
+  const chipRelease = (e: ReactPointerEvent<HTMLButtonElement>, id: string) => {
+    chipPointers.current.delete(e.pointerId);
+    dispatchHold({ t: "chip", id, down: false });
+  };
+  const holdProps = (id: string) => ({
+    onPointerDown: (e: ReactPointerEvent<HTMLButtonElement>) => {
+      if (e.button !== 0) return; // right button opens the menu, it does not talk
+      try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
+      chipPointers.current.set(e.pointerId, id);
+      dispatchHold({ t: "chip", id, down: true });
+    },
+    onPointerUp: (e: ReactPointerEvent<HTMLButtonElement>) => chipRelease(e, id),
+    onPointerCancel: (e: ReactPointerEvent<HTMLButtonElement>) => chipRelease(e, id),
+    onLostPointerCapture: (e: ReactPointerEvent<HTMLButtonElement>) => chipRelease(e, id),
+    // No native menu on a hold button; the event still bubbles to the chip
+    // wrapper, which opens ours (Windows).
+    onContextMenu: (e: ReactMouseEvent) => e.preventDefault(),
+    disabled: micMuted || !connected,
+  });
+  // Menu: closes on a pointer-down outside it and on Esc (blur: see above).
+  useEffect(() => {
+    if (!talkMenu) return;
+    const onDown = (e: PointerEvent) => {
+      if (talkMenuRef.current?.contains(e.target as Node)) return;
+      setTalkMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTalkMenu(null);
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [talkMenu]);
+  // Capture armed: a click anywhere or Esc in the window cancels it.
+  useEffect(() => {
+    if (capturingTalk === null) return;
+    const onDown = () => cancelTalkCapture();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") cancelTalkCapture();
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [capturingTalk]);
+  const openTalkMenu = (
+    e: ReactMouseEvent,
+    m: { id: string; label: string; deletable: boolean; canon: string }
+  ) => {
+    e.preventDefault();
+    if (!globalHotkeys) return;
+    setTalkMenu({ ...m, x: e.clientX, y: e.clientY });
   };
   // Duck other apps while I transmit or any peer is speaking; restore on silence.
   const duckActive = duckOthers && (transmitting || participants.some((p) => !p.you && p.speaking));
@@ -1751,6 +2017,22 @@ PIN: ${sessionInfo.pin}`);
           <div className="hsec">📻 Kanal · {myChannel}</div>
           <div className="chanbar">
             <div className="chanchips">
+              {/* Talk to everyone: the chip itself is the hold button. */}
+              <span
+                className="chanchipwrap"
+                onContextMenu={(e) => openTalkMenu(e, { id: TALK_ALL, label: "📢 Alle", deletable: false, canon: "" })}
+              >
+                <button
+                  className={`chanchip talkall ${effTarget.all ? "talking" : ""}`}
+                  {...holdProps(TALK_ALL)}
+                  title="Gedrückt halten: an alle im Raum sprechen"
+                  aria-label="An alle sprechen (gedrückt halten)"
+                >
+                  {capturingTalk === TALK_ALL
+                    ? CAPTURE_HINT
+                    : `📢 Alle${talk[TALK_ALL] ? ` · ${pttLabel(talk[TALK_ALL])}` : ""}`}
+                </button>
+              </span>
               {(() => {
                 // Live occupancy per channel (canonical key → count).
                 const counts = participants.reduce<Record<string, number>>((m, p) => {
@@ -1772,14 +2054,30 @@ PIN: ${sessionInfo.pin}`);
                   // Deletable only when EMPTY (nobody on it — count includes me)
                   // and not the base channel (the default is permanent).
                   const deletable = c.count === 0 && c.canon !== canonChannel(DEFAULT_CHANNEL);
+                  const id = talkId(c.label);
+                  const key = talk[id];
                   return (
-                    <span key={c.canon} className="chanchipwrap">
+                    <span
+                      key={c.canon}
+                      className="chanchipwrap"
+                      onContextMenu={(e) => openTalkMenu(e, { id, label: c.label, deletable, canon: c.canon })}
+                    >
                       <button
-                        className={`chanchip ${isMine ? "active" : ""}`}
+                        className={`chanchip ${isMine ? "active" : ""} ${effTarget.channels.includes(c.canon) ? "talking" : ""}`}
                         onClick={() => switchChannel(c.label)}
                         title={`Auf Kanal "${c.label}" wechseln`}
                       >
-                        {c.label} · {c.count}
+                        {capturingTalk === id
+                          ? CAPTURE_HINT
+                          : `${c.label} · ${c.count}${key ? ` · ${pttLabel(key)}` : ""}`}
+                      </button>
+                      <button
+                        className="chantalk"
+                        {...holdProps(id)}
+                        title={`Gedrückt halten: in Kanal "${c.label}" sprechen`}
+                        aria-label={`In Kanal ${c.label} sprechen (gedrückt halten)`}
+                      >
+                        🎙
                       </button>
                       {deletable && (
                         <button
@@ -1796,6 +2094,56 @@ PIN: ${sessionInfo.pin}`);
                 });
               })()}
             </div>
+            {talkMenu && globalHotkeys && (
+              <div
+                ref={talkMenuRef}
+                className="chanmenu"
+                role="menu"
+                style={{
+                  left: Math.max(0, Math.min(talkMenu.x, window.innerWidth - 220)),
+                  top: Math.max(0, Math.min(talkMenu.y, window.innerHeight - 120)),
+                }}
+                onContextMenu={(e) => e.preventDefault()}
+              >
+                <button
+                  role="menuitem"
+                  title={`Eine Taste, Maus- oder Gamepad-Taste belegen, die in „${talkMenu.label}“ spricht`}
+                  aria-label={`Sprechtaste für ${talkMenu.label} zuweisen`}
+                  onClick={() => startTalkCapture(talkMenu.id)}
+                >
+                  Sprechtaste zuweisen…
+                </button>
+                {talk[talkMenu.id] && (
+                  <button
+                    role="menuitem"
+                    title={`Sprechtaste ${pttLabel(talk[talkMenu.id])} entfernen`}
+                    aria-label={`Sprechtaste für ${talkMenu.label} entfernen`}
+                    onClick={() => {
+                      const id = talkMenu.id;
+                      setTalkMenu(null);
+                      const prev = bindingsRef.current;
+                      applyBindings(prev, removeTalkKey(prev, id));
+                    }}
+                  >
+                    Sprechtaste entfernen
+                  </button>
+                )}
+                {talkMenu.deletable && (
+                  <button
+                    role="menuitem"
+                    title={`Kanal „${talkMenu.label}“ entfernen`}
+                    aria-label={`Kanal ${talkMenu.label} entfernen`}
+                    onClick={() => {
+                      const canon = talkMenu.canon;
+                      setTalkMenu(null);
+                      deleteChannel(canon);
+                    }}
+                  >
+                    Kanal entfernen
+                  </button>
+                )}
+              </div>
+            )}
             <form
               className="channew"
               onSubmit={(e) => {
@@ -1819,14 +2167,19 @@ PIN: ${sessionInfo.pin}`);
           <div className="peerlist">
           {participants.map((p) => {
             const sameChan = canonChannel(p.channel) === canonChannel(myChannel);
+            // Someone outside my channel talking to me: not dimmed while it lasts.
+            const heard = !p.you && !sameChan && (p.heard === "channel" || p.heard === "all") ? p.heard : null;
             return (
-            <div key={p.user_id} className={`peer ${p.speaking ? "speaking" : ""} ${sameChan ? "" : "offchannel"} ${p.you || p.linked ? "" : "unlinked"}`}>
+            <div key={p.user_id} className={`peer ${p.speaking ? "speaking" : ""} ${sameChan || heard ? "" : "offchannel"} ${p.you || p.linked ? "" : "unlinked"}`}>
               <div className="peerhead">
                 <span className={`talk ${p.speaking ? "on" : ""}`} />
                 <span className="pname">
                   {p.name}
                   {p.you && <span className="me"> (du)</span>}
                 </span>
+                {heard && (
+                  <span className="badge heard">{heard === "all" ? "📢 an alle" : "➜ an euren Kanal"}</span>
+                )}
                 <span className={`badge chan ${sameChan ? "same" : "other"}`} title={`Kanal: ${p.channel}`}>
                   📻 {p.channel}
                 </span>

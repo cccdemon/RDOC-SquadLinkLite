@@ -236,6 +236,34 @@ section { background: var(--bg); padding: 14px 16px; display: flex; flex-directi
   background: var(--panel); border: 1px solid var(--line); color: var(--dim);
 }
 .chandel:hover { border-color: var(--err); color: var(--err); }
+/* Talking into this target right now (held key or hold button). Copper is
+   the transmit colour, same as the live PTT button. */
+.chanchip.talking { background: var(--copper); border-color: var(--copper); color: var(--space); }
+.chanchip:disabled { cursor: default; opacity: 0.5; }
+/* Hold-to-talk button beside a channel chip. */
+.chantalk {
+  width: 22px; height: 22px; line-height: 1; padding: 0; cursor: pointer;
+  border-radius: 50%; font-size: 11px;
+  background: var(--panel); border: 1px solid var(--line); color: var(--dim);
+  touch-action: none; user-select: none;
+}
+.chantalk:hover:not(:disabled) { border-color: var(--copper); }
+.chantalk:active:not(:disabled) { background: var(--copper); border-color: var(--copper); }
+.chantalk:disabled { cursor: default; opacity: 0.4; }
+.chanchip.talkall { touch-action: none; user-select: none; }
+/* Right-click menu on a channel chip / the "📢 Alle" chip. */
+.chanmenu {
+  position: fixed; z-index: 60; min-width: 180px;
+  display: flex; flex-direction: column; padding: 4px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+}
+.chanmenu button {
+  text-align: left; padding: 6px 10px; border: 0; border-radius: 4px; cursor: pointer;
+  background: transparent; color: var(--txt); font-family: var(--sans); font-size: 12px;
+}
+.chanmenu button:hover, .chanmenu button:focus-visible { background: var(--fill); }
+/* Roster: someone outside my channel talking into it / to everyone. */
+.badge.heard { color: var(--copper); border: 1px solid var(--copper); margin-left: 6px; }
 
 /* ── Channel overlay window (separate transparent, click-through window) ── */
 .overlay-mode, .overlay-mode body, .overlay-mode #root {
