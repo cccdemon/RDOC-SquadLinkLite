@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use singularity_protocol::ServerMsg;
+use singularity_protocol::{Member, ServerMsg};
 use tokio::sync::mpsc;
 
 /// Identifies one connection, so a superseded connection's cleanup cannot
@@ -74,6 +74,26 @@ impl Hub {
         }
         g.send_except(user_id, msg);
         true
+    }
+
+    /// Tells everyone else about a newly registered member, under one lock.
+    /// If `id` is current and unannounced this is the user's arrival: sent
+    /// with `online: true` and the entry is marked announced (returns true).
+    /// Otherwise the member still has to become known, so it is sent with
+    /// `online` = whatever the hub holds at this moment (returns false).
+    pub fn announce_member(&self, id: ConnId, mut member: Member) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let arrival = match g.conns.get_mut(&member.user_id) {
+            Some(e) if e.id == id && !e.announced => {
+                e.announced = true;
+                true
+            }
+            _ => false,
+        };
+        member.online = arrival || g.conns.contains_key(&member.user_id);
+        let user_id = member.user_id.clone();
+        g.send_except(&user_id, &ServerMsg::MemberUpserted { member });
+        arrival
     }
 
     /// Removes it only if `id` is still the current connection. Returns true if the user went offline.
@@ -218,6 +238,71 @@ mod tests {
         assert_eq!(rw.try_recv().unwrap(), online("a"));
         assert!(rw.try_recv().is_err());
         assert!(hub.is_online("a"));
+    }
+
+    fn member(id: &str) -> Member {
+        Member { user_id: id.into(), name: id.into(), sign_pub: String::new(), kem_pub: String::new(), online: false, roles: vec![] }
+    }
+
+    fn upserted_online(rx: &mut mpsc::UnboundedReceiver<ServerMsg>) -> bool {
+        match rx.try_recv().unwrap() {
+            ServerMsg::MemberUpserted { member } => member.online,
+            other => panic!("expected MemberUpserted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn announce_member_is_the_arrival_when_current() {
+        let hub = Hub::new();
+        let (tw, mut rw) = chan();
+        hub.attach("w", tw);
+        let (ta, mut ra) = chan();
+        let (id, _) = hub.attach("a", ta);
+        assert!(hub.announce_member(id, member("a")));
+        assert!(upserted_online(&mut rw));
+        assert!(ra.try_recv().is_err(), "not sent to the member itself");
+        assert!(!hub.announce("a", id, &online("a")), "the arrival is announced once");
+        assert!(hub.detach_offline("a", id));
+        assert_eq!(rw.try_recv().unwrap(), ServerMsg::Presence { user_id: "a".into(), online: false });
+    }
+
+    /// A superseded registration's MemberUpserted carries the hub state at
+    /// the moment it is sent: online while a successor is attached ...
+    #[test]
+    fn superseded_registration_reports_online_while_a_successor_is_attached() {
+        let hub = Hub::new();
+        let (tw, mut rw) = chan();
+        hub.attach("w", tw);
+        let (t2, _r2) = chan();
+        let (t3, _r3) = chan();
+        let (a2, _) = hub.attach("a", t2);
+        let (a3, _) = hub.attach("a", t3);
+        assert!(hub.announce("a", a3, &online("a")));
+        assert_eq!(rw.try_recv().unwrap(), online("a"));
+        assert!(!hub.announce_member(a2, member("a")));
+        assert!(upserted_online(&mut rw));
+        // ... and the successor leaving afterwards still ends offline, in order.
+        assert!(hub.detach_offline("a", a3));
+        assert_eq!(rw.try_recv().unwrap(), ServerMsg::Presence { user_id: "a".into(), online: false });
+    }
+
+    /// ... and offline once the successor is gone.
+    #[test]
+    fn superseded_registration_reports_offline_after_the_successor_left() {
+        let hub = Hub::new();
+        let (tw, mut rw) = chan();
+        hub.attach("w", tw);
+        let (t2, _r2) = chan();
+        let (t3, _r3) = chan();
+        let (a2, _) = hub.attach("a", t2);
+        let (a3, _) = hub.attach("a", t3);
+        assert!(hub.announce("a", a3, &online("a")));
+        assert!(hub.detach_offline("a", a3));
+        let _ = rw.try_recv();
+        let _ = rw.try_recv();
+        assert!(!hub.announce_member(a2, member("a")));
+        assert!(!upserted_online(&mut rw));
+        assert!(rw.try_recv().is_err());
     }
 
     #[test]

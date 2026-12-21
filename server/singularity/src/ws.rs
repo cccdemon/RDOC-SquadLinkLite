@@ -493,6 +493,12 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
         close(&mut sink, &mut stream).await;
     } else {
         drop(guard);
+        // The member exists in the DB even though its Welcome failed: the
+        // others still learn about it (a later login only sends Presence).
+        // If this was the arrival, the detach below announces the departure.
+        if let Joined::Registered(member) = joined {
+            st.hub.announce_member(conn_id, member);
+        }
     }
 
     if st.hub.detach_offline(&user_id, conn_id) {
@@ -506,18 +512,13 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
 /// Tells the others about this connection, after its Welcome. The hub decides
 /// atomically whether the user's arrival still has to be announced: a
 /// supersede before the predecessor announced hands that duty to this
-/// connection, and a supersede after it is no presence change at all.
+/// connection, and a supersede after it is no presence change at all. A new
+/// registration is always made known (as `MemberUpserted`, with `online` read
+/// under the same lock), even when its connection was superseded already.
 fn announce(hub: &Hub, user_id: &str, conn_id: ConnId, joined: Joined) {
     match joined {
-        Joined::Registered(mut member) => {
-            member.online = true;
-            let msg = ServerMsg::MemberUpserted { member: member.clone() };
-            if !hub.announce(user_id, conn_id, &msg) {
-                // Already superseded: the successor announces presence, but
-                // the others still need to learn the member exists.
-                member.online = hub.is_online(user_id);
-                hub.broadcast_except(user_id, &ServerMsg::MemberUpserted { member });
-            }
+        Joined::Registered(member) => {
+            hub.announce_member(conn_id, member);
         }
         Joined::LoggedIn(_) => {
             hub.announce(user_id, conn_id, &ServerMsg::Presence { user_id: user_id.to_string(), online: true });
