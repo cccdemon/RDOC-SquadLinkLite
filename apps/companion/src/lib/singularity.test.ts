@@ -6,12 +6,16 @@ import {
   buildTree,
   cleanName,
   dropTarget,
+  encryptionItem,
   errorPayload,
   errorText,
   fileErrorText,
   fingerprintOf,
   funkReducer,
+  funkStatusLabel,
   hasOwner,
+  meshConnectErrorText,
+  occupantTags,
   inviteLink,
   kindLabel,
   modeNotice,
@@ -58,7 +62,7 @@ const snap = (): Snapshot => ({
   categories: [cat("c1", 0)],
   channels: [chan("h1", "c1")],
   roles: [
-    { id: "owner", name: "Owner", perms: 32767, builtin: true },
+    { id: "owner", name: "Owner", perms: 65535, builtin: true },
     { id: "member", name: "Member", perms: 3, builtin: true },
   ],
   members: [member("a", ["owner"], true), member("b", ["member"], false)],
@@ -262,7 +266,7 @@ describe("applyDelta / reduce", () => {
 describe("perms", () => {
   it("computes the OR of the role perms", () => {
     const s = snap();
-    expect(permsOf(s, "a")).toBe(32767);
+    expect(permsOf(s, "a")).toBe(65535);
     expect(permsOf(s, "b")).toBe(3);
     expect(permsOf(s, "b")).toBe(PERM.SEE_CHANNEL | PERM.JOIN);
     expect(permsOf(s, "nobody")).toBe(0);
@@ -531,6 +535,19 @@ describe("funkReducer", () => {
     expect(f?.notices[4]).toBe(modeNotice(true, "Bert"));
     expect(f?.notices[3]).toBe(modeNotice(false, "Anna"));
   });
+  it("ignores a mode change of another channel", () => {
+    const f = joined();
+    expect(funkReducer(f, ev({ t: "mode_changed", channel_id: "h2", e2e: true, by: "a" }), nameOf)).toBe(f);
+  });
+  it("dismisses one notice by index", () => {
+    let f: Funk | null = joined();
+    f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h1", e2e: true, by: "a" }), nameOf);
+    f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h1", e2e: false, by: "b" }), nameOf);
+    f = funkReducer(f, { t: "dismiss_notice", index: 0 }, nameOf);
+    expect(f?.notices).toEqual([modeNotice(false, "Bert")]);
+    expect(funkReducer(f, { t: "dismiss_notice", index: 5 }, nameOf)).toBe(f);
+    expect(funkReducer(null, { t: "dismiss_notice", index: 0 }, nameOf)).toBeNull();
+  });
   it("a failed join returns to null", () => {
     const f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
     expect(funkReducer(f, { t: "join_failed" }, nameOf)).toBeNull();
@@ -547,5 +564,44 @@ describe("funkReducer", () => {
     expect(voiceLeftText("reset")).toBe("Der Kanal wurde neu gestartet. Bitte erneut betreten.");
     expect(voiceLeftText("audio")).toBe(errorText("audio"));
     expect(PERM.MANAGE_VOICE_ENCRYPTION).toBe(32768);
+  });
+});
+
+describe("funk view helpers", () => {
+  const base = (): Funk => funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf)!;
+  it("funkStatusLabel names the transport", () => {
+    const f = base();
+    expect(funkStatusLabel(f)).toBe("Verbinde…");
+    expect(funkStatusLabel({ ...f, state: "in", udp: null })).toBe("Verbinde…");
+    expect(funkStatusLabel({ ...f, state: "in", udp: true })).toBe("UDP");
+    expect(funkStatusLabel({ ...f, state: "in", udp: false })).toBe("Rückfall");
+    expect(funkStatusLabel({ ...f, state: "interrupted", udp: true })).toBe("Unterbrochen");
+    expect(funkStatusLabel({ ...f, state: "joining", udp: true })).toBe("Verbinde…");
+  });
+  it("encryptionItem needs the right and a voice channel", () => {
+    const voice = chan("h1", "c1");
+    expect(encryptionItem(PERM.MANAGE_CHANNELS | PERM.JOIN, voice)).toBeNull();
+    expect(encryptionItem(PERM.MANAGE_VOICE_ENCRYPTION, { ...voice, kind: "text" })).toBeNull();
+    expect(encryptionItem(PERM.MANAGE_VOICE_ENCRYPTION, voice)).toEqual({
+      label: "Verschlüsselten Modus einschalten",
+      on: true,
+      checked: false,
+    });
+    expect(encryptionItem(65535, { ...voice, e2e: true })).toEqual({
+      label: "Verschlüsselten Modus ausschalten",
+      on: false,
+      checked: true,
+    });
+  });
+  it("occupantTags lists the states in a fixed order", () => {
+    expect(occupantTags(vs("a", "h1"), false)).toEqual([]);
+    expect(occupantTags({ ...vs("a", "h1"), muted: true }, false)).toEqual(["Mikro aus"]);
+    expect(occupantTags({ ...vs("a", "h1"), muted: true, deafened: true }, true)).toEqual(["Mikro aus", "Ton aus", "Schlüssel fehlt"]);
+    expect(occupantTags(vs("a", "h1"), true)).toEqual(["Schlüssel fehlt"]);
+  });
+  it("meshConnectErrorText explains funk-active and passes everything else through", () => {
+    expect(meshConnectErrorText("funk-active")).toBe("Du bist noch in einem Funk-Kanal auf einem Server.");
+    expect(meshConnectErrorText(new Error("Falsche PIN"))).toBe("Error: Falsche PIN");
+    expect(meshConnectErrorText("Server 500")).toBe("Server 500");
   });
 });

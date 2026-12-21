@@ -216,3 +216,43 @@
 .sg-inv.off { color: var(--dim); }
 .sg-invmeta { flex: 1; min-width: 0; display: flex; flex-direction: column; font-family: var(--mono); font-size: 11px; }
 .sg-invstate { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.07em; }
+
+/* ── Funk: voice rows with their occupants, the "Im Funk" bar. ── */
+.sg-ch.sg-voice { flex-wrap: wrap; }
+.sg-ch.in { border-color: var(--patina); }
+.sg-kind.sg-e2e { color: var(--patina); border-color: var(--patina); width: auto; }
+.sg-count { margin-left: auto; padding-right: 4px; font-family: var(--mono); font-size: 11px; color: var(--dim); flex: none; }
+.sg-occs { flex-basis: 100%; min-width: 0; list-style: none; margin: 0; padding: 0 9px 6px 14px; display: flex; flex-direction: column; gap: 2px; }
+.sg-occ { display: flex; align-items: baseline; gap: 6px; font-size: 12px; min-width: 0; overflow: hidden; }
+.sg-occmark { font-family: var(--mono); font-size: 9px; color: var(--dim); flex: none; }
+.sg-occname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg-occ.spk .sg-occname { color: var(--ok); }
+.sg-spk { color: var(--ok); font-size: 11px; flex: none; }
+.sg-occtag { font-family: var(--mono); font-size: 10px; color: var(--dim); white-space: nowrap; flex: none; }
+.sg-occtag.bad { color: var(--warn); }
+/* Right after the name; the role tag and fingerprint keep their places. */
+.badge.sg-vc { color: var(--dim); border: 1px solid var(--line); margin-left: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.sg-funkbar {
+  flex: none; display: flex; flex-direction: column; gap: 8px;
+  padding: 8px 14px; border-top: 1px solid var(--line); background: var(--bg);
+}
+.sg-funkrow { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.sg-funkwhere { flex: 1; min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg-funkwhere b { font-weight: 600; }
+.sg-funkpath { color: var(--patina); font-size: 11px; }
+.sg-funkpath.warn { color: var(--warn); }
+.sg-funkpath.bad { color: var(--err); }
+.sg-funkbar .sg-btnrow { gap: 6px; }
+/* Toggle buttons carry their state as a word (AN / AUS), like menu toggles. */
+.btn.sg-tog i, .btn.sg-talk i { font-style: normal; font-family: var(--mono); font-size: 10px; font-weight: 400; margin-left: 4px; }
+.btn.sg-tog i { color: var(--dim); }
+.btn.sg-tog.on { border-color: var(--warn); }
+.btn.sg-tog.on i { color: var(--warn); }
+/* Hold to talk: the one Copper element of the bar, filled while sending. */
+.btn.sg-talk { background: transparent; border-color: var(--copper); color: var(--copper); user-select: none; touch-action: none; }
+.btn.sg-talk:hover:not(:disabled) { background: var(--fill); border-color: var(--copper); }
+.btn.sg-talk.live, .btn.sg-talk.live:hover:not(:disabled) { background: var(--copper); border-color: var(--copper); color: var(--space); }
+.btn.sg-talk:disabled { opacity: 0.5; cursor: default; }
+.sg-notice.sg-notice-row { flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; }
+.sg-notice.sg-notice-row .err.sg-err { margin-top: 0; }

@@ -3,18 +3,27 @@
 // tree also offers creating, renaming, deleting and reordering — by drag and
 // drop and, for keyboard users, by "Nach oben" / "Nach unten" in the row menu.
 //
+// Voice rows (FUNK) list the members standing in them, for every member of
+// the server. A click on one enters it; who is speaking and whose key is
+// missing is only known for my own channel.
+//
 // The tree only ever renders the server's state: a move or rename sends a
 // request and waits for the server's event; nothing is reordered locally.
 
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
   dropTarget,
+  encryptionItem,
   kindLabel,
+  occupantsOf,
+  occupantTags,
   type Category,
   type Channel,
   type ClientMsg,
   type DragItem,
+  type Funk,
   type ServerMsg,
+  type Snapshot,
   type TreeCategory,
 } from "../lib/singularity";
 import { ErrorLine, Menu, Modal, NameDialog, asCode, useAlive, type MenuItem } from "./common";
@@ -41,11 +50,20 @@ export function ChannelTree(props: {
    *  certificate change) nothing is known, so "no channels" is not said. */
   loaded: boolean;
   canManage: boolean;
+  /** My permission bits, 0 while offline: the encryption-mode item in a voice
+   *  channel's menu needs MANAGE_VOICE_ENCRYPTION, not MANAGE_CHANNELS. */
+  perms: number;
   selected: string | null;
   onSelect(channelId: string): void;
+  /** Occupants of the voice channels come from here. */
+  snapshot: Snapshot | null;
+  /** My voice session if it is on this server. */
+  funk: Funk | null;
+  /** A click on a voice row. */
+  onVoice(channelId: string): void;
   request: Request;
 }) {
-  const { tree, canManage, selected, request } = props;
+  const { tree, canManage, perms, selected, request, funk } = props;
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [menu, setMenu] = useState<{
     at: { x: number; y: number };
@@ -61,7 +79,7 @@ export function ChannelTree(props: {
   // A menu was built from the tree and rights it was opened with: once either
   // changes (the parent memoises `tree` per snapshot), its entries may be
   // stale, so close it.
-  useEffect(() => setMenu(null), [tree, canManage]);
+  useEffect(() => setMenu(null), [tree, canManage, perms]);
   // Drag state never outlives the tree.
   useEffect(
     () => () => {
@@ -120,6 +138,19 @@ export function ChannelTree(props: {
     return items;
   };
 
+  /** Everything a channel row offers: the encryption mode (with its own
+   *  right, so also for members who cannot manage channels), then the
+   *  management entries. */
+  const rowItems = (ci: number, ch: Channel, j: number): MenuItem[] => {
+    const items: MenuItem[] = [];
+    const enc = encryptionItem(perms, ch);
+    if (enc) {
+      items.push({ label: enc.label, checked: enc.checked, onSelect: () => send({ t: "set_voice_encryption", channel_id: ch.id, on: enc.on }) });
+    }
+    if (canManage) items.push(...channelItems(ci, ch, j));
+    return items;
+  };
+
   /** The ⋯ button toggles: pressing it while its own menu is open closes it. */
   const toggleMenu = (e: ReactMouseEvent<HTMLElement>, items: () => MenuItem[], label: string) => {
     const anchor = e.currentTarget;
@@ -131,9 +162,10 @@ export function ChannelTree(props: {
     setMenu({ at: { x: r.left, y: r.bottom + 2 }, items: items(), label, anchor });
   };
   const onContext = (e: ReactMouseEvent, items: () => MenuItem[], label: string) => {
-    if (!canManage) return;
+    const list = items();
+    if (list.length === 0) return;
     e.preventDefault();
-    setMenu({ at: { x: e.clientX, y: e.clientY }, items: items(), label, anchor: null });
+    setMenu({ at: { x: e.clientX, y: e.clientY }, items: list, label, anchor: null });
   };
 
   // ---------------------------------------------------------- drag and drop
@@ -272,7 +304,7 @@ export function ChannelTree(props: {
           <div
             className={`sg-cat${dropClass("category", t.category.id)}`}
             {...dragProps({ kind: "category", id: t.category.id })}
-            onContextMenu={(e) => onContext(e, () => categoryItems(t, ci), t.category.name)}
+            onContextMenu={(e) => onContext(e, () => (canManage ? categoryItems(t, ci) : []), t.category.name)}
           >
             <bdi className="sg-catname">{t.category.name}</bdi>
             {canManage && (
@@ -299,31 +331,75 @@ export function ChannelTree(props: {
               </>
             )}
           </div>
-          {t.channels.map((ch, j) => (
-            <div
-              key={ch.id}
-              className={`sg-ch${ch.id === selected ? " sel" : ""}${dropClass("channel", ch.id)}`}
-              {...dragProps({ kind: "channel", id: ch.id })}
-              onContextMenu={(e) => onContext(e, () => channelItems(ci, ch, j), ch.name)}
-            >
-              <button type="button" className="sg-chbtn" aria-current={ch.id === selected} onClick={() => props.onSelect(ch.id)}>
-                <span className="sg-kind">{kindLabel(ch.kind)}</span>
-                <bdi className="sg-chname">{ch.name}</bdi>
-              </button>
-              {canManage && (
+          {t.channels.map((ch, j) => {
+            const voice = ch.kind === "voice";
+            const occ = voice && props.snapshot ? occupantsOf(props.snapshot, ch.id) : [];
+            const mf = voice && funk !== null && funk.channelId === ch.id ? funk : null;
+            const mine = mf !== null;
+            const more = canManage || encryptionItem(perms, ch) !== null;
+            return (
+              <div
+                key={ch.id}
+                className={`sg-ch${voice ? " sg-voice" : ""}${ch.id === selected ? " sel" : ""}${mine ? " in" : ""}${dropClass("channel", ch.id)}`}
+                {...dragProps({ kind: "channel", id: ch.id })}
+                onContextMenu={(e) => onContext(e, () => rowItems(ci, ch, j), ch.name)}
+              >
                 <button
                   type="button"
-                  className="sg-ibtn"
-                  title="Mehr"
-                  aria-label="Mehr"
-                  aria-haspopup="menu"
-                  onClick={(e) => toggleMenu(e, () => channelItems(ci, ch, j), ch.name)}
+                  className="sg-chbtn"
+                  aria-current={voice ? mine : ch.id === selected}
+                  onClick={() => (voice ? props.onVoice(ch.id) : props.onSelect(ch.id))}
                 >
-                  ⋯
+                  <span className="sg-kind">{kindLabel(ch.kind)}</span>
+                  {voice && ch.e2e && <span className="sg-kind sg-e2e">E2E</span>}
+                  <bdi className="sg-chname">{ch.name}</bdi>
+                  {occ.length > 0 && (
+                    <span className="sg-count" aria-label={`${occ.length} im Kanal`}>
+                      {occ.length}
+                    </span>
+                  )}
                 </button>
-              )}
-            </div>
-          ))}
+                {more && (
+                  <button
+                    type="button"
+                    className="sg-ibtn"
+                    title="Mehr"
+                    aria-label="Mehr"
+                    aria-haspopup="menu"
+                    onClick={(e) => toggleMenu(e, () => rowItems(ci, ch, j), ch.name)}
+                  >
+                    ⋯
+                  </button>
+                )}
+                {occ.length > 0 && (
+                  <ul className="sg-occs" aria-label="Im Kanal">
+                    {occ.map(({ member, state }) => {
+                      const speaking = mf !== null && member.user_id in mf.speaking;
+                      const keyMissing = mf !== null && member.user_id in mf.keyMissing;
+                      return (
+                        <li key={member.user_id} className={`sg-occ${speaking ? " spk" : ""}`}>
+                          <span className="sg-occmark" aria-hidden="true">
+                            ▸
+                          </span>
+                          <bdi className="sg-occname">{member.name}</bdi>
+                          {speaking && (
+                            <span className="sg-spk" title="spricht" aria-label="spricht">
+                              ◉
+                            </span>
+                          )}
+                          {occupantTags(state, keyMissing).map((tag) => (
+                            <span key={tag} className={`sg-occtag${tag === "Schlüssel fehlt" ? " bad" : ""}`}>
+                              {tag}
+                            </span>
+                          ))}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            );
+          })}
         </div>
       ))}
       {canManage && (

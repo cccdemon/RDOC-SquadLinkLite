@@ -69,7 +69,9 @@ import {
   type Bindings,
   type Slot,
 } from "./lib/talkkeys";
+import { meshConnectErrorText } from "./lib/singularity";
 import { ServerShell } from "./singularity/ServerShell";
+import { Modal } from "./singularity/common";
 import { useServerMode } from "./singularity/useServerMode";
 
 // Fixed binding slots, their storage keys and how the shell is told about them.
@@ -285,6 +287,10 @@ export default function App() {
   const [micMuted, setMicMuted] = useState(false);
   const micMutedRef = useRef(false);
   const [deaf, setDeaf] = useState(false);
+  // Name of the server voice channel I am in (server mode only); null = no Funk.
+  const [funkChannel, setFunkChannel] = useState<string | null>(null);
+  // "Leave Funk and join the mesh room?" before the mesh join.
+  const [funkAsk, setFunkAsk] = useState(false);
   const [dsp, setDsp] = useState<DspConfig>(() => {
     try {
       return mergeStoredConfig(DSP_DEFAULT, localStorage.getItem("sa.dsp"));
@@ -867,6 +873,15 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connected]);
 
+  // Server Funk: the same saved settings, sent when a voice channel was entered.
+  const pushFunkSettings = () => {
+    invoke("set_dsp", { cfg: dsp }).catch(() => {});
+    invoke("set_radio_fx", { cfg: radioFx }).catch(() => {});
+    invoke("set_earcon", { on: earcon }).catch(() => {});
+    invoke("set_earcon_volume", { volume: earconVol / 100 }).catch(() => {});
+    invoke("set_master_volume", { volume: deaf ? 0 : masterVol / 100 }).catch(() => {});
+  };
+
   // Persist the channel whenever it changes (switch or engine confirmation).
   useEffect(() => {
     try { localStorage.setItem("sa.channel", myChannel); } catch { /* ignore */ }
@@ -907,8 +922,10 @@ export default function App() {
 
   // Latest overlay state for the handshake below (a freshly-created overlay
   // window asks for the current channel/size once its listener is ready).
-  const overlayStateRef = useRef<{ channel: string; size: OverlaySize }>({ channel: myChannel, size: overlaySize });
-  overlayStateRef.current = { channel: myChannel, size: overlaySize };
+  // While in Funk the overlay shows the Funk channel instead.
+  const overlayChannel = funkChannel ?? myChannel;
+  const overlayStateRef = useRef<{ channel: string; size: OverlaySize }>({ channel: overlayChannel, size: overlaySize });
+  overlayStateRef.current = { channel: overlayChannel, size: overlaySize };
 
   // Apply the overlay window (show/size/position or hide) + persist the choice.
   useEffect(() => {
@@ -918,14 +935,14 @@ export default function App() {
       localStorage.setItem("sa.ovlpos", overlayPos);
       localStorage.setItem("sa.ovlsize", overlaySize);
     } catch { /* ignore */ }
-    if (overlayOn) emitTo("overlay", "overlay-update", { channel: myChannel, size: overlaySize }).catch(() => {});
+    if (overlayOn) emitTo("overlay", "overlay-update", { channel: overlayChannel, size: overlaySize }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [overlayOn, overlayPos, overlaySize]);
   // Push the current channel to the overlay whenever it changes.
   useEffect(() => {
-    if (overlayOn) emitTo("overlay", "overlay-update", { channel: myChannel, size: overlaySize }).catch(() => {});
+    if (overlayOn) emitTo("overlay", "overlay-update", { channel: overlayChannel, size: overlaySize }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [myChannel]);
+  }, [overlayChannel]);
 
   // Channel-cycle hotkeys: push saved bindings + listen for global press edges.
   useEffect(() => {
@@ -983,18 +1000,19 @@ export default function App() {
   const snapshotRef = useRef<Record<string, unknown>>({});
   useEffect(() => {
     snapshotRef.current = {
-      connected,
+      // Funk counts as connected for controllers; its channel is shown.
+      connected: connected || funkChannel !== null,
       transmitting,
       mic_muted: micMuted,
       deafened: deaf,
-      channel: myChannel,
+      channel: funkChannel ?? myChannel,
       channels: orderedChannels().slice(0, 32),
       volume: masterVol,
       rekeying: rotating,
     };
     invoke("control_state", { snapshot: snapshotRef.current }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, transmitting, micMuted, deaf, myChannel, sessionChannels, participants, masterVol, rotating]);
+  }, [connected, transmitting, micMuted, deaf, myChannel, sessionChannels, participants, masterVol, rotating, funkChannel]);
   useEffect(() => {
     const off = listen("ctl-refresh", () => {
       invoke("control_state", { snapshot: snapshotRef.current }).catch(() => {});
@@ -1279,7 +1297,7 @@ PIN: ${sessionInfo.pin}`);
       setSessionInfo({ link: j.link, pin: j.pin, code: j.code });
       await connectWith(j.ws, j.room, j.token);
     } catch (e) {
-      setLog(String(e));
+      setLog(meshConnectErrorText(e));
       setConnecting(false);
     }
   };
@@ -1304,7 +1322,7 @@ PIN: ${sessionInfo.pin}`);
       setSessionInfo({ link: `${base}/j/${code}`, pin: joinPin.trim(), code });
       await connectWith(j.ws, j.room, j.token);
     } catch (e) {
-      setLog(String(e));
+      setLog(meshConnectErrorText(e));
       setConnecting(false);
     }
   };
@@ -1353,7 +1371,7 @@ PIN: ${sessionInfo.pin}`);
     try {
       await connectWith(cfg.ws, cfg.room, cfg.token, cfg.name, cfg.uid);
     } catch (e) {
-      setLog(String(e));
+      setLog(meshConnectErrorText(e));
       setConnecting(false);
     }
   };
@@ -1812,6 +1830,19 @@ PIN: ${sessionInfo.pin}`);
     sgMode.active ? (
       <ServerShell
         mesh={mesh}
+        audio={{
+          meshConnected: connected,
+          leaveMesh: onDisconnect,
+          micMuted,
+          deafened: deaf,
+          toggleMic,
+          toggleDeaf,
+          transmitting,
+          pttDown,
+          pttUp,
+          pushSettings: pushFunkSettings,
+          onFunkChange: (f) => setFunkChannel(f ? f.channel : null),
+        }}
         pendingLink={sgMode.link}
         onLinkConsumed={sgMode.consumeLink}
         notice={sgMode.notice}
@@ -1906,7 +1937,11 @@ PIN: ${sessionInfo.pin}`);
             <input value={joinInput} onChange={(e) => setJoinInput(e.target.value)} placeholder="https://…/j/abc oder abc" className="mono" spellCheck={false} />
             <label>PIN (6-stellig)</label>
             <input value={joinPin} onChange={(e) => setJoinPin(e.target.value)} inputMode="numeric" maxLength={6} placeholder="123456" />
-            <button className="btn alt" onClick={joinSession} disabled={connecting || !joinInput.trim() || joinPin.trim().length < 6}>
+            <button
+              className="btn alt"
+              onClick={funkChannel !== null ? () => setFunkAsk(true) : joinSession}
+              disabled={connecting || !joinInput.trim() || joinPin.trim().length < 6}
+            >
               {connecting ? "VERBINDE…" : "BEITRETEN"}
             </button>
           </div>
@@ -1951,6 +1986,29 @@ PIN: ${sessionInfo.pin}`);
             </div>
           )}
           {log && <div className="err">{log}</div>}
+          {funkAsk && (
+            <Modal label="Mesh-Raum betreten" onClose={() => setFunkAsk(false)}>
+              <h4>Mesh-Raum betreten</h4>
+              <div className="sg-s sg-s0">Du bist in einem Funk-Kanal. Funk verlassen und Raum betreten?</div>
+              <button
+                type="button"
+                className="btn primary sg-wide"
+                onClick={() => {
+                  setFunkAsk(false);
+                  invoke("sg_voice_leave")
+                    .catch(() => {})
+                    .then(joinSession);
+                }}
+              >
+                Verlassen und betreten
+              </button>
+              <div className="sg-row">
+                <button type="button" className="sg-link" autoFocus onClick={() => setFunkAsk(false)}>
+                  Abbrechen
+                </button>
+              </div>
+            </Modal>
+          )}
           {encFooter}
         </div>
         <button

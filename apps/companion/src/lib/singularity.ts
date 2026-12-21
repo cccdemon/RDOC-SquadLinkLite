@@ -361,7 +361,7 @@ export interface TreeCategory {
 /** Categories by position, channels by position inside them. Channels of an
  *  unknown category are dropped. Sorting is stable, so equal positions keep
  *  arrival order. */
-export function buildTree(s: Snapshot): TreeCategory[] {
+export function buildTree(s: Pick<Snapshot, "categories" | "channels">): TreeCategory[] {
   const cats = [...s.categories].sort((a, b) => a.position - b.position);
   return cats.map((category) => ({
     category,
@@ -680,7 +680,9 @@ export type FunkAction =
   | { t: "join"; serverId: string; channelId: string }
   | { t: "join_failed" }
   | { t: "voice"; serverId: string; ev: VoiceEvent }
-  | { t: "removed"; serverId: string };
+  | { t: "removed"; serverId: string }
+  /** The user closed the notice at `index` of `notices`. */
+  | { t: "dismiss_notice"; index: number };
 
 const NOTICES_MAX = 5;
 
@@ -702,6 +704,9 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       return null;
     case "removed":
       return f && f.serverId === a.serverId ? null : f;
+    case "dismiss_notice":
+      if (!f || a.index < 0 || a.index >= f.notices.length) return f;
+      return { ...f, notices: f.notices.filter((_, i) => i !== a.index) };
     case "voice": {
       if (!f || f.serverId !== a.serverId) return f;
       const ev = a.ev;
@@ -721,6 +726,7 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
         case "loss":
           return { ...f, lossBad: ev.bad };
         case "mode_changed":
+          if (ev.channel_id !== f.channelId) return f;
           return { ...f, notices: [...f.notices, modeNotice(ev.e2e, names(ev.by))].slice(-NOTICES_MAX) };
         default: {
           const _never: never = ev;
@@ -733,4 +739,36 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       return _never;
     }
   }
+}
+
+/** Transport word for the "Im Funk" bar. */
+export function funkStatusLabel(f: Funk): "UDP" | "Rückfall" | "Verbinde…" | "Unterbrochen" {
+  if (f.state === "interrupted") return "Unterbrochen";
+  if (f.state === "joining" || f.udp === null) return "Verbinde…";
+  return f.udp ? "UDP" : "Rückfall";
+}
+
+/** The mode toggle in a voice channel's menu; null without
+ *  MANAGE_VOICE_ENCRYPTION or for a text/forum channel. `on` is what the
+ *  request sends, `checked` the current mode. */
+export function encryptionItem(perms: number, ch: Channel): { label: string; on: boolean; checked: boolean } | null {
+  if (ch.kind !== "voice" || (perms & PERM.MANAGE_VOICE_ENCRYPTION) === 0) return null;
+  return ch.e2e
+    ? { label: "Verschlüsselten Modus ausschalten", on: false, checked: true }
+    : { label: "Verschlüsselten Modus einschalten", on: true, checked: false };
+}
+
+/** State words after an occupant's name (the speaking mark is separate). */
+export function occupantTags(state: VoiceStateInfo, keyMissing: boolean): string[] {
+  const out: string[] = [];
+  if (state.muted) out.push("Mikro aus");
+  if (state.deafened) out.push("Ton aus");
+  if (keyMissing) out.push("Schlüssel fehlt");
+  return out;
+}
+
+/** Log line for a failed mesh connect: the shell's `funk-active` refusal is
+ *  explained, every other failure reads as before (`String(e)`). */
+export function meshConnectErrorText(e: unknown): string {
+  return e === "funk-active" ? errorText("funk-active") : String(e);
 }
