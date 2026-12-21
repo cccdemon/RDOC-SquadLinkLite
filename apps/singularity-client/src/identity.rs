@@ -3,7 +3,7 @@
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use rand_core::OsRng;
 use singularity_protocol::member_fingerprint;
@@ -94,11 +94,34 @@ impl Identity {
     }
 }
 
+/// Strict Ed25519 verification; `false` for a malformed key or signature.
+pub fn verify(sign_pub: &[u8; 32], payload: &[u8], sig: &[u8]) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(sign_pub) else {
+        return false;
+    };
+    let Ok(sig) = Signature::from_slice(sig) else {
+        return false;
+    };
+    vk.verify_strict(payload, &sig).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use ed25519_dalek::Verifier;
     use singularity_protocol::{KEM_PUB_LEN, SIGN_PUB_LEN};
+
+    #[test]
+    fn verify_accepts_only_the_signers_signature_over_the_payload() {
+        let (i, j) = (Identity::generate(), Identity::generate());
+        let sig = i.sign(b"payload");
+        assert!(verify(&i.sign_pub(), b"payload", &sig));
+        assert!(!verify(&j.sign_pub(), b"payload", &sig));
+        assert!(!verify(&i.sign_pub(), b"payloaD", &sig));
+        assert!(!verify(&i.sign_pub(), b"payload", &sig[..63]));
+        assert!(!verify(&i.sign_pub(), b"payload", &[sig.as_slice(), &[0]].concat()));
+        assert!(!verify(&i.sign_pub(), b"payload", &[]));
+    }
 
     #[test]
     fn key_lengths_match_the_protocol() {

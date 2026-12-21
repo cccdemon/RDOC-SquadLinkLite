@@ -90,6 +90,17 @@ impl SessionKem {
         let dk = Dk::from_bytes(&ml_kem::Encoded::<Dk>::try_from(&kem_sk[X_LEN..]).unwrap());
         SessionKem { x: StaticSecret::from(x), dk }
     }
+
+    /// An exact copy, so other modules' tests can vary one property of a
+    /// session at a time.
+    #[cfg(test)]
+    pub(crate) fn duplicate(&self) -> SessionKem {
+        let mut enc = self.dk.as_bytes();
+        let dk = Dk::from_bytes(&enc);
+        enc.as_mut_slice().zeroize();
+        let x = Zeroizing::new(self.x.to_bytes());
+        SessionKem { x: StaticSecret::from(*x), dk }
+    }
 }
 
 /// Encapsulate to a peer's `SessionKem::public()` (or `Identity::kem_pub`).

@@ -7,6 +7,7 @@ pub mod keystore;
 pub mod manager;
 pub mod tls;
 pub mod vault;
+pub mod voice;
 
 #[cfg(test)]
 pub(crate) mod test_util;
