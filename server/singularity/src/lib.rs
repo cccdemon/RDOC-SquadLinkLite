@@ -9,6 +9,7 @@ pub mod store;
 pub mod throttle;
 pub mod tls;
 pub mod voice;
+pub mod voice_udp;
 pub mod ws;
 
 use std::net::SocketAddr;
@@ -23,6 +24,7 @@ use crate::db::Db;
 use crate::hub::Hub;
 use crate::throttle::{Throttle, IP_MAX_FAILURES, IP_WINDOW};
 use crate::voice::VoiceHub;
+use crate::voice_udp::VoiceRouter;
 use crate::ws::{AppState, Gate};
 
 /// Timeouts of the WebSocket layer; a parameter so tests can shorten them.
@@ -52,6 +54,8 @@ pub struct Running {
     pub owner_code: Option<String>,
     /// SHA-256 of the served certificate (lower hex) in the two TLS modes.
     pub cert_sha256: Option<String>,
+    /// The bound voice UDP socket (`0.0.0.0:<voice_port>`).
+    pub voice_addr: SocketAddr,
     tls: bool,
     gate: Gate,
     db: Db,
@@ -59,6 +63,8 @@ pub struct Running {
     server: tokio::task::JoinHandle<std::io::Result<()>>,
     stop: watch::Sender<bool>,
     alive: mpsc::Receiver<()>,
+    /// The voice receive loop and tick; they end on the stop signal.
+    voice_tasks: Vec<tokio::task::JoinHandle<()>>,
     /// The live hub and the pause points, so tests can force interleavings
     /// and check who is attached.
     #[cfg(test)]
@@ -95,10 +101,14 @@ impl Running {
     /// Stops accepting, closes every socket, and returns once the listening
     /// port and the database are released.
     pub async fn shutdown(self) {
-        let Running { db, handle, server, stop, mut alive, .. } = self;
+        let Running { db, handle, server, stop, mut alive, voice_tasks, .. } = self;
         stop.send_replace(true);
         handle.shutdown();
         let _ = server.await;
+        // Ends them and releases the UDP port.
+        for t in voice_tasks {
+            let _ = t.await;
+        }
         // Resolves once the shared state (and every socket task holding it) is gone.
         let _ = alive.recv().await;
         release(db).await;
@@ -163,12 +173,19 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     let listener = std::net::TcpListener::bind(("0.0.0.0", cfg.port)).with_context(|| format!("binding port {}", cfg.port))?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
+    let udp = std::net::UdpSocket::bind(("0.0.0.0", cfg.voice_port)).with_context(|| format!("binding voice port {}", cfg.voice_port))?;
+    udp.set_nonblocking(true)?;
+    let udp = tokio::net::UdpSocket::from_std(udp)?;
+    let voice_addr = udp.local_addr()?;
+    // Configured 0 (tests): announce the port that was actually bound.
+    let public_port = if cfg.voice_public_port == 0 { voice_addr.port() } else { cfg.voice_public_port };
 
     let (stop, stop_rx) = watch::channel(false);
+    let stop_rx_voice = stop_rx.clone();
     let (alive_tx, alive) = mpsc::channel(1);
     let gate = Gate::new();
     let hub = Hub::new();
-    let voice = VoiceHub::new(cfg.voice_channel_max, cfg.voice_public_port);
+    let voice = VoiceHub::new(cfg.voice_channel_max, public_port);
     #[cfg(test)]
     let hooks = Arc::new(ws::Hooks::default());
     let state = Arc::new(AppState {
@@ -187,6 +204,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         hooks: hooks.clone(),
     });
     spawn_rotation(state.clone());
+    let voice_tasks = voice_udp::spawn_tasks(VoiceRouter::new(voice.clone(), Arc::new(udp)), stop_rx_voice);
     let app = ws::router(state).into_make_service_with_connect_info::<SocketAddr>();
     let handle = axum_server::Handle::new();
     let server = match rustls {
@@ -198,6 +216,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         server_id,
         owner_code,
         cert_sha256: tls.map(|t| t.fingerprint),
+        voice_addr,
         tls: matches!(cfg.tls, TlsMode::SelfSigned { .. } | TlsMode::Provided { .. }),
         gate,
         db: db.clone(),
@@ -205,6 +224,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         server,
         stop,
         alive,
+        voice_tasks,
         #[cfg(test)]
         hub,
         #[cfg(test)]
@@ -396,6 +416,23 @@ pub(crate) mod test_util {
 
         pub async fn send_raw(&mut self, text: &str) {
             self.ws.send(WsMsg::Text(text.into())).await.unwrap();
+        }
+
+        pub async fn send_binary(&mut self, body: Vec<u8>) {
+            self.ws.send(WsMsg::Binary(body)).await.unwrap();
+        }
+
+        /// The next binary message, or None if `ms` pass without one. Text
+        /// frames in between are skipped.
+        pub async fn next_binary(&mut self, ms: u64) -> Option<Vec<u8>> {
+            let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+            loop {
+                match tokio::time::timeout_at(until, self.ws.next()).await {
+                    Ok(Some(Ok(WsMsg::Binary(b)))) => return Some(b),
+                    Ok(Some(Ok(_))) => continue,
+                    Ok(_) | Err(_) => return None,
+                }
+            }
         }
 
         /// Next message, or None once the server has closed the socket.

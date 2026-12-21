@@ -5,6 +5,13 @@
 //! Everything here lives in memory only: after a restart nobody is in voice
 //! and every key is gone.
 //!
+//! Each seat also carries the session's media state ([`Media`]: address
+//! validation, replay window, rate bucket, outbound counter) and each room
+//! the frames waiting for the next tick, so all of it ends with the session
+//! or the room. The media plane itself (sockets, sealing, sending) is in
+//! [`crate::voice_udp`]; it reads and updates this state only through the
+//! short `udp_*`/`ws_frame`/`take_tick` methods below.
+//!
 //! Locking: every method takes the hub's own lock briefly and never calls
 //! out while holding it (it knows nothing of [`crate::hub::Hub`]). Callers
 //! act on the returned outcome afterwards. The order of the resulting events
@@ -14,16 +21,19 @@
 //! `VoiceHub` and `Hub` locks are never held at the same time.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::RngCore;
-use singularity_protocol::voice::epoch;
+use singularity_protocol::voice::{epoch, parse_body, Body, TARGET_CHANNEL};
 use singularity_protocol::{
     Channel, ChannelKind, Id, VoicePeerInfo, VoiceSecretInfo, VoiceSession, VoiceStateInfo, ERR_CHANNEL_FULL, ERR_INVALID,
 };
 use zeroize::Zeroizing;
+
+use crate::voice_udp::{Dest, Media, Outbound, VoiceQueue, MODE_GRACE};
 
 /// A standard-mode secret rotates this long after the first leave of a burst.
 pub const ROTATE_AFTER_LEAVE: Duration = Duration::from_secs(3);
@@ -111,6 +121,29 @@ pub struct LeaveOutcome {
 struct Seat {
     channel_id: Id,
     occ: Occupant,
+    media: Media,
+}
+
+/// A reply the media plane must seal with `out` and send to `to`.
+pub(crate) struct Reply {
+    pub to: SocketAddr,
+    pub body: Vec<u8>,
+    pub out: Arc<Outbound>,
+}
+
+/// One occupant as the tick sees it.
+pub(crate) struct Listener {
+    pub index: u16,
+    pub out: Arc<Outbound>,
+    pub dest: Dest,
+}
+
+/// A room's frames of one tick and who hears them. Frames are whole
+/// `Frame` bodies, byte-identical to what the sender sent; the inner frame
+/// starts at [`crate::voice_udp::FRAME_HEAD`].
+pub(crate) struct TickRoom {
+    pub frames: Vec<(u16, Vec<u8>)>,
+    pub listeners: Vec<Listener>,
 }
 
 /// A voice channel with at least one occupant.
@@ -122,11 +155,17 @@ struct Room {
     gen: u16,
     secret: Option<Key>,
     rotate_at: Option<Instant>,
+    /// When the mode last changed; frames with the old mode's flag are still
+    /// accepted for [`MODE_GRACE`] after it.
+    mode_since: Option<Instant>,
+    /// Frames accepted since the last tick: (sender index, Frame body).
+    frames: Vec<(u16, Vec<u8>)>,
 }
 
 impl Room {
     fn new(e2e: bool) -> Self {
-        let mut r = Room { e2e, seats: BTreeMap::new(), gen: 0, secret: None, rotate_at: None };
+        let mut r =
+            Room { e2e, seats: BTreeMap::new(), gen: 0, secret: None, rotate_at: None, mode_since: None, frames: Vec::new() };
         if !e2e {
             let renewed = r.renew();
             debug_assert!(renewed, "generation 0 -> 1");
@@ -171,9 +210,31 @@ struct Inner {
     seats: HashMap<Id, Seat>,
     sids: HashMap<[u8; 8], Id>,
     rooms: HashMap<Id, Room>,
+    /// Numbers every voice session, so a datagram opened with one session's
+    /// key is never applied to a later session that reused its sid.
+    next_serial: u64,
 }
 
 impl Inner {
+    /// Queues a `Frame` body from `user_id` for the next tick if every
+    /// routing rule allows it; true if it was queued.
+    fn route(&mut self, user_id: &str, body: Vec<u8>, now: Instant) -> bool {
+        let Inner { seats, rooms, .. } = self;
+        let Some(seat) = seats.get_mut(user_id) else { return false };
+        let Some(room) = rooms.get_mut(&seat.channel_id) else { return false };
+        let Some(Body::Frame { target, inner }) = parse_body(&body) else { return false };
+        let in_grace = room.mode_since.is_some_and(|t| now.saturating_duration_since(t) < MODE_GRACE);
+        if !seat.occ.can_speak || target != TARGET_CHANNEL || (inner.e2e != room.e2e && !in_grace) {
+            return false;
+        }
+        // Last, so a refused frame costs no token.
+        if !seat.media.take_token(now) {
+            return false;
+        }
+        room.frames.push((seat.occ.index, body));
+        true
+    }
+
     fn leave(&mut self, user_id: &str, now: Instant) -> Option<LeaveOutcome> {
         let seat = self.seats.remove(user_id)?;
         self.sids.remove(&seat.occ.sid);
@@ -245,6 +306,11 @@ impl VoiceHub {
     /// previous channel first (also when it is the same channel). Refused
     /// before anything changes: `channel-full`, or `invalid` for a sid that
     /// is in use (the user's own current one included) or a non-voice channel.
+    ///
+    /// `ws_out` is the joining connection's voice queue: the fallback path
+    /// for this session, and the proof that a WebSocket frame comes from the
+    /// connection that joined.
+    #[allow(clippy::too_many_arguments)]
     pub fn join(
         &self,
         user_id: &str,
@@ -253,6 +319,7 @@ impl VoiceHub {
         sid: [u8; 8],
         kem_pub: String,
         kem_sig: String,
+        ws_out: Arc<VoiceQueue>,
     ) -> Result<JoinOutcome, &'static str> {
         if channel.kind != ChannelKind::Voice {
             return Err(ERR_INVALID);
@@ -267,8 +334,10 @@ impl VoiceHub {
             return Err(ERR_CHANNEL_FULL);
         }
         let left = g.leave(user_id, Instant::now());
+        g.next_serial += 1;
+        let serial = g.next_serial;
 
-        let Inner { seats, sids, rooms } = &mut *g;
+        let Inner { seats, sids, rooms, .. } = &mut *g;
         let room = rooms.entry(channel.id.clone()).or_insert_with(|| Room::new(channel.e2e));
         let index = room.free_index();
         let peers = room.seats.values().filter_map(|u| seats.get(u)).map(|s| s.occ.peer_info()).collect();
@@ -300,7 +369,8 @@ impl VoiceHub {
             deafened: false,
         };
         let me = occ.peer_info();
-        seats.insert(user_id.to_string(), Seat { channel_id: channel.id.clone(), occ });
+        let media = Media::new(serial, sid, occ.key_s2c.clone(), ws_out);
+        seats.insert(user_id.to_string(), Seat { channel_id: channel.id.clone(), occ, media });
         sids.insert(sid, user_id.to_string());
         Ok(JoinOutcome { session, peers, secret, me, left })
     }
@@ -357,6 +427,7 @@ impl VoiceHub {
             return None;
         }
         room.e2e = e2e;
+        room.mode_since = Some(Instant::now());
         if e2e {
             room.secret = None;
             room.rotate_at = None;
@@ -405,6 +476,66 @@ impl VoiceHub {
         })
     }
 
+    /// The session's serial and client-to-server key, to open a datagram
+    /// outside the lock.
+    pub(crate) fn udp_key(&self, sid: &[u8; 8]) -> Option<(u64, Key)> {
+        let g = self.lock();
+        let seat = g.seats.get(g.sids.get(sid)?)?;
+        Some((seat.media.serial, seat.occ.key_c2s.clone()))
+    }
+
+    /// An authenticated datagram body of session `sid` (still the session
+    /// with `serial`) with outer counter `ctr` from `from`. Replays are
+    /// dropped; a frame from an unconfirmed address is dropped; a control
+    /// body may yield a reply.
+    pub(crate) fn udp_in(&self, sid: &[u8; 8], serial: u64, ctr: u64, from: SocketAddr, body: Vec<u8>, now: Instant) -> Option<Reply> {
+        let mut g = self.lock();
+        let user_id = g.sids.get(sid)?.clone();
+        let media = &mut g.seats.get_mut(&user_id)?.media;
+        if media.serial != serial || !media.replay_ok(ctr) {
+            return None;
+        }
+        if matches!(parse_body(&body), Some(Body::Frame { .. })) {
+            if media.confirmed() == Some(from) {
+                g.route(&user_id, body, now);
+            }
+            return None;
+        }
+        let (to, reply) = media.control(from, &parse_body(&body)?, now)?;
+        Some(Reply { to, body: reply, out: media.out.clone() })
+    }
+
+    /// A `Frame` body that arrived over the WebSocket of the connection
+    /// owning `conn`. Dropped unless that connection's session is the
+    /// user's current one and the routing rules allow it.
+    pub(crate) fn ws_frame(&self, user_id: &str, conn: &Arc<VoiceQueue>, body: Vec<u8>, now: Instant) -> bool {
+        let mut g = self.lock();
+        if !g.seats.get(user_id).is_some_and(|s| Arc::ptr_eq(&s.media.ws, conn)) {
+            return false;
+        }
+        g.route(user_id, body, now)
+    }
+
+    /// Takes every room's queued frames with a snapshot of its occupants.
+    /// Rooms without frames are skipped.
+    pub(crate) fn take_tick(&self) -> Vec<TickRoom> {
+        let mut g = self.lock();
+        let Inner { seats, rooms, .. } = &mut *g;
+        rooms
+            .values_mut()
+            .filter(|r| !r.frames.is_empty())
+            .map(|r| TickRoom {
+                frames: std::mem::take(&mut r.frames),
+                listeners: r
+                    .seats
+                    .values()
+                    .filter_map(|u| seats.get(u))
+                    .map(|s| Listener { index: s.occ.index, out: s.media.out.clone(), dest: s.media.dest() })
+                    .collect(),
+            })
+            .collect()
+    }
+
     /// For relaying key messages from `from`: None if `from` is not in voice,
     /// else the channel's E2E flag and, per candidate, whether it is another
     /// occupant of the same channel.
@@ -430,7 +561,11 @@ mod tests {
     }
 
     fn join(hub: &VoiceHub, user: &str, ch: &Channel, s: u8) -> JoinOutcome {
-        hub.join(user, ch, true, sid(s), "kem".into(), "sig".into()).unwrap()
+        hub.join(user, ch, true, sid(s), "kem".into(), "sig".into(), q()).unwrap()
+    }
+
+    fn q() -> Arc<VoiceQueue> {
+        Arc::new(VoiceQueue::default())
     }
 
     fn secret_of(r: Option<Renewal>) -> (VoiceSecretInfo, Vec<Id>) {
@@ -462,9 +597,9 @@ mod tests {
         let hub = VoiceHub::new(100, 9000);
         let ch = chan("h", false);
         join(&hub, "a", &ch, 1);
-        assert_eq!(hub.join("b", &ch, true, sid(1), "k".into(), "s".into()).err(), Some(ERR_INVALID));
-        assert_eq!(hub.join("b", &chan("other", false), true, sid(1), "k".into(), "s".into()).err(), Some(ERR_INVALID));
-        assert_eq!(hub.join("a", &ch, true, sid(1), "k".into(), "s".into()).err(), Some(ERR_INVALID), "no reuse of one's own sid");
+        assert_eq!(hub.join("b", &ch, true, sid(1), "k".into(), "s".into(), q()).err(), Some(ERR_INVALID));
+        assert_eq!(hub.join("b", &chan("other", false), true, sid(1), "k".into(), "s".into(), q()).err(), Some(ERR_INVALID));
+        assert_eq!(hub.join("a", &ch, true, sid(1), "k".into(), "s".into(), q()).err(), Some(ERR_INVALID), "no reuse of one's own sid");
         assert_eq!(hub.channel_of("a").as_deref(), Some("h"), "a refused join changes nothing");
         assert!(hub.channel_of("b").is_none());
         // Once the session is gone the sid is free again (the server only refuses live collisions).
@@ -565,7 +700,7 @@ mod tests {
         let ch = chan("h", false);
         join(&hub, "a", &ch, 1);
         join(&hub, "b", &ch, 2);
-        assert_eq!(hub.join("c", &ch, true, sid(3), "k".into(), "s".into()).err(), Some(ERR_CHANNEL_FULL));
+        assert_eq!(hub.join("c", &ch, true, sid(3), "k".into(), "s".into(), q()).err(), Some(ERR_CHANNEL_FULL));
         let again = join(&hub, "a", &ch, 4);
         let left = again.left.expect("the old session ended");
         assert_eq!(left.remaining, vec!["b".to_string()]);
