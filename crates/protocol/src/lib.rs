@@ -235,8 +235,8 @@ mod tests {
     fn join_without_token_still_parses() {
         // Open-auth dev servers take a join with no token; `null` and absent both work.
         for j in [
-            r#"{"t":"join","proto":2,"room":"r","user_id":"u","name":"n","token":null,"secret":"s"}"#,
-            r#"{"t":"join","proto":2,"room":"r","user_id":"u","name":"n","secret":"s"}"#,
+            r#"{"t":"join","proto":3,"room":"r","user_id":"u","name":"n","token":null,"secret":"s"}"#,
+            r#"{"t":"join","proto":3,"room":"r","user_id":"u","name":"n","secret":"s"}"#,
         ] {
             match serde_json::from_str::<ClientMsg>(j).unwrap() {
                 ClientMsg::Join { token, .. } => assert!(token.is_none()),
@@ -250,7 +250,7 @@ mod tests {
         // A 0.3.x join (no proto, no secret) is a parse error, not a lenient default.
         let old = r#"{"t":"join","room":"r","user_id":"u","name":"n"}"#;
         assert!(serde_json::from_str::<ClientMsg>(old).is_err());
-        let no_secret = r#"{"t":"join","proto":2,"room":"r","user_id":"u","name":"n"}"#;
+        let no_secret = r#"{"t":"join","proto":3,"room":"r","user_id":"u","name":"n"}"#;
         assert!(serde_json::from_str::<ClientMsg>(no_secret).is_err());
         let no_proto = r#"{"t":"join","room":"r","user_id":"u","name":"n","secret":"s"}"#;
         assert!(serde_json::from_str::<ClientMsg>(no_proto).is_err());

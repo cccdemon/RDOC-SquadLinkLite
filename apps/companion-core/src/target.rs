@@ -63,6 +63,7 @@ impl TxTarget {
     }
 }
 
+/// A parsed target header: home flag, all flag and the addressed channel tags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
     pub home: bool,
@@ -202,5 +203,8 @@ mod tests {
         assert_eq!(decide(&h(false, true, &[]), false, mine), Some(Heard::All));
         assert_eq!(decide(&h(true, true, &[]), true, mine), Some(Heard::Home));
         assert_eq!(decide(&h(false, false, &["alpha"]), true, mine), Some(Heard::Channel));
+        // Precedence: a named channel beats "all"; "all" beats an unmatched home.
+        assert_eq!(decide(&h(false, true, &["alpha"]), false, mine), Some(Heard::Channel));
+        assert_eq!(decide(&h(true, true, &[]), false, mine), Some(Heard::All));
     }
 }

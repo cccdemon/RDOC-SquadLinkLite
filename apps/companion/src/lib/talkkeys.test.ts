@@ -2,7 +2,9 @@ import { describe, expect, test } from "vitest";
 import {
   assignBinding,
   baseOf,
+  dropCollidingTalkKeys,
   holdReducer,
+  isWheelCode,
   loadTalkKeys,
   pointerOutside,
   removeTalkKey,
@@ -148,5 +150,46 @@ describe("pointerOutside", () => {
   test("slack is configurable", () => {
     expect(pointerOutside(r, 95, 60, 0)).toBe(true);
     expect(pointerOutside(r, 95, 60, 5)).toBe(false);
+  });
+});
+
+describe("dropCollidingTalkKeys", () => {
+  test("drops talk keys on a fixed slot's base key, modifiers or not", () => {
+    const b: Bindings = {
+      ptt: "F8",
+      ptt2: "Mouse:X1",
+      chanPrev: "Alt+F5",
+      chanNext: "",
+      talk: { all: "Ctrl+F8", "c:a": "Shift+Mouse:X1", "c:b": "F5", "c:c": "F9" },
+    };
+    expect(dropCollidingTalkKeys(b).talk).toEqual({ "c:c": "F9" });
+  });
+  test("an empty slot collides with nothing", () => {
+    const b: Bindings = { ...base, ptt: "", talk: { all: "F9" } };
+    expect(dropCollidingTalkKeys(b).talk).toEqual({ all: "F9" });
+  });
+  test("between talk keys the first in object order wins", () => {
+    const b: Bindings = { ...base, talk: { "c:a": "F9", all: "Ctrl+F9", "c:b": "F10" } };
+    expect(dropCollidingTalkKeys(b).talk).toEqual({ "c:a": "F9", "c:b": "F10" });
+  });
+  test("leaves the fixed slots and a clean map untouched", () => {
+    const b: Bindings = { ...base, ptt2: "F7", talk: { all: "F9", "c:a": "F10" } };
+    const out = dropCollidingTalkKeys(b);
+    expect(out).toEqual(b);
+    expect(Object.keys(out.talk)).toEqual(["all", "c:a"]);
+  });
+});
+
+describe("isWheelCode", () => {
+  test("every wheel direction, with or without modifiers", () => {
+    for (const d of ["WheelUp", "WheelDown", "WheelLeft", "WheelRight"]) {
+      expect(isWheelCode(`Mouse:${d}`)).toBe(true);
+      expect(isWheelCode(`Ctrl+Shift+Mouse:${d}`)).toBe(true);
+    }
+  });
+  test("buttons and keys are not the wheel", () => {
+    for (const c of ["Mouse:Left", "Mouse:X1", "Ctrl+Mouse:Right", "F8", "Pad:12", "KeyW", ""]) {
+      expect(isWheelCode(c)).toBe(false);
+    }
   });
 });

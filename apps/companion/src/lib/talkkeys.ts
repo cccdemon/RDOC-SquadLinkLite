@@ -93,6 +93,29 @@ export function loadTalkKeys(raw: string | null): Record<string, string> {
   return out;
 }
 
+/** Re-apply the collision rules to stored bindings (localStorage may have been
+ *  edited): drop every talk key whose base equals a fixed slot's base or that
+ *  of an earlier talk key (object order; first wins). Fixed slots stay. */
+export function dropCollidingTalkKeys(b: Bindings): Bindings {
+  const taken = new Set(SLOTS.map((s) => baseOf(b[s])).filter((x) => x !== ""));
+  const talk: Record<string, string> = {};
+  for (const [id, code] of Object.entries(b.talk)) {
+    const base = baseOf(code);
+    if (base === "" || taken.has(base)) continue;
+    taken.add(base);
+    talk[id] = code;
+  }
+  return { ...b, talk };
+}
+
+const WHEEL = new Set(["Mouse:WheelUp", "Mouse:WheelDown", "Mouse:WheelLeft", "Mouse:WheelRight"]);
+
+/** A mouse-wheel code (any direction, modifiers or not): a tick is a momentary
+ *  pulse that cannot be held, so it can never be a talk key. */
+export function isWheelCode(code: string): boolean {
+  return WHEEL.has(baseOf(code));
+}
+
 const SLOT_LABEL: Record<string, string> = {
   ptt: "Sprechtaste",
   ptt2: "2. Sprechtaste",

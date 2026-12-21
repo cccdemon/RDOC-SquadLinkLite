@@ -57,7 +57,9 @@ import {
   TALK_ALL,
   assignBinding,
   baseOf,
+  dropCollidingTalkKeys,
   holdReducer,
+  isWheelCode,
   loadTalkKeys,
   pointerOutside,
   removeTalkKey,
@@ -413,10 +415,17 @@ export default function App() {
   // null = idle; 0 or 1 = currently capturing a new binding for that slot.
   const [capturingSlot, setCapturingSlot] = useState<number | null>(null);
   // Talk keys: talk id ("all" / "c:<canon>") → binding code. Persisted; the
-  // shell gets the whole list via `set_talk_keys` (effect below).
+  // shell gets the whole list via `set_talk_keys` (effect below). Stored keys
+  // that collide with the fixed slots (or each other) are dropped on load.
   const [talk, setTalk] = useState<Record<string, string>>(() => {
     try {
-      return loadTalkKeys(localStorage.getItem("sa.talkkeys"));
+      return dropCollidingTalkKeys({
+        ptt: pttBinding,
+        ptt2: pttBinding2,
+        chanPrev,
+        chanNext,
+        talk: loadTalkKeys(localStorage.getItem("sa.talkkeys")),
+      }).talk;
     } catch {
       return {};
     }
@@ -1013,6 +1022,12 @@ export default function App() {
   useEffect(() => {
     invoke<boolean>("has_global_hotkeys").then(setGlobalHotkeys).catch(() => {});
   }, []);
+  // A webview reload keeps the engine running: start from silence so its last
+  // transmit state / talk target cannot stay live.
+  useEffect(() => {
+    invoke("set_transmit", { on: false }).catch(() => {});
+    invoke("set_talk_targets", { all: false, channels: [] }).catch(() => {});
+  }, []);
   // The shell keeps no talk keys of its own: push the whole list on start and
   // on every change, and persist it.
   useEffect(() => {
@@ -1037,6 +1052,11 @@ export default function App() {
       // make every click in the app talk.
       if (baseOf(code) === "Mouse:Left") {
         setLog("Linke Maustaste kann keine Sprechtaste sein.");
+        return;
+      }
+      // A wheel tick is a momentary pulse: it cannot be held to talk.
+      if (isWheelCode(code)) {
+        setLog("Mausrad kann keine Sprechtaste sein.");
         return;
       }
       assignKeyRef.current(id, code);

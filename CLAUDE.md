@@ -69,14 +69,14 @@ untracked local dirs, not stray files to clean up.
 Rust tests live in `#[cfg(test)]` modules inside the source files — there is
 no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
-it is out of the workspace). Counts as of the channel-talk-key work: companion-core 207,
-init 138, protocol 18, src-tauri 59. Where a function's env/IO access got in
+it is out of the workspace). Counts as of the channel-talk-key work: companion-core 211,
+init 138, protocol 18, src-tauri 60. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 99). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 105). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
