@@ -46,6 +46,9 @@ const GRACE: Duration = Duration::from_secs(5);
 /// After a member leaves, how long until every peer's current generation is
 /// retired: 2 s debounce + 0.5 s send delay + 5 s grace + margin.
 pub const LEAVE_RETIRE: Duration = Duration::from_secs(10);
+/// Least time between two rotations started by key requests (per ring), so
+/// fake requests can force at most one rotation per interval.
+pub const REQUEST_ROTATE_EVERY: Duration = Duration::from_secs(10);
 /// How long a fresh key is distributed before we send with it.
 const ROTATE_SEND_DELAY: Duration = Duration::from_millis(500);
 /// Most ratchet steps a receiver computes to catch up with a sender.
@@ -406,6 +409,8 @@ pub struct KeyRing {
     std_high: Option<u32>,
     peers: HashMap<Id, PeerState>,
     by_index: HashMap<u16, Id>,
+    /// When a key request last started a rotation (the request throttle).
+    last_request_rotation: Option<Instant>,
     /// Earliest expiry anywhere; `prune` does nothing before it.
     wake: Option<Instant>,
 }
@@ -425,6 +430,7 @@ impl KeyRing {
             std_high: None,
             peers: HashMap::new(),
             by_index: HashMap::new(),
+            last_request_rotation: None,
             wake: None,
         }
     }
@@ -527,7 +533,7 @@ impl KeyRing {
             return Vec::new();
         }
         self.advance(now);
-        self.keys_for(identity, newcomer)
+        self.keys_for(identity, newcomer, false)
     }
 
     /// Somebody left or the mode switched to E2E: a fresh random key in the
@@ -571,8 +577,8 @@ impl KeyRing {
     }
 
     /// Answer to a key request: our current key (and a pending one) for one
-    /// peer, always under a fresh encapsulation, so a first message the
-    /// peer never got cannot leave it deaf for the session.
+    /// peer, each message under its own fresh encapsulation, so a first
+    /// message the peer never got (or one it rejects) cannot leave it deaf.
     pub fn key_for(&mut self, identity: &Identity, peer: &str, now: Instant) -> Vec<VoiceKeyOut> {
         if !self.e2e {
             return Vec::new();
@@ -585,18 +591,51 @@ impl KeyRing {
             self.send.as_ref().is_none_or(|s| ps.entry_epoch.is_none_or(|e| s.epoch >= e)),
             "the current key is never older than a peer's entry"
         );
-        ps.send_pair = None;
-        self.keys_for(identity, peer)
+        self.keys_for(identity, peer, true)
     }
 
-    fn keys_for(&mut self, identity: &Identity, peer: &str) -> Vec<VoiceKeyOut> {
+    /// Answer to a key request from `peer`. Like `key_for` (always a fresh
+    /// encapsulation for that peer), but it also starts a fresh rotation
+    /// (new generation for everyone) unless one was started for a request
+    /// less than `REQUEST_ROTATE_EVERY` ago or one is already pending —
+    /// because the requester may have retired my current generation and can
+    /// then only be healed by a higher one. The requester gets current and
+    /// pending key (ascending), everybody else the pending key.
+    pub fn answer_request(&mut self, identity: &Identity, peer: &str, now: Instant) -> Vec<VoiceKeyOut> {
+        if !self.e2e || !self.peers.contains_key(peer) {
+            return Vec::new();
+        }
+        self.advance(now);
+        if self.send.is_none() {
+            return Vec::new();
+        }
+        let throttled = self.last_request_rotation.is_some_and(|at| now < at + REQUEST_ROTATE_EVERY);
+        if self.pending.is_some() || throttled {
+            return self.key_for(identity, peer, now);
+        }
+        self.last_request_rotation = Some(now);
+        let mut out: Vec<VoiceKeyOut> = self.rotate_fresh(identity, now).into_iter().filter(|m| m.to != peer).collect();
+        out.extend(self.key_for(identity, peer, now));
+        out
+    }
+
+    /// Current and pending key for one peer. With `fresh`, every message
+    /// gets its own encapsulation: the requester may reject one of them (an
+    /// epoch below its floor), and whichever it accepts must bring its own
+    /// pair key — the last one, which later messages use, is the newest.
+    fn keys_for(&mut self, identity: &Identity, peer: &str, fresh: bool) -> Vec<VoiceKeyOut> {
         let Some(ps) = self.peers.get_mut(peer) else {
             return Vec::new();
         };
         [self.send.as_ref(), self.pending.as_ref().map(|p| &p.key)]
             .into_iter()
             .flatten()
-            .filter_map(|k| wrap_key(&self.channel_id, &self.my_sid, identity, k, ps))
+            .filter_map(|k| {
+                if fresh {
+                    ps.send_pair = None;
+                }
+                wrap_key(&self.channel_id, &self.my_sid, identity, k, ps)
+            })
             .collect()
     }
 
@@ -2032,5 +2071,112 @@ mod tests {
         assert_eq!(ps.floor, Some(epoch(1, u16::MAX)));
         assert_eq!(ps.keys.iter().map(|k| k.epoch).collect::<Vec<_>>(), [epoch(2, 0)]);
         assert!(ps.retire.is_empty());
+    }
+
+    /// Feeds the messages addressed to `to` into its ring; returns each verdict.
+    fn deliver_each(msgs: &[VoiceKeyOut], from: &M, to: &mut M, now: Instant) -> Vec<(u32, Result<(), ()>)> {
+        let mine: Vec<Msg> = msgs.iter().filter(|m| m.to == to.name).map(decode).collect();
+        mine.iter().map(|m| (m.epoch, on(to, from, m, now))).collect()
+    }
+
+    #[test]
+    fn a_request_after_a_fake_leave_heals_the_listener() {
+        let t = Instant::now();
+        let (mut a, mut b, mut d) = (ring("a", true), ring("b", true), ring("d", true));
+        link(&mut a, &mut b);
+        link(&mut a, &mut d);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        deliver(&msgs, &a, &mut d, t);
+        // The server tells only b that somebody left.
+        b.ring.expect_rotation(t);
+        let at = t + secs(10.1);
+        let f = seal(&mut a, b"gen 1", at);
+        assert_eq!(open(&mut b, &a, &f, at), Err(OpenError::NoKey));
+        assert_eq!(open(&mut d, &a, &f, at), heard(&a, b"gen 1"));
+        let answer = a.ring.answer_request(&a.id, "b", at);
+        // b's floor rejects the current generation; the new one gets through.
+        assert_eq!(deliver_each(&answer, &a, &mut b, at), [(epoch(1, 0), Err(())), (epoch(2, 0), Ok(()))]);
+        deliver(&answer, &a, &mut d, at);
+        let later = at + ROTATE_SEND_DELAY;
+        let g = seal(&mut a, b"gen 2", later);
+        assert_eq!(inner(&g).epoch, epoch(2, 0));
+        assert_eq!(open(&mut b, &a, &g, later), heard(&a, b"gen 2"));
+        assert_eq!(open(&mut d, &a, &g, later), heard(&a, b"gen 2"));
+    }
+
+    #[test]
+    fn a_rotation_that_overtook_the_leave_notice_heals_the_same_way() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
+        link(&mut a, &mut b);
+        link(&mut a, &mut c);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        deliver(&msgs, &a, &mut c, t);
+        a.ring.remove_peer("c");
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        // b processes the leave only after a's answering rotation arrived.
+        b.ring.expect_rotation(t + ms(100));
+        let at = t + secs(10.2);
+        let f = seal(&mut a, b"gen 2", at);
+        assert_eq!(inner(&f).epoch, epoch(2, 0));
+        assert_eq!(open(&mut b, &a, &f, at), Err(OpenError::NoKey));
+        let answer = a.ring.answer_request(&a.id, "b", at);
+        assert_eq!(deliver_each(&answer, &a, &mut b, at), [(epoch(2, 0), Err(())), (epoch(3, 0), Ok(()))]);
+        let later = at + ROTATE_SEND_DELAY;
+        let g = seal(&mut a, b"gen 3", later);
+        assert_eq!(open(&mut b, &a, &g, later), heard(&a, b"gen 3"));
+    }
+
+    #[test]
+    fn request_rotations_are_throttled() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
+        link(&mut a, &mut b);
+        link(&mut a, &mut c);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        deliver(&msgs, &a, &mut c, t);
+        let first = a.ring.answer_request(&a.id, "b", t);
+        assert_eq!(a.ring.gen, 2);
+        assert!(first.iter().any(|m| m.to == "c"));
+        assert_eq!(first.iter().filter(|m| m.to == "b").map(|m| m.epoch).collect::<Vec<_>>(), [epoch(1, 0), epoch(2, 0)]);
+        // After the switch (nothing pending any more), within 10 s: no new rotation.
+        for at in [t + secs(1.0), t + secs(9.9)] {
+            let r = a.ring.answer_request(&a.id, "b", at);
+            assert_eq!(a.ring.gen, 2);
+            assert!(a.ring.pending.is_none());
+            assert!(!r.is_empty() && r.iter().all(|m| m.to == "b"));
+            assert!(r.iter().all(|m| m.kem.is_some()));
+        }
+        a.ring.answer_request(&a.id, "b", t + secs(10.0));
+        assert_eq!(a.ring.gen, 3, "the throttle opens again after 10 s");
+    }
+
+    #[test]
+    fn a_request_while_a_rotation_is_pending_starts_no_second_one() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        a.ring.rotate_fresh(&a.id, t);
+        let r = a.ring.answer_request(&a.id, "b", t + ms(100));
+        assert_eq!(a.ring.gen, 2);
+        assert_eq!(r.iter().map(|m| (m.to.as_str(), m.epoch)).collect::<Vec<_>>(), [("b", epoch(1, 0)), ("b", epoch(2, 0))]);
+        assert!(r[0].kem.is_some());
+    }
+
+    #[test]
+    fn answer_request_is_empty_in_standard_mode() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        link(&mut a, &mut b);
+        a.ring.set_secret(epoch(1, 0), [7; 32], t).unwrap();
+        assert!(a.ring.answer_request(&a.id, "b", t).is_empty());
+        let mut e = ring("e", true);
+        assert!(e.ring.answer_request(&e.id, "b", t).is_empty(), "no send key, unknown peer");
     }
 }
