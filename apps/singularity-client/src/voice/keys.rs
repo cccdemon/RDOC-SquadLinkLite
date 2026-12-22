@@ -262,16 +262,12 @@ struct RecvKey {
     expires: Option<Instant>,
 }
 
-/// Everything held for one peer session. Replaced wholesale when the user
-/// shows up with a new session.
-struct PeerState {
-    peer: Peer,
-    /// Us → peer, from our encapsulation to the peer's session KEM key.
-    send_pair: Option<Secret>,
-    /// Peer → us, from the peer's encapsulation to our session KEM key.
-    recv_pair: Option<Secret>,
-    /// The lowest epoch of ours this peer may be given (`None`: any).
-    entry_epoch: Option<u32>,
+/// The end-to-end receive side of one sender's key chain: one per sender
+/// session for the channel, and one per (sender session, whisper slot).
+/// Replay windows, the previous-epoch grace, the ratchet cap and the bound
+/// on held keys are all per chain.
+#[derive(Default)]
+struct RecvChain {
     /// Highest epoch learned by key message (not by ratchet).
     max_msg_epoch: Option<u32>,
     /// Highest epoch a frame of this sender has opened under.
@@ -282,26 +278,9 @@ struct PeerState {
     /// it is retired as a whole (every key, held or derivable, at once).
     retire: Vec<(u16, Instant)>,
     keys: Vec<RecvKey>,
-    /// Standard-mode replay windows per server epoch.
-    std_windows: Vec<(u32, Window)>,
 }
 
-impl PeerState {
-    fn new(peer: Peer, entry_epoch: Option<u32>) -> PeerState {
-        PeerState {
-            peer,
-            send_pair: None,
-            recv_pair: None,
-            entry_epoch,
-            max_msg_epoch: None,
-            max_used: None,
-            floor: None,
-            retire: Vec::new(),
-            keys: Vec::new(),
-            std_windows: Vec::new(),
-        }
-    }
-
+impl RecvChain {
     fn below_floor(&self, e: u32) -> bool {
         self.floor.is_some_and(|f| e <= f)
     }
@@ -386,6 +365,28 @@ impl PeerState {
         for k in self.keys.iter_mut().filter(|k| k.epoch < epoch) {
             set_expiry(&mut k.expires, now + GRACE, wake);
         }
+    }
+}
+
+/// Everything held for one peer session. Replaced wholesale when the user
+/// shows up with a new session.
+struct PeerState {
+    peer: Peer,
+    /// Us → peer, from our encapsulation to the peer's session KEM key.
+    send_pair: Option<Secret>,
+    /// Peer → us, from the peer's encapsulation to our session KEM key.
+    recv_pair: Option<Secret>,
+    /// The lowest epoch of ours this peer may be given (`None`: any).
+    entry_epoch: Option<u32>,
+    /// The peer's channel keys (slot 0).
+    chain: RecvChain,
+    /// Standard-mode replay windows per server epoch.
+    std_windows: Vec<(u32, Window)>,
+}
+
+impl PeerState {
+    fn new(peer: Peer, entry_epoch: Option<u32>) -> PeerState {
+        PeerState { peer, send_pair: None, recv_pair: None, entry_epoch, chain: RecvChain::default(), std_windows: Vec::new() }
     }
 }
 
@@ -668,7 +669,7 @@ impl KeyRing {
                 set_expiry(&mut s.expires, until, &mut self.wake);
             }
         } else {
-            for k in self.peers.values_mut().flat_map(|ps| ps.keys.iter_mut()) {
+            for k in self.peers.values_mut().flat_map(|ps| ps.chain.keys.iter_mut()) {
                 set_expiry(&mut k.expires, until, &mut self.wake);
             }
         }
@@ -714,7 +715,7 @@ impl KeyRing {
         let ps = self.peers.get_mut(user).ok_or(OpenError::Bad)?;
         let aad = frame_aad(&self.channel_id, &ps.peer.user_id, &ps.peer.sid, inner.e2e, inner.epoch);
         let opus = if inner.e2e {
-            open_e2e(ps, inner, &aad, now, &mut self.wake)?
+            open_e2e(&mut ps.chain, inner, &aad, now, &mut self.wake)?
         } else {
             open_std(&self.std, ps, inner, &aad)?
         };
@@ -742,14 +743,14 @@ impl KeyRing {
         if !identity::verify(&ps.peer.sign_pub, &payload, sig) {
             return Err(());
         }
-        if ps.below_floor(epoch) {
+        if ps.chain.below_floor(epoch) {
             return Err(());
         }
-        let stale = ps.max_msg_epoch.is_some_and(|m| epoch <= m);
+        let stale = ps.chain.max_msg_epoch.is_some_and(|m| epoch <= m);
         // A stale message only ever carries a pair key over, and only for
         // the newest epoch: an older one's late answer would set back the
         // pair key the sender's later messages use.
-        if stale && (kem.is_none() || ps.max_msg_epoch != Some(epoch)) {
+        if stale && (kem.is_none() || ps.chain.max_msg_epoch != Some(epoch)) {
             return Err(());
         }
         let fresh_pair = match kem {
@@ -763,7 +764,7 @@ impl KeyRing {
         let aad = wrap_aad(&self.channel_id, &from_sid, &self.my_sid, epoch, kem).ok_or(())?;
         let key = open_wrapped(&kem::wrap_key(pair, TARGET_CHANNEL), epoch, &aad, wrapped).ok_or(())?;
         if stale {
-            let held = ps.keys.iter().find(|k| k.epoch == epoch).ok_or(())?;
+            let held = ps.chain.keys.iter().find(|k| k.epoch == epoch).ok_or(())?;
             if !bool::from(held.key.as_slice().ct_eq(key.as_slice())) {
                 return Err(());
             }
@@ -773,13 +774,13 @@ impl KeyRing {
         if fresh_pair.is_some() {
             ps.recv_pair = fresh_pair;
         }
-        ps.max_msg_epoch = Some(epoch);
+        ps.chain.max_msg_epoch = Some(epoch);
         // A newer generation retires the older ones as a whole, whether or
         // not the sender has spoken with it yet.
-        ps.retire_below(gen_of(epoch), now, &mut self.wake);
-        match ps.keys.iter_mut().find(|k| k.epoch == epoch) {
+        ps.chain.retire_below(gen_of(epoch), now, &mut self.wake);
+        match ps.chain.keys.iter_mut().find(|k| k.epoch == epoch) {
             Some(k) => k.key = key,
-            None => ps.store(RecvKey { epoch, key, window: Window::default(), expires: None }, now, &mut self.wake),
+            None => ps.chain.store(RecvKey { epoch, key, window: Window::default(), expires: None }, now, &mut self.wake),
         }
         Ok(())
     }
@@ -798,11 +799,11 @@ impl KeyRing {
         self.prune(now);
         let at = now + LEAVE_RETIRE;
         for ps in self.peers.values_mut() {
-            let mut gens: Vec<u16> = ps.keys.iter().map(|k| gen_of(k.epoch)).chain(ps.max_msg_epoch.map(gen_of)).collect();
+            let mut gens: Vec<u16> = ps.chain.keys.iter().map(|k| gen_of(k.epoch)).chain(ps.chain.max_msg_epoch.map(gen_of)).collect();
             gens.sort_unstable();
             gens.dedup();
             for h in gens {
-                ps.retire_gen(h, at, &mut self.wake);
+                ps.chain.retire_gen(h, at, &mut self.wake);
             }
         }
     }
@@ -815,7 +816,7 @@ impl KeyRing {
             return false;
         };
         if self.e2e {
-            ps.max_msg_epoch.is_some_and(|m| ps.keys.iter().any(|k| gen_of(k.epoch) == gen_of(m)))
+            ps.chain.max_msg_epoch.is_some_and(|m| ps.chain.keys.iter().any(|k| gen_of(k.epoch) == gen_of(m)))
         } else {
             self.std.iter().any(|s| s.expires.is_none())
         }
@@ -836,20 +837,20 @@ impl KeyRing {
         for ps in self.peers.values_mut() {
             // A retired generation goes entirely below the floor, so its
             // chain cannot be extended from any key that is left.
-            let retired = ps.retire.iter().filter(|(_, at)| now >= *at).map(|(g, _)| epoch(*g, u16::MAX)).max();
+            let retired = ps.chain.retire.iter().filter(|(_, at)| now >= *at).map(|(g, _)| epoch(*g, u16::MAX)).max();
             if let Some(top) = retired {
-                ps.erase_through(top);
+                ps.chain.erase_through(top);
             }
-            ps.retire.retain(|(_, at)| now < *at);
-            let expired = ps.keys.iter().filter(|k| k.expires.is_some_and(|e| now >= e)).map(|k| k.epoch).max();
+            ps.chain.retire.retain(|(_, at)| now < *at);
+            let expired = ps.chain.keys.iter().filter(|k| k.expires.is_some_and(|e| now >= e)).map(|k| k.epoch).max();
             if let Some(top) = expired {
-                ps.erase_through(top);
+                ps.chain.erase_through(top);
             }
             ps.std_windows.retain(|(e, _)| live.contains(e));
-            for k in &ps.keys {
+            for k in &ps.chain.keys {
                 earliest(&mut wake, k.expires);
             }
-            for (_, at) in &ps.retire {
+            for (_, at) in &ps.chain.retire {
                 earliest(&mut wake, Some(*at));
             }
         }
@@ -930,27 +931,27 @@ fn open_wrapped(pair: &[u8; 32], epoch: u32, aad: &[u8], wrapped: &[u8]) -> Opti
 // Frames
 // ---------------------------------------------------------------------------
 
-fn open_e2e(ps: &mut PeerState, inner: &Inner, aad: &[u8], now: Instant, wake: &mut Option<Instant>) -> Result<Vec<u8>, OpenError> {
+fn open_e2e(chain: &mut RecvChain, inner: &Inner, aad: &[u8], now: Instant, wake: &mut Option<Instant>) -> Result<Vec<u8>, OpenError> {
     let c = inner.counter;
     // The retired check is unreachable while `prune` runs first (the floor
     // already covers a retired generation); kept as a belt.
-    if ps.below_floor(inner.epoch) || ps.retired(gen_of(inner.epoch), now) {
+    if chain.below_floor(inner.epoch) || chain.retired(gen_of(inner.epoch), now) {
         return Err(OpenError::NoKey);
     }
-    if let Some(k) = ps.keys.iter_mut().find(|k| k.epoch == inner.epoch) {
+    if let Some(k) = chain.keys.iter_mut().find(|k| k.epoch == inner.epoch) {
         if !k.window.fresh(c) {
             return Err(OpenError::Replay);
         }
         let opus = open_with(&k.key, c, aad, inner.sealed).ok_or(OpenError::Bad)?;
         k.window.set(c);
-        ps.mark_used(inner.epoch, now, wake);
+        chain.mark_used(inner.epoch, now, wake);
         return Ok(opus);
     }
     // Same generation, a later step: ratchet forward from the closest
     // earlier step (never across generations; everything held is above the
     // floor). The result is kept only if the frame authenticates.
     let (g, s) = epoch_parts(inner.epoch);
-    let base = ps
+    let base = chain
         .keys
         .iter()
         .filter(|k| {
@@ -966,8 +967,8 @@ fn open_e2e(ps: &mut PeerState, inner: &Inner, aad: &[u8], now: Instant, wake: &
     let opus = open_with(&key, c, aad, inner.sealed).ok_or(OpenError::Bad)?;
     let mut window = Window::default();
     window.set(c);
-    ps.store(RecvKey { epoch: inner.epoch, key, window, expires: None }, now, wake);
-    ps.mark_used(inner.epoch, now, wake);
+    chain.store(RecvKey { epoch: inner.epoch, key, window, expires: None }, now, wake);
+    chain.mark_used(inner.epoch, now, wake);
     Ok(opus)
 }
 
@@ -1363,7 +1364,7 @@ mod tests {
         let i = inner(&f1);
         let aad = frame_aad(CH, "a", &a.sid, true, i.epoch);
         let fresh = *a.ring.send.as_ref().unwrap().key;
-        let last = c.ring.peers["a"].keys.iter().max_by_key(|k| k.epoch).unwrap();
+        let last = c.ring.peers["a"].chain.keys.iter().max_by_key(|k| k.epoch).unwrap();
         let mut k = Zeroizing::new(*last.key);
         for _ in 0..MAX_RATCHET {
             k = ratchet(&k);
@@ -1917,7 +1918,7 @@ mod tests {
         deliver(&msgs, &a, &mut b, t);
         assert!(b.ring.has_key_for("a"));
         // c still holds a's generation-1 key; a never speaks with generation 2.
-        let old = Zeroizing::new(*c.ring.peers["a"].keys[0].key);
+        let old = Zeroizing::new(*c.ring.peers["a"].chain.keys[0].key);
         let e = epoch(1, 0);
         assert_eq!(open(&mut b, &a, &forge(&old, &a, e, 1000, b"fake"), t + secs(4.9)), heard(&a, b"fake"));
         let later = t + GRACE;
@@ -1935,7 +1936,7 @@ mod tests {
             let at = t + Duration::from_secs(u64::from(i));
             let msgs = a.ring.rotate_fresh(&a.id, at);
             deliver(&msgs, &a, &mut b, at);
-            let held = b.ring.peers["a"].keys.len();
+            let held = b.ring.peers["a"].chain.keys.len();
             assert!(held <= 6, "round {i}: {held} keys held");
         }
     }
@@ -1953,7 +1954,7 @@ mod tests {
         let msgs = a.ring.rotate_fresh(&a.id, t);
         deliver(&msgs, &a, &mut b, t);
         // c, an ex-member, steps a's old key and the server relays it as a's.
-        let old = Zeroizing::new(*c.ring.peers["a"].keys[0].key);
+        let old = Zeroizing::new(*c.ring.peers["a"].chain.keys[0].key);
         let k1 = ratchet(&old);
         let k2 = ratchet(&k1);
         let inside = t + secs(4.9);
@@ -1961,7 +1962,7 @@ mod tests {
         let after = t + secs(5.1);
         assert!(open(&mut b, &a, &forge(&k1, &a, epoch(1, 1), 1, b"fake"), after).is_err());
         assert!(open(&mut b, &a, &forge(&k2, &a, epoch(1, 2), 0, b"fake"), after).is_err());
-        assert!(b.ring.peers["a"].keys.iter().all(|k| gen_of(k.epoch) != 1));
+        assert!(b.ring.peers["a"].chain.keys.iter().all(|k| gen_of(k.epoch) != 1));
     }
 
     #[test]
@@ -1988,7 +1989,7 @@ mod tests {
         let later = t + secs(5.1);
         for m in [&mut b, &mut c] {
             assert!(open(m, &a, &f1b, later).is_err());
-            assert!(m.ring.peers["a"].keys.iter().all(|k| gen_of(k.epoch) != 1), "{} still holds generation 1", m.name);
+            assert!(m.ring.peers["a"].chain.keys.iter().all(|k| gen_of(k.epoch) != 1), "{} still holds generation 1", m.name);
         }
     }
 
@@ -2025,7 +2026,7 @@ mod tests {
         b.ring.remove_peer("c");
         b.ring.expect_rotation(t);
         let withheld = a.ring.rotate_fresh(&a.id, t);
-        let c_key = Zeroizing::new(*c.ring.peers["a"].keys[0].key);
+        let c_key = Zeroizing::new(*c.ring.peers["a"].chain.keys[0].key);
         assert_eq!(open(&mut b, &a, &old[0], t + secs(9.9)), heard(&a, b"gen 1"));
         let after = t + secs(10.1);
         assert_eq!(open(&mut b, &a, &old[1], after), Err(OpenError::NoKey));
@@ -2064,7 +2065,7 @@ mod tests {
         // A second call only ever moves a deadline earlier.
         b.ring.expect_rotation(late);
         b.ring.expect_rotation(late + secs(3.0));
-        assert_eq!(b.ring.peers["a"].retire_at(2), Some(late + LEAVE_RETIRE));
+        assert_eq!(b.ring.peers["a"].chain.retire_at(2), Some(late + LEAVE_RETIRE));
     }
 
     #[test]
@@ -2096,9 +2097,9 @@ mod tests {
             m.ring.set_mode(false, t);
             m.ring.set_secret(epoch(1, 0), [7; 32], t).unwrap();
         }
-        assert!(!b.ring.peers["a"].keys.is_empty());
+        assert!(!b.ring.peers["a"].chain.keys.is_empty());
         b.ring.expect_rotation(t);
-        assert!(b.ring.peers["a"].retire.is_empty());
+        assert!(b.ring.peers["a"].chain.retire.is_empty());
         let f = seal(&mut a, b"x", t + secs(60.0));
         assert_eq!(open(&mut b, &a, &f, t + secs(60.0)), heard(&a, b"x"));
         assert!(b.ring.has_key_for("a"));
@@ -2127,11 +2128,11 @@ mod tests {
         let t = Instant::now();
         let mut wake = None;
         let mut ps = lone_peer();
-        ps.retire_gen(1, t + secs(7.0), &mut wake);
-        ps.store(recv_key(epoch(1, 3)), t, &mut wake);
-        ps.store(recv_key(epoch(2, 0)), t, &mut wake);
-        assert_eq!(ps.keys[0].expires, Some(t + secs(7.0)));
-        assert_eq!(ps.keys[1].expires, None);
+        ps.chain.retire_gen(1, t + secs(7.0), &mut wake);
+        ps.chain.store(recv_key(epoch(1, 3)), t, &mut wake);
+        ps.chain.store(recv_key(epoch(2, 0)), t, &mut wake);
+        assert_eq!(ps.chain.keys[0].expires, Some(t + secs(7.0)));
+        assert_eq!(ps.chain.keys[1].expires, None);
         assert_eq!(wake, Some(t + secs(7.0)));
     }
 
@@ -2142,16 +2143,16 @@ mod tests {
         link(&mut a, &mut b);
         let ps = b.ring.peers.get_mut("a").unwrap();
         // Keys of the generation carry no expiry of their own.
-        ps.keys.push(recv_key(epoch(1, 0)));
-        ps.keys.push(recv_key(epoch(1, 9)));
-        ps.keys.push(recv_key(epoch(2, 0)));
-        ps.retire.push((1, t + secs(1.0)));
+        ps.chain.keys.push(recv_key(epoch(1, 0)));
+        ps.chain.keys.push(recv_key(epoch(1, 9)));
+        ps.chain.keys.push(recv_key(epoch(2, 0)));
+        ps.chain.retire.push((1, t + secs(1.0)));
         b.ring.wake = Some(t + secs(1.0));
         b.ring.prune(t + secs(1.0));
         let ps = &b.ring.peers["a"];
-        assert_eq!(ps.floor, Some(epoch(1, u16::MAX)));
-        assert_eq!(ps.keys.iter().map(|k| k.epoch).collect::<Vec<_>>(), [epoch(2, 0)]);
-        assert!(ps.retire.is_empty());
+        assert_eq!(ps.chain.floor, Some(epoch(1, u16::MAX)));
+        assert_eq!(ps.chain.keys.iter().map(|k| k.epoch).collect::<Vec<_>>(), [epoch(2, 0)]);
+        assert!(ps.chain.retire.is_empty());
     }
 
     /// Feeds the messages addressed to `to` into its ring; returns each verdict.

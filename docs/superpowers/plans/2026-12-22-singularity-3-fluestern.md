@@ -365,6 +365,12 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 - [ ] **Step 2:** Implement; the existing part-2 tests must pass unchanged apart from the added `slot: 0` arguments.
 - [ ] **Step 3:** `cargo test -p singularity-client voice::keys` green. Commit `feat(singularity-client): one key chain per whisper target`.
 
+**Started 2026-12-22, two preparing steps done and committed (existing tests unchanged and green, client 226 + 24):**
+- `kem::wrap_key(pair, slot)` exists and slot 0 uses it on both ends (test `wrap_keys_differ_per_slot_and_from_the_pair`).
+- The end-to-end receive side is its own type `RecvChain` (`max_msg_epoch`, `max_used`, `floor`, `retire`, `keys` and their methods); `PeerState` holds one as `chain` for slot 0, and `open_e2e` works on a `RecvChain`. A whisper source is then one more `RecvChain` per (sender session, slot).
+
+**Still to do in this task:** the send chain per own slot, remotes outside the channel (`add_remote`/`remove_remote`, index lookup for whisper frames), the cached KEM ciphertext per session pair, `source_set`/`source_gone`, slot-aware `seal_to`/`open`/`on_key`, `set_blocked`, and all the tests of Step 1. `wrap_key`/`wrap_aad`/`key_sig_payload` in `keys.rs` are still channel-only (`whisper_key_sig_payload` and `whisper_frame_aad` are ready in the protocol crate).
+
 ### Task 9: Client — `VoiceCore` targets, sources, events
 
 **Files:**
