@@ -256,8 +256,10 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 - The status ends on leave, switch, dropped room, connection end and (for a self-taken status only) when `can_commander` goes false. `LeaveOutcome` gains `was_commander: bool`; `PermOutcome` reports `lost_commander: bool`.
 - `state_of` fills `VoiceStateInfo.commander`.
 
-- [ ] **Step 1: Write failing tests:** `self_take_needs_the_right_and_a_free_seat`, `second_commander_in_a_channel_is_refused`, `two_takes_at_once_give_one_commander` (two threads), `appointing_moves_the_status`, `an_appointed_commander_needs_no_right_and_may_resign`, `status_ends_on_leave_and_on_switch`, `losing_the_right_ends_a_self_taken_status_only`, `commanders_in_lists_one_category_only`, `channel_moved_reports_both_circles`, `state_carries_the_commander_flag`.
-- [ ] **Step 2:** Implement. **Step 3:** tests green. Commit `feat(singularity): channel commander status in the voice hub`.
+- [x] **Step 1: Write failing tests:** `self_take_needs_the_right_and_a_free_seat`, `second_commander_in_a_channel_is_refused`, `two_takes_at_once_give_one_commander` (two threads), `appointing_moves_the_status`, `an_appointed_commander_needs_no_right_and_may_resign`, `status_ends_on_leave_and_on_switch`, `losing_the_right_ends_a_self_taken_status_only`, `commanders_in_lists_one_category_only`, `channel_moved_reports_both_circles`, `state_carries_the_commander_flag`.
+- [x] **Step 2:** Implement. **Step 3:** tests green. Commit `feat(singularity): channel commander status in the voice hub`.
+
+> Done 2026-12-22: 228 + 4 server tests green, clippy clean. `VoiceHub::join` takes `Perms` (built with `Perms::from_bits`) instead of a bare `can_speak`; `refresh_can_speak` in `ws.rs` is already `refresh_voice_perms` and broadcasts the `VoiceState` when a self-taken status ends with its right. Nothing calls `set_commander` or `channel_moved` from the WebSocket layer yet (Task 7).
 
 ### Task 6: Server — targets and their recipient sets
 
