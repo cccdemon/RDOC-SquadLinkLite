@@ -80,6 +80,8 @@ Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regr
 - [ ] Release, Plattform, Dateiname und Digest in einem signierten Manifest oder über [Build-Attestierungen](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) prüfen. Erwartetes Repository und Workflow festlegen. Umbenennungen explizit abbilden.
 - [ ] Offline mit Testdaten für fehlende, unvollständige, vertauschte und korrekte Einträge prüfen. Jeder Fehler muss die Veröffentlichung abbrechen und das bestehende Ziel unverändert lassen.
 
+**Stand 22.12.2026:** --partial
+
 ### SUB-03 | Mittel | Lokaler Zugriff auf die Desktop-Steuerung
 
 `apps/companion/src-tauri/src/control.rs:85` bindet an Loopback und erzeugt bei jedem Start ein neues Token. Zeile 201 schreibt es mit `std::fs::write` nach `control.json`. Die Lesbarkeit hängt von Verzeichnisrechten und Systemvorgaben ab. Bei zugänglichem Profilverzeichnis kann ein anderer lokaler Benutzer mit Leserechten Steuerbefehle wie PTT, Mikrofonumschaltung oder Trennen auslösen (Zeile 55). Der Plugin-Client liest diese Datei in `streamdeck-plugin/org.raumdock.subraum.sdPlugin/bin/plugin.js:38`.

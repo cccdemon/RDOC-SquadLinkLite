@@ -48,8 +48,8 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 - [x] Check script `deploy/check-build-context.sh`: plants marker files (`.env`, a `.pem`, a cert dir) and asserts none of them is in the context Docker would send (`docker build` with a context-listing Dockerfile). Runs offline.
 
 ### R5: SUB-02 — installer checksums fail closed
-- [ ] `deploy/pull-installer.sh`: a release without checksum files, a failed checksum download, a missing entry, or an entry whose hash belongs to another file aborts before `DEST` is touched. A file name is matched exactly or in GitHub's renamed form (one explicit normalisation function).
-- [ ] Offline test `deploy/test-pull-installer.sh` with a stub `curl`: missing, incomplete, swapped and correct lists.
+- [x] `deploy/pull-installer.sh`: a release without checksum files, a failed checksum download, a missing entry, or an entry whose hash belongs to another file aborts before `DEST` is touched. A file name is matched exactly or in GitHub's renamed form (one explicit normalisation function).
+- [x] Offline test `deploy/test-pull-installer.sh` with a stub `curl`: missing, incomplete, swapped and correct lists.
 - [ ] Follow-up (needs a release run and `gh` on the deploy host, user decides): build attestations in the workflows and `gh attestation verify` with fixed repository and workflow in the pull script.
 
 ### R6: SUB-03 and SUB-08 — local control API
