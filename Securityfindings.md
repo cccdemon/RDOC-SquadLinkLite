@@ -108,6 +108,8 @@ Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regr
 - [ ] Die vorgesehene Proxykette in einem Testnetz nachstellen. Nur eindeutig konfigurierte Proxy-Peers zulassen und die übermittelte Adresse als IP validieren. Keine pauschale Freigabe privater Netze.
 - [ ] Zwei unabhängige Clients müssen getrennte Budgets erhalten. Bei direktem Zugriff dürfen Weiterleitungsheader die Zuordnung nicht ändern.
 
+**Stand 22.12.2026:** --partial
+
 ### SUB-07 | Mittel | Schreibrechte im Windows-Build
 
 `.github/workflows/build-companion.yml:11` startet auch für Main und manuelle Builds. Die Jobs ab Zeilen 26, 141 und 211 erhalten jeweils `contents: write`. Damit verfügen auch reine Build-Schritte und eingebundene Actions über weitreichende Rechte. Mehrere Actions nutzen bewegliche Versionsreferenzen.
