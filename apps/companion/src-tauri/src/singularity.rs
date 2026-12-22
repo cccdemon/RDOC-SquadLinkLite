@@ -442,20 +442,22 @@ pub async fn sg_leave(app: AppHandle, server_id: String) -> Result<(), String> {
     if !valid_server_id(&server_id) {
         return Err(bad("server-id"));
     }
-    mgr(&app).await?.leave(&server_id).await.map_err(|e| err_string(&e))?;
-    end_funk_on(&app, &server_id);
-    Ok(())
+    let m = mgr(&app).await?;
+    end_voice(&app, &m, Some(&server_id)).await;
+    m.leave(&server_id).await.map_err(|e| err_string(&e))
 }
 
-/// The server is gone from this client: its voice session ends with it. The
-/// manager emits `Left` for that itself; the audio stops here even if that
-/// event were lost.
-fn end_funk_on(app: &AppHandle, server_id: &str) {
-    if let Some(st) = app.try_state::<crate::AppState>() {
-        if crate::funk::current(&st).is_some_and(|(s, _)| s == server_id) {
-            crate::funk::end_funk(&st);
-        }
-    }
+/// Ends the voice session (only if it is on `only`, when given) on both
+/// sides before an operation that takes the server or the vault away:
+/// `Manager::voice_leave` (emits `Left`, errors ignored), then the audio.
+/// Done first, so whatever the operation's result, UI, Manager and shell
+/// agree that voice ended.
+async fn end_voice(app: &AppHandle, m: &SgManager, only: Option<&str>) {
+    let Some(st) = app.try_state::<crate::AppState>() else { return };
+    let server = crate::funk::current(&st).or_else(|| m.voice_channel()).map(|(s, _)| s);
+    let Some(server) = server.filter(|s| only.is_none_or(|o| o == s)) else { return };
+    let _ = m.voice_leave(&server).await;
+    crate::funk::end_funk(&st);
 }
 
 /// Pool: vault seal.
@@ -465,10 +467,8 @@ pub async fn sg_remove_local(app: AppHandle, server_id: String) -> Result<(), St
         return Err(bad("server-id"));
     }
     let m = mgr(&app).await?;
-    let id = server_id.clone();
-    blocking(move || m.remove_local(&id)).await?;
-    end_funk_on(&app, &server_id);
-    Ok(())
+    end_voice(&app, &m, Some(&server_id)).await;
+    blocking(move || m.remove_local(&server_id)).await
 }
 
 /// Pool: vault seal. Only accepted for a server that is stopped on a changed
@@ -503,15 +503,14 @@ pub async fn sg_reconnect(app: AppHandle, server_id: String) -> Result<(), Strin
 /// only in memory cannot be written first. Takes the KDF single-flight: an
 /// unlock still running would otherwise finish after the lock and reconnect
 /// every server with the mode off, so that case is refused as `"busy"`.
-/// Funk ends first: with server mode off the microphone closes even if the
-/// lock itself is refused.
+/// Voice ends first (`end_voice`): with server mode off the microphone
+/// closes, and the Manager leaves the channel too, even if the lock itself is
+/// refused.
 #[tauri::command]
 pub async fn sg_lock(app: AppHandle) -> Result<(), String> {
     let m = mgr(&app).await?;
     let _g = state(&app)?.kdf.try_enter().ok_or(BUSY)?;
-    if let Some(st) = app.try_state::<crate::AppState>() {
-        crate::funk::end_funk(&st);
-    }
+    end_voice(&app, &m, None).await;
     blocking(move || m.lock()).await
 }
 
@@ -519,9 +518,9 @@ pub async fn sg_lock(app: AppHandle) -> Result<(), String> {
 // Server voice ("Funk")
 // ---------------------------------------------------------------------------
 
-/// How long after a successful `sg_voice_join` the last transport state is
-/// repeated (the UI drops a `transport` that overtakes the join result).
-const TRANSPORT_REPEAT: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long after a successful `sg_voice_join` the shell re-sends what the
+/// UI may have dropped while its join was in flight (`funk::after_join`).
+const AFTER_JOIN: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The shell's app state (audio ownership, Funk); `"unavailable"` if absent.
 fn app_state(app: &AppHandle) -> Result<State<'_, crate::AppState>, String> {
@@ -549,12 +548,29 @@ fn voice_join_args(
     Ok((input, output))
 }
 
+/// Whether a failed `Manager::voice_join` is followed by `voice_leave`: a
+/// join that timed out may still be activated by a late `VoiceJoined`, which
+/// would leave the user listed in the channel with no audio. Not for
+/// `VoiceBusy` (another voice operation owns the session) or `Locked` (no
+/// voice at all).
+fn leave_after_failed_join(e: &SgError) -> bool {
+    !matches!(e, SgError::VoiceBusy | SgError::Locked)
+}
+
 /// Async worker: enters the voice channel `channel_id` of `server_id`.
 /// Refused with `"mesh-active"` while a mesh/serverless session runs,
 /// `"audio"` if the devices cannot be opened, otherwise the manager's code
-/// (`"voice-busy"`, `"channel-full"`, `"forbidden"`, …). A Funk session that
-/// already runs is left first: switching channels is one call. Resolves as
-/// soon as the server accepted the session.
+/// (`"voice-busy"`, `"channel-full"`, `"forbidden"`, `"timeout"`, …), or the
+/// `Left` reason (else `"offline"`) of a session that ended before this
+/// returned. A Funk session that already runs is left first: switching
+/// channels is one call. Resolves as soon as the server accepted the session.
+///
+/// Contract with the UI: while this call is in flight the UI drops every
+/// voice event except `joined` / `mode_changed` of the target channel. So
+/// every outcome is carried by the result itself (an error means "not in
+/// voice"), and ~200 ms after a success the shell re-sends what may have been
+/// dropped: the session's `Left` if it already ended, else its last
+/// `transport` (`funk::after_join`).
 #[tauri::command]
 pub async fn sg_voice_join(
     app: AppHandle,
@@ -575,6 +591,7 @@ pub async fn sg_voice_join(
         let _ = m.voice_leave(&old).await;
         crate::funk::end_funk(&st);
     }
+    joining.old_session_left();
     let (sid, cid, m2) = (server_id.clone(), channel_id.clone(), m.clone());
     let funk = crate::funk::join_with(
         server_id.clone(),
@@ -582,30 +599,41 @@ pub async fn sg_voice_join(
         move || companion_core::AudioRig::open(input, output),
         |io| async move {
             let io = VoiceIo { opus_rx: io.opus_rx, play_tx: io.decode_tx, bitrate: io.bitrate };
-            m2.voice_join(&sid, &cid, io).await.map_err(|e| err_string(&e))
+            match m2.voice_join(&sid, &cid, io).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    if leave_after_failed_join(&e) {
+                        let _ = m2.voice_leave(&sid).await;
+                    }
+                    Err(err_string(&e))
+                }
+            }
         },
     )
     .await?;
-    let session = joining.store(funk);
-    // A session that ended between `voice_join` resolving and the store had
-    // its `Left` stamped as "joining" (ignored): catch it here.
-    if m.voice_channel() != Some((server_id.clone(), channel_id)) {
-        crate::funk::end_funk(&st);
-        return Ok(());
-    }
+    let joins = joining.joins();
+    let want = Some((server_id.clone(), channel_id));
+    let session = joining.store_confirmed(funk, || m.voice_channel() == want)?;
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(TRANSPORT_REPEAT).await;
+        tokio::time::sleep(AFTER_JOIN).await;
         let Some(st) = handle.try_state::<crate::AppState>() else { return };
-        if let Some(udp) = crate::funk::transport_to_repeat(&st, session, &server_id) {
-            let _ = handle.emit(EVENT, ClientEvent::Voice { server_id, ev: VoiceEvent::Transport { udp } });
-        }
+        let ev = match crate::funk::after_join(&st, joins, session, &server_id) {
+            crate::funk::AfterJoin::Nothing => return,
+            crate::funk::AfterJoin::Transport(udp) => VoiceEvent::Transport { udp },
+            crate::funk::AfterJoin::Left(reason) => VoiceEvent::Left { reason },
+        };
+        let _ = handle.emit(EVENT, ClientEvent::Voice { server_id, ev });
     });
     Ok(())
 }
 
 /// Async worker: leaves server voice. Always ends the audio locally; a
 /// refusal or an offline server is ignored.
+///
+/// Contract with the UI: a leave that arrives while a `sg_voice_join` has not
+/// yet reached the Manager finds no session there and is a no-op; the UI
+/// undoes that join itself once its result arrives (it calls this again).
 #[tauri::command]
 pub async fn sg_voice_leave(app: AppHandle) -> Result<(), String> {
     let st = app_state(&app)?;
@@ -938,6 +966,18 @@ mod tests {
         assert!(!valid_request(&ClientMsg::VoiceJoin { channel_id: "c".into(), sid: "00112233aabbccdd".into(), kem_pub: "k".into(), kem_sig: "s".into() }));
         assert!(!valid_request(&ClientMsg::VoiceSetState { muted: true, deafened: false }));
         assert!(!valid_request(&ClientMsg::VoiceKeyRequest { from: "u".into() }));
+    }
+
+    #[test]
+    fn a_failed_manager_join_is_left_again() {
+        // A timed-out or refused join may still activate later: leave it.
+        assert!(leave_after_failed_join(&SgError::Timeout));
+        assert!(leave_after_failed_join(&SgError::Offline));
+        assert!(leave_after_failed_join(&SgError::Server { code: "channel-full".into(), text: "t".into() }));
+        assert!(leave_after_failed_join(&SgError::Other("x".into())));
+        // Another voice operation owns the session, or there is no voice.
+        assert!(!leave_after_failed_join(&SgError::VoiceBusy));
+        assert!(!leave_after_failed_join(&SgError::Locked));
     }
 
     #[test]
