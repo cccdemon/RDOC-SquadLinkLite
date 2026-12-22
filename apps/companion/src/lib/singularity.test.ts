@@ -595,6 +595,23 @@ describe("funkReducer", () => {
     f = funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf);
     expect(f).toMatchObject({ state: "in", e2e: true });
   });
+  it("during a join only mode_changed after a kept joined is applied; commit keeps its notice", () => {
+    let f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
+    f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h1", e2e: false, by: "a" }), nameOf);
+    expect(f?.e2e).toBeNull();
+    expect(f?.notices).toEqual([]);
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1", e2e: true }), nameOf);
+    f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h2", e2e: false, by: "a" }), nameOf);
+    f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h1", e2e: false, by: "a" }), nameOf);
+    f = funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf);
+    expect(f).toMatchObject({ state: "in", e2e: false, notices: [modeNotice(false, "Anna")] });
+  });
+  it("interrupted clears e2e", () => {
+    let f: Funk | null = funkReducer(joined(), ev({ t: "joined", channel_id: "h1", e2e: true }), nameOf);
+    expect(f?.e2e).toBe(true);
+    f = funkReducer(f, ev({ t: "interrupted" }), nameOf);
+    expect(f).toMatchObject({ state: "interrupted", e2e: null });
+  });
   it("modeMismatchText", () => {
     expect(modeMismatchText(null, true)).toBeNull();
     expect(modeMismatchText(true, undefined)).toBeNull();

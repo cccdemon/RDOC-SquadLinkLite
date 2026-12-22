@@ -715,10 +715,10 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
     case "commit": {
       // The `joined` event may beat the join call's resolution; it was kept on
       // the joining state (same server and channel only).
-      const early = f && f.state === "joining" && f.serverId === a.serverId && f.channelId === a.channelId ? f.e2e : null;
+      const kept = f && f.state === "joining" && f.serverId === a.serverId && f.channelId === a.channelId ? f : null;
       return {
         serverId: a.serverId, channelId: a.channelId, state: "in", udp: null,
-        speaking: {}, keyMissing: {}, lossBad: false, e2e: early, notices: [],
+        speaking: {}, keyMissing: {}, lossBad: false, e2e: kept ? kept.e2e : null, notices: kept ? kept.notices : [],
       };
     }
     case "removed":
@@ -732,8 +732,19 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       // still belong to the session being left, so all are dropped; "commit"
       // starts the new session from a clean state.
       if (f.state === "joining") {
-        // Only the target channel's `joined` is kept (its mode); all else drops.
-        return a.ev.t === "joined" && a.ev.channel_id === f.channelId ? { ...f, e2e: a.ev.e2e } : f;
+        // Kept: the target channel's `joined` (its mode) and, once that was
+        // kept (e2e known), its `mode_changed` (a core emits it only after
+        // `joined`; an earlier one belongs to an older session). All else drops.
+        const e = a.ev;
+        if (e.t === "joined" && e.channel_id === f.channelId) return { ...f, e2e: e.e2e };
+        if (e.t === "mode_changed" && e.channel_id === f.channelId && f.e2e !== null) {
+          return {
+            ...f,
+            e2e: e.e2e,
+            notices: [...f.notices, modeNotice(e.e2e, e.by === "" ? "" : names(e.by).trim())].slice(-NOTICES_MAX),
+          };
+        }
+        return f;
       }
       const ev = a.ev;
       switch (ev.t) {
@@ -742,7 +753,7 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
         case "left":
           return null;
         case "interrupted":
-          return { ...f, state: "interrupted", speaking: {} };
+          return { ...f, state: "interrupted", speaking: {}, e2e: null };
         case "transport":
           return { ...f, udp: ev.udp };
         case "speaking":
