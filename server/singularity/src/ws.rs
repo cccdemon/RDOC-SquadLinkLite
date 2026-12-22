@@ -1255,11 +1255,14 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
     tracing::debug!(user = %s.user_id, channel = %channel.id, "voice join");
     let others: Vec<String> = out.peers.iter().map(|p| p.user_id.clone()).collect();
     s.reply(ServerMsg::VoiceJoined { req, channel_id: channel.id.clone(), session: out.session, peers: out.peers, secret: out.secret });
+    // The channel list entry goes out before the peer announcement: a client
+    // flags anyone its voice core knows but the list does not show, and the
+    // other order made that flag flash on every ordinary join.
+    let state = VoiceStateInfo { user_id: s.user_id.clone(), channel_id: channel.id, muted: false, deafened: false };
+    st.hub.broadcast(&ServerMsg::VoiceState { user_id: s.user_id.clone(), state: Some(state) });
     for u in &others {
         st.hub.send_to(u, ServerMsg::VoicePeerJoined { peer: out.me.clone() });
     }
-    let state = VoiceStateInfo { user_id: s.user_id.clone(), channel_id: channel.id, muted: false, deafened: false };
-    st.hub.broadcast(&ServerMsg::VoiceState { user_id: s.user_id.clone(), state: Some(state) });
 }
 
 /// At most this many entries per `VoiceKeys` message.
@@ -2808,11 +2811,13 @@ pub(crate) mod tests {
         assert_eq!(peers.len(), 1);
         assert_eq!((peers[0].user_id.as_str(), peers[0].index, peers[0].sid.as_str()), (a_id.as_str(), 0, a_session.sid.as_str()));
         assert_eq!(b_secret, Some(a_secret), "same epoch, same secret");
+        // List entry first, peer announcement second: the client flags a
+        // peer the channel list does not show.
+        assert_eq!(next_voice(&mut w.m[0].0).await, state(&b_id, &ch));
         match next_voice(&mut w.m[0].0).await {
             ServerMsg::VoicePeerJoined { peer } => assert_eq!((peer.user_id.as_str(), peer.index), (b_id.as_str(), 1)),
             other => panic!("{other:?}"),
         }
-        assert_eq!(next_voice(&mut w.m[0].0).await, state(&b_id, &ch));
         assert_eq!(next_voice(&mut w.m[2].0).await, state(&b_id, &ch));
 
         let voice = newcomer_voice(&run).await;
