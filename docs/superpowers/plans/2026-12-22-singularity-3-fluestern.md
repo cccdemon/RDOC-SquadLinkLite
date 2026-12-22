@@ -169,8 +169,9 @@
 - `parse_body` rejects a `Frame` whose slot is above `TARGET_COMMAND`. `kem_sig_payload`, `key_sig_payload` (slot 0) and `frame_aad` (slot 0) are unchanged.
 - A bundle entry with a slot above 9 ends the iteration like any malformed entry.
 
-- [ ] **Step 1: Write failing tests:** `bundle_round_trip_keeps_the_slot`, `bundle_entry_with_a_bad_slot_stops_the_iteration`, `frame_with_slot_above_9_is_rejected`, `whisper_aad_differs_by_slot_sender_sid_and_epoch`, `whisper_and_channel_aad_never_collide` (label prefix), `whisper_key_payload_binds_slot_and_kind`, `whisper_key_payload_is_total` (bad `kem`/`wrapped` lengths give `None`), `wrap_info_differs_per_slot`.
-- [ ] **Step 2:** Implement; adapt the existing bundle tests to the new tuple.
+- [x] **Step 1: Write failing tests:** `bundle_round_trip_keeps_the_slot`, `bundle_entry_with_a_bad_slot_stops_the_iteration`, `frame_with_slot_above_9_is_rejected`, `whisper_aad_differs_by_slot_sender_sid_and_epoch`, `whisper_and_channel_aad_never_collide` (label prefix), `whisper_key_payload_binds_slot_and_kind`, `whisper_key_payload_is_total` (bad `kem`/`wrapped` lengths give `None`), `wrap_info_differs_per_slot`.
+- [x] **Step 2:** Implement; adapt the existing bundle tests to the new tuple.
+  > Written on 2026-12-22, committed uncompiled like Task 1; Step 3 is open.
 - [ ] **Step 3:** `cargo test -p singularity-protocol` green. Commit `feat(singularity-protocol): slot in bundle entries, whisper AAD and key payloads`.
 
 ### Task 3: Server — schema 3, block list
