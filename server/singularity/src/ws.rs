@@ -975,7 +975,8 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             match structure(st, ClientMsg::DeleteChannel { id }).await {
                 Ok(events) => {
                     s.reply(ServerMsg::Ok { req });
-                    voice_ended(st, &gone, st.voice.drop_channel(&gone), ENDED_CHANNEL_DELETED);
+                    let (users, _targets) = st.voice.drop_channel(&gone);
+                    voice_ended(st, &gone, users, ENDED_CHANNEL_DELETED);
                     for e in &events {
                         st.hub.broadcast(e);
                     }
@@ -1179,7 +1180,7 @@ fn send_renewal(st: &AppState, channel_id: &str, renewal: Renewal) {
                 st.hub.send_to(u, ServerMsg::VoiceSecret { secret: secret.clone() });
             }
         }
-        Renewal::Reset { removed } => voice_ended(st, channel_id, removed, ENDED_RESET),
+        Renewal::Reset { removed, .. } => voice_ended(st, channel_id, removed, ENDED_RESET),
     }
 }
 
