@@ -280,7 +280,7 @@ impl VoiceCore {
 
     /// Any voice-related server message after `VoiceJoin`: peer joined or
     /// left, secret, key, key requested, mode changed, ended, and
-    /// `ChannelUpserted` of our channel and `VoiceState`. Anything else is
+    /// `ChannelUpserted` of our channel, `VoiceState` and `MemberLeft`. Anything else is
     /// ignored.
     pub fn on_server(
         &mut self,
@@ -324,6 +324,9 @@ impl VoiceCore {
             ServerMsg::VoiceState { user_id, state } if state.as_ref().is_none_or(|s| s.channel_id != self.channel_id) => {
                 self.peer_left(user_id, now, &mut out);
             }
+            // A peer who is no member any more is no peer either: her keys
+            // may be replaced by a later `MemberUpserted`, her session not.
+            ServerMsg::MemberLeft { user_id } => self.peer_left(user_id, now, &mut out),
             ServerMsg::VoiceSecret { secret } => self.install_secret(secret, now),
             ServerMsg::VoiceKey { from, epoch, kem, wrapped, sig } => self.take_key(from, *epoch, kem.as_deref(), wrapped, sig, now),
             ServerMsg::VoiceKeyRequested { by } => {
@@ -1699,6 +1702,33 @@ mod tests {
         assert_eq!(net.shown_peers("a"), ["b"], "the own channel changes nothing");
         net.deliver("a", voice_state("b", Some("other")));
         assert!(net.shown_peers("a").is_empty());
+    }
+
+    #[test]
+    fn a_member_left_of_a_peer_removes_it_and_rotates() {
+        // The server drops c from the member list but never says she left voice.
+        let mut net = Net::with(true, &["a", "b", "c"]);
+        net.all_hear_all();
+        net.key_log.clear();
+        net.deliver_to(&["a", "b"], ServerMsg::MemberLeft { user_id: "c".into() });
+        for n in ["a", "b"] {
+            assert_eq!(net.peer_events(n).last(), Some(&("c".into(), false)), "{n}");
+            assert!(!net.shown_peers(n).contains(&"c".to_string()));
+        }
+        net.run(ms(2600), &[]);
+        let to: Vec<Id> = net.keys_from("a").into_iter().flatten().map(|k| k.to.clone()).collect();
+        assert_eq!(to, ["b"], "the fresh rotation leaves c out");
+        net.node("c").plays.clear();
+        for _ in 0..5 {
+            let f = net.speak("a").remove(0);
+            assert_eq!(gen_of(frame_epoch(&f)), 2);
+        }
+        let said = payload("a", net.node("a").said);
+        assert!(net.heard("b", "a", &said));
+        assert!(!net.node("c").plays.iter().any(|(u, o)| u == "a" && o.is_some()), "the removed session opened a frame");
+        // A member who is no peer changes nothing.
+        net.deliver("a", ServerMsg::MemberLeft { user_id: "zz".into() });
+        assert_eq!(net.shown_peers("a"), ["b"]);
     }
 
     #[test]

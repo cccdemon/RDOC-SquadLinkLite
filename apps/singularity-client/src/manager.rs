@@ -269,6 +269,11 @@ struct Shared {
     throttled_retry: Duration,
     /// Members whose refused key change was logged (once each).
     key_warned: Mutex<HashSet<String>>,
+    /// The first identity keys `(sign_pub, kem_pub)` seen for every user id
+    /// on this connection (Welcome snapshot, then first-sight upserts).
+    /// `MemberLeft` keeps the entry; a new connection starts a new map.
+    /// Locked after `view` when both are held.
+    member_keys: Mutex<HashMap<String, (String, String)>>,
     /// The voice driver's fallback re-probe interval.
     #[cfg(test)]
     voice_reprobe: Duration,
@@ -749,6 +754,7 @@ impl Manager {
             mgr: Arc::downgrade(&self.inner),
             throttled_retry: *lock(&self.inner.throttled_retry),
             key_warned: Mutex::new(HashSet::new()),
+            member_keys: Mutex::new(HashMap::new()),
             #[cfg(test)]
             voice_reprobe: *lock(&self.inner.voice_reprobe),
             #[cfg(test)]
@@ -1354,6 +1360,12 @@ impl Shared {
             snapshot.server_name = name.clone();
             v.conn = ConnState::Online;
             v.server_name = name.clone();
+            let mut keys = lock(&self.member_keys);
+            keys.clear();
+            for m in &snapshot.members {
+                keys.entry(m.user_id.clone()).or_insert_with(|| (m.sign_pub.clone(), m.kem_pub.clone()));
+            }
+            drop(keys);
             v.snapshot = Some(snapshot);
             name
         };
@@ -1376,8 +1388,8 @@ impl Shared {
         };
         {
             let mut v = lock(&self.view);
-            if let (ServerMsg::MemberUpserted { member }, Some(s)) = (&mut msg, v.snapshot.as_ref()) {
-                if keep_member_keys(s, member) && lock(&self.key_warned).insert(member.user_id.clone()) {
+            if let ServerMsg::MemberUpserted { member } = &mut msg {
+                if keep_member_keys(&mut lock(&self.member_keys), member) && lock(&self.key_warned).insert(member.user_id.clone()) {
                     tracing::warn!("server sent new identity keys for member {}: ignored", member.user_id);
                 }
             }
@@ -1445,17 +1457,22 @@ impl Shared {
     }
 }
 
-/// A known member's identity keys never change within a connection (the
-/// server has no operation that changes them): an update that tries is
-/// applied with the stored keys, so the server cannot swap the key a voice
-/// session is checked against under a member's name. True if it tried.
-fn keep_member_keys(snapshot: &Snapshot, member: &mut singularity_protocol::Member) -> bool {
-    let Some(known) = snapshot.members.iter().find(|m| m.user_id == member.user_id) else { return false };
-    if known.sign_pub == member.sign_pub && known.kem_pub == member.kem_pub {
+/// A user id's identity keys never change within a connection (the server
+/// has no operation that changes them, and ids are never reused): an update
+/// that tries is applied with the first keys seen for the id, even after a
+/// `MemberLeft`, so the server cannot swap the key a voice session is
+/// checked against under a member's name. A not yet seen id is recorded.
+/// True if it tried.
+fn keep_member_keys(first: &mut HashMap<String, (String, String)>, member: &mut singularity_protocol::Member) -> bool {
+    let Some((sign_pub, kem_pub)) = first.get(&member.user_id) else {
+        first.insert(member.user_id.clone(), (member.sign_pub.clone(), member.kem_pub.clone()));
+        return false;
+    };
+    if *sign_pub == member.sign_pub && *kem_pub == member.kem_pub {
         return false;
     }
-    member.sign_pub.clone_from(&known.sign_pub);
-    member.kem_pub.clone_from(&known.kem_pub);
+    member.sign_pub.clone_from(sign_pub);
+    member.kem_pub.clone_from(kem_pub);
     true
 }
 
@@ -1645,11 +1662,13 @@ fn start_voice(shared: &Shared, entry: &ServerEntry, channel_id: &str, io: Voice
     Ok((driver, join))
 }
 
-/// The members' signing keys from the snapshot, for the voice core.
+/// A current member's signing key as first seen on this connection, for
+/// the voice core.
 fn sign_pub_in(shared: &Shared, user_id: &str) -> Option<[u8; 32]> {
     let v = lock(&shared.view);
-    let m = v.snapshot.as_ref()?.members.iter().find(|m| m.user_id == user_id)?;
-    B64.decode(&m.sign_pub).ok()?.try_into().ok()
+    v.snapshot.as_ref()?.members.iter().find(|m| m.user_id == user_id)?;
+    let keys = lock(&shared.member_keys);
+    B64.decode(&keys.get(user_id)?.0).ok()?.try_into().ok()
 }
 
 /// Voice's share of a server message. True if the message is consumed (it
@@ -3135,6 +3154,7 @@ mod tests {
             mgr: Arc::downgrade(&t.m.inner),
             throttled_retry: THROTTLED_RETRY,
             key_warned: Mutex::new(HashSet::new()),
+            member_keys: Mutex::new(HashMap::new()),
             voice_reprobe: crate::voice::driver::REPROBE_EVERY,
             voice_liveness: (VOICE_PING_EVERY, VOICE_SILENCE_DROP),
         };
@@ -3769,6 +3789,7 @@ mod tests {
             mgr: Arc::downgrade(&t.m.inner),
             throttled_retry: THROTTLED_RETRY,
             key_warned: Mutex::new(HashSet::new()),
+            member_keys: Mutex::new(HashMap::new()),
             voice_reprobe: crate::voice::driver::REPROBE_EVERY,
             voice_liveness: (VOICE_PING_EVERY, VOICE_SILENCE_DROP),
         };
@@ -3844,6 +3865,7 @@ mod tests {
             mgr: Arc::downgrade(&t.m.inner),
             throttled_retry: THROTTLED_RETRY,
             key_warned: Mutex::new(HashSet::new()),
+            member_keys: Mutex::new(HashMap::new()),
             voice_reprobe: crate::voice::driver::REPROBE_EVERY,
             voice_liveness: (VOICE_PING_EVERY, VOICE_SILENCE_DROP),
         };
@@ -3898,6 +3920,80 @@ mod tests {
         assert!(out.contains(&Out::Event(VoiceEvent::KeyMissing { user_id: "kira".into(), missing: true })), "{out:?}");
         let out = core.on_server(&me, &announce(&kira, [2; 8]), &sign_pub_of, now);
         assert!(keys_to_kira(&out), "her genuine session is keyed: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_member_left_and_reupserted_keeps_the_first_keys() {
+        use crate::voice::core::{Out, VoiceCore};
+        use singularity_protocol::voice::kem_sig_payload;
+        use singularity_protocol::{Member, VoicePeerInfo, VoiceSession};
+        let t = unlocked().await;
+        let (shared, mut events) = bare_shared(&t);
+        let kira = Identity::generate();
+        let member = |user: &str, id: &Identity, name: &str| Member {
+            user_id: user.into(),
+            name: name.into(),
+            sign_pub: B64.encode(id.sign_pub()),
+            kem_pub: B64.encode(id.kem_pub()),
+            online: true,
+            roles: vec![],
+        };
+        // Kira comes with the Welcome snapshot.
+        let mut welcome = lock(&shared.view).snapshot.clone().unwrap();
+        let bob = Identity::generate();
+        welcome.members.push(member("kira", &kira, "Kira"));
+        welcome.members.push(member("bob", &bob, "Bob"));
+        shared.online(welcome, "S");
+        let channel = singularity_protocol::Channel { e2e: true, ..lock(&shared.view).snapshot.as_ref().unwrap().channels[0].clone() };
+        let me = Identity::generate();
+        let mut now = std::time::Instant::now();
+        let (mut core, join) = VoiceCore::start(&me, "u".into(), &channel, now);
+        let ClientMsg::VoiceJoin { sid, .. } = join else { panic!() };
+        let session = VoiceSession { sid, key_c2s: String::new(), key_s2c: String::new(), udp_port: 0, index: 1 };
+        let sign_pub_of = |u: &str| sign_pub_in(&shared, u);
+        core.on_joined(&me, &session, &[], None, &sign_pub_of, now);
+        let announce = |user: &str, id: &Identity, index: u16, sid: [u8; 8]| {
+            let kem = crate::kem::SessionKem::generate().public();
+            let sig = id.sign(&kem_sig_payload(&channel.id, &sid, &kem));
+            ServerMsg::VoicePeerJoined {
+                peer: VoicePeerInfo { user_id: user.into(), index, sid: hex::encode(sid), kem_pub: B64.encode(&kem), kem_sig: B64.encode(sig) },
+            }
+        };
+        let keys_to = |out: &[Out], user: &str| out.iter().any(|o| matches!(o, Out::Control(ClientMsg::VoiceKeys { keys }) if keys.iter().any(|k| k.to == user)));
+        let out = core.on_server(&me, &announce("kira", &kira, 2, [2; 8]), &sign_pub_of, now);
+        assert!(keys_to(&out, "kira"), "her genuine session is keyed: {out:?}");
+        let out = core.on_server(&me, &announce("bob", &bob, 3, [4; 8]), &sign_pub_of, now);
+        assert!(keys_to(&out, "bob"), "{out:?}");
+        // The bypass: drop her from the member list, re-add her with the
+        // server's keys, announce a session signed with them.
+        let left = ServerMsg::MemberLeft { user_id: "kira".into() };
+        let out = core.on_server(&me, &left, &sign_pub_of, now);
+        assert!(out.contains(&Out::Event(VoiceEvent::Peer { user_id: "kira".into(), on: false })), "the leave ends her session: {out:?}");
+        shared.apply(left);
+        let fake = Identity::generate();
+        shared.apply(ServerMsg::MemberUpserted { member: member("kira", &fake, "Kira") });
+        let stored = lock(&shared.view).snapshot.as_ref().unwrap().members.iter().find(|m| m.user_id == "kira").cloned().unwrap();
+        assert_eq!(stored, member("kira", &kira, "Kira"), "the first keys stay");
+        assert_eq!(sign_pub_in(&shared, "kira"), Some(kira.sign_pub()));
+        let deltas: Vec<ClientEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            deltas.iter().any(|d| matches!(d, ClientEvent::Delta { msg: ServerMsg::MemberUpserted { member }, .. } if member.sign_pub == stored.sign_pub)),
+            "{deltas:?}"
+        );
+        let mut out = core.on_server(&me, &announce("kira", &fake, 2, [3; 8]), &sign_pub_of, now);
+        assert!(out.contains(&Out::Event(VoiceEvent::KeyMissing { user_id: "kira".into(), missing: true })), "{out:?}");
+        // The fresh rotation after her leave follows: Bob gets it, the fake session does not.
+        now += Duration::from_secs(3);
+        out.extend(core.tick(&me, now));
+        assert!(keys_to(&out, "bob"), "a rotation: {out:?}");
+        assert!(!keys_to(&out, "kira"), "a key went to the server's identity: {out:?}");
+        // A brand-new user id is still taken at first sight; a known member's name still changes.
+        let nova = Identity::generate();
+        shared.apply(ServerMsg::MemberUpserted { member: member("nova", &nova, "Nova") });
+        assert_eq!(sign_pub_in(&shared, "nova"), Some(nova.sign_pub()));
+        shared.apply(ServerMsg::MemberUpserted { member: member("kira", &fake, "Kira R.") });
+        let stored = lock(&shared.view).snapshot.as_ref().unwrap().members.iter().find(|m| m.user_id == "kira").cloned().unwrap();
+        assert_eq!(stored, member("kira", &kira, "Kira R."));
     }
 
     /// A session of `shared`'s channel "ch" whose `VoiceJoin` (request 5)
