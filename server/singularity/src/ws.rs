@@ -3586,4 +3586,434 @@ pub(crate) mod tests {
         assert!(run.voice.session(&sid).unwrap().can_speak, "re-evaluated with the MemberUpserted");
         assert!(matches!(a.next().await, ServerMsg::MemberUpserted { .. }));
     }
+
+    // ---------------------------------------------- whisper targets, commander
+
+    fn is_target_msg(m: &ServerMsg) -> bool {
+        matches!(
+            m,
+            ServerMsg::VoiceTarget { .. } | ServerMsg::VoiceTargetPeer { .. } | ServerMsg::VoiceTargetDropped { .. } | ServerMsg::VoiceSource { .. }
+        )
+    }
+
+    /// The next message `want` accepts; everything else is skipped.
+    async fn until(c: &mut TestClient, want: impl Fn(&ServerMsg) -> bool) -> ServerMsg {
+        loop {
+            let m = c.next().await;
+            if want(&m) {
+                return m;
+            }
+        }
+    }
+
+    /// True if nothing `unwanted` accepts arrives until the socket has been
+    /// quiet for 200 ms.
+    async fn none_of(c: &mut TestClient, unwanted: impl Fn(&ServerMsg) -> bool) -> bool {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(200), c.next()).await {
+                Err(_) => return true,
+                Ok(m) if unwanted(&m) => return false,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    /// Sends a `VoiceTargetSet`; returns its answer (`VoiceTarget` or `Error`).
+    pub(crate) async fn target_set(c: &mut TestClient, slot: u8, channels: &[&str], users: &[&str]) -> ServerMsg {
+        let msg = ClientMsg::VoiceTargetSet {
+            slot,
+            channels: channels.iter().map(|s| s.to_string()).collect(),
+            users: users.iter().map(|s| s.to_string()).collect(),
+        };
+        let req = c.send(msg).await;
+        until(c, |m| matches!(m, ServerMsg::VoiceTarget { req: Some(r), .. } | ServerMsg::Error { req: Some(r), .. } if *r == req)).await
+    }
+
+    /// (user, kind, carries the remote) per member, and the dropped channels.
+    fn target_reply(m: ServerMsg) -> (Vec<(String, WhisperKind, bool)>, Vec<String>) {
+        match m {
+            ServerMsg::VoiceTarget { members, dropped, .. } => (members.into_iter().map(|x| (x.user_id, x.kind, x.remote.is_some())).collect(), dropped),
+            other => panic!("expected VoiceTarget, got {other:?}"),
+        }
+    }
+
+    /// (slot, user, kind, on, carries the remote) of a `VoiceSource`.
+    fn source(m: ServerMsg) -> (u8, String, WhisperKind, bool, bool) {
+        match m {
+            ServerMsg::VoiceSource { slot, from, on } => (slot, from.user_id, from.kind, on, from.remote.is_some()),
+            other => panic!("expected VoiceSource, got {other:?}"),
+        }
+    }
+
+    /// The same of a `VoiceTargetPeer`.
+    fn peer(m: ServerMsg) -> (u8, String, WhisperKind, bool, bool) {
+        match m {
+            ServerMsg::VoiceTargetPeer { slot, member, on } => (slot, member.user_id, member.kind, on, member.remote.is_some()),
+            other => panic!("expected VoiceTargetPeer, got {other:?}"),
+        }
+    }
+
+    async fn next_target(c: &mut TestClient) -> ServerMsg {
+        until(c, is_target_msg).await
+    }
+
+    /// Sends a command and returns its `Ok` or `Error`.
+    async fn ask(c: &mut TestClient, msg: ClientMsg) -> ServerMsg {
+        let req = c.send(msg).await;
+        until(c, |m| matches!(m, ServerMsg::Ok { req: r } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await
+    }
+
+    async fn commander(c: &mut TestClient, user: &str, on: bool) -> ServerMsg {
+        ask(c, ClientMsg::VoiceCommander { user_id: user.into(), on }).await
+    }
+
+    fn is_ok(m: &ServerMsg) -> bool {
+        matches!(m, ServerMsg::Ok { .. })
+    }
+
+    fn key_for(to: &str, slot: u8) -> VoiceKeyOut {
+        VoiceKeyOut { slot, ..key_out(to, false) }
+    }
+
+    #[tokio::test]
+    async fn list_with_channels_and_persons_reaches_exactly_them() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (v1, v2, oid) = (w.v1.id.clone(), w.v2.id.clone(), w.oid.clone());
+        let (a, b, c) = (w.m[0].1.clone(), w.m[1].1.clone(), w.m[2].1.clone());
+        joined(voice_join(&mut w.o, &v1).await);
+        joined(voice_join(&mut w.m[0].0, &v2).await);
+        joined(voice_join(&mut w.m[1].0, &v1).await);
+        // The owner may whisper into channels: A through its channel, B as a
+        // person (in the owner's own channel, so its keys are known), C is
+        // not in voice, and the unknown channel matches nobody.
+        let (mut members, dropped) = target_reply(target_set(&mut w.o, 1, &[&v2, "no-such-channel"], &[&b, &c]).await);
+        members.sort_by(|x, y| x.0.cmp(&y.0));
+        let mut want = vec![(a.clone(), WhisperKind::Announce, true), (b.clone(), WhisperKind::Direct, false)];
+        want.sort_by(|x, y| x.0.cmp(&y.0));
+        assert_eq!(members, want);
+        assert!(dropped.is_empty());
+        assert_eq!(source(next_target(&mut w.m[0].0).await), (1, oid.clone(), WhisperKind::Announce, true, true));
+        assert_eq!(source(next_target(&mut w.m[1].0).await), (1, oid.clone(), WhisperKind::Direct, true, false));
+        assert!(none_of(&mut w.m[2].0, is_target_msg).await, "not in voice: not a recipient");
+        assert!(none_of(&mut w.o, is_target_msg).await, "the sender's view was the reply");
+        // An empty list deletes the target; the recipients hear the source go.
+        let (members, _) = target_reply(target_set(&mut w.o, 1, &[], &[]).await);
+        assert!(members.is_empty());
+        assert_eq!(source(next_target(&mut w.m[0].0).await), (1, oid.clone(), WhisperKind::Direct, false, false));
+        assert!(run.voice.target_snapshot(&oid, 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn without_whisper_channel_a_list_reaches_only_persons() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (v1, v2) = (w.v1.id.clone(), w.v2.id.clone());
+        let (a, b) = (w.m[0].1.clone(), w.m[1].1.clone());
+        joined(voice_join(&mut w.m[0].0, &v1).await);
+        joined(voice_join(&mut w.m[1].0, &v2).await);
+        joined(voice_join(&mut w.o, &v2).await);
+        // A member has no WHISPER_CHANNEL: the channel part reaches nobody,
+        // so the owner in that channel is not a recipient, and B is one
+        // directly, not as part of an announcement.
+        let (members, dropped) = target_reply(target_set(&mut w.m[0].0, 1, &[&v2], &[&b]).await);
+        assert_eq!(members, vec![(b.clone(), WhisperKind::Direct, true)]);
+        assert!(dropped.is_empty());
+        assert_eq!(source(next_target(&mut w.m[1].0).await), (1, a, WhisperKind::Direct, true, true));
+        assert!(none_of(&mut w.o, is_target_msg).await);
+    }
+
+    #[tokio::test]
+    async fn blocked_member_gets_no_direct_whisper() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(config(&dir, None)).await.unwrap();
+        let mut w = world(&run, &["A", "B"]).await;
+        let (v1, v2) = (w.v1.id.clone(), w.v2.id.clone());
+        let (a, b) = (w.m[0].1.clone(), w.m[1].1.clone());
+        joined(voice_join(&mut w.m[0].0, &v1).await);
+        joined(voice_join(&mut w.m[1].0, &v2).await);
+        // B blocks A before A has a list. Only B is told.
+        let req = w.m[1].0.send(ClientMsg::SetWhisperBlock { user_id: a.clone(), on: true }).await;
+        assert_eq!(until(&mut w.m[1].0, |m| matches!(m, ServerMsg::WhisperBlock { .. })).await, ServerMsg::WhisperBlock { req, user_id: a.clone(), on: true });
+        let (members, _) = target_reply(target_set(&mut w.m[0].0, 1, &[], &[&b]).await);
+        assert!(members.is_empty(), "the blocked sender reaches nobody");
+        assert!(none_of(&mut w.m[1].0, is_target_msg).await);
+        assert!(none_of(&mut w.m[0].0, |m| matches!(m, ServerMsg::WhisperBlock { .. })).await, "the blocked one is not told");
+        // Unblocking and blocking again while the list stands.
+        w.m[1].0.send(ClientMsg::SetWhisperBlock { user_id: a.clone(), on: false }).await;
+        assert_eq!(peer(next_target(&mut w.m[0].0).await), (1, b.clone(), WhisperKind::Direct, true, true));
+        assert_eq!(source(next_target(&mut w.m[1].0).await), (1, a.clone(), WhisperKind::Direct, true, true));
+        w.m[1].0.send(ClientMsg::SetWhisperBlock { user_id: a.clone(), on: true }).await;
+        assert_eq!(peer(next_target(&mut w.m[0].0).await), (1, b.clone(), WhisperKind::Direct, false, false));
+        assert_eq!(source(next_target(&mut w.m[1].0).await), (1, a.clone(), WhisperKind::Direct, false, false));
+        // Oneself and a stranger cannot be blocked.
+        assert_eq!(code(&ask(&mut w.m[1].0, ClientMsg::SetWhisperBlock { user_id: b.clone(), on: true }).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[1].0, ClientMsg::SetWhisperBlock { user_id: "nobody".into(), on: true }).await), ERR_NOT_FOUND);
+
+        // The block list survives a restart and is in force before anyone asks.
+        let (a_sign, b_sign) = (w.m[0].0.sign.clone(), w.m[1].0.sign.clone());
+        run.shutdown().await;
+        drop(w);
+        let run = start(config(&dir, None)).await.unwrap();
+        let (mut ca, reply) = login(&run, &a_sign, &a).await;
+        assert!(matches!(reply, ServerMsg::Welcome { .. }));
+        let (mut cb, reply) = login(&run, &b_sign, &b).await;
+        match reply {
+            ServerMsg::Welcome { snapshot, .. } => assert_eq!(snapshot.whisper_blocks, vec![a.clone()], "B's own list rides its snapshot"),
+            other => panic!("{other:?}"),
+        }
+        joined(voice_join(&mut ca, &v1).await);
+        joined(voice_join(&mut cb, &v2).await);
+        let (members, _) = target_reply(target_set(&mut ca, 1, &[], &[&b]).await);
+        assert!(members.is_empty());
+        assert!(none_of(&mut cb, is_target_msg).await);
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn circle_reaches_only_commanders_of_the_category() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (v1, v2, cat1) = (w.v1.id.clone(), w.v2.id.clone(), w.v1.category_id.clone());
+        let (a, b, c) = (w.m[0].1.clone(), w.m[1].1.clone(), w.m[2].1.clone());
+        let cat2 = make_category(&mut w.o, &mut w.m[0].0, "Reserve").await;
+        let v3 = make_channel(&mut w.o, &mut w.m[0].0, &cat2.id, ChannelKind::Voice, "Lager").await.id;
+        joined(voice_join(&mut w.m[0].0, &v1).await);
+        joined(voice_join(&mut w.m[1].0, &v2).await);
+        joined(voice_join(&mut w.m[2].0, &v3).await);
+        // The owner appoints; the appointed need no right of their own.
+        assert!(is_ok(&commander(&mut w.o, &a, true).await));
+        assert_eq!(next_target(&mut w.m[0].0).await, ServerMsg::VoiceTarget { req: None, slot: 9, members: vec![], dropped: vec![] });
+        assert!(is_ok(&commander(&mut w.o, &b, true).await));
+        assert_eq!(target_reply(next_target(&mut w.m[1].0).await).0, vec![(a.clone(), WhisperKind::Command, true)], "B gets its circle whole");
+        assert_eq!(peer(next_target(&mut w.m[0].0).await), (9, b.clone(), WhisperKind::Command, true, true));
+        assert_eq!(source(next_target(&mut w.m[0].0).await), (9, b.clone(), WhisperKind::Command, true, false));
+        assert_eq!(source(next_target(&mut w.m[1].0).await), (9, a.clone(), WhisperKind::Command, true, false));
+        // Another category is another circle.
+        assert!(is_ok(&commander(&mut w.o, &c, true).await));
+        assert_eq!(next_target(&mut w.m[2].0).await, ServerMsg::VoiceTarget { req: None, slot: 9, members: vec![], dropped: vec![] });
+        assert!(none_of(&mut w.m[0].0, is_target_msg).await && none_of(&mut w.m[1].0, is_target_msg).await);
+        let voice = newcomer_voice(&run).await;
+        assert_eq!(voice.len(), 3);
+        assert!(voice.iter().all(|v| v.commander), "everyone sees the status: {voice:?}");
+        // The channel moves into the first category: its commander joins that circle.
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::MoveChannel { id: v3, category_id: cat1, position: 0 }).await));
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.push(match next_target(&mut w.m[2].0).await {
+                ServerMsg::VoiceTargetPeer { slot: 9, member, on: true } => ("peer", member.user_id, member.kind),
+                ServerMsg::VoiceSource { slot: 9, from, on: true } => ("source", from.user_id, from.kind),
+                other => panic!("{other:?}"),
+            });
+        }
+        got.sort_by(|x, y| (x.0, &x.1).cmp(&(y.0, &y.1)));
+        let mut want = vec![("peer", a.clone(), WhisperKind::Command), ("peer", b.clone(), WhisperKind::Command), ("source", a, WhisperKind::Command), ("source", b, WhisperKind::Command)];
+        want.sort_by(|x, y| (x.0, &x.1).cmp(&(y.0, &y.1)));
+        assert_eq!(got, want);
+        assert_eq!(run.voice.target_snapshot(&c, 9).unwrap().0.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn second_commander_is_refused_and_rehanging_works() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (v1, oid) = (w.v1.id.clone(), w.oid.clone());
+        let (a, b) = (w.m[0].1.clone(), w.m[1].1.clone());
+        // A becomes a second owner: it holds CHANNEL_COMMANDER and MANAGE_COMMANDERS.
+        let code_a = run.new_owner_code().await.unwrap();
+        assert!(is_ok(&ask(&mut w.m[0].0, ClientMsg::ClaimOwner { code: code_a }).await));
+        joined(voice_join(&mut w.o, &v1).await);
+        joined(voice_join(&mut w.m[0].0, &v1).await);
+        joined(voice_join(&mut w.m[1].0, &v1).await);
+        // A plain member can neither take the status nor appoint.
+        assert_eq!(code(&commander(&mut w.m[1].0, &b, true).await), ERR_FORBIDDEN);
+        assert_eq!(code(&commander(&mut w.m[1].0, &a, true).await), ERR_FORBIDDEN);
+        // The first take wins, the second is refused.
+        assert!(is_ok(&commander(&mut w.o, &oid, true).await));
+        assert_eq!(code(&commander(&mut w.m[0].0, &a, true).await), ERR_COMMANDER_TAKEN);
+        assert_eq!(run.voice.commander_of(&v1), Some(oid.clone()));
+        // Appointing re-hangs: everyone hears the old one lose it, then the new one gain it.
+        settle(&mut w.m[1].0).await;
+        assert!(is_ok(&commander(&mut w.m[0].0, &b, true).await));
+        let flag = |m: ServerMsg| match m {
+            ServerMsg::VoiceState { user_id, state: Some(st) } => (user_id, st.commander),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(flag(next_voice(&mut w.m[1].0).await), (oid.clone(), false));
+        assert_eq!(flag(next_voice(&mut w.m[1].0).await), (b.clone(), true));
+        let voice = newcomer_voice(&run).await;
+        assert_eq!(voice.iter().filter(|v| v.commander).map(|v| v.user_id.clone()).collect::<Vec<_>>(), vec![b.clone()]);
+        // The appointed one may resign, but cannot take it back without the right.
+        assert!(is_ok(&commander(&mut w.m[1].0, &b, false).await));
+        assert_eq!(code(&commander(&mut w.m[1].0, &b, true).await), ERR_FORBIDDEN);
+        assert_eq!(run.voice.commander_of(&v1), None);
+        // Someone outside voice cannot be a commander.
+        assert_eq!(code(&commander(&mut w.o, "nobody", true).await), ERR_NOT_IN_VOICE);
+    }
+
+    #[tokio::test]
+    async fn commander_status_ends_on_leave() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (v1, v2) = (w.v1.id.clone(), w.v2.id.clone());
+        let (a, b) = (w.m[0].1.clone(), w.m[1].1.clone());
+        joined(voice_join(&mut w.m[0].0, &v1).await);
+        joined(voice_join(&mut w.m[1].0, &v2).await);
+        assert!(is_ok(&commander(&mut w.o, &a, true).await));
+        assert!(is_ok(&commander(&mut w.o, &b, true).await));
+        assert!(run.voice.in_target(&b, 9, &a) && run.voice.in_target(&a, 9, &b));
+        assert!(none_of(&mut w.m[1].0, |_| false).await, "drained");
+        // A leaves voice: its circle ends and it leaves B's.
+        assert!(is_ok(&ask(&mut w.m[0].0, ClientMsg::VoiceLeave).await));
+        let mut got = vec![next_target(&mut w.m[1].0).await, next_target(&mut w.m[1].0).await];
+        got.sort_by_key(|m| matches!(m, ServerMsg::VoiceTargetPeer { .. }));
+        assert_eq!(source(got.remove(0)), (9, a.clone(), WhisperKind::Command, false, false));
+        assert_eq!(peer(got.remove(0)), (9, a.clone(), WhisperKind::Command, false, false));
+        assert_eq!(run.voice.commander_of(&v1), None);
+        assert!(run.voice.target_snapshot(&a, 9).is_none());
+        // Back in the channel it is an ordinary occupant.
+        joined(voice_join(&mut w.m[0].0, &v1).await);
+        let voice = newcomer_voice(&run).await;
+        assert_eq!(voice.iter().filter(|v| v.commander).map(|v| v.user_id.clone()).collect::<Vec<_>>(), vec![b]);
+        assert!(none_of(&mut w.m[1].0, is_target_msg).await);
+    }
+
+    #[tokio::test]
+    async fn recipient_set_follows_join_leave_and_switch() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (v1, v2, oid) = (w.v1.id.clone(), w.v2.id.clone(), w.oid.clone());
+        let a = w.m[0].1.clone();
+        joined(voice_join(&mut w.o, &v1).await);
+        let (members, _) = target_reply(target_set(&mut w.o, 1, &[&v2], &[&a]).await);
+        assert!(members.is_empty(), "nobody there yet");
+        // A joins the listed channel: an announcement recipient, with its keys.
+        let (s1, ..) = joined(voice_join(&mut w.m[0].0, &v2).await);
+        match next_target(&mut w.o).await {
+            ServerMsg::VoiceTargetPeer { slot: 1, member, on: true } => {
+                assert_eq!((member.user_id.as_str(), member.sid.as_str(), member.kind), (a.as_str(), s1.sid.as_str(), WhisperKind::Announce));
+                let remote = member.remote.expect("first mention of this session");
+                assert_eq!((remote.index, remote.channel_id), (s1.index, v2.clone()));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(source(next_target(&mut w.m[0].0).await), (1, oid.clone(), WhisperKind::Announce, true, true));
+        // A switches into the sender's channel: the old session goes, the new
+        // one comes as a direct recipient (the person entry), known as a
+        // channel peer, so without the remote.
+        let (s2, ..) = joined(voice_join(&mut w.m[0].0, &v1).await);
+        match next_target(&mut w.o).await {
+            ServerMsg::VoiceTargetPeer { slot: 1, member, on: false } => assert_eq!(member.sid, s1.sid, "the session that ended"),
+            other => panic!("{other:?}"),
+        }
+        match next_target(&mut w.o).await {
+            ServerMsg::VoiceTargetPeer { slot: 1, member, on: true } => {
+                assert_eq!((member.sid.as_str(), member.kind, member.remote.is_none()), (s2.sid.as_str(), WhisperKind::Direct, true));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(source(next_target(&mut w.m[0].0).await), (1, oid.clone(), WhisperKind::Direct, true, false));
+        // A leaves voice.
+        assert!(is_ok(&ask(&mut w.m[0].0, ClientMsg::VoiceLeave).await));
+        match next_target(&mut w.o).await {
+            ServerMsg::VoiceTargetPeer { slot: 1, member, on: false } => assert_eq!(member.sid, s2.sid),
+            other => panic!("{other:?}"),
+        }
+        // The sender's lists end with its voice session.
+        joined(voice_join(&mut w.o, &v1).await);
+        joined(voice_join(&mut w.m[0].0, &v2).await);
+        assert!(none_of(&mut w.o, is_target_msg).await && none_of(&mut w.m[0].0, is_target_msg).await);
+        assert!(run.voice.target_snapshot(&oid, 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn target_set_is_rate_limited() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (v1, a_id, b) = (w.v1.id.clone(), w.m[0].1.clone(), w.m[1].1.clone());
+        let a = &mut w.m[0].0;
+        // Refused ones count too: each may have cost a recomputation.
+        assert_eq!(code(&target_set(a, 1, &[], &[&b]).await), ERR_NOT_IN_VOICE);
+        joined(voice_join(a, &v1).await);
+        assert_eq!(code(&target_set(a, 0, &[], &[&b]).await), ERR_INVALID);
+        assert_eq!(code(&target_set(a, 9, &[], &[&b]).await), ERR_INVALID);
+        let many: Vec<String> = (0..=MAX_LIST_USERS).map(|i| format!("u{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(code(&target_set(a, 1, &[], &many).await), ERR_INVALID);
+        assert_eq!(code(&target_set(a, 1, &[], &[&b, &b]).await), ERR_INVALID);
+        for slot in [1, 2, 8] {
+            assert!(matches!(target_set(a, slot, &[], &[&b]).await, ServerMsg::VoiceTarget { .. }));
+        }
+        // The burst of eight is used up.
+        assert_eq!(code(&target_set(a, 3, &[], &[&b]).await), ERR_LIMIT);
+        assert!(run.voice.target_snapshot(&a_id, 3).is_none(), "refused, not applied");
+        // Other commands are not affected.
+        let req = a.send(ClientMsg::Ping).await;
+        assert_eq!(a.next().await, ServerMsg::Pong { req });
+    }
+
+    #[tokio::test]
+    async fn keys_for_a_slot_reach_only_its_recipients() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (v1, v2) = (w.v1.id.clone(), w.v2.id.clone());
+        let (a, b, c) = (w.m[0].1.clone(), w.m[1].1.clone(), w.m[2].1.clone());
+        // All three sit in standard channels: whisper keys do not depend on the mode.
+        joined(voice_join(&mut w.m[0].0, &v1).await);
+        joined(voice_join(&mut w.m[1].0, &v2).await);
+        joined(voice_join(&mut w.m[2].0, &v2).await);
+        target_reply(target_set(&mut w.m[0].0, 1, &[], &[&b]).await);
+        let is_key = |m: &ServerMsg| matches!(m, ServerMsg::VoiceKey { .. });
+        // To the recipient of slot 1, to a non-recipient, to a slot without a
+        // list, and to the circle of someone who is no commander.
+        let keys = vec![key_for(&b, 1), key_for(&c, 1), key_for(&b, 2), key_for(&b, 9)];
+        assert!(is_ok(&ask(&mut w.m[0].0, ClientMsg::VoiceKeys { keys }).await));
+        match until(&mut w.m[1].0, is_key).await {
+            ServerMsg::VoiceKey { from, slot, .. } => assert_eq!((from, slot), (a.clone(), 1)),
+            other => panic!("{other:?}"),
+        }
+        assert!(none_of(&mut w.m[1].0, is_key).await, "nothing for the other slots");
+        assert!(none_of(&mut w.m[2].0, is_key).await, "not a recipient");
+        // A channel key has no place in a standard channel.
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::VoiceKeys { keys: vec![key_for(&b, 0)] }).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::VoiceKeys { keys: vec![key_for(&b, 10)] }).await), ERR_INVALID);
+        // As commanders, A and B exchange circle keys; C still gets none.
+        assert!(is_ok(&commander(&mut w.o, &a, true).await));
+        assert!(is_ok(&commander(&mut w.o, &b, true).await));
+        assert!(is_ok(&ask(&mut w.m[0].0, ClientMsg::VoiceKeys { keys: vec![key_for(&b, 9), key_for(&c, 9)] }).await));
+        match until(&mut w.m[1].0, is_key).await {
+            ServerMsg::VoiceKey { from, slot, .. } => assert_eq!((from, slot), (a.clone(), 9)),
+            other => panic!("{other:?}"),
+        }
+        assert!(none_of(&mut w.m[2].0, is_key).await);
+        // Once the recipient left the target, its key is no longer relayed.
+        target_reply(target_set(&mut w.m[0].0, 1, &[], &[&c]).await);
+        assert!(is_ok(&ask(&mut w.m[0].0, ClientMsg::VoiceKeys { keys: vec![key_for(&b, 1)] }).await));
+        assert!(none_of(&mut w.m[1].0, is_key).await);
+    }
+
+    #[tokio::test]
+    async fn key_request_from_a_non_recipient_is_dropped() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C", "D"]).await;
+        let (v1, v2) = (w.v1.id.clone(), w.v2.id.clone());
+        let (a, b) = (w.m[0].1.clone(), w.m[1].1.clone());
+        joined(voice_join(&mut w.m[0].0, &v1).await);
+        joined(voice_join(&mut w.m[1].0, &v2).await);
+        joined(voice_join(&mut w.m[2].0, &v2).await);
+        target_reply(target_set(&mut w.m[0].0, 1, &[], &[&b]).await);
+        let asked = |m: &ServerMsg| matches!(m, ServerMsg::VoiceKeyRequested { .. });
+        // The recipient asks: relayed.
+        assert!(is_ok(&ask(&mut w.m[1].0, ClientMsg::VoiceKeyRequest { from: a.clone(), slot: 1 }).await));
+        assert_eq!(until(&mut w.m[0].0, asked).await, ServerMsg::VoiceKeyRequested { by: b.clone(), slot: 1 });
+        // Someone else asks, or the recipient asks for another slot: answered
+        // the same way, relayed to nobody.
+        assert!(is_ok(&ask(&mut w.m[2].0, ClientMsg::VoiceKeyRequest { from: a.clone(), slot: 1 }).await));
+        assert!(is_ok(&ask(&mut w.m[1].0, ClientMsg::VoiceKeyRequest { from: a.clone(), slot: 2 }).await));
+        assert!(is_ok(&ask(&mut w.m[1].0, ClientMsg::VoiceKeyRequest { from: a.clone(), slot: 9 }).await));
+        assert!(none_of(&mut w.m[0].0, asked).await);
+        assert_eq!(code(&ask(&mut w.m[1].0, ClientMsg::VoiceKeyRequest { from: a.clone(), slot: 10 }).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[3].0, ClientMsg::VoiceKeyRequest { from: a.clone(), slot: 1 }).await), ERR_NOT_IN_VOICE);
+        assert!(none_of(&mut w.m[0].0, asked).await);
+    }
 }
