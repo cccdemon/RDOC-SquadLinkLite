@@ -9,6 +9,7 @@ pub mod store;
 pub mod throttle;
 pub mod tls;
 pub mod voice;
+pub mod voice_targets;
 pub mod voice_udp;
 pub mod ws;
 

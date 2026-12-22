@@ -20,19 +20,21 @@
 //! change. Lock order: `mutate` -> `VoiceHub` (released) -> `Hub`; the
 //! `VoiceHub` and `Hub` locks are never held at the same time.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::RngCore;
-use singularity_protocol::voice::{epoch, parse_body, Body, TARGET_CHANNEL};
+use singularity_protocol::voice::{epoch, parse_body, Body, TARGET_CHANNEL, TARGET_COMMAND};
 use singularity_protocol::{
-    perm, Channel, ChannelKind, Id, VoicePeerInfo, VoiceSecretInfo, VoiceSession, VoiceStateInfo, ERR_CHANNEL_FULL, ERR_INVALID, ERR_LIMIT,
+    perm, Channel, ChannelKind, Id, VoicePeerInfo, VoiceRemote, VoiceSecretInfo, VoiceSession, VoiceStateInfo, VoiceTargetMember, WhisperKind,
+    ERR_CHANNEL_FULL, ERR_INVALID, ERR_LIMIT, ERR_NOT_IN_VOICE,
 };
 use zeroize::Zeroizing;
 
+use crate::voice_targets::{Changes, ListSpec, Targets, World};
 use crate::voice_udp::{Dest, Media, Outbound, VoiceQueue, MODE_GRACE, ROOM_FRAMES_MAX};
 
 /// A standard-mode secret rotates this long after the first leave of a burst.
@@ -106,13 +108,17 @@ pub struct CommanderChange {
     pub channel_id: Id,
     pub gained: Option<Id>,
     pub lost: Option<Id>,
+    /// What it did to the command circles.
+    pub targets: Changes,
 }
 
 /// What new rights did to a user's voice session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PermOutcome {
     /// A self-taken commander status ended with the right.
     pub lost_commander: bool,
+    /// What it did to the whisper targets.
+    pub targets: Changes,
 }
 
 /// One person in a voice channel. No `Debug`: it carries the session keys.
@@ -163,7 +169,10 @@ pub struct JoinOutcome {
     pub secret: Option<VoiceSecretInfo>,
     pub me: VoicePeerInfo,
     /// The channel the user was in before, when this join was a switch.
+    /// Its target changes come before `targets`.
     pub left: Option<LeaveOutcome>,
+    /// What the new voice session did to the whisper targets of others.
+    pub targets: Changes,
 }
 
 /// What a secret renewal (rotation, or E2E turned off) did to a room.
@@ -172,7 +181,7 @@ pub enum Renewal {
     Secret { secret: VoiceSecretInfo, occupants: Vec<Id> },
     /// The generation could not advance: the room was dropped and these
     /// users are out of voice. An epoch is never reused with another secret.
-    Reset { removed: Vec<Id> },
+    Reset { removed: Vec<Id>, targets: Changes },
 }
 
 pub struct LeaveOutcome {
@@ -180,6 +189,8 @@ pub struct LeaveOutcome {
     pub remaining: Vec<Id>,
     /// The leaver was the channel's commander; the channel has none now.
     pub was_commander: bool,
+    /// The leaver's own targets ended, and it left those of others.
+    pub targets: Changes,
 }
 
 struct Seat {
@@ -189,6 +200,9 @@ struct Seat {
     /// Whisper frames of the running tick addressed to this listener:
     /// positions in `Inner::whispers`.
     whispers: Vec<u32>,
+    /// The voice sessions outside its channel whose [`VoiceRemote`] this
+    /// session has been sent.
+    told: HashSet<[u8; 8]>,
 }
 
 /// Speaker indices, unique over the whole server: a whisper reaches
@@ -337,29 +351,102 @@ struct Inner {
     indices: Indices,
     /// Whisper frames accepted since the last tick; seats point into it.
     whispers: Vec<TickWhisper>,
+    targets: Targets,
+}
+
+/// The seats and rooms as the target rules read them.
+struct View<'a> {
+    seats: &'a HashMap<Id, Seat>,
+    rooms: &'a HashMap<Id, Room>,
+}
+
+impl World for View<'_> {
+    fn channel_of(&self, user: &str) -> Option<&Id> {
+        self.seats.get(user).map(|s| &s.channel_id)
+    }
+
+    fn occupants(&self, channel: &str) -> Vec<&Id> {
+        self.rooms.get(channel).map(|r| r.seats.values().collect()).unwrap_or_default()
+    }
+
+    fn can_whisper_channel(&self, user: &str) -> bool {
+        self.seats.get(user).is_some_and(|s| s.occ.can_whisper_channel)
+    }
+
+    fn commanders(&self, category: &str) -> Vec<&Id> {
+        self.rooms.values().filter(|r| r.category_id == category).filter_map(|r| r.commander.as_ref().map(|c| &c.user_id)).collect()
+    }
+
+    fn category_of(&self, channel: &str) -> Option<&Id> {
+        self.rooms.get(channel).map(|r| &r.category_id)
+    }
 }
 
 impl Inner {
     /// Queues a `Frame` body from `user_id` for the next tick if every
     /// routing rule allows it; true if it was queued.
+    ///
+    /// Slot 0 goes to the sender's room. A whisper slot goes to the
+    /// recipients the target has at this moment and to nobody else: it must
+    /// be end-to-end, the target must exist and reach someone, and slot 9
+    /// needs the commander status. A refused frame never falls back to the
+    /// room. Every slot draws on the same rate bucket.
     fn route(&mut self, user_id: &str, body: Vec<u8>, now: Instant) -> bool {
-        let Inner { seats, rooms, .. } = self;
+        let Inner { seats, rooms, targets, whispers, .. } = self;
         let Some(seat) = seats.get_mut(user_id) else { return false };
         let Some(room) = rooms.get_mut(&seat.channel_id) else { return false };
         let Some(Body::Frame { target, inner }) = parse_body(&body) else { return false };
-        let in_grace = room.mode_since.is_some_and(|t| now.saturating_duration_since(t) < MODE_GRACE);
-        if !seat.occ.can_speak || target != TARGET_CHANNEL || (inner.e2e != room.e2e && !in_grace) {
+        if !seat.occ.can_speak {
             return false;
         }
-        // Last, so a refused frame costs no token.
+        if target == TARGET_CHANNEL {
+            let in_grace = room.mode_since.is_some_and(|t| now.saturating_duration_since(t) < MODE_GRACE);
+            if inner.e2e != room.e2e && !in_grace {
+                return false;
+            }
+            // Last, so a refused frame costs no token.
+            if !seat.media.take_token(now) {
+                return false;
+            }
+            if room.frames.len() >= ROOM_FRAMES_MAX {
+                room.frames.pop_front();
+            }
+            room.frames.push_back((seat.occ.index, body));
+            return true;
+        }
+        if !inner.e2e {
+            return false;
+        }
+        if target == TARGET_COMMAND && !room.commander.as_ref().is_some_and(|c| c.user_id == user_id) {
+            return false;
+        }
+        let Some(recipients) = targets.recipients(user_id, target).filter(|r| !r.is_empty()) else { return false };
         if !seat.media.take_token(now) {
             return false;
         }
-        if room.frames.len() >= ROOM_FRAMES_MAX {
-            room.frames.pop_front();
+        let at = whispers.len() as u32;
+        whispers.push(TickWhisper { index: seat.occ.index, slot: target, body });
+        for to in recipients.keys() {
+            let Some(listener) = seats.get_mut(to) else { continue };
+            listener.whispers.push(at);
+            if let Some(r) = rooms.get_mut(&listener.channel_id) {
+                r.whisper_pending = true;
+            }
         }
-        room.frames.push_back((seat.occ.index, body));
         true
+    }
+
+    /// The target changes after `user_id` joined, left or got new rights.
+    fn user_changed(&mut self, user_id: &str) -> Changes {
+        let Inner { seats, rooms, targets, .. } = self;
+        targets.user_changed(&View { seats, rooms }, user_id)
+    }
+
+    /// The target changes after a commander status or a channel's category
+    /// changed.
+    fn refresh_command(&mut self, category_id: &str) -> Changes {
+        let Inner { seats, rooms, targets, .. } = self;
+        targets.refresh_command(&View { seats, rooms }, category_id)
     }
 
     fn leave(&mut self, user_id: &str, now: Instant) -> Option<LeaveOutcome> {
@@ -369,7 +456,9 @@ impl Inner {
         seat.media.ws.reset(0);
         let mut remaining = Vec::new();
         let mut was_commander = false;
+        let mut category = None;
         if let Some(room) = self.rooms.get_mut(&seat.channel_id) {
+            category = Some(room.category_id.clone());
             room.seats.remove(&seat.occ.index);
             if room.commander.as_ref().is_some_and(|c| c.user_id == user_id) {
                 room.commander = None;
@@ -384,12 +473,20 @@ impl Inner {
                 remaining = room.seats.values().cloned().collect();
             }
         }
-        Some(LeaveOutcome { channel_id: seat.channel_id, remaining, was_commander })
+        let mut targets = self.targets.sender_gone(user_id);
+        targets.extend(self.user_changed(user_id));
+        if let Some(category) = category.filter(|_| was_commander) {
+            targets.extend(self.refresh_command(&category));
+        }
+        Some(LeaveOutcome { channel_id: seat.channel_id, remaining, was_commander, targets })
     }
 
-    /// Removes the room and everyone in it; returns who was in it.
-    fn drop_room(&mut self, channel_id: &str) -> Vec<Id> {
-        let Some(room) = self.rooms.remove(channel_id) else { return Vec::new() };
+    /// Removes the room and everyone in it; returns who was in it and what
+    /// that did to the whisper targets.
+    fn drop_room(&mut self, channel_id: &str) -> (Vec<Id>, Changes) {
+        let Some(room) = self.rooms.remove(channel_id) else { return Default::default() };
+        let had_commander = room.commander.is_some();
+        let category = room.category_id;
         let users: Vec<Id> = room.seats.into_values().collect();
         let now = Instant::now();
         for u in &users {
@@ -399,7 +496,17 @@ impl Inner {
                 seat.media.ws.reset(0);
             }
         }
-        users
+        let mut targets = Changes::default();
+        for u in &users {
+            targets.extend(self.targets.sender_gone(u));
+        }
+        for u in &users {
+            targets.extend(self.user_changed(u));
+        }
+        if had_commander {
+            targets.extend(self.refresh_command(&category));
+        }
+        (users, targets)
     }
 
     /// Renews the room's secret, or drops the room when its generation is exhausted.
@@ -409,7 +516,8 @@ impl Inner {
             let secret = room.secret_info()?;
             Some(Renewal::Secret { secret, occupants: room.seats.values().cloned().collect() })
         } else {
-            Some(Renewal::Reset { removed: self.drop_room(channel_id) })
+            let (removed, targets) = self.drop_room(channel_id);
+            Some(Renewal::Reset { removed, targets })
         }
     }
 
@@ -446,6 +554,16 @@ impl Inner {
             commander: self.rooms.get(&seat.channel_id).is_some_and(|r| r.commander.as_ref().is_some_and(|c| c.user_id == seat.occ.user_id)),
         }
     }
+}
+
+fn member_for(seats: &mut HashMap<Id, Seat>, viewer: &str, about: &str, kind: WhisperKind) -> Option<VoiceTargetMember> {
+    let a = seats.get(about)?;
+    let sid = a.occ.sid;
+    let remote =
+        VoiceRemote { index: a.occ.index, channel_id: a.channel_id.clone(), kem_pub: a.occ.kem_pub.clone(), kem_sig: a.occ.kem_sig.clone() };
+    let v = seats.get_mut(viewer)?;
+    let news = v.channel_id != remote.channel_id && v.told.insert(sid);
+    Some(VoiceTargetMember { user_id: about.to_string(), sid: hex::encode(sid), kind, remote: news.then_some(remote) })
 }
 
 #[derive(Clone)]
@@ -561,9 +679,10 @@ impl VoiceHub {
         let me = occ.peer_info();
         ws_out.reset(serial);
         let media = Media::new(serial, sid, occ.key_s2c.clone(), ws_out);
-        seats.insert(user_id.to_string(), Seat { channel_id: channel.id.clone(), occ, media, whispers: Vec::new() });
+        seats.insert(user_id.to_string(), Seat { channel_id: channel.id.clone(), occ, media, whispers: Vec::new(), told: HashSet::new() });
         sids.insert(sid, user_id.to_string());
-        let out = JoinOutcome { session, peers, secret, me, left };
+        let targets = g.user_changed(user_id);
+        let out = JoinOutcome { session, peers, secret, me, left, targets };
         #[cfg(feature = "test-hooks")]
         {
             drop(g);
@@ -597,13 +716,19 @@ impl VoiceHub {
         seat.occ.can_whisper_channel = p.whisper_channel;
         seat.occ.can_commander = p.commander;
         let mut out = PermOutcome::default();
+        let mut category = None;
         if !p.commander {
             if let Some(room) = rooms.get_mut(&seat.channel_id) {
                 if room.commander.as_ref().is_some_and(|c| c.user_id == user_id && c.self_taken) {
                     room.commander = None;
                     out.lost_commander = true;
+                    category = Some(room.category_id.clone());
                 }
             }
+        }
+        out.targets = g.user_changed(user_id);
+        if let Some(category) = category {
+            out.targets.extend(g.refresh_command(&category));
         }
         out
     }
@@ -624,7 +749,7 @@ impl VoiceHub {
         let room = rooms.get_mut(&seat.channel_id).ok_or(CommanderError::NotInVoice)?;
         let own = by == user_id;
         let holds = room.commander.as_ref().is_some_and(|c| c.user_id == user_id);
-        let mut change = CommanderChange { channel_id: seat.channel_id.clone(), gained: None, lost: None };
+        let mut change = CommanderChange { channel_id: seat.channel_id.clone(), gained: None, lost: None, targets: Changes::default() };
         match (on, holds) {
             (true, true) | (false, false) => {}
             (false, true) => {
@@ -645,22 +770,80 @@ impl VoiceHub {
                 change.gained = Some(user_id.to_string());
             }
         }
+        if change.gained.is_some() || change.lost.is_some() {
+            let category = room.category_id.clone();
+            change.targets = g.refresh_command(&category);
+        }
         Ok(change)
     }
 
-    /// The channel now belongs to `category_id`. Returns the commanders
-    /// whose circle changed: those of the old and of the new category
-    /// (empty if the channel has no room or did not change category).
-    pub fn channel_moved(&self, channel_id: &str, category_id: &str) -> Vec<Id> {
+    /// The channel now belongs to `category_id`. Returns what that did to
+    /// the command circles of the old and the new category (nothing if the
+    /// channel has no room or did not change category).
+    pub fn channel_moved(&self, channel_id: &str, category_id: &str) -> Changes {
         let mut g = self.lock();
-        let Some(room) = g.rooms.get_mut(channel_id) else { return Vec::new() };
+        let Some(room) = g.rooms.get_mut(channel_id) else { return Changes::default() };
         if room.category_id == category_id {
-            return Vec::new();
+            return Changes::default();
         }
-        let old = std::mem::replace(&mut room.category_id, category_id.to_string());
-        let mut out = g.commanders_in(&old);
-        out.extend(g.commanders_in(category_id));
-        out
+        room.category_id = category_id.to_string();
+        g.refresh_command(category_id)
+    }
+
+    /// Sets, replaces or (empty `spec`) deletes the whisper list in `slot`
+    /// of `sender`'s voice session. `not-in-voice` without one; `invalid`
+    /// as [`Targets::set_list`] says.
+    pub fn set_list(&self, sender: &str, slot: u8, spec: ListSpec) -> Result<Changes, &'static str> {
+        let mut g = self.lock();
+        let Inner { seats, rooms, targets, .. } = &mut *g;
+        if !seats.contains_key(sender) {
+            return Err(ERR_NOT_IN_VOICE);
+        }
+        targets.set_list(&View { seats, rooms }, sender, slot, spec)
+    }
+
+    /// `blocker` does (not) want direct whispers from `blocked`.
+    pub fn set_block(&self, blocker: &str, blocked: &str, on: bool) -> Changes {
+        let mut g = self.lock();
+        let Inner { seats, rooms, targets, .. } = &mut *g;
+        targets.set_block(&View { seats, rooms }, blocker, blocked, on)
+    }
+
+    /// The stored block list at start: (blocker, blocked).
+    pub fn load_blocks(&self, blocks: Vec<(Id, Id)>) {
+        self.lock().targets.load_blocks(blocks);
+    }
+
+    /// A member left the server: its blocks and those against it are gone.
+    pub fn forget_blocks(&self, user_id: &str) {
+        self.lock().targets.forget_member(user_id);
+    }
+
+    /// Whether a frame of `sender` to `slot` reaches `user_id` right now.
+    pub fn in_target(&self, sender: &str, slot: u8, user_id: &str) -> bool {
+        self.lock().targets.contains(sender, slot, user_id)
+    }
+
+    /// The whole target as its sender sees it: the recipients sorted by
+    /// user id, and the listed channels a limit keeps out. `None`: no such
+    /// target.
+    pub fn target_snapshot(&self, sender: &str, slot: u8) -> Option<(Vec<VoiceTargetMember>, Vec<Id>)> {
+        let mut g = self.lock();
+        let Inner { seats, targets, .. } = &mut *g;
+        let mut recipients: Vec<(Id, WhisperKind)> = targets.recipients(sender, slot)?.iter().map(|(u, k)| (u.clone(), *k)).collect();
+        recipients.sort_by(|a, b| a.0.cmp(&b.0));
+        let members = recipients.into_iter().filter_map(|(u, kind)| member_for(seats, sender, &u, kind)).collect();
+        Some((members, targets.dropped(sender, slot).to_vec()))
+    }
+
+    /// `about`'s voice session as `viewer` is told of it, as a recipient of
+    /// one of `viewer`'s targets or as the sender of a target `viewer` is
+    /// in. The heavy part is filled only the first time this session of
+    /// `viewer` hears of that session of `about`, and never for someone in
+    /// its own channel (it has that as a channel peer). `None` if either is
+    /// not in voice.
+    pub fn member_for(&self, viewer: &str, about: &str, kind: WhisperKind) -> Option<VoiceTargetMember> {
+        member_for(&mut self.lock().seats, viewer, about, kind)
     }
 
     pub fn commander_of(&self, channel_id: &str) -> Option<Id> {
@@ -710,8 +893,9 @@ impl VoiceHub {
         renewal
     }
 
-    /// Removes everyone from the channel (it was deleted); returns who was in it.
-    pub fn drop_channel(&self, channel_id: &str) -> Vec<Id> {
+    /// Removes everyone from the channel (it was deleted); returns who was
+    /// in it and what that did to the whisper targets.
+    pub fn drop_channel(&self, channel_id: &str) -> (Vec<Id>, Changes) {
         self.lock().drop_room(channel_id)
     }
 
@@ -1045,6 +1229,7 @@ mod test_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice_targets::Delta;
 
     fn chan(id: &str, e2e: bool) -> Channel {
         Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e }
@@ -1070,7 +1255,12 @@ mod tests {
     }
 
     fn change(ch: &str, gained: Option<&str>, lost: Option<&str>) -> CommanderChange {
-        CommanderChange { channel_id: ch.into(), gained: gained.map(Into::into), lost: lost.map(Into::into) }
+        CommanderChange { channel_id: ch.into(), gained: gained.map(Into::into), lost: lost.map(Into::into), targets: Changes::default() }
+    }
+
+    /// `set_commander` without its target changes (they have their own tests).
+    fn cmd(hub: &VoiceHub, by: &str, user: &str, on: bool) -> Result<CommanderChange, CommanderError> {
+        hub.set_commander(by, user, on).map(|c| CommanderChange { targets: Changes::default(), ..c })
     }
 
     #[test]
@@ -1086,15 +1276,15 @@ mod tests {
         let ch = chan("h", false);
         join(&hub, "a", &ch, 1);
         join_as(&hub, "b", &ch, 2, COMMANDER);
-        assert_eq!(hub.set_commander("x", "x", true), Err(CommanderError::NotInVoice));
-        assert_eq!(hub.set_commander("a", "a", true), Err(CommanderError::Forbidden));
+        assert_eq!(cmd(&hub, "x", "x", true), Err(CommanderError::NotInVoice));
+        assert_eq!(cmd(&hub, "a", "a", true), Err(CommanderError::Forbidden));
         assert_eq!(hub.commander_of("h"), None);
-        assert_eq!(hub.set_commander("b", "b", true), Ok(change("h", Some("b"), None)));
+        assert_eq!(cmd(&hub, "b", "b", true), Ok(change("h", Some("b"), None)));
         assert_eq!(hub.commander_of("h").as_deref(), Some("b"));
         // Asking again changes nothing and is no error.
-        assert_eq!(hub.set_commander("b", "b", true), Ok(change("h", None, None)));
+        assert_eq!(cmd(&hub, "b", "b", true), Ok(change("h", None, None)));
         // Giving up something one does not hold is no error either.
-        assert_eq!(hub.set_commander("a", "a", false), Ok(change("h", None, None)));
+        assert_eq!(cmd(&hub, "a", "a", false), Ok(change("h", None, None)));
         assert_eq!(hub.commander_of("h").as_deref(), Some("b"));
     }
 
@@ -1104,12 +1294,12 @@ mod tests {
         let ch = chan("h", false);
         join_as(&hub, "a", &ch, 1, COMMANDER);
         join_as(&hub, "b", &ch, 2, COMMANDER);
-        hub.set_commander("a", "a", true).unwrap();
-        assert_eq!(hub.set_commander("b", "b", true), Err(CommanderError::Taken));
+        cmd(&hub, "a", "a", true).unwrap();
+        assert_eq!(cmd(&hub, "b", "b", true), Err(CommanderError::Taken));
         assert_eq!(hub.commander_of("h").as_deref(), Some("a"));
         // Another channel is another seat.
         join_as(&hub, "c", &chan("h2", false), 3, COMMANDER);
-        assert_eq!(hub.set_commander("c", "c", true), Ok(change("h2", Some("c"), None)));
+        assert_eq!(cmd(&hub, "c", "c", true), Ok(change("h2", Some("c"), None)));
     }
 
     #[test]
@@ -1120,7 +1310,7 @@ mod tests {
             join_as(&hub, "a", &ch, 1, COMMANDER);
             join_as(&hub, "b", &ch, 2, COMMANDER);
             let results: Vec<_> = std::thread::scope(|s| {
-                let takes: Vec<_> = ["a", "b"].into_iter().map(|u| { let hub = &hub; s.spawn(move || hub.set_commander(u, u, true)) }).collect();
+                let takes: Vec<_> = ["a", "b"].into_iter().map(|u| { let hub = &hub; s.spawn(move || cmd(hub, u, u, true)) }).collect();
                 takes.into_iter().map(|t| t.join().unwrap()).collect()
             });
             assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
@@ -1137,14 +1327,14 @@ mod tests {
         join(&hub, "a", &ch, 1);
         join(&hub, "b", &ch, 2);
         // "o" appoints from outside voice; the caller has checked its right.
-        assert_eq!(hub.set_commander("o", "a", true), Ok(change("h", Some("a"), None)));
-        assert_eq!(hub.set_commander("o", "b", true), Ok(change("h", Some("b"), Some("a"))), "re-hanging is one step");
+        assert_eq!(cmd(&hub, "o", "a", true), Ok(change("h", Some("a"), None)));
+        assert_eq!(cmd(&hub, "o", "b", true), Ok(change("h", Some("b"), Some("a"))), "re-hanging is one step");
         assert_eq!(hub.commander_of("h").as_deref(), Some("b"));
-        assert_eq!(hub.set_commander("o", "b", true), Ok(change("h", None, None)));
-        assert_eq!(hub.set_commander("o", "a", false), Ok(change("h", None, None)), "a holds nothing");
-        assert_eq!(hub.set_commander("o", "b", false), Ok(change("h", None, Some("b"))));
+        assert_eq!(cmd(&hub, "o", "b", true), Ok(change("h", None, None)));
+        assert_eq!(cmd(&hub, "o", "a", false), Ok(change("h", None, None)), "a holds nothing");
+        assert_eq!(cmd(&hub, "o", "b", false), Ok(change("h", None, Some("b"))));
         assert_eq!(hub.commander_of("h"), None);
-        assert_eq!(hub.set_commander("o", "nobody", true), Err(CommanderError::NotInVoice));
+        assert_eq!(cmd(&hub, "o", "nobody", true), Err(CommanderError::NotInVoice));
     }
 
     #[test]
@@ -1152,10 +1342,10 @@ mod tests {
         let hub = VoiceHub::new(100, 9000);
         let ch = chan("h", false);
         join(&hub, "a", &ch, 1);
-        hub.set_commander("o", "a", true).unwrap();
-        assert_eq!(hub.set_commander("a", "a", false), Ok(change("h", None, Some("a"))));
+        cmd(&hub, "o", "a", true).unwrap();
+        assert_eq!(cmd(&hub, "a", "a", false), Ok(change("h", None, Some("a"))));
         // Resigned, it cannot take the status back on its own.
-        assert_eq!(hub.set_commander("a", "a", true), Err(CommanderError::Forbidden));
+        assert_eq!(cmd(&hub, "a", "a", true), Err(CommanderError::Forbidden));
     }
 
     #[test]
@@ -1164,20 +1354,20 @@ mod tests {
         let (h1, h2) = (chan("h1", false), chan("h2", false));
         join(&hub, "a", &h1, 1);
         join(&hub, "b", &h1, 2);
-        hub.set_commander("o", "a", true).unwrap();
+        cmd(&hub, "o", "a", true).unwrap();
         assert!(!hub.leave("b").unwrap().was_commander);
         let switched = join(&hub, "a", &h2, 3);
         assert!(switched.left.unwrap().was_commander);
         assert_eq!((hub.commander_of("h1"), hub.commander_of("h2")), (None, None), "the status does not travel");
         assert!(!hub.state("a").unwrap().commander);
-        hub.set_commander("o", "a", true).unwrap();
+        cmd(&hub, "o", "a", true).unwrap();
         assert!(hub.leave("a").unwrap().was_commander);
         // A room that comes back starts without a commander.
         join(&hub, "c", &h2, 4);
         assert_eq!(hub.commander_of("h2"), None);
         // So does a dropped room.
-        hub.set_commander("o", "c", true).unwrap();
-        hub.drop_channel("h2");
+        cmd(&hub, "o", "c", true).unwrap();
+        let _ = hub.drop_channel("h2");
         join(&hub, "d", &h2, 5);
         assert_eq!(hub.commander_of("h2"), None);
     }
@@ -1187,14 +1377,14 @@ mod tests {
         let hub = VoiceHub::new(100, 9000);
         join_as(&hub, "a", &chan("h1", false), 1, COMMANDER);
         join(&hub, "b", &chan("h2", false), 2);
-        hub.set_commander("a", "a", true).unwrap();
-        hub.set_commander("o", "b", true).unwrap();
-        assert_eq!(hub.set_perms("a", COMMANDER), PermOutcome { lost_commander: false });
-        assert_eq!(hub.set_perms("a", SPEAK), PermOutcome { lost_commander: true });
+        cmd(&hub, "a", "a", true).unwrap();
+        cmd(&hub, "o", "b", true).unwrap();
+        assert!(!hub.set_perms("a", COMMANDER).lost_commander);
+        assert!(hub.set_perms("a", SPEAK).lost_commander);
         assert_eq!(hub.commander_of("h1"), None);
-        assert_eq!(hub.set_perms("a", SPEAK), PermOutcome { lost_commander: false });
+        assert!(!hub.set_perms("a", SPEAK).lost_commander);
         // The appointed one never had the right and keeps the status.
-        assert_eq!(hub.set_perms("b", SPEAK), PermOutcome { lost_commander: false });
+        assert!(!hub.set_perms("b", SPEAK).lost_commander);
         assert_eq!(hub.commander_of("h2").as_deref(), Some("b"));
         assert_eq!(hub.set_perms("nobody", SPEAK), PermOutcome::default());
     }
@@ -1218,7 +1408,7 @@ mod tests {
         join(&hub, "c", &chan_in("h3", "y"), 3);
         join(&hub, "d", &chan_in("h4", "x"), 4);
         for u in ["b", "a", "c"] {
-            hub.set_commander("o", u, true).unwrap();
+            cmd(&hub, "o", u, true).unwrap();
         }
         assert_eq!(hub.commanders_in("x"), vec!["a".to_string(), "b".to_string()]);
         assert_eq!(hub.commanders_in("y"), vec!["c".to_string()]);
@@ -1232,13 +1422,17 @@ mod tests {
         join(&hub, "b", &chan_in("h2", "x"), 2);
         join(&hub, "c", &chan_in("h3", "y"), 3);
         for u in ["a", "b", "c"] {
-            hub.set_commander("o", u, true).unwrap();
+            cmd(&hub, "o", u, true).unwrap();
         }
         assert!(hub.channel_moved("h1", "x").is_empty(), "same category");
         assert!(hub.channel_moved("nope", "y").is_empty(), "no room");
-        let mut touched = hub.channel_moved("h1", "y");
-        touched.sort();
-        assert_eq!(touched, vec!["a".to_string(), "b".to_string(), "c".to_string()], "the circle it left and the one it joined");
+        // "a" leaves the circle of "b" and joins the one of "c".
+        let moved = hub.channel_moved("h1", "y");
+        assert_eq!(
+            moved.deltas,
+            vec![delta("a", 9, "b", None), delta("a", 9, "c", Some(WhisperKind::Command)), delta("b", 9, "a", None), delta("c", 9, "a", Some(WhisperKind::Command))]
+        );
+        assert!(moved.circles.is_empty(), "nobody became a commander");
         assert_eq!(hub.commanders_in("x"), vec!["b".to_string()]);
         assert_eq!(hub.commanders_in("y"), vec!["a".to_string(), "c".to_string()]);
     }
@@ -1249,7 +1443,7 @@ mod tests {
         let ch = chan("h", false);
         join(&hub, "a", &ch, 1);
         join(&hub, "b", &ch, 2);
-        hub.set_commander("o", "a", true).unwrap();
+        cmd(&hub, "o", "a", true).unwrap();
         let flags = |hub: &VoiceHub| {
             let mut v: Vec<(Id, bool)> = hub.states().into_iter().map(|s| (s.user_id, s.commander)).collect();
             v.sort();
@@ -1257,13 +1451,293 @@ mod tests {
         };
         assert_eq!(flags(&hub), vec![("a".to_string(), true), ("b".to_string(), false)]);
         assert!(hub.set_state("a", true, false).unwrap().commander, "muting keeps the flag");
-        hub.set_commander("o", "b", true).unwrap();
+        cmd(&hub, "o", "b", true).unwrap();
         assert_eq!(flags(&hub), vec![("a".to_string(), false), ("b".to_string(), true)]);
         assert!(hub.state("nobody").is_none());
     }
 
     fn q() -> Arc<VoiceQueue> {
         Arc::new(VoiceQueue::default())
+    }
+
+    const WHISPER: Perms = Perms { speak: true, whisper_channel: true, commander: false };
+
+    fn delta(sender: &str, slot: u8, user: &str, kind: Option<WhisperKind>) -> Delta {
+        Delta { sender: sender.into(), slot, user: user.into(), kind }
+    }
+
+    fn list(channels: &[&str], users: &[&str]) -> ListSpec {
+        ListSpec { channels: channels.iter().map(|s| s.to_string()).collect(), users: users.iter().map(|s| s.to_string()).collect() }
+    }
+
+    /// Joins and returns the connection's voice queue, which a frame over
+    /// the WebSocket must come with.
+    fn join_conn(hub: &VoiceHub, user: &str, ch: &Channel, s: u8, p: Perms) -> Arc<VoiceQueue> {
+        let conn = q();
+        hub.join(user, ch, p, sid(s), format!("kem-{user}"), format!("sig-{user}"), conn.clone()).unwrap();
+        conn
+    }
+
+    fn frame(slot: u8, e2e: bool) -> Vec<u8> {
+        use singularity_protocol::voice::{encode_body, Inner as Sealed};
+        let mut b = Vec::new();
+        encode_body(&Body::Frame { target: slot, inner: Sealed { e2e, epoch: epoch(1, 0), counter: 1, sealed: &[7; 40] } }, &mut b);
+        b
+    }
+
+    /// Per listener index, the positions of the whisper frames it hears.
+    type Heard = Vec<(u16, Vec<u32>)>;
+
+    /// The tick's whisper frames as (speaker, slot) and, sorted, who hears
+    /// which of them; asserts that no room frame is in it.
+    fn whisper_tick(hub: &VoiceHub) -> (Vec<(u16, u8)>, Heard) {
+        let tick = hub.take_tick();
+        assert!(tick.rooms.iter().all(|r| r.frames.is_empty()), "a whisper never lands in a room");
+        let mut heard: Heard = tick.rooms.iter().flat_map(|r| r.listeners.iter().map(|l| (l.index, l.whispers.clone()))).collect();
+        heard.sort();
+        (tick.whispers.iter().map(|w| (w.index, w.slot)).collect(), heard)
+    }
+
+    fn index_of(hub: &VoiceHub, s: u8) -> u16 {
+        hub.session(&sid(s)).unwrap().index
+    }
+
+    #[test]
+    fn whisper_frame_reaches_exactly_the_recipients() {
+        let hub = VoiceHub::new(100, 9000);
+        let now = Instant::now();
+        let conn = join_conn(&hub, "s", &chan("home", false), 1, WHISPER);
+        join(&hub, "h", &chan("home", false), 2);
+        join(&hub, "a", &chan("x", false), 3);
+        join(&hub, "b", &chan("x", true), 4);
+        join(&hub, "c", &chan("y", false), 5);
+        join(&hub, "e", &chan("z", false), 6);
+        let _ = hub.set_list("s", 1, list(&["x"], &["c"])).unwrap();
+        let _ = hub.set_list("s", 2, list(&[], &["e"])).unwrap();
+        assert!(hub.ws_frame("s", &conn, frame(1, true), now));
+        let (frames, heard) = whisper_tick(&hub);
+        let s = index_of(&hub, 1);
+        assert_eq!(frames, vec![(s, 1)]);
+        let mut want: Vec<(u16, Vec<u32>)> = [3, 4, 5].into_iter().map(|n| (index_of(&hub, n), vec![0])).collect();
+        want.sort();
+        assert_eq!(heard, want, "not the own channel, not the other list, not the sender");
+        // The other slot has its own recipients; a room frame goes its usual way.
+        assert!(hub.ws_frame("s", &conn, frame(2, true), now));
+        assert!(hub.ws_frame("s", &conn, frame(TARGET_CHANNEL, false), now));
+        let tick = hub.take_tick();
+        assert_eq!(tick.whispers.iter().map(|w| (w.index, w.slot)).collect::<Vec<_>>(), vec![(s, 2)]);
+        let home = tick.rooms.iter().find(|r| !r.frames.is_empty()).expect("the room frame");
+        assert_eq!(home.frames.len(), 1);
+        assert!(home.listeners.iter().all(|l| l.whispers.is_empty()));
+        let e = index_of(&hub, 6);
+        assert!(tick.rooms.iter().flat_map(|r| &r.listeners).any(|l| l.index == e && l.whispers == vec![0]));
+        // A recipient that left hears nothing more, at once.
+        hub.leave("c").unwrap();
+        hub.leave("a").unwrap();
+        assert!(hub.ws_frame("s", &conn, frame(1, true), now));
+        assert_eq!(whisper_tick(&hub).1, vec![(index_of(&hub, 4), vec![0])]);
+    }
+
+    #[test]
+    fn whisper_frame_without_the_e2e_flag_is_dropped() {
+        let hub = VoiceHub::new(100, 9000);
+        let now = Instant::now();
+        let conn = join_conn(&hub, "s", &chan("home", false), 1, WHISPER);
+        join(&hub, "a", &chan("x", false), 2);
+        let _ = hub.set_list("s", 1, list(&["x"], &[])).unwrap();
+        assert!(!hub.ws_frame("s", &conn, frame(1, false), now));
+        assert!(hub.take_tick().is_empty() && hub.take_tick().whispers.is_empty(), "it does not fall back to the room either");
+        // The channel's mode does not matter: standard room, E2E whisper.
+        assert!(hub.ws_frame("s", &conn, frame(1, true), now));
+        assert_eq!(whisper_tick(&hub).0.len(), 1);
+    }
+
+    #[test]
+    fn frame_to_slot_9_without_the_status_is_dropped() {
+        let hub = VoiceHub::new(100, 9000);
+        let now = Instant::now();
+        let conn = join_conn(&hub, "s", &chan("home", false), 1, WHISPER);
+        join(&hub, "a", &chan("x", false), 2);
+        join(&hub, "b", &chan("y", false), 3);
+        hub.set_commander("o", "a", true).unwrap();
+        assert!(!hub.ws_frame("s", &conn, frame(TARGET_COMMAND, true), now), "no commander");
+        let took = hub.set_commander("o", "s", true).unwrap();
+        assert_eq!(took.targets.circles, vec!["s".to_string()]);
+        assert_eq!(took.targets.deltas, vec![delta("a", 9, "s", Some(WhisperKind::Command)), delta("s", 9, "a", Some(WhisperKind::Command))]);
+        assert!(hub.ws_frame("s", &conn, frame(TARGET_COMMAND, true), now));
+        let (frames, heard) = whisper_tick(&hub);
+        assert_eq!(frames, vec![(index_of(&hub, 1), TARGET_COMMAND)]);
+        assert_eq!(heard, vec![(index_of(&hub, 2), vec![0])], "only the other commander");
+        // Without the E2E flag not even a commander's frame passes.
+        assert!(!hub.ws_frame("s", &conn, frame(TARGET_COMMAND, false), now));
+        // The status ends: the next frame is dropped.
+        let gave = hub.set_commander("s", "s", false).unwrap();
+        assert_eq!(gave.targets.deltas, vec![delta("a", 9, "s", None), delta("s", 9, "a", None)]);
+        assert!(!hub.ws_frame("s", &conn, frame(TARGET_COMMAND, true), now));
+        assert!(hub.take_tick().whispers.is_empty());
+    }
+
+    #[test]
+    fn frame_to_an_unknown_or_empty_slot_is_dropped() {
+        let hub = VoiceHub::new(100, 9000);
+        let now = Instant::now();
+        let conn = join_conn(&hub, "s", &chan("home", false), 1, WHISPER);
+        join(&hub, "h", &chan("home", false), 2);
+        join(&hub, "a", &chan("x", false), 3);
+        let _ = hub.set_list("s", 1, list(&["empty"], &["ghost"])).unwrap();
+        let _ = hub.set_list("s", 3, list(&["x"], &[])).unwrap();
+        assert!(!hub.ws_frame("s", &conn, frame(1, true), now), "a list that reaches nobody");
+        assert!(!hub.ws_frame("s", &conn, frame(2, true), now), "no list in the slot");
+        // A lone commander's circle is empty too.
+        hub.set_commander("o", "s", true).unwrap();
+        assert!(!hub.ws_frame("s", &conn, frame(TARGET_COMMAND, true), now));
+        let tick = hub.take_tick();
+        assert!(tick.is_empty() && tick.whispers.is_empty(), "none of them went into the own channel");
+        // Without SPEAK nothing is routed, whatever the slot.
+        hub.set_perms("s", Perms { speak: false, ..WHISPER });
+        assert!(!hub.ws_frame("s", &conn, frame(3, true), now));
+        hub.set_perms("s", WHISPER);
+        assert!(hub.ws_frame("s", &conn, frame(3, true), now));
+        // Losing WHISPER_CHANNEL empties the channel target while it stands.
+        let lost = hub.set_perms("s", SPEAK);
+        assert_eq!(lost.targets.deltas, vec![delta("s", 3, "a", None)]);
+        assert!(!hub.ws_frame("s", &conn, frame(3, true), now));
+        // A deleted list is an unknown slot again.
+        hub.set_perms("s", WHISPER);
+        let _ = hub.set_list("s", 3, ListSpec::default()).unwrap();
+        assert!(!hub.ws_frame("s", &conn, frame(3, true), now));
+    }
+
+    #[test]
+    fn all_slots_share_one_rate_bucket() {
+        use crate::voice_udp::RATE_BURST;
+        let hub = VoiceHub::new(100, 9000);
+        let now = Instant::now();
+        let conn = join_conn(&hub, "s", &chan("home", false), 1, WHISPER);
+        join(&hub, "a", &chan("x", false), 2);
+        let _ = hub.set_list("s", 1, list(&["x"], &[])).unwrap();
+        // Refused frames cost nothing.
+        for _ in 0..10 {
+            assert!(!hub.ws_frame("s", &conn, frame(1, false), now));
+            assert!(!hub.ws_frame("s", &conn, frame(2, true), now));
+        }
+        for i in 0..RATE_BURST as u32 {
+            let slot = if i % 2 == 0 { TARGET_CHANNEL } else { 1 };
+            assert!(hub.ws_frame("s", &conn, frame(slot, slot != TARGET_CHANNEL), now), "frame {i}");
+        }
+        assert!(!hub.ws_frame("s", &conn, frame(1, true), now), "the bucket is empty for a whisper");
+        assert!(!hub.ws_frame("s", &conn, frame(TARGET_CHANNEL, false), now), "and for the channel");
+    }
+
+    #[test]
+    fn remote_is_sent_once_per_session_pair() {
+        let hub = VoiceHub::new(100, 9000);
+        let (home, x) = (chan("home", false), chan("x", false));
+        join_conn(&hub, "s", &home, 1, WHISPER);
+        join_conn(&hub, "h", &home, 2, SPEAK);
+        join_conn(&hub, "a", &x, 3, SPEAK);
+        let first = hub.member_for("s", "a", WhisperKind::Direct).unwrap();
+        assert_eq!((first.user_id.as_str(), first.sid.as_str(), first.kind), ("a", hex::encode(sid(3)).as_str(), WhisperKind::Direct));
+        assert_eq!(
+            first.remote,
+            Some(VoiceRemote { index: index_of(&hub, 3), channel_id: "x".into(), kem_pub: "kem-a".into(), kem_sig: "sig-a".into() })
+        );
+        // Later mentions name the session only, whatever the kind or slot.
+        let again = hub.member_for("s", "a", WhisperKind::Announce).unwrap();
+        assert_eq!((again.sid, again.kind, again.remote), (first.sid.clone(), WhisperKind::Announce, None));
+        // The other direction is its own telling.
+        assert!(hub.member_for("a", "s", WhisperKind::Direct).unwrap().remote.is_some());
+        assert!(hub.member_for("a", "s", WhisperKind::Direct).unwrap().remote.is_none());
+        // Someone in the own channel is known as a channel peer.
+        assert!(hub.member_for("s", "h", WhisperKind::Announce).unwrap().remote.is_none());
+        assert!(hub.member_for("s", "nobody", WhisperKind::Direct).is_none());
+        assert!(hub.member_for("nobody", "s", WhisperKind::Direct).is_none());
+        // A new session of the other side is news again.
+        join_conn(&hub, "a", &x, 4, SPEAK);
+        let fresh = hub.member_for("s", "a", WhisperKind::Direct).unwrap();
+        assert_eq!(fresh.sid, hex::encode(sid(4)));
+        assert!(fresh.remote.is_some());
+        // And so is everything for a new session of one's own.
+        join_conn(&hub, "s", &home, 5, WHISPER);
+        assert!(hub.member_for("s", "a", WhisperKind::Direct).unwrap().remote.is_some());
+        // The snapshot of a target tells the same way.
+        let _ = hub.set_list("s", 1, list(&["x"], &["h"])).unwrap();
+        let (members, dropped) = hub.target_snapshot("s", 1).unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(members.iter().map(|m| (m.user_id.as_str(), m.kind, m.remote.is_some())).collect::<Vec<_>>(), vec![
+            ("a", WhisperKind::Announce, false),
+            ("h", WhisperKind::Direct, false)
+        ]);
+        assert!(hub.target_snapshot("s", 2).is_none());
+    }
+
+    #[test]
+    fn targets_follow_join_leave_switch_and_deletion() {
+        let hub = VoiceHub::new(100, 9000);
+        let (home, x, y) = (chan("home", false), chan("x", false), chan("y", false));
+        assert_eq!(hub.set_list("s", 1, list(&["x"], &[])), Err(ERR_NOT_IN_VOICE));
+        join_as(&hub, "s", &home, 1, WHISPER);
+        assert_eq!(hub.set_list("s", 0, list(&["x"], &[])), Err(ERR_INVALID));
+        assert!(hub.set_list("s", 1, list(&["x"], &["p"])).unwrap().is_empty(), "nobody there yet");
+        // Join, leave.
+        assert_eq!(join(&hub, "a", &x, 2).targets.deltas, vec![delta("s", 1, "a", Some(WhisperKind::Announce))]);
+        assert!(hub.in_target("s", 1, "a"));
+        assert_eq!(hub.leave("a").unwrap().targets.deltas, vec![delta("s", 1, "a", None)]);
+        assert!(!hub.in_target("s", 1, "a"));
+        // A switch ends the old session and starts a new recipient.
+        assert_eq!(join(&hub, "p", &y, 3).targets.deltas, vec![delta("s", 1, "p", Some(WhisperKind::Direct))]);
+        let switched = join(&hub, "p", &x, 4);
+        assert_eq!(switched.left.unwrap().targets.deltas, vec![delta("s", 1, "p", None)]);
+        assert_eq!(switched.targets.deltas, vec![delta("s", 1, "p", Some(WhisperKind::Announce))]);
+        // The same channel again is a new session too.
+        let rejoined = join(&hub, "p", &x, 5);
+        assert_eq!(rejoined.left.unwrap().targets.deltas, vec![delta("s", 1, "p", None)]);
+        assert_eq!(rejoined.targets.deltas, vec![delta("s", 1, "p", Some(WhisperKind::Announce))]);
+        // A block applies to the direct kind only.
+        assert!(hub.set_block("p", "s", true).is_empty(), "announced, not direct");
+        let back = join(&hub, "p", &y, 6);
+        assert_eq!(back.left.unwrap().targets.deltas, vec![delta("s", 1, "p", None)]);
+        assert!(back.targets.is_empty(), "blocked as a direct recipient");
+        assert_eq!(hub.set_block("p", "s", false).deltas, vec![delta("s", 1, "p", Some(WhisperKind::Direct))]);
+        hub.load_blocks(vec![("p".into(), "s".into())]);
+        hub.forget_blocks("p");
+        assert!(hub.in_target("s", 1, "p"));
+        // A deleted channel takes its occupants out of every target.
+        join(&hub, "a", &x, 7);
+        let (_, gone) = hub.drop_channel("x");
+        assert_eq!(gone.deltas, vec![delta("s", 1, "a", None)]);
+        // The sender's own switch ends its lists: the client announces them again.
+        let moved = join_as(&hub, "s", &y, 8, WHISPER);
+        assert_eq!(moved.left.unwrap().targets.deltas, vec![delta("s", 1, "p", None)]);
+        assert!(moved.targets.is_empty());
+        assert!(hub.target_snapshot("s", 1).is_none());
+    }
+
+    #[test]
+    fn a_leaving_commander_leaves_every_circle() {
+        let hub = VoiceHub::new(100, 9000);
+        join(&hub, "a", &chan("h1", false), 1);
+        join(&hub, "b", &chan("h2", false), 2);
+        join(&hub, "c", &chan("h3", false), 3);
+        for u in ["a", "b", "c"] {
+            let _ = hub.set_commander("o", u, true).unwrap();
+        }
+        let left = hub.leave("a").unwrap();
+        assert!(left.was_commander);
+        let mut deltas = left.targets.deltas;
+        deltas.sort_by(|x, y| (&x.sender, &x.user).cmp(&(&y.sender, &y.user)));
+        assert_eq!(deltas, vec![delta("a", 9, "b", None), delta("a", 9, "c", None), delta("b", 9, "a", None), delta("c", 9, "a", None)]);
+        assert!(hub.target_snapshot("a", 9).is_none());
+        assert_eq!(hub.target_snapshot("b", 9).unwrap().0.len(), 1);
+        // A reset room does the same for its commander.
+        hub.set_gen("h2", u16::MAX);
+        match hub.mode_changed("h2", true).or_else(|| hub.mode_changed("h2", false)) {
+            Some(Renewal::Reset { removed, targets }) => {
+                assert_eq!(removed, vec!["b".to_string()]);
+                assert!(targets.deltas.contains(&delta("c", 9, "b", None)) && targets.deltas.contains(&delta("b", 9, "c", None)));
+            }
+            _ => panic!("expected a reset"),
+        }
     }
 
     fn secret_of(r: Option<Renewal>) -> (VoiceSecretInfo, Vec<Id>) {
@@ -1455,7 +1929,7 @@ mod tests {
         let mut rotated = hub.rotate_due(later + Duration::from_secs(10));
         assert_eq!(rotated.len(), 1);
         match rotated.remove(0) {
-            (id, Renewal::Reset { removed }) => {
+            (id, Renewal::Reset { removed, .. }) => {
                 assert_eq!(id, "h");
                 assert_eq!(removed, vec!["a".to_string()]);
             }
@@ -1470,7 +1944,7 @@ mod tests {
         let e = chan("e", true);
         join(&hub, "x", &e, 5);
         hub.set_gen("e", u16::MAX);
-        assert!(matches!(hub.mode_changed("e", false), Some(Renewal::Reset { removed }) if removed == vec!["x".to_string()]));
+        assert!(matches!(hub.mode_changed("e", false), Some(Renewal::Reset { removed, .. }) if removed == vec!["x".to_string()]));
         assert!(hub.channel_of("x").is_none());
     }
 
@@ -1514,7 +1988,7 @@ mod tests {
         join(&hub, "a", &ch, 1);
         join(&hub, "b", &ch, 2);
         join(&hub, "c", &chan("other", false), 3);
-        let mut gone = hub.drop_channel("h");
+        let (mut gone, _) = hub.drop_channel("h");
         gone.sort();
         assert_eq!(gone, vec!["a".to_string(), "b".to_string()]);
         assert!(hub.session(&sid(1)).is_none());
