@@ -384,6 +384,12 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 - [ ] **Step 1: Write failing tests** (two or three cores wired back to back as in the part-2 tests): `list_is_announced_after_join_and_again_after_rejoin`, `keys_go_out_before_the_first_frame`, `whisper_plays_and_is_reported_with_its_kind`, `kind_change_needs_a_matching_key` (source flips direct → announce: old key refused, new key works), `leaves_are_bundled_into_one_rotation`, `missing_whisper_key_is_requested_with_its_slot_and_reported`, `command_whisper_from_a_non_commander_is_not_played`, ★`an_injected_recipient_shows_in_the_target_event` (server adds a recipient the list does not explain: it appears in `Target.recipients`), ★`blocked_direct_whisper_is_dropped_even_if_delivered`, `unknown_sid_without_remote_is_ignored`, `remote_with_a_bad_kem_signature_is_refused`, `whisper_does_not_touch_slot_0_speaking`, `nothing_is_sealed_for_an_empty_target`.
 - [ ] **Step 2:** Implement. **Step 3:** `cargo test -p singularity-client voice::` green. Commit `feat(singularity-client): whisper targets and sources in the voice core`.
 
+**Added by the security review 2026-12-22 (`2026-12-22-security-review.md`, R7, R9, R10) — part of this task:**
+- **Release rule (SG-03):** a recipient the server names gets a key for a slot only if the core can explain it from what the user chose. `Direct`: its user id is in that list's persons. `Announce`: the list names the channel the server's channel list (`Snapshot.voice`) shows that user in. `Command`: the user carries the commander flag and its channel is in the category of mine. Anyone else is **held back**: no key message is produced, the target event lists it with `held: reason`, and it is re-checked on every list, voice-state or snapshot change. A list of persons only therefore never reaches anyone the user did not pick. Before the first snapshot after a (re)connect nobody is explainable, so nobody is keyed.
+- Tests: `an_injected_recipient_shows_in_the_target_event` also asserts that **no key message** exists for the injected one; `a_person_list_keys_only_the_chosen`, `held_back_recipient_is_released_when_it_becomes_explainable` (list change, recipient switches channel), `nobody_is_keyed_before_the_snapshot`.
+- **Silent, never the channel (SG-01):** with a whisper slot selected and the target unknown, empty or fully held back, `on_opus` produces nothing and never falls back to slot 0. Test `invalid_or_empty_target_stays_silent`.
+- **Removal timing (SG-05):** with a controlled clock: after a recipient left, was blocked or lost its place, the next frame is sealed under the old key only until the debounce ends; several leaves in a row give one rotation; the removed one cannot open the next epoch. The server stops delivering at once (Task 6).
+
 ### Task 10: Client — driver and manager
 
 **Files:**
@@ -423,6 +429,8 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 - [ ] **Step 1: Write failing tests** in `args.rs` (parsing, exclusions, required options) and `stats.rs` (`a_frame_at_a_non_recipient_fails_the_run`, `every_recipient_is_measured`).
 - [ ] **Step 2:** Implement. **Step 3:** `cargo test -p singularity-client`, then `bash e2e/singularity.sh` green. Commit `feat(singularity): sg-load whisper runs, e2e for announcement, direct whisper and circle`.
 
+**Added by the security review (R10):** the gate for this task is `cargo test --locked -p singularity-protocol -p subraum-singularity -p singularity-client`, then the two-channel run in `e2e/singularity.sh` over UDP **and** over the WebSocket fallback, accepting standard Funk, E2E Funk, direct whisper, announcement and commander circle each on its own. The script already takes the owner code from the `owner-code` subcommand and fails if the server log contains one (SG-02); that part has not run yet.
+
 ### Task 12: Tauri shell — commands, transmit slot, keys
 
 **Files:**
@@ -443,6 +451,8 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 
 - [ ] **Step 1: Write failing tests** in `funk.rs` (`prefix_carries_the_slot`, `leaving_clears_the_transmit_slot`, `an_interrupted_session_cannot_open_any_slot`, `only_slot_0_latches`) and in `singularity.rs`/`lib.rs` (validators, `talk_ids_for_whisper_and_commander_are_valid`, `sg_request_still_refuses_voice_messages`).
 - [ ] **Step 2:** Implement; register the commands in the invoke handler. **Step 3:** `cargo test` and clippy in `apps/companion/src-tauri` green (Docker, tauri volume). Commit `feat(app): whisper and commander commands, transmit slot`.
+
+**Added by the security review:** `src-tauri/src/control.rs` was hardened for SUB-03/SUB-08 and checked in a scratch crate only. Run its tests in the real crate here (`cargo test control::`), and `streamdeck-plugin/test-harness.mjs` against a restarted app (old token refused, plugin reconnects).
 
 ### Task 13: Frontend logic — types, reducers, transmit intent
 
@@ -466,6 +476,8 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 
 - [ ] **Step 1: Write failing vitest cases:** `transmitTarget` — PTT alone → 0; whisper held → that slot, not 0; two held → last pressed; releasing the last falls back to the other still held; latch + whisper → whisper, back to 0 on release; muted → null; `stop` clears everything; a whisper slot is never latched. `singularity` — list loading and cleaning, gone entries, key clash, reducer for `target`/`whisper`/`whisper_key_missing`/`commander_lost`, unexpected recipients, every label above, menu entries per permission.
 - [ ] **Step 2:** Implement. **Step 3:** `ONLY=frontend bash e2e/test-all.sh` green. Commit `feat(app): transmit intent with a target, whisper list logic`.
+
+**Added by the security review (R7, R8):** the target reducer keeps `held` recipients apart from released ones; texts: "nicht freigegeben: vom Server genannt, aber nicht in deiner Liste" and, for lists with channels and for the circle, "Wer in einem Kanal ist und wer Commander ist, bestimmt der Server." The E2E hint becomes "E2E für die angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht Verbindungsdaten." (update the two existing tests in `singularity.test.ts`).
 
 ### Task 14: Frontend — bar, editor, tree, overlay
 
