@@ -227,9 +227,11 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
   A room appears in a tick when it has room frames **or** any of its listeners has whisper frames. `VoiceRouter::tick` packs, per listener, the room frames (slot 0, own index skipped) followed by that listener's whisper frames, into as few bundles as possible. In this task `whispers` is always empty.
 - Room frames stay stored once per room; nothing is copied per listener.
 
-- [ ] **Step 1: Write failing tests:** `indices_are_unique_across_rooms`, `a_released_index_is_quarantined`, `index_space_exhausted_refuses_the_join` (seed `next` near `u16::MAX` through a `#[cfg(test)]` setter), `a_switch_gets_a_new_index`, and in `voice_udp.rs` `tick_packs_room_frames_then_whispers` (inject a `TickWhisper` through a `#[cfg(test)]` helper).
-- [ ] **Step 2:** Implement; adapt the existing tests that assume index 0, 1, 2 per room (compare against `JoinOutcome.session.index` instead of literals).
+- [x] **Step 1: Write failing tests:** `indices_are_unique_across_rooms`, `a_released_index_is_quarantined`, `index_space_exhausted_refuses_the_join` (seed `next` near `u16::MAX` through a `#[cfg(test)]` setter), `a_switch_gets_a_new_index`, and in `voice_udp.rs` `tick_packs_room_frames_then_whispers` (inject a `TickWhisper` through a `#[cfg(test)]` helper).
+- [x] **Step 2:** Implement; adapt the existing tests that assume index 0, 1, 2 per room (compare against `JoinOutcome.session.index` instead of literals).
 - [ ] **Step 3:** `cargo test -p subraum-singularity --features test-hooks` green, and the local load test in `apps/singularity-client` (sg-load) still passes. Commit `refactor(singularity): server-wide speaker indices, listener-centred tick`.
+
+> Server part done 2026-12-22: 216 + 4 server tests green, clippy clean with and without `test-hooks`. **Still open from Step 3:** the sg-load run against the rebuilt tick — the client crate does not compile until Task 10, so it is checked there (and measured in Task 16).
 
 ### Task 5: Server — commander status
 
