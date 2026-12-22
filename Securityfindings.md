@@ -1,6 +1,60 @@
 # RDOC-Subraum | Architektur- und Sicherheitsreview
 
-22.12.2026 · Branch `feat/singularity-fluestern` · Stand `e55d367`
+22.12.2026 · Branch `feat/singularity-fluestern` · Beginn `e55d367`, Singularity-Nachprüfung bis `a48dc6d`. Parallel entstanden weitere Commits. Die Testläufe verwendeten den jeweiligen Arbeitsbaum.
+
+## Singularity | Freigabe zurückstellen
+
+Geprüft wurden der Dachentwurf und die drei Spezifikationen unter `docs/superpowers/specs/` sowie die zugehörigen Implementierungspläne unter `docs/superpowers/plans/`. Die Kurzbezeichnungen Fundament, Funk und Flüstern beziehen sich auf die Dateien mit den Nummern 1, 2 und 3. Die folgenden Punkte unterscheiden beobachtetes Verhalten, bewusst gewählte Grenzen und offene Anforderungen.
+
+### SG-01 | Freigabeblocker | Protokoll 3 und Client sind nicht kompatibel
+
+Der Flüsterplan definiert ab Zeile 131 neue Zielnachrichten. `crates/singularity-protocol/src/lib.rs:11` meldet bereits Version 3. Blocklisten sind pro Mitglied gespeichert (`server/singularity/src/store.rs:197`, Zeile 317), der Voice-Hub enthält Commander-Status (`server/singularity/src/voice.rs:84`). In `server/singularity/src/ws.rs:918` beschränkt sich die Schlüsselanforderung noch auf das Kanalziel. Der Client-Build scheitert mit E0027, E0308 und E0063 in `apps/singularity-client/src/voice/core.rs:331`, Zeilen 332, 381 und 426 sowie `apps/singularity-client/src/voice/keys.rs:909`. Das ist ein belegter Integrationsfehler im Entwicklungszweig. Eine Offenlegung von Audio ist damit nicht nachgewiesen.
+
+- [ ] Die Umstellung einschließlich Testhilfen abschließen. Unbekannte oder nicht unterstützte Ziele ablehnen. Prüfen, dass ein ungültiges oder leeres Flüsterziel bei gedrückter Taste stumm bleibt und niemals in den normalen Funkkanal wechselt.
+- [ ] Alle drei Pakete gemeinsam mit `cargo test --locked -p singularity-protocol -p subraum-singularity -p singularity-client` prüfen. Danach den in der Flüsterspezifikation ab Zeile 511 geforderten Zwei-Kanal-Test für UDP und WebSocket ergänzen und ausführen. Standardfunk, E2E-Funk, direkte Ansprache, Durchsage und Commander getrennt abnehmen.
+
+### SG-02 | Hoch bei geteiltem Logzugriff | Besitzer-Code im Dienstprotokoll
+
+Fundament-Spezifikation Zeile 120 und `deploy/singularity/README.md:50` sehen Logausgabe vor. `server/singularity/src/main.rs:143` schreibt den Einmalcode auf Info-Ebene. Bis zur Einlösung oder Ersetzung haben Logleser damit Zugriff auf den Berechtigungsnachweis. Zur Einlösung ist eine angemeldete Sitzung erforderlich (`server/singularity/src/ws.rs:868`). Der separat gespeicherte Hash schützt die Logkopie nicht. Betroffen ist insbesondere der erste Start mit zentraler Logweiterleitung.
+
+- [ ] Den vorhandenen lokalen Befehl `owner-code` als expliziten administrativen Ausgabekanal verwenden. Startprotokoll, Betriebsanleitung und E2E-Skript gemeinsam ändern.
+- [ ] Bei Erststart und Neustart ohne Besitzer darf kein Code im regulären Log erscheinen. Einlösung, Ersetzung und einmalige Gültigkeit automatisiert prüfen.
+
+### SG-03 | Hoch bei vertraulichen Durchsagen | Empfängeranzeige und Freigabe
+
+Der Flüsterentwurf behandelt unerwartete Empfänger durch Markierung (Zeilen 507–508). Der Plan sieht eine vorzeitige Verteilung vor (Zeile 371) und verarbeitet die Abweichung erst in der Anzeige (Zeilen 459 und 473). Damit ist die Anzeige als Warnung konzipiert. Sie liefert keine Entscheidung des Senders vor der Freigabe. Die Spezifikation nennt die Abhängigkeit von der serverseitigen Mitgliedschaft selbst ab Zeile 527. Dieser Punkt betrifft die Planung.
+
+- [ ] Als Freigaberegel festlegen, dass der Client lokal nicht erklärbare Empfänger bis zur Klärung ausschließt. Bei reinen Personenlisten dürfen nur die ausdrücklich gewählten Identitäten teilnehmen. Bei dynamischen Kanälen und Commander-Gruppen die Abhängigkeit vom Server sichtbar machen.
+- [ ] Den vorgesehenen Test `an_injected_recipient_shows_in_the_target_event` um eine Prüfung der tatsächlich freigegebenen Empfänger erweitern. Änderungen der Liste, Kanalwechsel und Neuverbindung mit ausstehender Aktualisierung abdecken.
+
+### SG-04 | Mittel | Reichweite der Identitätsprüfung und der E2E-Anzeige
+
+Der Dachentwurf ab Zeile 75 und der Flüsterplan Zeile 21 formulieren den Schutz absolut. Die Funk-Spezifikation ab Zeile 287 und die Flüster-Spezifikation ab Zeile 527 setzen dagegen eine vertrauenswürdige Zuordnung der Teilnehmer voraus. `apps/singularity-client/src/manager.rs:272` hält die zuerst gesehenen Mitgliedsschlüssel pro Verbindung fest. Beim neuen Snapshot wird die Zuordnung geleert und neu aufgebaut (Zeile 1364). `apps/companion/src/singularity/MemberList.tsx:36` zeigt Fingerabdrücke. Die Zertifikatsprüfung in `apps/singularity-client/src/conn.rs:138` betrifft den Server. Sie bestätigt nicht die persönliche Identität jedes Mitglieds.
+
+- [ ] Nutzertexte und Freigabetests in `apps/companion/src/lib/singularity.test.ts:572` und Zeile 732 angleichen. Empfohlener Hinweis „E2E für die angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht Verbindungsdaten.“ Für sensible Kontakte eine explizite, lokal gespeicherte Bestätigung pro Server und Mitglied anbieten.
+- [ ] Bei einem neu verbundenen, zuvor bestätigten Kontakt muss ein geänderter Fingerabdruck vor erneuter Freigabe sichtbar sein. Unbekannt, bestätigt und geändert unterscheiden.
+
+### SG-05 | Mittel | Moduswechsel und Entzug zeitlich präzisieren
+
+Der Funkentwurf ab Zeile 141 fordert eine sichtbare Meldung. `apps/singularity-client/src/voice/core.rs:308` verarbeitet den angekündigten Moduswechsel, Zeile 622 gibt ein Ereignis aus. Der Test ab Zeile 1269 grenzt eine bloße Kanalaktualisierung ab. Der Dialog in `apps/companion/src/singularity/ChannelTree.tsx:317` richtet sich an die umschaltende Person. Für andere Teilnehmer ist eine Meldung keine Zustimmung zum Senden im Standardmodus.
+
+Weiterhin unterscheiden sich die Zeitpunkte für die serverseitige Entfernung und die Erneuerung im Client. Funk bündelt Wechsel zwei Sekunden lang (`apps/singularity-client/src/voice/core.rs:29`, Zeile 597). Der Flüsterplan Zeile 371 sieht fünf Sekunden vor, die Spezifikation Zeilen 282 und 394–397 unterscheidet sofortige Mengenänderung und gebündelte Erneuerung. Dieser Unterschied ist kein Beleg für weitere Zustellung.
+
+- [ ] Einen optionalen Modus „Nur E2E“ festlegen. Bei Wechsel zum Standardmodus laufendes Senden stoppen und erst nach bewusster Zustimmung wieder zulassen. Auch gehaltene Sprechtasten, Wiederverbindung und die WebSocket-Ausweichverbindung testen.
+- [ ] Abnahmekriterien für Austritt, Blockieren und Rechteentzug separat definieren. Sofortige Entfernung aus der Zustellung und abgeschlossene Aktualisierung getrennt beobachten. Bei strenger Vertraulichkeit das betroffene Ziel bis zum Abschluss pausieren. Tests mit kontrollierter Uhr und mehreren aufeinanderfolgenden Austritten ergänzen.
+
+## Verschlüsselungsmodell
+
+| Bereich | Schutz und Grenze | Codebeleg |
+|---|---|---|
+| Fundament | TLS mit Vertrauenskette oder bestätigtem Zertifikat. Lokaler Tresor und Mitgliedsidentität haben eigene Aufgaben. | `apps/singularity-client/src/conn.rs:138`, `apps/singularity-client/src/vault.rs:199` |
+| Standardfunk | Der Server ist am Sprachinhalt beteiligt. Eine verschlüsselte Transportstrecke allein bietet hier keine E2E-Zusage. | `apps/companion/src/singularity/ChannelTree.tsx:317` |
+| E2E-Funk | Sprecher verteilen Schlüssel an die Kanalteilnehmer. Die Teilnehmerzuordnung und der angezeigte Modus bleiben relevant. Metadaten bleiben serverseitig sichtbar. | `apps/singularity-client/src/voice/core.rs:614`, `apps/singularity-client/src/voice/driver.rs:909` |
+| Flüstern | Der Plan fordert E2E für alle Flüsterziele unabhängig vom Kanalmodus. Direktblockaden gelten laut Spezifikation Zeile 249 nur für direkte Ansprache. Der betriebsfähige Gesamtpfad wurde nicht nachgewiesen. | `crates/singularity-protocol/src/lib.rs:276`, `server/singularity/src/ws.rs:918` |
+
+Im Quelltext lehnt `apps/singularity-client/src/voice/keys.rs:458` im E2E-Modus neue Servergeheimnisse ab. Zeile 657 verwirft beim Wechsel die aktiven und ausstehenden Sendeschlüssel. Für bereits unterwegs befindliche Pakete gibt es eine begrenzte Übergangszeit auf der Empfangsseite. Diese Beobachtung ist statisch, da der Client-Build scheiterte.
+
+Die Bewertung umfasst Vertrauensannahmen, Berechtigungen, Lebenszyklus und funktionale Tests. Sie ist kein kryptografischer Sicherheitsbeweis.
 
 **Empfehlung zur Freigabe.** Vor dem nächsten öffentlichen Installer die Herkunftsprüfung absichern. Vor einem eigenen TURN-Betrieb die Secret-Verwaltung ändern. Die Prioritäten richten sich nach dem jeweils eingesetzten Betriebsmodell. Es liegt kein Nachweis eines abgeflossenen Schlüssels vor.
 
@@ -66,8 +120,10 @@ Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regr
 
 ## Prüfrahmen
 
+`bash e2e/test-all.sh` endete mit Exitcode 1. Im Rust-Workspace scheiterte ein Build-Schritt für `libc v0.2.186` mit ungeklärter Ursache. Tauri scheiterte an SG-01. Frontend-Build und Vitest (9 Testdateien) sowie Stream Deck einschließlich Test-Harness bestanden.
+
 Statische Prüfung ausgewählter sicherheitsrelevanter Pfade in InitConnection, Singularity, Sprachtransport, Client-Speicher, React- und Tauri-Anbindung, Stream Deck, Deployment und Release-Pipeline. Vorhandene Schutzmaßnahmen umfassen Größenlimits beim Signalisieren, eine Zugangsschranke vor der Singularity-Anmeldung, Berechtigungsprüfungen gegen die Datenbank, eine Webview-CSP und einen eigenen unprivilegierten Benutzer im Singularity-Image.
 
-Das Flüstern-Konzept liegt als Entwurf in `docs/superpowers/specs/2026-12-22-singularity-3-fluestern-design.md` vor. Für eine Freigabe der Funktion fehlen in diesem Review Nachweise zu Empfängerauswahl, Rechteentzug und Verbindungswechsel.
+Der separate Docker-Lauf mit `cargo test --locked -p singularity-protocol -p subraum-singularity --no-fail-fast` bestand mit 46 Protokolltests, 225 Serverbibliothekstests und 4 Tests der Server-CLI. Alle 59 lokalen Stream-Deck-Unit-Tests bestanden. Der gemeinsame Lauf einschließlich Singularity-Client scheiterte beim Kompilieren (SG-01). Der Singularity-E2E-Lauf wurde wegen dieses Buildfehlers nicht gestartet.
 
 Keine Prüfung produktiver Systeme, keine plattformspezifischen Installer- oder Mikrofontests, kein vollständiger Abgleich mit aktuellen Abhängigkeitswarnungen und keine kryptografische Begutachtung. Die Ergebnisse sind keine pauschale Sicherheitsfreigabe.
