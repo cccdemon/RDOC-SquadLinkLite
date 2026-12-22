@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 2;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 3;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -16,6 +16,13 @@ pub const SIGN_PUB_LEN: usize = 32;
 /// X25519 || ML-KEM-768 encapsulation key.
 pub const KEM_PUB_LEN: usize = 32 + 1184;
 pub const NONCE_LEN: usize = 32;
+/// Whisper lists one voice session may announce (slots 1..=8).
+pub const MAX_WHISPER_LISTS: usize = 8;
+pub const MAX_LIST_CHANNELS: usize = 32;
+pub const MAX_LIST_USERS: usize = 64;
+/// Recipients of one target, and of all targets of one sender together.
+pub const MAX_TARGET_RECIPIENTS: usize = 250;
+pub const MAX_SENDER_RECIPIENTS: usize = 500;
 pub const ROLE_OWNER: &str = "owner";
 pub const ROLE_MEMBER: &str = "member";
 
@@ -40,6 +47,8 @@ pub const ERR_NOT_IN_VOICE: &str = "not-in-voice";
 /// A `VoiceJoin` whose session KEM key signature does not verify. Unlike
 /// `bad-signature` (login/register) it is an ordinary request error.
 pub const ERR_BAD_KEM_SIGNATURE: &str = "bad-kem-signature";
+/// Taking the commander status of a channel that already has a commander.
+pub const ERR_COMMANDER_TAKEN: &str = "commander-taken";
 
 /// True for error codes after which the server closes the socket (after
 /// sending the error). It does not by itself mean "stop for good": the client
@@ -70,7 +79,8 @@ pub mod perm {
     pub const MANAGE_INVITES: u64 = 1 << 13;
     pub const MANAGE_SERVER: u64 = 1 << 14;
     pub const MANAGE_VOICE_ENCRYPTION: u64 = 1 << 15;
-    pub const ALL: u64 = (1 << 16) - 1;
+    pub const MANAGE_COMMANDERS: u64 = 1 << 16;
+    pub const ALL: u64 = (1 << 17) - 1;
     pub const MEMBER_DEFAULT: u64 = SEE_CHANNEL | JOIN | SPEAK;
 }
 
@@ -108,6 +118,43 @@ pub struct VoiceStateInfo {
     pub channel_id: Id,
     pub muted: bool,
     pub deafened: bool,
+    /// Channel commander of `channel_id` (at most one per channel).
+    pub commander: bool,
+}
+
+/// How a whisper reaches its recipient. `Announce`: the recipient's channel
+/// is in the sender's list (it wins over a person entry); `Direct`: only the
+/// person is; `Command`: the command circle (slot 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhisperKind {
+    Direct,
+    Announce,
+    Command,
+}
+
+/// The heavy part of a voice session outside the receiver's channel. The
+/// server sends it at most once per pair of voice sessions; later messages
+/// name the session by its `sid` only. `kem_sig` covers `channel_id` and the
+/// session's sid, as for channel peers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceRemote {
+    pub index: u16,
+    pub channel_id: Id,
+    /// base64
+    pub kem_pub: String,
+    /// base64
+    pub kem_sig: String,
+}
+
+/// A recipient of one of my targets, or the sender of a target I am in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceTargetMember {
+    pub user_id: Id,
+    /// 16 hex chars.
+    pub sid: String,
+    pub kind: WhisperKind,
+    pub remote: Option<VoiceRemote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +189,8 @@ pub struct VoiceSecretInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceKeyOut {
     pub to: Id,
+    /// The sender's target this key belongs to: 0 = its channel, 1..=9 a whisper target.
+    pub slot: u8,
     pub epoch: u32,
     pub kem: Option<String>,
     pub wrapped: String,
@@ -188,6 +237,8 @@ pub struct Snapshot {
     pub roles: Vec<Role>,
     pub members: Vec<Member>,
     pub voice: Vec<VoiceStateInfo>,
+    /// Whose direct whisper `me` blocks. Nobody else sees this list.
+    pub whisper_blocks: Vec<Id>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,7 +270,15 @@ pub enum ClientMsg {
     VoiceSetState { muted: bool, deafened: bool },
     SetVoiceEncryption { channel_id: Id, on: bool },
     VoiceKeys { keys: Vec<VoiceKeyOut> },
-    VoiceKeyRequest { from: Id },
+    VoiceKeyRequest { from: Id, slot: u8 },
+    /// Announces or replaces whisper list `slot` (1..=8) of my voice session;
+    /// both lists empty deletes it. Answered with `VoiceTarget`.
+    VoiceTargetSet { slot: u8, channels: Vec<Id>, users: Vec<Id> },
+    /// My own id: take or give up the commander status of my channel.
+    /// Another id: appoint or remove (needs `MANAGE_COMMANDERS`).
+    VoiceCommander { user_id: Id, on: bool },
+    /// Block or allow `user_id`'s direct whisper. Answered with `WhisperBlock`.
+    SetWhisperBlock { user_id: Id, on: bool },
 }
 
 /// Every client frame: `{"req":7,"t":"create_category","name":"Einsatz"}`.
@@ -259,12 +318,26 @@ pub enum ServerMsg {
     VoicePeerJoined { peer: VoicePeerInfo },
     VoicePeerLeft { user_id: Id },
     VoiceSecret { secret: VoiceSecretInfo },
-    VoiceKey { from: Id, epoch: u32, kem: Option<String>, wrapped: String, sig: String },
-    VoiceKeyRequested { by: Id },
+    VoiceKey { from: Id, slot: u8, epoch: u32, kem: Option<String>, wrapped: String, sig: String },
+    VoiceKeyRequested { by: Id, slot: u8 },
     VoiceModeChanged { channel_id: Id, e2e: bool, by: Id },
     /// To the user whose voice session the server ended: "channel-deleted", "superseded" or
     /// "reset" (the room's secret generation is exhausted).
     VoiceEnded { reason: String },
+    /// The current recipients of my target `slot`. `req: Some` answers a
+    /// `VoiceTargetSet`; `None` is the server setting or replacing the
+    /// command circle (slot 9). `dropped`: listed channels left out whole
+    /// because they would exceed a recipient limit.
+    VoiceTarget { req: Option<u32>, slot: u8, members: Vec<VoiceTargetMember>, dropped: Vec<Id> },
+    /// To the sender: a recipient of `slot` came (`on`, also for a changed
+    /// kind) or went.
+    VoiceTargetPeer { slot: u8, member: VoiceTargetMember, on: bool },
+    /// To the sender: the dropped channels of `slot` changed.
+    VoiceTargetDropped { slot: u8, dropped: Vec<Id> },
+    /// To a recipient: `from` has (`on`) or no longer has me in its target `slot`.
+    VoiceSource { slot: u8, from: VoiceTargetMember, on: bool },
+    /// Answer to `SetWhisperBlock`, only to the blocking member.
+    WhisperBlock { req: u32, user_id: Id, on: bool },
 }
 
 impl Snapshot {
@@ -284,6 +357,13 @@ impl Snapshot {
             ServerMsg::MemberLeft { user_id } => {
                 self.members.retain(|m| &m.user_id != user_id);
                 self.voice.retain(|v| &v.user_id != user_id);
+                self.whisper_blocks.retain(|b| b != user_id);
+            }
+            ServerMsg::WhisperBlock { user_id, on, .. } => {
+                self.whisper_blocks.retain(|b| b != user_id);
+                if *on {
+                    self.whisper_blocks.push(user_id.clone());
+                }
             }
             ServerMsg::VoiceState { user_id, state } => match state {
                 Some(st) => upsert(&mut self.voice, st, |v| &v.user_id),
@@ -399,10 +479,11 @@ mod tests {
             ],
             members: vec![member("a", &[ROLE_OWNER], true), member("b", &[ROLE_MEMBER], false)],
             voice: vec![],
+            whisper_blocks: vec![],
         }
     }
     fn voice_state(user: &str, ch: &str) -> VoiceStateInfo {
-        VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false }
+        VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false, commander: false }
     }
     fn voice_peer() -> VoicePeerInfo {
         VoicePeerInfo { user_id: "a".into(), index: 4, sid: "00112233aabbccdd".into(), kem_pub: "k".into(), kem_sig: "s".into() }
@@ -411,7 +492,15 @@ mod tests {
         VoiceSession { sid: "00112233aabbccdd".into(), key_c2s: "a".into(), key_s2c: "b".into(), udp_port: 9000, index: 1 }
     }
     fn voice_key_out() -> VoiceKeyOut {
-        VoiceKeyOut { to: "u".into(), epoch: 1, kem: None, wrapped: "w".into(), sig: "s".into() }
+        VoiceKeyOut { to: "u".into(), slot: 0, epoch: 1, kem: None, wrapped: "w".into(), sig: "s".into() }
+    }
+    fn target_member(remote: bool) -> VoiceTargetMember {
+        VoiceTargetMember {
+            user_id: "b".into(),
+            sid: "00112233aabbccdd".into(),
+            kind: WhisperKind::Announce,
+            remote: remote.then(|| VoiceRemote { index: 9, channel_id: "c".into(), kem_pub: "k".into(), kem_sig: "s".into() }),
+        }
     }
     fn invite() -> Invite {
         Invite { id: "i1".into(), created_by: Some("a".into()), created_at: 100, expires_at: None, max_uses: Some(3), uses: 1, revoked: false }
@@ -451,7 +540,11 @@ mod tests {
             ClientMsg::VoiceSetState { muted: true, deafened: false },
             ClientMsg::SetVoiceEncryption { channel_id: "c".into(), on: true },
             ClientMsg::VoiceKeys { keys: vec![voice_key_out()] },
-            ClientMsg::VoiceKeyRequest { from: "u".into() },
+            ClientMsg::VoiceKeyRequest { from: "u".into(), slot: 3 },
+            ClientMsg::VoiceTargetSet { slot: 1, channels: vec!["c".into()], users: vec!["u".into()] },
+            ClientMsg::VoiceTargetSet { slot: 8, channels: vec![], users: vec![] },
+            ClientMsg::VoiceCommander { user_id: "u".into(), on: true },
+            ClientMsg::SetWhisperBlock { user_id: "u".into(), on: false },
         ];
         for (i, msg) in client.into_iter().enumerate() {
             let f = ClientFrame { req: i as u32, msg };
@@ -482,9 +575,15 @@ mod tests {
             ServerMsg::VoicePeerJoined { peer: voice_peer() },
             ServerMsg::VoicePeerLeft { user_id: "a".into() },
             ServerMsg::VoiceSecret { secret: VoiceSecretInfo { epoch: 3, secret: "sec".into() } },
-            ServerMsg::VoiceKey { from: "a".into(), epoch: 1, kem: Some("k".into()), wrapped: "w".into(), sig: "s".into() },
-            ServerMsg::VoiceKey { from: "a".into(), epoch: 1, kem: None, wrapped: "w".into(), sig: "s".into() },
-            ServerMsg::VoiceKeyRequested { by: "a".into() },
+            ServerMsg::VoiceKey { from: "a".into(), slot: 0, epoch: 1, kem: Some("k".into()), wrapped: "w".into(), sig: "s".into() },
+            ServerMsg::VoiceKey { from: "a".into(), slot: 9, epoch: 1, kem: None, wrapped: "w".into(), sig: "s".into() },
+            ServerMsg::VoiceKeyRequested { by: "a".into(), slot: 2 },
+            ServerMsg::VoiceTarget { req: Some(8), slot: 1, members: vec![target_member(true), target_member(false)], dropped: vec!["h".into()] },
+            ServerMsg::VoiceTarget { req: None, slot: 9, members: vec![], dropped: vec![] },
+            ServerMsg::VoiceTargetPeer { slot: 1, member: target_member(true), on: true },
+            ServerMsg::VoiceTargetDropped { slot: 2, dropped: vec!["h".into()] },
+            ServerMsg::VoiceSource { slot: 1, from: target_member(false), on: false },
+            ServerMsg::WhisperBlock { req: 9, user_id: "b".into(), on: true },
             ServerMsg::VoiceModeChanged { channel_id: "c".into(), e2e: true, by: "a".into() },
             ServerMsg::VoiceEnded { reason: "superseded".into() },
         ];
@@ -523,6 +622,7 @@ mod tests {
             ERR_CHANNEL_FULL,
             ERR_NOT_IN_VOICE,
             ERR_BAD_KEM_SIGNATURE,
+            ERR_COMMANDER_TAKEN,
         ] {
             assert!(!is_terminal(c));
         }
@@ -573,11 +673,71 @@ mod tests {
     }
 
     #[test]
-    fn version_and_perm_bits_part_2() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 2);
+    fn version_and_perm_bits_part_3() {
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 3);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
-        assert_eq!(perm::ALL, 65535);
+        assert_eq!(perm::MANAGE_COMMANDERS, 65536);
+        assert_eq!(perm::ALL, 131071);
         assert_eq!(perm::MEMBER_DEFAULT, 7);
+        // Until roles can be edited, only the owner whispers into channels or commands.
+        assert_eq!(perm::MEMBER_DEFAULT & (perm::WHISPER_CHANNEL | perm::CHANNEL_COMMANDER | perm::MANAGE_COMMANDERS), 0);
+    }
+
+    #[test]
+    fn whisper_wire_shapes() {
+        let f = ClientFrame { req: 4, msg: ClientMsg::VoiceTargetSet { slot: 2, channels: vec!["c".into()], users: vec![] } };
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":4,"t":"voice_target_set","slot":2,"channels":["c"],"users":[]}"#);
+        let f = ClientFrame { req: 5, msg: ClientMsg::VoiceCommander { user_id: "u".into(), on: true } };
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":5,"t":"voice_commander","user_id":"u","on":true}"#);
+        let f = ClientFrame { req: 6, msg: ClientMsg::SetWhisperBlock { user_id: "u".into(), on: true } };
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":6,"t":"set_whisper_block","user_id":"u","on":true}"#);
+        assert_eq!(
+            serde_json::to_string(&ServerMsg::VoiceSource { slot: 9, from: target_member(false), on: true }).unwrap(),
+            r#"{"t":"voice_source","slot":9,"from":{"user_id":"b","sid":"00112233aabbccdd","kind":"announce","remote":null},"on":true}"#
+        );
+        for (kind, text) in [(WhisperKind::Direct, r#""direct""#), (WhisperKind::Announce, r#""announce""#), (WhisperKind::Command, r#""command""#)] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), text);
+        }
+        for (msg, tag) in [
+            (ServerMsg::VoiceTarget { req: None, slot: 9, members: vec![], dropped: vec![] }, "voice_target"),
+            (ServerMsg::VoiceTargetPeer { slot: 1, member: target_member(false), on: false }, "voice_target_peer"),
+            (ServerMsg::VoiceTargetDropped { slot: 1, dropped: vec![] }, "voice_target_dropped"),
+            (ServerMsg::WhisperBlock { req: 1, user_id: "b".into(), on: true }, "whisper_block"),
+        ] {
+            assert!(serde_json::to_string(&msg).unwrap().starts_with(&format!(r#"{{"t":"{tag}","#)), "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_part_2_voice_key_without_slot_does_not_parse() {
+        assert!(serde_json::from_str::<ServerMsg>(r#"{"t":"voice_key","from":"a","epoch":1,"kem":null,"wrapped":"w","sig":"s"}"#).is_err());
+        assert!(serde_json::from_str::<ClientFrame>(r#"{"req":1,"t":"voice_key_request","from":"a"}"#).is_err());
+        assert!(serde_json::from_str::<ClientFrame>(
+            r#"{"req":1,"t":"voice_keys","keys":[{"to":"u","epoch":1,"kem":null,"wrapped":"w","sig":"s"}]}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<VoiceStateInfo>(r#"{"user_id":"a","channel_id":"c","muted":false,"deafened":false}"#).is_err());
+    }
+
+    #[test]
+    fn apply_tracks_whisper_blocks_and_commander() {
+        let mut s = snap();
+        assert!(s.apply(&ServerMsg::WhisperBlock { req: 1, user_id: "b".into(), on: true }));
+        assert!(s.apply(&ServerMsg::WhisperBlock { req: 2, user_id: "b".into(), on: true }));
+        assert_eq!(s.whisper_blocks, vec!["b".to_string()]);
+        assert!(s.apply(&ServerMsg::WhisperBlock { req: 3, user_id: "b".into(), on: false }));
+        assert!(s.whisper_blocks.is_empty());
+        s.apply(&ServerMsg::WhisperBlock { req: 4, user_id: "b".into(), on: true });
+        assert!(s.apply(&ServerMsg::MemberLeft { user_id: "b".into() }));
+        assert!(s.whisper_blocks.is_empty());
+
+        let mut st = voice_state("a", "h1");
+        st.commander = true;
+        s.apply(&ServerMsg::VoiceState { user_id: "a".into(), state: Some(st.clone()) });
+        assert!(s.voice[0].commander);
+        st.commander = false;
+        s.apply(&ServerMsg::VoiceState { user_id: "a".into(), state: Some(st) });
+        assert!(!s.voice[0].commander);
     }
 
     #[test]

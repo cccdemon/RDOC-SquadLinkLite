@@ -133,9 +133,10 @@
 - `Snapshot::apply` additionally handles `WhisperBlock` (insert/remove in `whisper_blocks`) and drops a blocked id on `MemberLeft`. `VoiceState` keeps its upsert, now carrying `commander`.
 - `ERR_COMMANDER_TAKEN` is an ordinary request error, not terminal.
 
-- [ ] **Step 1: Write failing tests** in the existing test module: `version_and_perm_bits_part_3` (version 3, `MANAGE_COMMANDERS == 65536`, `ALL == 131071`, `MEMBER_DEFAULT == 7`), a JSON round trip for every new and changed message (exact tag names: `voice_target_set`, `voice_commander`, `set_whisper_block`, `voice_target`, `voice_target_peer`, `voice_target_dropped`, `voice_source`, `whisper_block`; kinds `"direct"`, `"announce"`, `"command"`), `a_part_2_voice_key_without_slot_does_not_parse`, `apply_tracks_whisper_blocks_and_commander`.
+- [x] **Step 1: Write failing tests** in the existing test module: `version_and_perm_bits_part_3` (version 3, `MANAGE_COMMANDERS == 65536`, `ALL == 131071`, `MEMBER_DEFAULT == 7`), a JSON round trip for every new and changed message (exact tag names: `voice_target_set`, `voice_commander`, `set_whisper_block`, `voice_target`, `voice_target_peer`, `voice_target_dropped`, `voice_source`, `whisper_block`; kinds `"direct"`, `"announce"`, `"command"`), `a_part_2_voice_key_without_slot_does_not_parse`, `apply_tracks_whisper_blocks_and_commander`.
 - [ ] **Step 2:** Run `cargo test -p singularity-protocol` (Docker) — expect the new tests to fail to compile.
-- [ ] **Step 3:** Implement. Fix every construction site of the changed types inside this crate only.
+- [x] **Step 3:** Implement. Fix every construction site of the changed types inside this crate only.
+  > Written on 2026-12-22 without a compiler at hand (no `subraum-test` image on the notebook). Steps 2 and 4 are open: the code has **not** been compiled or tested yet.
 - [ ] **Step 4:** `cargo test -p singularity-protocol` green; the rest of the workspace does not compile yet — that is expected until Task 7 (server) and Task 10 (client). Commit `feat(singularity-protocol): whisper targets and commander messages (protocol 3)`.
 
 ### Task 2: Protocol — voice wire format
