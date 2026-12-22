@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use rand::RngCore;
 use singularity_protocol::voice::{
     encode_body, open_datagram, pack_bundles, peek_sid, seal_datagram, Body, ReplayWindow, MAX_DATAGRAM_BYTES, OUTER_OVERHEAD,
+    TARGET_CHANNEL,
 };
 use subtle::ConstantTimeEq;
 use tokio::net::UdpSocket;
@@ -354,7 +355,7 @@ impl VoiceRouter {
     pub async fn tick(&self, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
         for room in self.hub.take_tick() {
             for l in &room.listeners {
-                let frames = room.frames.iter().filter(|(s, _)| *s != l.index).map(|(s, body)| (*s, &body[FRAME_HEAD..]));
+                let frames = room.frames.iter().filter(|(s, _)| *s != l.index).map(|(s, body)| (*s, TARGET_CHANNEL, &body[FRAME_HEAD..]));
                 for body in pack_bundles(frames, MAX_BODY) {
                     match &l.dest {
                         Dest::Udp(addr) => out.push((*addr, l.out.seal(&body))),
@@ -627,7 +628,7 @@ mod tests {
             let mut got = Vec::new();
             while let Some((_, b)) = self.recv_on(sock, ms).await {
                 if let Some(Body::Bundle(raw)) = parse_body(&b) {
-                    got.extend(bundle_entries(raw).map(|(s, i)| (s, inner_bytes(&i))));
+                    got.extend(bundle_entries(raw).map(|(s, _, i)| (s, inner_bytes(&i))));
                 }
             }
             got
@@ -661,7 +662,7 @@ mod tests {
         while let Some(b) = c.next_binary(ms).await {
             assert_eq!(b[0], 0x11, "the server sends bundles");
             let Some(Body::Bundle(raw)) = parse_body(&b) else { panic!("not a bundle") };
-            got.extend(bundle_entries(raw).map(|(s, i)| (s, inner_bytes(&i))));
+            got.extend(bundle_entries(raw).map(|(s, _, i)| (s, inner_bytes(&i))));
         }
         got
     }
@@ -945,7 +946,7 @@ mod tests {
                 Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b)))) => {
                     bodies += 1;
                     let Some(Body::Bundle(raw)) = parse_body(&b) else { panic!("not a bundle") };
-                    frames.extend(bundle_entries(raw).map(|(_, i)| inner_bytes(&i)));
+                    frames.extend(bundle_entries(raw).map(|(_, _, i)| inner_bytes(&i)));
                 }
                 Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t)))) => {
                     if serde_json::from_str::<ServerMsg>(&t).unwrap() == (ServerMsg::VoicePeerLeft { user_id: leaver.clone() }) {
@@ -1195,7 +1196,7 @@ mod tests {
             datagrams += 1;
             let (_, _, body) = open_datagram(&listener.s2c, &d).unwrap();
             let Some(Body::Bundle(raw)) = parse_body(&body) else { panic!("not a bundle") };
-            speakers.extend(bundle_entries(raw).map(|(s, _)| s));
+            speakers.extend(bundle_entries(raw).map(|(s, _, _)| s));
         }
         assert!(datagrams <= 11, "{datagrams} datagrams");
         assert_eq!(speakers, (1..100).collect::<Vec<u16>>(), "all 99, none lost, the listener's own excluded");

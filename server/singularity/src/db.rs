@@ -13,7 +13,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use singularity_protocol::server_id_of;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const DB_FILE: &str = "singularity.db";
 /// How long a connection waits for another writer (the CLI opens a second
@@ -26,6 +26,7 @@ const WRONG_KEY: &str = "DATA_KEY does not match the existing database \
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/0001_init.sql")),
     (2, include_str!("migrations/0002_voice.sql")),
+    (3, include_str!("migrations/0003_whisper.sql")),
 ];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -244,7 +245,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(roles, vec!["member", "owner"]);
-        assert_eq!(meta(&db, "schema_version"), "2");
+        assert_eq!(meta(&db, "schema_version"), "3");
         assert_eq!(meta(&db, "server_name"), "subraum");
     }
 
@@ -363,8 +364,8 @@ mod tests {
         c.execute("INSERT INTO channels (id, category_id, kind, name, position) VALUES ('v1', 'c1', 'voice', 'F', 0)", []).unwrap();
         migrate(&mut c).unwrap();
         assert_eq!(role_perms(&c, "member"), 7);
-        assert_eq!(role_perms(&c, "owner"), 65535);
-        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "2");
+        assert_eq!(role_perms(&c, "owner"), 131071);
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "3");
         let e2e: i64 = c.query_row("SELECT e2e FROM channels WHERE id = 'v1'", [], |r| r.get(0)).unwrap();
         assert_eq!(e2e, 0);
         // A second run is a no-op.
@@ -375,7 +376,49 @@ mod tests {
     #[test]
     fn fresh_db_ends_with_the_same_perms_as_a_migrated_one() {
         let (_dir, c) = test_conn();
+        assert_eq!((role_perms(&c, "member"), role_perms(&c, "owner")), (7, 131071));
+    }
+
+    /// A version-2 database with data in it: migrations 1 and 2 applied.
+    fn schema_2() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(MIGRATIONS[0].1).unwrap();
+        c.execute_batch(MIGRATIONS[1].1).unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '2')", []).unwrap();
+        c.execute("INSERT INTO categories (id, name, position) VALUES ('c1', 'A', 0)", []).unwrap();
+        c.execute("INSERT INTO channels (id, category_id, kind, name, position, e2e) VALUES ('v1', 'c1', 'voice', 'F', 0, 1)", []).unwrap();
         assert_eq!((role_perms(&c, "member"), role_perms(&c, "owner")), (7, 65535));
+        c
+    }
+
+    #[test]
+    fn migration_3_grants_owner_manage_commanders() {
+        let mut c = schema_2();
+        migrate(&mut c).unwrap();
+        assert_eq!(role_perms(&c, "owner"), 131071);
+        assert_eq!(role_perms(&c, "owner") & singularity_protocol::perm::MANAGE_COMMANDERS as i64, 65536);
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "3");
+        // A second run is a no-op.
+        migrate(&mut c).unwrap();
+        assert_eq!(role_perms(&c, "owner"), 131071);
+    }
+
+    #[test]
+    fn member_keeps_default_perms_after_migration_3() {
+        let mut c = schema_2();
+        migrate(&mut c).unwrap();
+        assert_eq!(role_perms(&c, "member"), singularity_protocol::perm::MEMBER_DEFAULT as i64);
+    }
+
+    #[test]
+    fn a_schema_2_database_migrates_in_place() {
+        let mut c = schema_2();
+        migrate(&mut c).unwrap();
+        // The data is still there and the new table exists and is empty.
+        let e2e: i64 = c.query_row("SELECT e2e FROM channels WHERE id = 'v1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(e2e, 1);
+        let blocks: i64 = c.query_row("SELECT count(*) FROM whisper_blocks", [], |r| r.get(0)).unwrap();
+        assert_eq!(blocks, 0);
     }
 
     #[test]

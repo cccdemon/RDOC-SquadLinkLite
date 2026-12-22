@@ -26,7 +26,7 @@ use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use ipnet::IpNet;
 use rand::RngCore;
-use singularity_protocol::voice::{kem_sig_payload, parse_body, parse_sid, Body, KEM_CT_LEN, WRAPPED_KEY_LEN};
+use singularity_protocol::voice::{kem_sig_payload, parse_body, parse_sid, Body, KEM_CT_LEN, TARGET_CHANNEL, TARGET_COMMAND, WRAPPED_KEY_LEN};
 use singularity_protocol::{
     is_terminal, login_payload, perm, register_payload, Category, Channel, ChannelKind, ClientFrame, ClientMsg, Member, ServerMsg,
     VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
@@ -911,12 +911,13 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
             }
         }
         ClientMsg::VoiceKeys { keys } => voice_keys(st, s, req, keys),
-        ClientMsg::VoiceKeyRequest { from } => match st.voice.peers_among(&s.user_id, &[from.as_str()]) {
+        ClientMsg::VoiceKeyRequest { from, slot } => match st.voice.peers_among(&s.user_id, &[from.as_str()]) {
             None => s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
             Some((_, here)) => {
                 s.reply(ServerMsg::Ok { req });
-                if here[0] {
-                    st.hub.send_to(&from, ServerMsg::VoiceKeyRequested { by: s.user_id.clone() });
+                // Whisper slots are not relayed yet (part 3, in progress).
+                if here[0] && slot == TARGET_CHANNEL {
+                    st.hub.send_to(&from, ServerMsg::VoiceKeyRequested { by: s.user_id.clone(), slot });
                 }
             }
         },
@@ -1009,6 +1010,9 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::VoiceSetState { .. }
         | ClientMsg::VoiceKeys { .. }
         | ClientMsg::VoiceKeyRequest { .. }
+        | ClientMsg::VoiceTargetSet { .. }
+        | ClientMsg::VoiceCommander { .. }
+        | ClientMsg::SetWhisperBlock { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     };
@@ -1068,6 +1072,9 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::SetVoiceEncryption { .. }
         | ClientMsg::VoiceKeys { .. }
         | ClientMsg::VoiceKeyRequest { .. }
+        | ClientMsg::VoiceTargetSet { .. }
+        | ClientMsg::VoiceCommander { .. }
+        | ClientMsg::SetWhisperBlock { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => return Err(StoreError::Invalid),
     })
@@ -1258,7 +1265,7 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
     // The channel list entry goes out before the peer announcement: a client
     // flags anyone its voice core knows but the list does not show, and the
     // other order made that flag flash on every ordinary join.
-    let state = VoiceStateInfo { user_id: s.user_id.clone(), channel_id: channel.id, muted: false, deafened: false };
+    let state = VoiceStateInfo { user_id: s.user_id.clone(), channel_id: channel.id, muted: false, deafened: false, commander: false };
     st.hub.broadcast(&ServerMsg::VoiceState { user_id: s.user_id.clone(), state: Some(state) });
     for u in &others {
         st.hub.send_to(u, ServerMsg::VoicePeerJoined { peer: out.me.clone() });
@@ -1281,7 +1288,7 @@ fn plausible_b64(s: &str, len: usize) -> bool {
 fn voice_keys(st: &AppState, s: &Session, req: u32, keys: Vec<VoiceKeyOut>) {
     let mut seen = std::collections::HashSet::new();
     let shaped = keys.len() <= MAX_VOICE_KEYS
-        && keys.iter().all(|k| seen.insert(k.to.as_str()))
+        && keys.iter().all(|k| k.slot <= TARGET_COMMAND && seen.insert((k.to.as_str(), k.slot)))
         && keys.iter().all(|k| {
             plausible_b64(&k.wrapped, WRAPPED_KEY_LEN)
                 && plausible_b64(&k.sig, SIG_LEN)
@@ -1297,9 +1304,10 @@ fn voice_keys(st: &AppState, s: &Session, req: u32, keys: Vec<VoiceKeyOut>) {
     };
     s.reply(ServerMsg::Ok { req });
     for (k, ok) in keys.into_iter().zip(here) {
-        if ok {
-            let VoiceKeyOut { to, epoch, kem, wrapped, sig } = k;
-            st.hub.send_to(&to, ServerMsg::VoiceKey { from: s.user_id.clone(), epoch, kem, wrapped, sig });
+        // Whisper slots are not relayed yet (part 3, in progress).
+        if ok && k.slot == TARGET_CHANNEL {
+            let VoiceKeyOut { to, slot, epoch, kem, wrapped, sig } = k;
+            st.hub.send_to(&to, ServerMsg::VoiceKey { from: s.user_id.clone(), slot, epoch, kem, wrapped, sig });
         }
     }
 }
@@ -1394,11 +1402,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn wrong_protocol_version_is_refused() {
-        let (run, _d) = spawn(None).await;
-        let mut c = connect(&run).await;
-        c.send(ClientMsg::Hello { proto: 3 }).await;
-        assert_eq!(code(&c.next().await), ERR_PROTOCOL_MISMATCH);
-        c.expect_closed().await;
+        // The next version and the previous one (a part-2 client): neither is humoured.
+        for proto in [SINGULARITY_PROTOCOL_VERSION + 1, SINGULARITY_PROTOCOL_VERSION - 1] {
+            let (run, _d) = spawn(None).await;
+            let mut c = connect(&run).await;
+            c.send(ClientMsg::Hello { proto }).await;
+            assert_eq!(code(&c.next().await), ERR_PROTOCOL_MISMATCH);
+            c.expect_closed().await;
+        }
     }
 
     #[tokio::test]
@@ -2724,7 +2735,7 @@ pub(crate) mod tests {
     fn state(user: &str, ch: &str) -> ServerMsg {
         ServerMsg::VoiceState {
             user_id: user.into(),
-            state: Some(VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false }),
+            state: Some(VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false, commander: false }),
         }
     }
 
@@ -2777,6 +2788,7 @@ pub(crate) mod tests {
     fn key_out(to: &str, kem: bool) -> VoiceKeyOut {
         VoiceKeyOut {
             to: to.into(),
+            slot: 0,
             epoch: voice::epoch(1, 0),
             kem: kem.then(|| B64.encode([7u8; voice::KEM_CT_LEN])),
             wrapped: B64.encode([8u8; voice::WRAPPED_KEY_LEN]),
@@ -3131,7 +3143,7 @@ pub(crate) mod tests {
         assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
         assert_eq!(
             w.m[1].0.next().await,
-            ServerMsg::VoiceKey { from: a_id, epoch: kb.epoch, kem: kb.kem.clone(), wrapped: kb.wrapped.clone(), sig: kb.sig.clone() }
+            ServerMsg::VoiceKey { from: a_id, slot: 0, epoch: kb.epoch, kem: kb.kem.clone(), wrapped: kb.wrapped.clone(), sig: kb.sig.clone() }
         );
         assert!(w.m[2].0.quiet(300).await, "another channel gets nothing");
 
@@ -3289,11 +3301,11 @@ pub(crate) mod tests {
         for (c, _) in &mut w.m {
             settle(c).await;
         }
-        let req = w.m[1].0.send(ClientMsg::VoiceKeyRequest { from: a_id.clone() }).await;
+        let req = w.m[1].0.send(ClientMsg::VoiceKeyRequest { from: a_id.clone(), slot: 0 }).await;
         assert_eq!(w.m[1].0.next().await, ServerMsg::Ok { req });
-        assert_eq!(w.m[0].0.next().await, ServerMsg::VoiceKeyRequested { by: b_id });
+        assert_eq!(w.m[0].0.next().await, ServerMsg::VoiceKeyRequested { by: b_id, slot: 0 });
         // From another channel: not relayed.
-        let req = w.m[2].0.send(ClientMsg::VoiceKeyRequest { from: a_id }).await;
+        let req = w.m[2].0.send(ClientMsg::VoiceKeyRequest { from: a_id, slot: 0 }).await;
         assert_eq!(w.m[2].0.next().await, ServerMsg::Ok { req });
         assert!(w.m[0].0.quiet(300).await);
     }
@@ -3306,7 +3318,7 @@ pub(crate) mod tests {
         assert_eq!(err_code(&a.next().await, req), ERR_NOT_IN_VOICE);
         let req = a.send(ClientMsg::VoiceSetState { muted: true, deafened: false }).await;
         assert_eq!(err_code(&a.next().await, req), ERR_NOT_IN_VOICE);
-        let req = a.send(ClientMsg::VoiceKeyRequest { from: "x".into() }).await;
+        let req = a.send(ClientMsg::VoiceKeyRequest { from: "x".into(), slot: 0 }).await;
         assert_eq!(err_code(&a.next().await, req), ERR_NOT_IN_VOICE);
     }
 
@@ -3323,7 +3335,7 @@ pub(crate) mod tests {
         assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
         let want = ServerMsg::VoiceState {
             user_id: a_id.clone(),
-            state: Some(VoiceStateInfo { user_id: a_id, channel_id: ch, muted: true, deafened: true }),
+            state: Some(VoiceStateInfo { user_id: a_id, channel_id: ch, muted: true, deafened: true, commander: false }),
         };
         assert_eq!(w.m[0].0.next().await, want);
         assert_eq!(w.m[1].0.next().await, want);

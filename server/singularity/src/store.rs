@@ -15,6 +15,8 @@ use singularity_protocol::{
 use crate::codes::{hash_code, new_invite_code, password_matches};
 
 pub const INVITE_MAX_LIFETIME_SECS: u64 = 365 * 24 * 3600;
+/// Most members one member may block from whispering directly.
+pub const MAX_WHISPER_BLOCKS: i64 = 500;
 const OWNER_CODE_KEY: &str = "owner_code_hash";
 
 #[derive(Debug)]
@@ -192,7 +194,8 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
         m.online = online(&m.user_id);
         members.push(m);
     }
-    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![] })
+    let whisper_blocks = whisper_blocks_of(c, me)?;
+    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks })
 }
 
 /// (id, expires_at, max_uses, uses, revoked)
@@ -291,6 +294,8 @@ pub fn leave(c: &mut Connection, user_id: &str, now: i64) -> R<()> {
     }
     tx.execute("UPDATE users SET left_at = ?2 WHERE id = ?1", params![user_id, now])?;
     tx.execute("DELETE FROM user_roles WHERE user_id = ?1", params![user_id])?;
+    // Leaving is a soft delete, so no cascade removes these.
+    tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![user_id])?;
     tx.commit()?;
     Ok(())
 }
@@ -302,6 +307,56 @@ pub fn perms_of(c: &Connection, user_id: &str) -> R<u64> {
     let mut s = c.prepare("SELECT r.perms FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?1")?;
     let perms = s.query_map(params![user_id], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
     Ok(perms.into_iter().fold(0u64, |acc, p| acc | p as u64))
+}
+
+// --------------------------------------------------------- whisper blocks
+
+/// `user_id` blocks (`on`) or allows again the direct whisper of
+/// `blocked_id`. Idempotent. Refuses oneself (`Invalid`), an unknown or
+/// departed member (`NotFound`) and more than [`MAX_WHISPER_BLOCKS`] blocks.
+pub fn set_whisper_block(c: &mut Connection, user_id: &str, blocked_id: &str, on: bool) -> R<()> {
+    if user_id == blocked_id {
+        return Err(StoreError::Invalid);
+    }
+    let tx = begin(c)?;
+    require_live(&tx, user_id)?;
+    if on {
+        match require_live(&tx, blocked_id) {
+            Ok(()) => {}
+            Err(StoreError::Left) => return Err(StoreError::NotFound),
+            Err(e) => return Err(e),
+        }
+        let already: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM whisper_blocks WHERE user_id = ?1 AND blocked_id = ?2)",
+            params![user_id, blocked_id],
+            |r| r.get(0),
+        )?;
+        if !already {
+            let n: i64 = tx.query_row("SELECT count(*) FROM whisper_blocks WHERE user_id = ?1", params![user_id], |r| r.get(0))?;
+            if n >= MAX_WHISPER_BLOCKS {
+                return Err(StoreError::Limit);
+            }
+            tx.execute("INSERT INTO whisper_blocks (user_id, blocked_id) VALUES (?1, ?2)", params![user_id, blocked_id])?;
+        }
+    } else {
+        tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 AND blocked_id = ?2", params![user_id, blocked_id])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Whose direct whisper `user_id` blocks, sorted.
+pub fn whisper_blocks_of(c: &Connection, user_id: &str) -> R<Vec<String>> {
+    let mut s = c.prepare("SELECT blocked_id FROM whisper_blocks WHERE user_id = ?1 ORDER BY blocked_id")?;
+    let rows = s.query_map(params![user_id], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+    Ok(rows)
+}
+
+/// Every `(blocker, blocked)` pair, for the voice hub at start.
+pub fn all_whisper_blocks(c: &Connection) -> R<Vec<(String, String)>> {
+    let mut s = c.prepare("SELECT user_id, blocked_id FROM whisper_blocks ORDER BY user_id, blocked_id")?;
+    let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<(String, String)>, _>>()?;
+    Ok(rows)
 }
 
 // ------------------------------------------------------------- ownership
@@ -658,6 +713,77 @@ mod tests {
         assert!(!set_channel_e2e(&mut c, &v.id, false).unwrap().e2e);
         assert!(matches!(set_channel_e2e(&mut c, &t.id, true), Err(StoreError::Invalid)));
         assert!(matches!(set_channel_e2e(&mut c, "nope", true), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn block_round_trip() {
+        let (_d, mut c) = db();
+        let (a, b, x) = (user(&mut c, "A").user_id, user(&mut c, "B").user_id, user(&mut c, "X").user_id);
+        assert!(whisper_blocks_of(&c, &a).unwrap().is_empty());
+        set_whisper_block(&mut c, &a, &b, true).unwrap();
+        set_whisper_block(&mut c, &a, &b, true).unwrap(); // idempotent
+        set_whisper_block(&mut c, &a, &x, true).unwrap();
+        let mut want = vec![b.clone(), x.clone()];
+        want.sort();
+        assert_eq!(whisper_blocks_of(&c, &a).unwrap(), want);
+        // One direction only.
+        assert!(whisper_blocks_of(&c, &b).unwrap().is_empty());
+        assert_eq!(all_whisper_blocks(&c).unwrap().len(), 2);
+        set_whisper_block(&mut c, &a, &b, false).unwrap();
+        set_whisper_block(&mut c, &a, &b, false).unwrap(); // idempotent
+        assert_eq!(whisper_blocks_of(&c, &a).unwrap(), vec![x]);
+    }
+
+    #[test]
+    fn block_refuses_self_and_strangers() {
+        let (_d, mut c) = db();
+        let (a, b) = (user(&mut c, "A").user_id, user(&mut c, "B").user_id);
+        assert!(matches!(set_whisper_block(&mut c, &a, &a, true), Err(StoreError::Invalid)));
+        assert!(matches!(set_whisper_block(&mut c, &a, "nobody", true), Err(StoreError::NotFound)));
+        assert!(matches!(set_whisper_block(&mut c, "nobody", &a, true), Err(StoreError::NotFound)));
+        leave(&mut c, &b, 9).unwrap();
+        assert!(matches!(set_whisper_block(&mut c, &a, &b, true), Err(StoreError::NotFound)));
+        assert!(matches!(set_whisper_block(&mut c, &b, &a, true), Err(StoreError::Left)));
+        assert_eq!(count(&c, "whisper_blocks"), 0);
+    }
+
+    #[test]
+    fn block_limit_is_per_member() {
+        let (_d, mut c) = db();
+        let (a, b) = (user(&mut c, "A").user_id, user(&mut c, "B").user_id);
+        // Fill A's list directly: registering 500 members would dominate the test.
+        c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        for i in 0..MAX_WHISPER_BLOCKS {
+            c.execute("INSERT INTO whisper_blocks (user_id, blocked_id) VALUES (?1, ?2)", params![a, format!("ghost-{i}")]).unwrap();
+        }
+        assert!(matches!(set_whisper_block(&mut c, &a, &b, true), Err(StoreError::Limit)));
+        // Allowing again and another member's own list are not affected.
+        set_whisper_block(&mut c, &a, "ghost-0", false).unwrap();
+        set_whisper_block(&mut c, &a, &b, true).unwrap();
+        set_whisper_block(&mut c, &b, &a, true).unwrap();
+    }
+
+    #[test]
+    fn leaving_removes_blocks_both_ways() {
+        let (_d, mut c) = db();
+        let (a, b, x) = (user(&mut c, "A").user_id, user(&mut c, "B").user_id, user(&mut c, "X").user_id);
+        set_whisper_block(&mut c, &a, &b, true).unwrap();
+        set_whisper_block(&mut c, &b, &a, true).unwrap();
+        set_whisper_block(&mut c, &x, &b, true).unwrap();
+        set_whisper_block(&mut c, &x, &a, true).unwrap();
+        leave(&mut c, &b, 9).unwrap();
+        assert_eq!(all_whisper_blocks(&c).unwrap(), vec![(x.clone(), a.clone())]);
+    }
+
+    #[test]
+    fn snapshot_shows_only_my_blocks() {
+        let (_d, mut c) = db();
+        let (a, b, x) = (user(&mut c, "A").user_id, user(&mut c, "B").user_id, user(&mut c, "X").user_id);
+        set_whisper_block(&mut c, &a, &b, true).unwrap();
+        set_whisper_block(&mut c, &x, &a, true).unwrap();
+        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().whisper_blocks, vec![b.clone()]);
+        assert!(snapshot(&c, &b, &|_| false).unwrap().whisper_blocks.is_empty());
+        assert_eq!(snapshot(&c, &x, &|_| false).unwrap().whisper_blocks, vec![a]);
     }
 
     #[test]
