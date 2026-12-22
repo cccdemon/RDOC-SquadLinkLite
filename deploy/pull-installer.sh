@@ -6,11 +6,13 @@
 set -euo pipefail
 
 REPO="cccdemon/RDOC-SquadLinkLite"
-DEST="/opt/RDOC-Suite/downloads/subraum"
+# DEST, PULL_CURL and PULL_RETRY_SLEEP exist for deploy/test-pull-installer.sh;
+# production runs with the defaults.
+DEST="${DEST:-/opt/RDOC-Suite/downloads/subraum}"
 API="https://api.github.com/repos/${REPO}"
 # Robust against transient GitHub/CDN 5xx right after a release is published.
 RETRY="--retry 6 --retry-delay 4 --retry-all-errors"
-CURL="curl -fsSL $RETRY -H Accept:application/vnd.github+json"
+CURL="${PULL_CURL:-curl -fsSL $RETRY -H Accept:application/vnd.github+json}"
 
 mkdir -p "$DEST"
 
@@ -31,7 +33,7 @@ for attempt in 1 2 3 4 5 6 7 8; do
     | grep -oE '"browser_download_url": *"[^"]+"' | cut -d'"' -f4 || true)"
   printf '%s\n' "$urls" | grep -qiE '\.(exe|msi|deb|rpm|AppImage|apk)$' && break
   echo "no installer asset yet (attempt $attempt) — waiting"
-  sleep 10
+  sleep "${PULL_RETRY_SLEEP:-10}"
 done
 [ -n "$urls" ] || { echo "no assets on $TAG"; exit 0; }
 
@@ -40,13 +42,37 @@ done
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-# Pull every SHA256SUMS-*.txt published with the release → combined lookup table
-# of "<hex>  <filename>". CI attaches these; older releases may lack them.
+# Pull every SHA256SUMS-*.txt published with the release into one lookup
+# table "<hex>\t<asset name>". FAIL CLOSED: a release without checksum files,
+# a checksum file that cannot be fetched, or a line that is not a checksum
+# aborts the run before DEST is touched. (Before, a failed download silently
+# switched the check off.)
+abort() { echo "$* — aborting, DEST untouched" >&2; exit 1; }
+
+# The name GitHub serves an asset under: the base name, with every character
+# outside [A-Za-z0-9._-] replaced by a dot. The checksum files list build
+# paths ("./deb/subraum_0.4.0_amd64.deb"); both sides go through this one
+# function, so a renamed asset still finds exactly its own entry.
+asset_name() { basename "$1" | sed 's/[^A-Za-z0-9._-]/./g'; }
+
 sums="$STAGE/.sums"
 : > "$sums"
-for su in $(printf '%s\n' "$urls" | grep -iE '/SHA256SUMS[^/]*\.txt$' || true); do
-  $CURL "$su" >> "$sums" 2>/dev/null || true
+sum_urls="$(printf '%s\n' "$urls" | grep -iE '/SHA256SUMS[^/]*\.txt$' || true)"
+[ -n "$sum_urls" ] || abort "release $TAG publishes no SHA256SUMS file"
+for su in $sum_urls; do
+  $CURL "$su" > "$STAGE/.sum.part" || abort "could not fetch $(basename "$su")"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    [ -n "$line" ] || continue
+    if [[ "$line" =~ ^([0-9a-fA-F]{64})[[:space:]]+\*?(.+)$ ]]; then
+      printf '%s\t%s\n' "$(printf '%s' "${BASH_REMATCH[1]}" | tr 'A-F' 'a-f')" "$(asset_name "${BASH_REMATCH[2]}")" >> "$sums"
+    else
+      abort "malformed line in $(basename "$su")"
+    fi
+  done < "$STAGE/.sum.part"
 done
+rm -f "$STAGE/.sum.part"
+[ -s "$sums" ] || abort "the SHA256SUMS files of $TAG are empty"
 
 # version digits for the manifest, e.g. subraum-v0.1.25 → 0.1.25
 VERSION="$(printf '%s' "$TAG" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
@@ -80,26 +106,18 @@ entries=""  # accumulated manifest JSON objects
 process_asset() {
   local url fname expected actual size pa platform arch
   url="$1"; fname="$(basename "$url")"
-  $CURL -o "$STAGE/$fname" "$url"
+  $CURL -o "$STAGE/$fname" "$url" || abort "could not fetch $fname"
 
-  # Verify against the release's SHA256SUMS when available. Match by HASH
-  # presence, not filename: GitHub may serve assets under a renamed form (it
-  # rewrites characters it dislikes), so filenames don't always line up — the
-  # content (hash) does. SHA-256 is collision-resistant, so a hash hit is a
-  # sound verification.
-  # Fail closed when sums exist but the hash is absent (tamper); with no
-  # published sums (legacy releases) compute + warn.
+  # Verify against the release's SHA256SUMS: the entry FOR THIS FILE must
+  # carry this hash. A hash that is merely somewhere in the list is not
+  # enough (it may belong to another artifact), and a file without an entry
+  # is not published.
   actual="$(sha256sum "$STAGE/$fname" | cut -d' ' -f1)"
-  if [ -s "$sums" ]; then
-    if grep -qi -- "$actual" "$sums"; then
-      echo "verified $fname sha256=$actual"
-    else
-      echo "CHECKSUM MISMATCH for $fname (sha256 $actual not in published SHA256SUMS) — aborting, DEST untouched" >&2
-      exit 1
-    fi
-  else
-    echo "WARNING: no SHA256SUMS published for this release — mirroring with locally computed hash" >&2
-  fi
+  expected="$(awk -F'\t' -v n="$(asset_name "$fname")" '$2 == n { print $1 }' "$sums" | sort -u)"
+  [ -n "$expected" ] || abort "no checksum published for $fname"
+  [ "$(printf '%s\n' "$expected" | wc -l)" -eq 1 ] || abort "conflicting checksums published for $fname"
+  [ "$expected" = "$actual" ] || abort "CHECKSUM MISMATCH for $fname (got $actual, published $expected)"
+  echo "verified $fname sha256=$actual"
 
   printf '%s' "$actual" > "$STAGE/$fname.sha256"
   size="$(stat -c%s "$STAGE/$fname")"
