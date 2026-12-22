@@ -1257,11 +1257,13 @@ async fn set_voice_encryption(st: &AppState, s: &Session, req: u32, channel_id: 
     // Read before the renewal: a reset empties the room.
     let occupants = st.voice.occupant_ids(&channel_id);
     let renewal = st.voice.mode_changed(&channel_id, on);
-    st.hub.broadcast(&ServerMsg::ChannelUpserted { channel });
+    // Occupants hear who switched first: `ChannelUpserted` carries no name, and
+    // the client applies the mode at whichever of the two arrives first.
     let changed = ServerMsg::VoiceModeChanged { channel_id, e2e: on, by: s.user_id.clone() };
     for u in &occupants {
         st.hub.send_to(u, changed.clone());
     }
+    st.hub.broadcast(&ServerMsg::ChannelUpserted { channel });
     if let Some(renewal) = renewal {
         send_renewal(st, renewal);
     }
@@ -2977,12 +2979,13 @@ pub(crate) mod tests {
                 other => panic!("{other:?}"),
             }
         }
+        // An occupant learns who switched before the (nameless) channel update.
         let a = &mut w.m[0].0;
-        match next_voice(a).await {
+        assert_eq!(a.next().await, ServerMsg::VoiceModeChanged { channel_id: ch.clone(), e2e: true, by: w.oid.clone() });
+        match a.next().await {
             ServerMsg::ChannelUpserted { channel } => assert!(channel.e2e),
             other => panic!("{other:?}"),
         }
-        assert_eq!(next_voice(a).await, ServerMsg::VoiceModeChanged { channel_id: ch.clone(), e2e: true, by: w.oid.clone() });
         assert!(a.quiet(300).await, "no secret when turning e2e on");
         assert!(w.m[1].0.quiet(100).await, "VoiceModeChanged goes to the occupants only");
         // Text channels have no mode.
@@ -3025,9 +3028,9 @@ pub(crate) mod tests {
         settle(&mut w.m[0].0).await;
         set_e2e(&mut w.o, &ch, false).await;
         let a = &mut w.m[0].0;
-        assert!(matches!(next_voice(a).await, ServerMsg::ChannelUpserted { channel } if !channel.e2e));
-        assert_eq!(next_voice(a).await, ServerMsg::VoiceModeChanged { channel_id: ch.clone(), e2e: false, by: w.oid.clone() });
-        match next_voice(a).await {
+        assert_eq!(a.next().await, ServerMsg::VoiceModeChanged { channel_id: ch.clone(), e2e: false, by: w.oid.clone() });
+        assert!(matches!(a.next().await, ServerMsg::ChannelUpserted { channel } if !channel.e2e));
+        match a.next().await {
             ServerMsg::VoiceSecret { secret } => {
                 assert!(secret.epoch > first.epoch, "a fresh generation");
                 assert_ne!(secret.secret, first.secret);

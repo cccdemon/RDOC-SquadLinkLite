@@ -10,6 +10,7 @@ import { useMemo, useState } from "react";
 import {
   buildTree,
   encFooterText,
+  funkInE2e,
   kindLabel,
   permsOf,
   PERM,
@@ -156,7 +157,7 @@ export function ServerView({
         />
         <div className="sg-right">{right}</div>
       </div>
-      <div className="encfoot">{encFooterText(funk !== null && snap?.channels.find((c) => c.id === funk.channelId)?.e2e === true)}</div>
+      <div className="encfoot">{encFooterText(funkInE2e(funk, view.server_id))}</div>
       {exporting && <ExportDialog view={view} call={call} onClose={() => setExporting(false)} />}
     </div>
   );

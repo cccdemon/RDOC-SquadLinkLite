@@ -262,7 +262,8 @@ pub enum ServerMsg {
     VoiceKey { from: Id, epoch: u32, kem: Option<String>, wrapped: String, sig: String },
     VoiceKeyRequested { by: Id },
     VoiceModeChanged { channel_id: Id, e2e: bool, by: Id },
-    /// To the user whose voice session the server ended: "channel-deleted" or "superseded".
+    /// To the user whose voice session the server ended: "channel-deleted", "superseded" or
+    /// "reset" (the room's secret generation is exhausted).
     VoiceEnded { reason: String },
 }
 
