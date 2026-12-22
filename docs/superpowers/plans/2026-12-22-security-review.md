@@ -37,9 +37,10 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 - [x] Test with a reader that does not read: backlog stays bounded, the slow connection is dropped, another member keeps receiving events, the slow member is shown offline.
 
 ### R3: SUB-06 — per-client limits behind the proxy (init)
-- [ ] `server/init`: `TRUSTED_PROXIES` (IPs/CIDRs, invalid entry is a start error); `X-Forwarded-For` honoured from loopback and listed peers only; the forwarded value must parse as an IP, else the socket peer is used.
-- [ ] Tests: two clients behind a trusted proxy get separate keys; a direct client cannot change its key with the header; a non-IP value is ignored.
-- [ ] `deploy/docker-compose.proxy.yml`, `deploy/README.md`, `README.md` env table. **Production:** measure the peer the container sees, set the value, redeploy — only after announcing it to the user.
+- [x] `server/init`: `TRUSTED_PROXIES` (IPs/CIDRs, invalid entry is a start error); `X-Forwarded-For` honoured from loopback and listed peers only; the forwarded value must parse as an IP, else the socket peer is used.
+- [x] Tests: two clients behind a trusted proxy get separate keys; a direct client cannot change its key with the header; a non-IP value is ignored.
+- [x] `deploy/docker-compose.proxy.yml`, `deploy/.env.example`, `README.md` env table.
+- [ ] **Production:** measure the peer the container sees, set the value, redeploy — only after announcing it to the user.
 
 ### R4: SUB-01 — no operating secrets in the build
 - [ ] `deploy/turnserver.conf` carries no secret; compose passes `--static-auth-secret=${TURN_SECRET:?…}` so a missing value refuses to start and setup changes no tracked file.

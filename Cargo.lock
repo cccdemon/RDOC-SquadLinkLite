@@ -1754,6 +1754,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac",
+ "ipnet",
  "protocol",
  "rand",
  "rcgen",

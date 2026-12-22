@@ -151,23 +151,45 @@ impl RateLimiter {
     }
 }
 
-/// Real client IP for rate-limiting. X-Forwarded-For is only trusted when the
-/// direct peer is our loopback reverse proxy; otherwise the socket peer is used
-/// (so a directly-reachable client can't spoof XFF to dodge/forge limits).
+/// `TRUSTED_PROXIES`: comma-separated IPs and CIDRs, IPv4 and IPv6. A bare
+/// address means that single host. Anything else is an error naming the
+/// entry: a typo must not silently leave the proxy untrusted.
+fn parse_trusted_proxies(v: Option<&str>) -> Result<Vec<ipnet::IpNet>, String> {
+    let Some(list) = v.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(Vec::new()) };
+    list.split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            e.parse::<ipnet::IpNet>()
+                .or_else(|_| e.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                .map_err(|_| format!("TRUSTED_PROXIES: {e:?} is not an IP address or CIDR"))
+        })
+        .collect()
+}
+
+/// Real client IP for rate-limiting. X-Forwarded-For is trusted only when the
+/// socket peer is loopback or listed in `TRUSTED_PROXIES` (our reverse proxy);
+/// otherwise the socket peer is used, so a directly-reachable client can't
+/// spoof the header to dodge or forge limits. Behind a published Docker port
+/// the proxy arrives from the bridge gateway, not from loopback: without that
+/// address in `TRUSTED_PROXIES` every client would share one budget.
 /// The LAST hop is used: it is whatever our reverse proxy saw as its peer,
 /// whether the proxy replaces the header or appends to it. The first hop is
-/// client-controlled when the proxy appends.
-fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
-    if peer.ip().is_loopback() {
-        if let Some(last) = headers
+/// client-controlled when the proxy appends. A hop that is not an IP address
+/// is ignored.
+fn client_ip(headers: &HeaderMap, peer: SocketAddr, trusted: &[ipnet::IpNet]) -> String {
+    let peer_ip = peer.ip().to_canonical();
+    if peer_ip.is_loopback() || trusted.iter().any(|n| n.contains(&peer_ip)) {
+        let hop = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.split(',').map(str::trim).rfind(|s| !s.is_empty()))
-        {
-            return last.to_string();
+            .and_then(|s| s.parse::<std::net::IpAddr>().ok());
+        if let Some(ip) = hop {
+            return ip.to_canonical().to_string();
         }
     }
-    peer.ip().to_string()
+    peer_ip.to_string()
 }
 
 /// CORS limited to known origins (own domain + Tauri webview + dev), extendable
@@ -228,6 +250,8 @@ struct AppState {
     /// is shared, so one member could otherwise dodge the cooldown by opening
     /// a second connection and tear down every link again and again.
     rekeys: Mutex<HashMap<String, Instant>>,
+    /// Peers besides loopback whose `X-Forwarded-For` is believed.
+    trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 #[tokio::main]
@@ -258,6 +282,11 @@ async fn main() -> anyhow::Result<()> {
     let turn = TurnConfig::from_env();
     tracing::info!("TURN minting: {}", if turn.is_some() { "enabled" } else { "disabled" });
 
+    let trusted_proxies = parse_trusted_proxies(std::env::var("TRUSTED_PROXIES").ok().as_deref()).map_err(|e| anyhow::anyhow!(e))?;
+    if !trusted_proxies.is_empty() {
+        let list: Vec<String> = trusted_proxies.iter().map(ToString::to_string).collect();
+        tracing::info!("trusting X-Forwarded-For from loopback and {}", list.join(", "));
+    }
     let state = Arc::new(AppState {
         rooms: Mutex::new(HashMap::new()),
         auth,
@@ -266,6 +295,7 @@ async fn main() -> anyhow::Result<()> {
         rate: RateLimiter::default(),
         ws_idle: WS_IDLE_TIMEOUT,
         rekeys: Mutex::new(HashMap::new()),
+        trusted_proxies,
     });
 
     // Session lifecycle: keep a session alive while its room has members,
@@ -363,7 +393,7 @@ async fn create_session(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if !state.rate.allow(&client_ip(&headers, peer), RL_CREATE_MAX, RL_WINDOW) {
+    if !state.rate.allow(&client_ip(&headers, peer, &state.trusted_proxies), RL_CREATE_MAX, RL_WINDOW) {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "rate_limited" }))).into_response();
     }
     let (code, pin, room, token) = state.sessions.create(|r| state.auth.token_for(r));
@@ -388,7 +418,7 @@ async fn join_session(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if !state.rate.allow(&client_ip(&headers, peer), RL_JOIN_MAX, RL_WINDOW) {
+    if !state.rate.allow(&client_ip(&headers, peer, &state.trusted_proxies), RL_JOIN_MAX, RL_WINDOW) {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "rate_limited" }))).into_response();
     }
     let pin = body.get("pin").and_then(|v| v.as_str()).unwrap_or("");
@@ -1333,6 +1363,7 @@ mod ws_tests {
             rate: RateLimiter::default(),
             ws_idle,
             rekeys: Mutex::new(HashMap::new()),
+            trusted_proxies: Vec::new(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2086,20 +2117,64 @@ mod client_ip_tests {
 
     fn hdr(v: &str) -> HeaderMap { let mut h = HeaderMap::new(); h.insert("x-forwarded-for", v.parse().unwrap()); h }
     fn lo() -> SocketAddr { "127.0.0.1:9".parse().unwrap() }
+    fn nets(v: &str) -> Vec<ipnet::IpNet> { parse_trusted_proxies(Some(v)).unwrap() }
 
     #[test]
     fn xff_uses_the_last_hop() {
-        assert_eq!(client_ip(&hdr("6.6.6.6, 1.2.3.4"), lo()), "1.2.3.4");
+        assert_eq!(client_ip(&hdr("6.6.6.6, 1.2.3.4"), lo(), &[]), "1.2.3.4");
     }
     #[test]
     fn xff_ignores_trailing_empty_hop() {
-        assert_eq!(client_ip(&hdr("1.2.3.4, "), lo()), "1.2.3.4");
-        assert_eq!(client_ip(&hdr("  "), lo()), "127.0.0.1");
+        assert_eq!(client_ip(&hdr("1.2.3.4, "), lo(), &[]), "1.2.3.4");
+        assert_eq!(client_ip(&hdr("  "), lo(), &[]), "127.0.0.1");
     }
     #[test]
     fn xff_from_a_non_loopback_peer_is_ignored() {
         let peer: SocketAddr = "9.9.9.9:1".parse().unwrap();
-        assert_eq!(client_ip(&hdr("1.2.3.4"), peer), "9.9.9.9");
+        assert_eq!(client_ip(&hdr("1.2.3.4"), peer, &[]), "9.9.9.9");
+        // Also when some other proxy is trusted.
+        assert_eq!(client_ip(&hdr("1.2.3.4"), peer, &nets("172.18.0.1")), "9.9.9.9");
+    }
+    #[test]
+    fn two_clients_behind_a_trusted_proxy_get_separate_keys() {
+        // What the container sees behind a published Docker port: the bridge gateway.
+        let gateway: SocketAddr = "172.18.0.1:40000".parse().unwrap();
+        let trusted = nets("172.18.0.1");
+        let a = client_ip(&hdr("203.0.113.7"), gateway, &trusted);
+        let b = client_ip(&hdr("198.51.100.9"), gateway, &trusted);
+        assert_eq!((a.as_str(), b.as_str()), ("203.0.113.7", "198.51.100.9"));
+        // Without the entry both collapse onto the gateway: the reported defect.
+        assert_eq!(client_ip(&hdr("203.0.113.7"), gateway, &[]), "172.18.0.1");
+        assert_eq!(client_ip(&hdr("198.51.100.9"), gateway, &[]), "172.18.0.1");
+        // And each of them really has its own rate budget.
+        let rate = RateLimiter::default();
+        for _ in 0..RL_JOIN_MAX {
+            assert!(rate.allow(&a, RL_JOIN_MAX, RL_WINDOW));
+        }
+        assert!(!rate.allow(&a, RL_JOIN_MAX, RL_WINDOW));
+        assert!(rate.allow(&b, RL_JOIN_MAX, RL_WINDOW));
+    }
+    #[test]
+    fn a_forwarded_value_that_is_no_ip_is_ignored() {
+        assert_eq!(client_ip(&hdr("not-an-ip"), lo(), &[]), "127.0.0.1");
+        assert_eq!(client_ip(&hdr("1.2.3.4, evil\"key"), lo(), &[]), "127.0.0.1");
+        let gateway: SocketAddr = "172.18.0.1:1".parse().unwrap();
+        assert_eq!(client_ip(&hdr("1.2.3.4:80"), gateway, &nets("172.18.0.0/16")), "172.18.0.1");
+    }
+    #[test]
+    fn v4_mapped_peers_and_hops_are_one_address() {
+        let peer: SocketAddr = "[::ffff:172.18.0.1]:1".parse().unwrap();
+        assert_eq!(client_ip(&hdr("::ffff:203.0.113.7"), peer, &nets("172.18.0.1")), "203.0.113.7");
+    }
+    #[test]
+    fn trusted_proxies_parse_or_refuse() {
+        assert!(parse_trusted_proxies(None).unwrap().is_empty());
+        assert!(parse_trusted_proxies(Some("  ")).unwrap().is_empty());
+        assert_eq!(nets("172.18.0.1, 10.0.0.0/8 ,fd00::/8").len(), 3);
+        for bad in ["proxy.local", "10.0.0.0/33", "172.18.0.1 10.0.0.1"] {
+            let err = parse_trusted_proxies(Some(bad)).unwrap_err();
+            assert!(err.contains("TRUSTED_PROXIES"), "{err}");
+        }
     }
 }
 
@@ -2352,6 +2427,7 @@ mod unit_tests {
             rate: RateLimiter::default(),
             ws_idle: WS_IDLE_TIMEOUT,
             rekeys: Mutex::new(HashMap::new()),
+            trusted_proxies: Vec::new(),
         });
         let mut rxs = Vec::new();
         {
