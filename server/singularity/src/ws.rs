@@ -40,7 +40,7 @@ use crate::db::Db;
 use crate::hub::{ConnId, Hub};
 use crate::store::{self, ServerMeta, StoreError};
 use crate::throttle::{Throttle, CONN_MAX_FAILURES};
-use crate::voice::{LeaveOutcome, Renewal, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
+use crate::voice::{LeaveOutcome, Perms, Renewal, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
 use crate::voice_udp::{VoiceQueue, WS_SEND_BATCH};
 use crate::{unix_now, Limits};
 
@@ -872,7 +872,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
             let uid = s.user_id.clone();
             match store_call(st, move |c| store::set_user_name(c, &uid, &name)).await {
                 Ok(m) => {
-                    refresh_can_speak(st, &s.user_id).await;
+                    refresh_voice_perms(st, &s.user_id).await;
                     s.reply(ServerMsg::Ok { req });
                     st.hub.broadcast_member(m);
                 }
@@ -1093,7 +1093,7 @@ async fn claim_owner(st: &AppState, s: &mut Session, req: u32, code: String) -> 
     let uid = s.user_id.clone();
     match store_call(st, move |c| store::claim_owner(c, &uid, &code)).await {
         Ok(member) => {
-            refresh_can_speak(st, &s.user_id).await;
+            refresh_voice_perms(st, &s.user_id).await;
             s.reply(ServerMsg::Ok { req });
             st.hub.broadcast_member(member);
             Flow::Continue
@@ -1200,15 +1200,23 @@ async fn end_voice_on_close(st: &AppState, user_id: &str, conn_id: ConnId) {
     }
 }
 
-/// `SPEAK` is read at join; afterwards whenever the user's `MemberUpserted`
-/// is broadcast (the user's roles may have changed). Caller holds `st.mutate`.
-async fn refresh_can_speak(st: &AppState, user_id: &str) {
+/// The voice rights (`SPEAK`, `WHISPER_CHANNEL`, `CHANNEL_COMMANDER`) are
+/// read at join; afterwards whenever the user's `MemberUpserted` is
+/// broadcast (the user's roles may have changed). A commander status the
+/// user took itself ends with its right, and everyone is told. Caller holds
+/// `st.mutate`.
+async fn refresh_voice_perms(st: &AppState, user_id: &str) {
     if st.voice.channel_of(user_id).is_none() {
         return;
     }
     let uid = user_id.to_string();
     if let Ok(perms) = store_call(st, move |c| store::perms_of(c, &uid)).await {
-        st.voice.set_can_speak(user_id, perms & perm::SPEAK != 0);
+        let out = st.voice.set_perms(user_id, Perms::from_bits(perms));
+        if out.lost_commander {
+            if let Some(state) = st.voice.state(user_id) {
+                st.hub.broadcast(&ServerMsg::VoiceState { user_id: user_id.to_string(), state: Some(state) });
+            }
+        }
     }
 }
 
@@ -1249,7 +1257,7 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
     if !st.hub.is_current(&s.user_id, s.conn_id) {
         return s.reply(error(Some(req), ERR_INVALID, "connection superseded"));
     }
-    let out = match st.voice.join(&s.user_id, &channel, perms & perm::SPEAK != 0, sid, kem_pub, kem_sig, s.voice_out.clone()) {
+    let out = match st.voice.join(&s.user_id, &channel, Perms::from_bits(perms), sid, kem_pub, kem_sig, s.voice_out.clone()) {
         Ok(out) => out,
         Err(code) => return s.reply(error(Some(req), code, code)),
     };

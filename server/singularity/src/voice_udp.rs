@@ -527,8 +527,11 @@ mod tests {
 
     use super::*;
     use crate::test_util::*;
+    use crate::voice::Perms;
     use crate::ws::tests::{joined, next_voice, settle, voice_join, world};
     use crate::Running;
+
+    const SPEAK: Perms = Perms { speak: true, whisper_channel: false, commander: false };
 
     fn key(b64: &str) -> [u8; 32] {
         B64.decode(b64).unwrap().try_into().unwrap()
@@ -686,7 +689,7 @@ mod tests {
         let queues: Vec<Arc<VoiceQueue>> = (0..3).map(|_| Arc::new(VoiceQueue::default())).collect();
         let mut index = Vec::new();
         for (i, (user, ch)) in [("a", "h1"), ("b", "h1"), ("c", "h2")].into_iter().enumerate() {
-            let out = hub.join(user, &chan(ch), true, [i as u8 + 1; 8], "k".into(), "s".into(), queues[i].clone()).unwrap();
+            let out = hub.join(user, &chan(ch), SPEAK, [i as u8 + 1; 8], "k".into(), "s".into(), queues[i].clone()).unwrap();
             index.push(out.session.index);
         }
         // Nobody has a confirmed UDP address: everything goes to the WebSocket queues.
@@ -866,12 +869,12 @@ mod tests {
         let (mut a, mut b) = (VoiceClient::for_run(&run, &sa).await, VoiceClient::for_run(&run, &sb).await);
         a.probe_until_ready().await;
         b.probe_until_ready().await;
-        run.voice.set_can_speak(&a_id, false);
+        run.voice.set_perms(&a_id, Perms { speak: false, ..SPEAK });
         for n in 0..5 {
             a.send_frame(n, &payload(n)).await;
         }
         assert!(b.recv_frames(300).await.is_empty());
-        run.voice.set_can_speak(&a_id, true);
+        run.voice.set_perms(&a_id, SPEAK);
         a.send_frame(9, &payload(9)).await;
         assert_eq!(b.recv_frames(300).await.len(), 1, "the same path works with the right");
     }
@@ -1033,17 +1036,17 @@ mod tests {
         let router = VoiceRouter::new(hub.clone(), socket);
         let (h1, h2) = (chan("h1", false), chan("h2", false));
         let (qa, qb) = (Arc::new(VoiceQueue::default()), Arc::new(VoiceQueue::default()));
-        hub.join("a", &h1, true, [1; 8], "k".into(), "s".into(), qa.clone()).unwrap();
-        hub.join("b", &h1, true, [2; 8], "k".into(), "s".into(), qb.clone()).unwrap();
+        hub.join("a", &h1, SPEAK, [1; 8], "k".into(), "s".into(), qa.clone()).unwrap();
+        hub.join("b", &h1, SPEAK, [2; 8], "k".into(), "s".into(), qb.clone()).unwrap();
         assert!(hub.ws_frame("a", &qa, frame_body(false, 1, &payload(1)), Instant::now()));
         router.tick(&mut Vec::new()).await;
-        hub.join("b", &h2, true, [3; 8], "k".into(), "s".into(), qb.clone()).unwrap();
+        hub.join("b", &h2, SPEAK, [3; 8], "k".into(), "s".into(), qb.clone()).unwrap();
         assert!(qb.take(usize::MAX).is_empty(), "the switch dropped h1's bundle");
         assert!(hub.ws_frame("a", &qa, frame_body(false, 2, &payload(2)), Instant::now()));
         router.tick(&mut Vec::new()).await;
         assert!(qb.take(usize::MAX).is_empty(), "h1 no longer reaches b");
         // Leaving drops it too.
-        hub.join("b", &h1, true, [4; 8], "k".into(), "s".into(), qb.clone()).unwrap();
+        hub.join("b", &h1, SPEAK, [4; 8], "k".into(), "s".into(), qb.clone()).unwrap();
         assert!(hub.ws_frame("a", &qa, frame_body(false, 3, &payload(3)), Instant::now()));
         router.tick(&mut Vec::new()).await;
         hub.leave("b").unwrap();
@@ -1170,7 +1173,7 @@ mod tests {
         let mut n = 0u32;
         for u in 0..10u8 {
             let q = Arc::new(VoiceQueue::default());
-            hub.join(&format!("u{u}"), &ch, true, [u + 1; 8], "k".into(), "s".into(), q.clone()).unwrap();
+            hub.join(&format!("u{u}"), &ch, SPEAK, [u + 1; 8], "k".into(), "s".into(), q.clone()).unwrap();
             for _ in 0..RATE_BURST as u32 {
                 assert!(hub.ws_frame(&format!("u{u}"), &q, frame_body(false, n, &payload(n)), now));
                 n += 1;
@@ -1222,7 +1225,7 @@ mod tests {
         let mut people = Vec::new();
         for i in 0..100u8 {
             let q = Arc::new(VoiceQueue::default());
-            let out = hub.join(&format!("u{i}"), &ch, true, [i + 1; 8], "k".into(), "s".into(), q.clone()).unwrap();
+            let out = hub.join(&format!("u{i}"), &ch, SPEAK, [i + 1; 8], "k".into(), "s".into(), q.clone()).unwrap();
             people.push((format!("u{i}"), q, out.session));
         }
         let mut listener = VoiceClient::new(addr, &people[0].2).await;
@@ -1252,8 +1255,8 @@ mod tests {
         let hub = VoiceHub::new(100, 9000);
         let ch = chan("h", false);
         let (qa, qb) = (Arc::new(VoiceQueue::default()), Arc::new(VoiceQueue::default()));
-        hub.join("a", &ch, true, [1; 8], "k".into(), "s".into(), qa.clone()).unwrap();
-        hub.join("b", &ch, true, [2; 8], "k".into(), "s".into(), qb).unwrap();
+        hub.join("a", &ch, SPEAK, [1; 8], "k".into(), "s".into(), qa.clone()).unwrap();
+        hub.join("b", &ch, SPEAK, [2; 8], "k".into(), "s".into(), qb).unwrap();
         let now = Instant::now();
         assert!(!hub.ws_frame("a", &qa, frame_body(true, 1, &payload(1)), now), "e2e flag in a standard channel");
         assert!(hub.ws_frame("a", &qa, frame_body(false, 2, &payload(2)), now));
@@ -1277,7 +1280,7 @@ mod tests {
         let hub = VoiceHub::new(100, 9000);
         let ch = chan("h", false);
         let qa = Arc::new(VoiceQueue::default());
-        hub.join("a", &ch, true, [1; 8], "k".into(), "s".into(), qa.clone()).unwrap();
+        hub.join("a", &ch, SPEAK, [1; 8], "k".into(), "s".into(), qa.clone()).unwrap();
         let now = Instant::now();
         assert!(!hub.ws_frame("a", &Arc::new(VoiceQueue::default()), frame_body(false, 1, &payload(1)), now), "not the joining connection");
         let mut other_target = frame_body(false, 1, &payload(1));

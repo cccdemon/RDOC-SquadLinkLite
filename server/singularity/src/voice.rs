@@ -29,7 +29,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::RngCore;
 use singularity_protocol::voice::{epoch, parse_body, Body, TARGET_CHANNEL};
 use singularity_protocol::{
-    Channel, ChannelKind, Id, VoicePeerInfo, VoiceSecretInfo, VoiceSession, VoiceStateInfo, ERR_CHANNEL_FULL, ERR_INVALID, ERR_LIMIT,
+    perm, Channel, ChannelKind, Id, VoicePeerInfo, VoiceSecretInfo, VoiceSession, VoiceStateInfo, ERR_CHANNEL_FULL, ERR_INVALID, ERR_LIMIT,
 };
 use zeroize::Zeroizing;
 
@@ -60,6 +60,61 @@ fn random_key() -> Key {
     k
 }
 
+/// The rights the voice plane acts on. Read from the roles at join and again
+/// whenever the member's roles may have changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Perms {
+    pub speak: bool,
+    /// May whisper into channels (`WHISPER_CHANNEL`).
+    pub whisper_channel: bool,
+    /// May take the commander status itself (`CHANNEL_COMMANDER`).
+    pub commander: bool,
+}
+
+impl Perms {
+    pub fn from_bits(bits: u64) -> Perms {
+        Perms {
+            speak: bits & perm::SPEAK != 0,
+            whisper_channel: bits & perm::WHISPER_CHANNEL != 0,
+            commander: bits & perm::CHANNEL_COMMANDER != 0,
+        }
+    }
+}
+
+/// A channel's commander. `self_taken`: it took the status under its own
+/// `CHANNEL_COMMANDER` right and loses it with that right; an appointed
+/// commander needs no right of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Commander {
+    user_id: Id,
+    self_taken: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommanderError {
+    /// The user to be commander is in no voice channel.
+    NotInVoice,
+    /// The channel has another commander (only for taking it oneself).
+    Taken,
+    /// Taking it oneself without `CHANNEL_COMMANDER`.
+    Forbidden,
+}
+
+/// What a commander command changed. Both `None`: nothing (already so).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommanderChange {
+    pub channel_id: Id,
+    pub gained: Option<Id>,
+    pub lost: Option<Id>,
+}
+
+/// What new rights did to a user's voice session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PermOutcome {
+    /// A self-taken commander status ended with the right.
+    pub lost_commander: bool,
+}
+
 /// One person in a voice channel. No `Debug`: it carries the session keys.
 #[derive(Clone)]
 pub struct Occupant {
@@ -67,6 +122,8 @@ pub struct Occupant {
     pub index: u16,
     pub sid: [u8; 8],
     pub can_speak: bool,
+    pub can_whisper_channel: bool,
+    pub can_commander: bool,
     pub key_c2s: Key,
     pub key_s2c: Key,
     pub kem_pub: String,
@@ -121,6 +178,8 @@ pub enum Renewal {
 pub struct LeaveOutcome {
     pub channel_id: Id,
     pub remaining: Vec<Id>,
+    /// The leaver was the channel's commander; the channel has none now.
+    pub was_commander: bool,
 }
 
 struct Seat {
@@ -215,6 +274,9 @@ impl Tick {
 /// A voice channel with at least one occupant.
 struct Room {
     e2e: bool,
+    /// The channel's category: commanders of one category form a circle.
+    category_id: Id,
+    commander: Option<Commander>,
     /// index -> user
     seats: BTreeMap<u16, Id>,
     /// Generation of the standard-mode secret; never goes back while the room exists.
@@ -232,9 +294,9 @@ struct Room {
 }
 
 impl Room {
-    fn new(e2e: bool) -> Self {
+    fn new(e2e: bool, category_id: Id) -> Self {
         let mut r =
-            Room { e2e, seats: BTreeMap::new(), gen: 0, secret: None, rotate_at: None, mode_since: None, frames: VecDeque::new(), whisper_pending: false };
+            Room { e2e, category_id, commander: None, seats: BTreeMap::new(), gen: 0, secret: None, rotate_at: None, mode_since: None, frames: VecDeque::new(), whisper_pending: false };
         if !e2e {
             let renewed = r.renew();
             debug_assert!(renewed, "generation 0 -> 1");
@@ -306,8 +368,13 @@ impl Inner {
         self.indices.release(seat.occ.index, now);
         seat.media.ws.reset(0);
         let mut remaining = Vec::new();
+        let mut was_commander = false;
         if let Some(room) = self.rooms.get_mut(&seat.channel_id) {
             room.seats.remove(&seat.occ.index);
+            if room.commander.as_ref().is_some_and(|c| c.user_id == user_id) {
+                room.commander = None;
+                was_commander = true;
+            }
             if room.seats.is_empty() {
                 self.rooms.remove(&seat.channel_id);
             } else {
@@ -317,7 +384,7 @@ impl Inner {
                 remaining = room.seats.values().cloned().collect();
             }
         }
-        Some(LeaveOutcome { channel_id: seat.channel_id, remaining })
+        Some(LeaveOutcome { channel_id: seat.channel_id, remaining, was_commander })
     }
 
     /// Removes the room and everyone in it; returns who was in it.
@@ -363,13 +430,20 @@ impl Inner {
         }
     }
 
+    fn commanders_in(&self, category_id: &str) -> Vec<Id> {
+        let mut out: Vec<Id> =
+            self.rooms.values().filter(|r| r.category_id == category_id).filter_map(|r| r.commander.as_ref().map(|c| c.user_id.clone())).collect();
+        out.sort();
+        out
+    }
+
     fn state_of(&self, seat: &Seat) -> VoiceStateInfo {
         VoiceStateInfo {
             user_id: seat.occ.user_id.clone(),
             channel_id: seat.channel_id.clone(),
             muted: seat.occ.muted,
             deafened: seat.occ.deafened,
-            commander: false,
+            commander: self.rooms.get(&seat.channel_id).is_some_and(|r| r.commander.as_ref().is_some_and(|c| c.user_id == seat.occ.user_id)),
         }
     }
 }
@@ -427,7 +501,7 @@ impl VoiceHub {
         &self,
         user_id: &str,
         channel: &Channel,
-        can_speak: bool,
+        perms: Perms,
         sid: [u8; 8],
         kem_pub: String,
         kem_sig: String,
@@ -453,7 +527,7 @@ impl VoiceHub {
         let serial = g.next_serial;
 
         let Inner { seats, sids, rooms, .. } = &mut *g;
-        let room = rooms.entry(channel.id.clone()).or_insert_with(|| Room::new(channel.e2e));
+        let room = rooms.entry(channel.id.clone()).or_insert_with(|| Room::new(channel.e2e, channel.category_id.clone()));
         let peers = room.seats.values().filter_map(|u| seats.get(u)).map(|s| s.occ.peer_info()).collect();
         room.seats.insert(index, user_id.to_string());
         let secret = room.secret_info();
@@ -474,7 +548,9 @@ impl VoiceHub {
             user_id: user_id.to_string(),
             index,
             sid,
-            can_speak,
+            can_speak: perms.speak,
+            can_whisper_channel: perms.whisper_channel,
+            can_commander: perms.commander,
             key_c2s,
             key_s2c,
             kem_pub,
@@ -510,10 +586,96 @@ impl VoiceHub {
         Some(g.state_of(seat))
     }
 
-    pub fn set_can_speak(&self, user_id: &str, can: bool) {
-        if let Some(seat) = self.lock().seats.get_mut(user_id) {
-            seat.occ.can_speak = can;
+    /// New rights for a user in voice (no-op otherwise). A commander status
+    /// the user took itself ends with `CHANNEL_COMMANDER`; an appointed one
+    /// stays.
+    pub fn set_perms(&self, user_id: &str, p: Perms) -> PermOutcome {
+        let mut g = self.lock();
+        let Inner { seats, rooms, .. } = &mut *g;
+        let Some(seat) = seats.get_mut(user_id) else { return PermOutcome::default() };
+        seat.occ.can_speak = p.speak;
+        seat.occ.can_whisper_channel = p.whisper_channel;
+        seat.occ.can_commander = p.commander;
+        let mut out = PermOutcome::default();
+        if !p.commander {
+            if let Some(room) = rooms.get_mut(&seat.channel_id) {
+                if room.commander.as_ref().is_some_and(|c| c.user_id == user_id && c.self_taken) {
+                    room.commander = None;
+                    out.lost_commander = true;
+                }
+            }
         }
+        out
+    }
+
+    /// `by == user_id`: take the status of one's own channel (needs
+    /// `CHANNEL_COMMANDER` and a channel without another commander) or give
+    /// it up (the holder always may).
+    ///
+    /// `by != user_id`: the caller has checked `MANAGE_COMMANDERS`. `on`
+    /// makes `user_id` the commander of the channel it is in, replacing
+    /// whoever was; `!on` removes its status. The appointed needs no right.
+    ///
+    /// A command that finds things already as asked succeeds without a change.
+    pub fn set_commander(&self, by: &str, user_id: &str, on: bool) -> Result<CommanderChange, CommanderError> {
+        let mut g = self.lock();
+        let Inner { seats, rooms, .. } = &mut *g;
+        let seat = seats.get(user_id).ok_or(CommanderError::NotInVoice)?;
+        let room = rooms.get_mut(&seat.channel_id).ok_or(CommanderError::NotInVoice)?;
+        let own = by == user_id;
+        let holds = room.commander.as_ref().is_some_and(|c| c.user_id == user_id);
+        let mut change = CommanderChange { channel_id: seat.channel_id.clone(), gained: None, lost: None };
+        match (on, holds) {
+            (true, true) | (false, false) => {}
+            (false, true) => {
+                room.commander = None;
+                change.lost = Some(user_id.to_string());
+            }
+            (true, false) => {
+                if own {
+                    if !seat.occ.can_commander {
+                        return Err(CommanderError::Forbidden);
+                    }
+                    if room.commander.is_some() {
+                        return Err(CommanderError::Taken);
+                    }
+                }
+                change.lost = room.commander.take().map(|c| c.user_id);
+                room.commander = Some(Commander { user_id: user_id.to_string(), self_taken: own });
+                change.gained = Some(user_id.to_string());
+            }
+        }
+        Ok(change)
+    }
+
+    /// The channel now belongs to `category_id`. Returns the commanders
+    /// whose circle changed: those of the old and of the new category
+    /// (empty if the channel has no room or did not change category).
+    pub fn channel_moved(&self, channel_id: &str, category_id: &str) -> Vec<Id> {
+        let mut g = self.lock();
+        let Some(room) = g.rooms.get_mut(channel_id) else { return Vec::new() };
+        if room.category_id == category_id {
+            return Vec::new();
+        }
+        let old = std::mem::replace(&mut room.category_id, category_id.to_string());
+        let mut out = g.commanders_in(&old);
+        out.extend(g.commanders_in(category_id));
+        out
+    }
+
+    pub fn commander_of(&self, channel_id: &str) -> Option<Id> {
+        self.lock().rooms.get(channel_id).and_then(|r| r.commander.as_ref().map(|c| c.user_id.clone()))
+    }
+
+    /// The commanders of the occupied channels of one category, sorted.
+    pub fn commanders_in(&self, category_id: &str) -> Vec<Id> {
+        self.lock().commanders_in(category_id)
+    }
+
+    /// The voice state of one user, as every member sees it.
+    pub fn state(&self, user_id: &str) -> Option<VoiceStateInfo> {
+        let g = self.lock();
+        g.seats.get(user_id).map(|s| g.state_of(s))
     }
 
     pub fn channel_of(&self, user_id: &str) -> Option<Id> {
@@ -893,7 +1055,211 @@ mod tests {
     }
 
     fn join(hub: &VoiceHub, user: &str, ch: &Channel, s: u8) -> JoinOutcome {
-        hub.join(user, ch, true, sid(s), "kem".into(), "sig".into(), q()).unwrap()
+        hub.join(user, ch, SPEAK, sid(s), "kem".into(), "sig".into(), q()).unwrap()
+    }
+
+    const SPEAK: Perms = Perms { speak: true, whisper_channel: false, commander: false };
+    const COMMANDER: Perms = Perms { speak: true, whisper_channel: false, commander: true };
+
+    fn chan_in(id: &str, category: &str) -> Channel {
+        Channel { category_id: category.into(), ..chan(id, false) }
+    }
+
+    fn join_as(hub: &VoiceHub, user: &str, ch: &Channel, s: u8, p: Perms) -> JoinOutcome {
+        hub.join(user, ch, p, sid(s), "kem".into(), "sig".into(), q()).unwrap()
+    }
+
+    fn change(ch: &str, gained: Option<&str>, lost: Option<&str>) -> CommanderChange {
+        CommanderChange { channel_id: ch.into(), gained: gained.map(Into::into), lost: lost.map(Into::into) }
+    }
+
+    #[test]
+    fn perms_come_from_the_role_bits() {
+        assert_eq!(Perms::from_bits(perm::MEMBER_DEFAULT), SPEAK);
+        assert_eq!(Perms::from_bits(perm::ALL), Perms { speak: true, whisper_channel: true, commander: true });
+        assert_eq!(Perms::from_bits(perm::SEE_CHANNEL | perm::JOIN), Perms { speak: false, whisper_channel: false, commander: false });
+    }
+
+    #[test]
+    fn self_take_needs_the_right_and_a_free_seat() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        join(&hub, "a", &ch, 1);
+        join_as(&hub, "b", &ch, 2, COMMANDER);
+        assert_eq!(hub.set_commander("x", "x", true), Err(CommanderError::NotInVoice));
+        assert_eq!(hub.set_commander("a", "a", true), Err(CommanderError::Forbidden));
+        assert_eq!(hub.commander_of("h"), None);
+        assert_eq!(hub.set_commander("b", "b", true), Ok(change("h", Some("b"), None)));
+        assert_eq!(hub.commander_of("h").as_deref(), Some("b"));
+        // Asking again changes nothing and is no error.
+        assert_eq!(hub.set_commander("b", "b", true), Ok(change("h", None, None)));
+        // Giving up something one does not hold is no error either.
+        assert_eq!(hub.set_commander("a", "a", false), Ok(change("h", None, None)));
+        assert_eq!(hub.commander_of("h").as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn second_commander_in_a_channel_is_refused() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        join_as(&hub, "a", &ch, 1, COMMANDER);
+        join_as(&hub, "b", &ch, 2, COMMANDER);
+        hub.set_commander("a", "a", true).unwrap();
+        assert_eq!(hub.set_commander("b", "b", true), Err(CommanderError::Taken));
+        assert_eq!(hub.commander_of("h").as_deref(), Some("a"));
+        // Another channel is another seat.
+        join_as(&hub, "c", &chan("h2", false), 3, COMMANDER);
+        assert_eq!(hub.set_commander("c", "c", true), Ok(change("h2", Some("c"), None)));
+    }
+
+    #[test]
+    fn two_takes_at_once_give_one_commander() {
+        for _ in 0..50 {
+            let hub = VoiceHub::new(100, 9000);
+            let ch = chan("h", false);
+            join_as(&hub, "a", &ch, 1, COMMANDER);
+            join_as(&hub, "b", &ch, 2, COMMANDER);
+            let results: Vec<_> = std::thread::scope(|s| {
+                let takes: Vec<_> = ["a", "b"].into_iter().map(|u| { let hub = &hub; s.spawn(move || hub.set_commander(u, u, true)) }).collect();
+                takes.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+            assert_eq!(results.iter().filter(|r| **r == Err(CommanderError::Taken)).count(), 1, "{results:?}");
+            let holder = hub.commander_of("h").unwrap();
+            assert_eq!(hub.states().iter().filter(|s| s.commander).map(|s| s.user_id.clone()).collect::<Vec<_>>(), vec![holder]);
+        }
+    }
+
+    #[test]
+    fn appointing_moves_the_status() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        join(&hub, "a", &ch, 1);
+        join(&hub, "b", &ch, 2);
+        // "o" appoints from outside voice; the caller has checked its right.
+        assert_eq!(hub.set_commander("o", "a", true), Ok(change("h", Some("a"), None)));
+        assert_eq!(hub.set_commander("o", "b", true), Ok(change("h", Some("b"), Some("a"))), "re-hanging is one step");
+        assert_eq!(hub.commander_of("h").as_deref(), Some("b"));
+        assert_eq!(hub.set_commander("o", "b", true), Ok(change("h", None, None)));
+        assert_eq!(hub.set_commander("o", "a", false), Ok(change("h", None, None)), "a holds nothing");
+        assert_eq!(hub.set_commander("o", "b", false), Ok(change("h", None, Some("b"))));
+        assert_eq!(hub.commander_of("h"), None);
+        assert_eq!(hub.set_commander("o", "nobody", true), Err(CommanderError::NotInVoice));
+    }
+
+    #[test]
+    fn an_appointed_commander_needs_no_right_and_may_resign() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        join(&hub, "a", &ch, 1);
+        hub.set_commander("o", "a", true).unwrap();
+        assert_eq!(hub.set_commander("a", "a", false), Ok(change("h", None, Some("a"))));
+        // Resigned, it cannot take the status back on its own.
+        assert_eq!(hub.set_commander("a", "a", true), Err(CommanderError::Forbidden));
+    }
+
+    #[test]
+    fn status_ends_on_leave_and_on_switch() {
+        let hub = VoiceHub::new(100, 9000);
+        let (h1, h2) = (chan("h1", false), chan("h2", false));
+        join(&hub, "a", &h1, 1);
+        join(&hub, "b", &h1, 2);
+        hub.set_commander("o", "a", true).unwrap();
+        assert!(!hub.leave("b").unwrap().was_commander);
+        let switched = join(&hub, "a", &h2, 3);
+        assert!(switched.left.unwrap().was_commander);
+        assert_eq!((hub.commander_of("h1"), hub.commander_of("h2")), (None, None), "the status does not travel");
+        assert!(!hub.state("a").unwrap().commander);
+        hub.set_commander("o", "a", true).unwrap();
+        assert!(hub.leave("a").unwrap().was_commander);
+        // A room that comes back starts without a commander.
+        join(&hub, "c", &h2, 4);
+        assert_eq!(hub.commander_of("h2"), None);
+        // So does a dropped room.
+        hub.set_commander("o", "c", true).unwrap();
+        hub.drop_channel("h2");
+        join(&hub, "d", &h2, 5);
+        assert_eq!(hub.commander_of("h2"), None);
+    }
+
+    #[test]
+    fn losing_the_right_ends_a_self_taken_status_only() {
+        let hub = VoiceHub::new(100, 9000);
+        join_as(&hub, "a", &chan("h1", false), 1, COMMANDER);
+        join(&hub, "b", &chan("h2", false), 2);
+        hub.set_commander("a", "a", true).unwrap();
+        hub.set_commander("o", "b", true).unwrap();
+        assert_eq!(hub.set_perms("a", COMMANDER), PermOutcome { lost_commander: false });
+        assert_eq!(hub.set_perms("a", SPEAK), PermOutcome { lost_commander: true });
+        assert_eq!(hub.commander_of("h1"), None);
+        assert_eq!(hub.set_perms("a", SPEAK), PermOutcome { lost_commander: false });
+        // The appointed one never had the right and keeps the status.
+        assert_eq!(hub.set_perms("b", SPEAK), PermOutcome { lost_commander: false });
+        assert_eq!(hub.commander_of("h2").as_deref(), Some("b"));
+        assert_eq!(hub.set_perms("nobody", SPEAK), PermOutcome::default());
+    }
+
+    #[test]
+    fn set_perms_updates_every_right() {
+        let hub = VoiceHub::new(100, 9000);
+        join(&hub, "a", &chan("h", false), 1);
+        let all = Perms { speak: false, whisper_channel: true, commander: true };
+        hub.set_perms("a", all);
+        let o = &hub.occupants("h")[0];
+        assert_eq!((o.can_speak, o.can_whisper_channel, o.can_commander), (false, true, true));
+        assert!(!hub.session(&sid(1)).unwrap().can_speak);
+    }
+
+    #[test]
+    fn commanders_in_lists_one_category_only() {
+        let hub = VoiceHub::new(100, 9000);
+        join(&hub, "a", &chan_in("h1", "x"), 1);
+        join(&hub, "b", &chan_in("h2", "x"), 2);
+        join(&hub, "c", &chan_in("h3", "y"), 3);
+        join(&hub, "d", &chan_in("h4", "x"), 4);
+        for u in ["b", "a", "c"] {
+            hub.set_commander("o", u, true).unwrap();
+        }
+        assert_eq!(hub.commanders_in("x"), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(hub.commanders_in("y"), vec!["c".to_string()]);
+        assert!(hub.commanders_in("z").is_empty());
+    }
+
+    #[test]
+    fn channel_moved_reports_both_circles() {
+        let hub = VoiceHub::new(100, 9000);
+        join(&hub, "a", &chan_in("h1", "x"), 1);
+        join(&hub, "b", &chan_in("h2", "x"), 2);
+        join(&hub, "c", &chan_in("h3", "y"), 3);
+        for u in ["a", "b", "c"] {
+            hub.set_commander("o", u, true).unwrap();
+        }
+        assert!(hub.channel_moved("h1", "x").is_empty(), "same category");
+        assert!(hub.channel_moved("nope", "y").is_empty(), "no room");
+        let mut touched = hub.channel_moved("h1", "y");
+        touched.sort();
+        assert_eq!(touched, vec!["a".to_string(), "b".to_string(), "c".to_string()], "the circle it left and the one it joined");
+        assert_eq!(hub.commanders_in("x"), vec!["b".to_string()]);
+        assert_eq!(hub.commanders_in("y"), vec!["a".to_string(), "c".to_string()]);
+    }
+
+    #[test]
+    fn state_carries_the_commander_flag() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        join(&hub, "a", &ch, 1);
+        join(&hub, "b", &ch, 2);
+        hub.set_commander("o", "a", true).unwrap();
+        let flags = |hub: &VoiceHub| {
+            let mut v: Vec<(Id, bool)> = hub.states().into_iter().map(|s| (s.user_id, s.commander)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(flags(&hub), vec![("a".to_string(), true), ("b".to_string(), false)]);
+        assert!(hub.set_state("a", true, false).unwrap().commander, "muting keeps the flag");
+        hub.set_commander("o", "b", true).unwrap();
+        assert_eq!(flags(&hub), vec![("a".to_string(), false), ("b".to_string(), true)]);
+        assert!(hub.state("nobody").is_none());
     }
 
     fn q() -> Arc<VoiceQueue> {
@@ -940,7 +1306,7 @@ mod tests {
         assert!(c != a && c != b);
         // The space is used up: only the released index is left, and it is quarantined.
         hub.set_next_index(u32::from(u16::MAX) + 1);
-        assert_eq!(hub.join("d", &ch, true, sid(4), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
+        assert_eq!(hub.join("d", &ch, SPEAK, sid(4), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
         hub.backdate_released_indices(INDEX_QUARANTINE);
         assert_eq!(join(&hub, "d", &ch, 4).me.index, b, "after the quarantine it comes back");
     }
@@ -954,8 +1320,8 @@ mod tests {
         hub.set_next_index(u32::from(u16::MAX) + 1);
         // A newcomer and a switch are both refused, and the refused switch
         // leaves the old session exactly as it was.
-        assert_eq!(hub.join("c", &h1, true, sid(3), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
-        assert_eq!(hub.join("a", &h2, true, sid(4), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
+        assert_eq!(hub.join("c", &h1, SPEAK, sid(3), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
+        assert_eq!(hub.join("a", &h2, SPEAK, sid(4), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
         assert_eq!(hub.channel_of("a").as_deref(), Some("h1"));
         assert_eq!(hub.session(&sid(1)).unwrap().index, a.me.index);
         assert!(hub.session(&sid(4)).is_none());
@@ -977,7 +1343,7 @@ mod tests {
         let ch = chan("h", false);
         hub.set_next_index(u32::from(u16::MAX));
         assert_eq!(join(&hub, "a", &ch, 1).me.index, u16::MAX);
-        assert_eq!(hub.join("b", &ch, true, sid(2), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
+        assert_eq!(hub.join("b", &ch, SPEAK, sid(2), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
     }
 
     #[test]
@@ -1011,9 +1377,9 @@ mod tests {
         let hub = VoiceHub::new(100, 9000);
         let ch = chan("h", false);
         join(&hub, "a", &ch, 1);
-        assert_eq!(hub.join("b", &ch, true, sid(1), "k".into(), "s".into(), q()).err(), Some(ERR_INVALID));
-        assert_eq!(hub.join("b", &chan("other", false), true, sid(1), "k".into(), "s".into(), q()).err(), Some(ERR_INVALID));
-        assert_eq!(hub.join("a", &ch, true, sid(1), "k".into(), "s".into(), q()).err(), Some(ERR_INVALID), "no reuse of one's own sid");
+        assert_eq!(hub.join("b", &ch, SPEAK, sid(1), "k".into(), "s".into(), q()).err(), Some(ERR_INVALID));
+        assert_eq!(hub.join("b", &chan("other", false), SPEAK, sid(1), "k".into(), "s".into(), q()).err(), Some(ERR_INVALID));
+        assert_eq!(hub.join("a", &ch, SPEAK, sid(1), "k".into(), "s".into(), q()).err(), Some(ERR_INVALID), "no reuse of one's own sid");
         assert_eq!(hub.channel_of("a").as_deref(), Some("h"), "a refused join changes nothing");
         assert!(hub.channel_of("b").is_none());
         // Once the session is gone the sid is free again (the server only refuses live collisions).
@@ -1114,7 +1480,7 @@ mod tests {
         let ch = chan("h", false);
         join(&hub, "a", &ch, 1);
         join(&hub, "b", &ch, 2);
-        assert_eq!(hub.join("c", &ch, true, sid(3), "k".into(), "s".into(), q()).err(), Some(ERR_CHANNEL_FULL));
+        assert_eq!(hub.join("c", &ch, SPEAK, sid(3), "k".into(), "s".into(), q()).err(), Some(ERR_CHANNEL_FULL));
         let again = join(&hub, "a", &ch, 4);
         let left = again.left.expect("the old session ended");
         assert_eq!(left.remaining, vec!["b".to_string()]);
@@ -1176,7 +1542,7 @@ mod tests {
         assert_eq!(st, VoiceStateInfo { user_id: "a".into(), channel_id: "h".into(), muted: true, deafened: false, commander: false });
         assert_eq!(hub.states(), vec![st]);
         assert!(hub.set_state("b", true, true).is_none());
-        hub.set_can_speak("a", false);
+        hub.set_perms("a", Perms { speak: false, ..SPEAK });
         assert!(!hub.session(&sid(1)).unwrap().can_speak);
     }
 }
