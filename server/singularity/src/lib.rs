@@ -33,11 +33,13 @@ use crate::ws::{AppState, Gate};
 pub struct Limits {
     pub handshake_timeout: Duration,
     pub idle_timeout: Duration,
+    /// How many replies and events may wait for one connection's socket.
+    pub conn_queue_max: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { handshake_timeout: ws::HANDSHAKE_TIMEOUT, idle_timeout: ws::IDLE_TIMEOUT }
+        Limits { handshake_timeout: ws::HANDSHAKE_TIMEOUT, idle_timeout: ws::IDLE_TIMEOUT, conn_queue_max: hub::CONN_QUEUE_MAX }
     }
 }
 

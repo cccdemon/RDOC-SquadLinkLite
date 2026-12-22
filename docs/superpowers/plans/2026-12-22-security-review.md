@@ -32,9 +32,9 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 - [x] `deploy/singularity/README.md`, `e2e/singularity.sh`: obtain the code with the `owner-code` subcommand. The e2e script cannot be run here; it is run with the whisper plan's Task 11.
 
 ### R2: SUB-04 — bounded control queue
-- [ ] `server/singularity/src/ws.rs`, `hub.rs`: `mpsc::channel(CONN_QUEUE_MAX)`, `try_send` everywhere (never wait under the hub lock). On overflow the connection is marked and closed by its own task; presence and voice end through the normal close path; the client reconnects and gets a fresh snapshot.
-- [ ] Budget sized for the known bursts (mass rejoin into a full E2E channel: `VoiceKeys` relays, see the command limit rule in `CLAUDE.md`).
-- [ ] Test with a reader that does not read: backlog stays bounded, the slow connection is dropped, another member keeps receiving events, the slow member is shown offline.
+- [x] `server/singularity/src/ws.rs`, `hub.rs`: `mpsc::channel(CONN_QUEUE_MAX)`, `try_send` everywhere (never wait under the hub lock). On overflow the connection is marked and closed by its own task; presence and voice end through the normal close path; the client reconnects and gets a fresh snapshot.
+- [x] Budget sized for the known bursts (mass rejoin into a full E2E channel: `VoiceKeys` relays, see the command limit rule in `CLAUDE.md`).
+- [x] Test with a reader that does not read: backlog stays bounded, the slow connection is dropped, another member keeps receiving events, the slow member is shown offline.
 
 ### R3: SUB-06 — per-client limits behind the proxy (init)
 - [ ] `server/init`: `TRUSTED_PROXIES` (IPs/CIDRs, invalid entry is a start error); `X-Forwarded-For` honoured from loopback and listed peers only; the forwarded value must parse as an IP, else the socket peer is used.

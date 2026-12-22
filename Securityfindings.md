@@ -89,8 +89,10 @@ Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regr
 
 `server/singularity/src/ws.rs:645` legt für jede angemeldete Verbindung einen unbegrenzten Kanal an. Antworten und Ereignisse aus `server/singularity/src/hub.rs:39` teilen sich diesen Pfad. Das Sendetimeout in `ws.rs:280` begrenzt einen einzelnen Schreibvorgang. Bei dauerhaft langsamer Abnahme kann der Rückstand trotzdem wachsen. Die Sprachwarteschlange ist separat begrenzt (`voice_udp.rs:93`). Siehe [Tokio zur Speichergrenze](https://docs.rs/tokio/latest/tokio/sync/mpsc/fn.unbounded_channel.html).
 
-- [ ] Pro Verbindung ein Budget festlegen. Bei Überlauf geordnet trennen und beim Wiederverbinden den Snapshot neu laden. Keine blockierenden Wartevorgänge unter der Hub-Sperre.
-- [ ] Mit einem künstlich langsamen Empfänger prüfen, dass der Rückstand begrenzt bleibt, andere Nutzer weiter Ereignisse erhalten und die Präsenz korrekt bereinigt wird.
+- [x] Pro Verbindung ein Budget festlegen. Bei Überlauf geordnet trennen und beim Wiederverbinden den Snapshot neu laden. Keine blockierenden Wartevorgänge unter der Hub-Sperre.
+- [x] Mit einem künstlich langsamen Empfänger prüfen, dass der Rückstand begrenzt bleibt, andere Nutzer weiter Ereignisse erhalten und die Präsenz korrekt bereinigt wird.
+
+**Stand 22.12.2026:** Behoben. Jede Verbindung hat jetzt ein Budget von 8192 wartenden Nachrichten (`hub::CONN_QUEUE_MAX`). Senden wartet nie (auch nicht unter der Hub-Sperre). Läuft die Schlange voll, wird die Verbindung markiert, von ihrer eigenen Aufgabe geschlossen und über den normalen Weg abgemeldet; der Client verbindet neu und bekommt einen frischen Snapshot. Tests: `a_full_queue_overflows_instead_of_growing`, `overflow_wakes_the_connection_task`, `a_connection_that_does_not_read_is_closed_and_the_others_go_on` (Rückstand begrenzt, andere erhalten weiter Ereignisse, Präsenz wird bereinigt).
 
 ### SUB-05 | Mittel, abhängig vom Zugangsmodell | Raumzugang nach Ablauf der Einladung
 
