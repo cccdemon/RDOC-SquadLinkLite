@@ -115,10 +115,12 @@ Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regr
 
 `server/init/src/main.rs:160` akzeptiert Weiterleitungsdaten ausschließlich von Loopback. `deploy/docker-compose.proxy.yml:39` bindet den Port am Host an Loopback. Im Container kann als Gegenstelle das Bridge-Gateway erscheinen. In diesem Fall teilen sich unabhängige Nutzer die Limits für Erstellung und Beitritt (Zeilen 367 und 392). Der tatsächlich sichtbare Peer wurde im Produktionsnetz nicht gemessen.
 
-- [ ] Die vorgesehene Proxykette in einem Testnetz nachstellen. Nur eindeutig konfigurierte Proxy-Peers zulassen und die übermittelte Adresse als IP validieren. Keine pauschale Freigabe privater Netze.
-- [ ] Zwei unabhängige Clients müssen getrennte Budgets erhalten. Bei direktem Zugriff dürfen Weiterleitungsheader die Zuordnung nicht ändern.
+- [x] Die vorgesehene Proxykette in einem Testnetz nachstellen. Nur eindeutig konfigurierte Proxy-Peers zulassen und die übermittelte Adresse als IP validieren. Keine pauschale Freigabe privater Netze.
+- [x] Zwei unabhängige Clients müssen getrennte Budgets erhalten. Bei direktem Zugriff dürfen Weiterleitungsheader die Zuordnung nicht ändern.
 
 **Stand 22.12.2026:** --partial
+
+**Stand 22.12.2026, Produktion:** Ausgerollt. Produktion läuft jetzt auf dem Zweig `hotfix/init-trusted-proxies` (`5a036fb`, aufgesetzt auf dem bisherigen Produktions-Commit, weiterhin Mesh-Protokoll 2 wie die veröffentlichte App 0.4.0), mit `TRUSTED_PROXIES=172.21.0.1` in `deploy/.env` (Sicherung daneben). Das Start-Log meldet den vertrauten Proxy, Startseite, `/get` und `/healthz` antworten. Der Host leitet Port 8090 über `docker-proxy` weiter, der Container sieht den Proxy also vom Bridge-Gateway. Nicht gemessen: getrennte Budgets mit zwei echten Clients gegen Produktion – ein solcher Test hätte bei einem Irrtum alle Nutzer fünf Minuten gesperrt; das Verhalten ist durch die Unit-Tests belegt. Wichtig für später: `main` spricht Protokoll 3 und darf erst mit einem passenden App-Release auf Produktion.
 
 ### SUB-07 | Mittel | Schreibrechte im Windows-Build
 
