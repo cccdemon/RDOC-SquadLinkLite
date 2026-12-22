@@ -29,7 +29,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::RngCore;
 use singularity_protocol::voice::{epoch, parse_body, Body, TARGET_CHANNEL, TARGET_COMMAND};
 use singularity_protocol::{
-    perm, Channel, ChannelKind, Id, VoicePeerInfo, VoiceRemote, VoiceSecretInfo, VoiceSession, VoiceStateInfo, VoiceTargetMember, WhisperKind,
+    perm, Channel, ChannelKind, Id, ServerMsg, VoicePeerInfo, VoiceRemote, VoiceSecretInfo, VoiceSession, VoiceStateInfo, VoiceTargetMember, WhisperKind,
     ERR_CHANNEL_FULL, ERR_INVALID, ERR_LIMIT, ERR_NOT_IN_VOICE,
 };
 use zeroize::Zeroizing;
@@ -102,23 +102,47 @@ pub enum CommanderError {
     Forbidden,
 }
 
+/// What a change did to the whisper targets, and the messages that tell the
+/// affected sessions. The messages are made under the hub lock at the moment
+/// of the change, while the voice sessions they name still exist; send them
+/// in order.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[must_use]
+pub struct TargetNews {
+    pub changes: Changes,
+    /// (recipient user, message): `VoiceTarget` (a new command circle),
+    /// `VoiceTargetPeer` and `VoiceTargetDropped` to senders, `VoiceSource`
+    /// to recipients.
+    pub msgs: Vec<(Id, ServerMsg)>,
+}
+
+/// The answer to a `VoiceTargetSet`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListSet {
+    /// The target's recipients, sorted by user id.
+    pub members: Vec<VoiceTargetMember>,
+    pub dropped: Vec<Id>,
+    /// For everyone else; the sender's own view is `members`.
+    pub news: TargetNews,
+}
+
 /// What a commander command changed. Both `None`: nothing (already so).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CommanderChange {
     pub channel_id: Id,
     pub gained: Option<Id>,
     pub lost: Option<Id>,
     /// What it did to the command circles.
-    pub targets: Changes,
+    pub targets: TargetNews,
 }
 
 /// What new rights did to a user's voice session.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PermOutcome {
     /// A self-taken commander status ended with the right.
     pub lost_commander: bool,
     /// What it did to the whisper targets.
-    pub targets: Changes,
+    pub targets: TargetNews,
 }
 
 /// One person in a voice channel. No `Debug`: it carries the session keys.
@@ -172,7 +196,7 @@ pub struct JoinOutcome {
     /// Its target changes come before `targets`.
     pub left: Option<LeaveOutcome>,
     /// What the new voice session did to the whisper targets of others.
-    pub targets: Changes,
+    pub targets: TargetNews,
 }
 
 /// What a secret renewal (rotation, or E2E turned off) did to a room.
@@ -181,7 +205,7 @@ pub enum Renewal {
     Secret { secret: VoiceSecretInfo, occupants: Vec<Id> },
     /// The generation could not advance: the room was dropped and these
     /// users are out of voice. An epoch is never reused with another secret.
-    Reset { removed: Vec<Id>, targets: Changes },
+    Reset { removed: Vec<Id>, targets: TargetNews },
 }
 
 pub struct LeaveOutcome {
@@ -190,7 +214,7 @@ pub struct LeaveOutcome {
     /// The leaver was the channel's commander; the channel has none now.
     pub was_commander: bool,
     /// The leaver's own targets ended, and it left those of others.
-    pub targets: Changes,
+    pub targets: TargetNews,
 }
 
 struct Seat {
@@ -449,6 +473,42 @@ impl Inner {
         targets.refresh_command(&View { seats, rooms }, category_id)
     }
 
+    /// The messages for `changes`. `gone`: the voice sessions that have
+    /// just ended (no seat any more), so the others can still be told which
+    /// session went. `answered`: a (sender, slot) whose sender gets the
+    /// whole target as the reply to its command and no single updates.
+    fn news(&mut self, changes: Changes, gone: &[(Id, [u8; 8])], answered: Option<(&str, u8)>) -> TargetNews {
+        let Inner { seats, targets, .. } = self;
+        let mut msgs = Vec::new();
+        for sender in &changes.circles {
+            if let Some((members, dropped)) = target_snapshot(seats, targets, sender, TARGET_COMMAND) {
+                msgs.push((sender.clone(), ServerMsg::VoiceTarget { req: None, slot: TARGET_COMMAND, members, dropped }));
+            }
+        }
+        for d in &changes.deltas {
+            let on = d.kind.is_some();
+            // A removal names the session; its kind carries no meaning.
+            let kind = d.kind.unwrap_or(if d.slot == TARGET_COMMAND { WhisperKind::Command } else { WhisperKind::Direct });
+            let in_whole = answered == Some((d.sender.as_str(), d.slot)) || (on && d.slot == TARGET_COMMAND && changes.circles.contains(&d.sender));
+            if !in_whole && seats.contains_key(&d.sender) {
+                if let Some(member) = describe(seats, gone, &d.sender, &d.user, kind, on) {
+                    msgs.push((d.sender.clone(), ServerMsg::VoiceTargetPeer { slot: d.slot, member, on }));
+                }
+            }
+            if seats.contains_key(&d.user) {
+                if let Some(from) = describe(seats, gone, &d.user, &d.sender, kind, on) {
+                    msgs.push((d.user.clone(), ServerMsg::VoiceSource { slot: d.slot, from, on }));
+                }
+            }
+        }
+        for (sender, slot) in &changes.dropped {
+            if seats.contains_key(sender) {
+                msgs.push((sender.clone(), ServerMsg::VoiceTargetDropped { slot: *slot, dropped: targets.dropped(sender, *slot).to_vec() }));
+            }
+        }
+        TargetNews { changes, msgs }
+    }
+
     fn leave(&mut self, user_id: &str, now: Instant) -> Option<LeaveOutcome> {
         let seat = self.seats.remove(user_id)?;
         self.sids.remove(&seat.occ.sid);
@@ -478,19 +538,22 @@ impl Inner {
         if let Some(category) = category.filter(|_| was_commander) {
             targets.extend(self.refresh_command(&category));
         }
+        let targets = self.news(targets, &[(user_id.to_string(), seat.occ.sid)], None);
         Some(LeaveOutcome { channel_id: seat.channel_id, remaining, was_commander, targets })
     }
 
     /// Removes the room and everyone in it; returns who was in it and what
     /// that did to the whisper targets.
-    fn drop_room(&mut self, channel_id: &str) -> (Vec<Id>, Changes) {
+    fn drop_room(&mut self, channel_id: &str) -> (Vec<Id>, TargetNews) {
         let Some(room) = self.rooms.remove(channel_id) else { return Default::default() };
         let had_commander = room.commander.is_some();
         let category = room.category_id;
         let users: Vec<Id> = room.seats.into_values().collect();
         let now = Instant::now();
+        let mut gone = Vec::with_capacity(users.len());
         for u in &users {
             if let Some(seat) = self.seats.remove(u) {
+                gone.push((u.clone(), seat.occ.sid));
                 self.sids.remove(&seat.occ.sid);
                 self.indices.release(seat.occ.index, now);
                 seat.media.ws.reset(0);
@@ -506,6 +569,7 @@ impl Inner {
         if had_commander {
             targets.extend(self.refresh_command(&category));
         }
+        let targets = self.news(targets, &gone, None);
         (users, targets)
     }
 
@@ -564,6 +628,24 @@ fn member_for(seats: &mut HashMap<Id, Seat>, viewer: &str, about: &str, kind: Wh
     let v = seats.get_mut(viewer)?;
     let news = v.channel_id != remote.channel_id && v.told.insert(sid);
     Some(VoiceTargetMember { user_id: about.to_string(), sid: hex::encode(sid), kind, remote: news.then_some(remote) })
+}
+
+fn target_snapshot(seats: &mut HashMap<Id, Seat>, targets: &Targets, sender: &str, slot: u8) -> Option<(Vec<VoiceTargetMember>, Vec<Id>)> {
+    let mut recipients: Vec<(Id, WhisperKind)> = targets.recipients(sender, slot)?.iter().map(|(u, k)| (u.clone(), *k)).collect();
+    recipients.sort_by(|a, b| a.0.cmp(&b.0));
+    let members = recipients.into_iter().filter_map(|(u, kind)| member_for(seats, sender, &u, kind)).collect();
+    Some((members, targets.dropped(sender, slot).to_vec()))
+}
+
+/// `about` as `viewer` is told of it in a target update. Coming (`on`): as
+/// [`member_for`], both must be in voice. Going: the session by its id only,
+/// also when it has just ended (`gone`).
+fn describe(seats: &mut HashMap<Id, Seat>, gone: &[(Id, [u8; 8])], viewer: &str, about: &str, kind: WhisperKind, on: bool) -> Option<VoiceTargetMember> {
+    if on {
+        return member_for(seats, viewer, about, kind);
+    }
+    let sid = seats.get(about).map(|s| s.occ.sid).or_else(|| gone.iter().find(|(u, _)| u == about).map(|(_, sid)| *sid))?;
+    Some(VoiceTargetMember { user_id: about.to_string(), sid: hex::encode(sid), kind, remote: None })
 }
 
 #[derive(Clone)]
@@ -681,7 +763,8 @@ impl VoiceHub {
         let media = Media::new(serial, sid, occ.key_s2c.clone(), ws_out);
         seats.insert(user_id.to_string(), Seat { channel_id: channel.id.clone(), occ, media, whispers: Vec::new(), told: HashSet::new() });
         sids.insert(sid, user_id.to_string());
-        let targets = g.user_changed(user_id);
+        let changed = g.user_changed(user_id);
+        let targets = g.news(changed, &[], None);
         let out = JoinOutcome { session, peers, secret, me, left, targets };
         #[cfg(feature = "test-hooks")]
         {
@@ -726,10 +809,11 @@ impl VoiceHub {
                 }
             }
         }
-        out.targets = g.user_changed(user_id);
+        let mut changed = g.user_changed(user_id);
         if let Some(category) = category {
-            out.targets.extend(g.refresh_command(&category));
+            changed.extend(g.refresh_command(&category));
         }
+        out.targets = g.news(changed, &[], None);
         out
     }
 
@@ -749,7 +833,7 @@ impl VoiceHub {
         let room = rooms.get_mut(&seat.channel_id).ok_or(CommanderError::NotInVoice)?;
         let own = by == user_id;
         let holds = room.commander.as_ref().is_some_and(|c| c.user_id == user_id);
-        let mut change = CommanderChange { channel_id: seat.channel_id.clone(), gained: None, lost: None, targets: Changes::default() };
+        let mut change = CommanderChange { channel_id: seat.channel_id.clone(), gained: None, lost: None, targets: TargetNews::default() };
         match (on, holds) {
             (true, true) | (false, false) => {}
             (false, true) => {
@@ -772,7 +856,8 @@ impl VoiceHub {
         }
         if change.gained.is_some() || change.lost.is_some() {
             let category = room.category_id.clone();
-            change.targets = g.refresh_command(&category);
+            let changed = g.refresh_command(&category);
+            change.targets = g.news(changed, &[], None);
         }
         Ok(change)
     }
@@ -780,33 +865,45 @@ impl VoiceHub {
     /// The channel now belongs to `category_id`. Returns what that did to
     /// the command circles of the old and the new category (nothing if the
     /// channel has no room or did not change category).
-    pub fn channel_moved(&self, channel_id: &str, category_id: &str) -> Changes {
+    pub fn channel_moved(&self, channel_id: &str, category_id: &str) -> TargetNews {
         let mut g = self.lock();
-        let Some(room) = g.rooms.get_mut(channel_id) else { return Changes::default() };
+        let Some(room) = g.rooms.get_mut(channel_id) else { return TargetNews::default() };
         if room.category_id == category_id {
-            return Changes::default();
+            return TargetNews::default();
         }
         room.category_id = category_id.to_string();
-        g.refresh_command(category_id)
+        let changed = g.refresh_command(category_id);
+        g.news(changed, &[], None)
     }
 
     /// Sets, replaces or (empty `spec`) deletes the whisper list in `slot`
     /// of `sender`'s voice session. `not-in-voice` without one; `invalid`
     /// as [`Targets::set_list`] says.
-    pub fn set_list(&self, sender: &str, slot: u8, spec: ListSpec) -> Result<Changes, &'static str> {
+    pub fn set_list(&self, sender: &str, slot: u8, spec: ListSpec) -> Result<ListSet, &'static str> {
         let mut g = self.lock();
-        let Inner { seats, rooms, targets, .. } = &mut *g;
-        if !seats.contains_key(sender) {
-            return Err(ERR_NOT_IN_VOICE);
-        }
-        targets.set_list(&View { seats, rooms }, sender, slot, spec)
+        let changed = {
+            let Inner { seats, rooms, targets, .. } = &mut *g;
+            if !seats.contains_key(sender) {
+                return Err(ERR_NOT_IN_VOICE);
+            }
+            targets.set_list(&View { seats, rooms }, sender, slot, spec)?
+        };
+        let (members, dropped) = {
+            let Inner { seats, targets, .. } = &mut *g;
+            target_snapshot(seats, targets, sender, slot).unwrap_or_default()
+        };
+        let news = g.news(changed, &[], Some((sender, slot)));
+        Ok(ListSet { members, dropped, news })
     }
 
     /// `blocker` does (not) want direct whispers from `blocked`.
-    pub fn set_block(&self, blocker: &str, blocked: &str, on: bool) -> Changes {
+    pub fn set_block(&self, blocker: &str, blocked: &str, on: bool) -> TargetNews {
         let mut g = self.lock();
-        let Inner { seats, rooms, targets, .. } = &mut *g;
-        targets.set_block(&View { seats, rooms }, blocker, blocked, on)
+        let changed = {
+            let Inner { seats, rooms, targets, .. } = &mut *g;
+            targets.set_block(&View { seats, rooms }, blocker, blocked, on)
+        };
+        g.news(changed, &[], None)
     }
 
     /// The stored block list at start: (blocker, blocked).
@@ -830,10 +927,7 @@ impl VoiceHub {
     pub fn target_snapshot(&self, sender: &str, slot: u8) -> Option<(Vec<VoiceTargetMember>, Vec<Id>)> {
         let mut g = self.lock();
         let Inner { seats, targets, .. } = &mut *g;
-        let mut recipients: Vec<(Id, WhisperKind)> = targets.recipients(sender, slot)?.iter().map(|(u, k)| (u.clone(), *k)).collect();
-        recipients.sort_by(|a, b| a.0.cmp(&b.0));
-        let members = recipients.into_iter().filter_map(|(u, kind)| member_for(seats, sender, &u, kind)).collect();
-        Some((members, targets.dropped(sender, slot).to_vec()))
+        target_snapshot(seats, targets, sender, slot)
     }
 
     /// `about`'s voice session as `viewer` is told of it, as a recipient of
@@ -895,7 +989,7 @@ impl VoiceHub {
 
     /// Removes everyone from the channel (it was deleted); returns who was
     /// in it and what that did to the whisper targets.
-    pub fn drop_channel(&self, channel_id: &str) -> (Vec<Id>, Changes) {
+    pub fn drop_channel(&self, channel_id: &str) -> (Vec<Id>, TargetNews) {
         self.lock().drop_room(channel_id)
     }
 
@@ -1137,6 +1231,8 @@ mod test_hooks {
         pub channel_id: String,
         /// The speaker's user id.
         pub speaker: String,
+        /// The slot it was sent to: 0 the channel, 1..=9 a whisper target.
+        pub slot: u8,
         /// The encoded inner frame, exactly as routed.
         pub inner: Vec<u8>,
     }
@@ -1192,12 +1288,14 @@ mod test_hooks {
 
         /// `body` is the whole `Frame` body; the inner frame is kept.
         pub(crate) fn record_frame(&self, channel_id: String, speaker: &str, mut body: Vec<u8>) {
+            // A routed body is a parsed `Frame`: kind, slot, inner.
+            let slot = body[1];
             body.drain(..FRAME_HEAD);
             let mut r = self.shared.recorded.lock().unwrap();
             if r.frames.len() >= TAP_KEEP {
                 r.frames.pop_front();
             }
-            r.frames.push_back(TappedFrame { channel_id, speaker: speaker.to_string(), inner: body });
+            r.frames.push_back(TappedFrame { channel_id, speaker: speaker.to_string(), slot, inner: body });
         }
 
         pub(crate) fn record_join(&self, user_id: &str, sid: [u8; 8], channel_id: &str, secret: Option<&VoiceSecretInfo>) {
@@ -1255,12 +1353,12 @@ mod tests {
     }
 
     fn change(ch: &str, gained: Option<&str>, lost: Option<&str>) -> CommanderChange {
-        CommanderChange { channel_id: ch.into(), gained: gained.map(Into::into), lost: lost.map(Into::into), targets: Changes::default() }
+        CommanderChange { channel_id: ch.into(), gained: gained.map(Into::into), lost: lost.map(Into::into), targets: TargetNews::default() }
     }
 
     /// `set_commander` without its target changes (they have their own tests).
     fn cmd(hub: &VoiceHub, by: &str, user: &str, on: bool) -> Result<CommanderChange, CommanderError> {
-        hub.set_commander(by, user, on).map(|c| CommanderChange { targets: Changes::default(), ..c })
+        hub.set_commander(by, user, on).map(|c| CommanderChange { targets: TargetNews::default(), ..c })
     }
 
     #[test]
@@ -1424,10 +1522,10 @@ mod tests {
         for u in ["a", "b", "c"] {
             cmd(&hub, "o", u, true).unwrap();
         }
-        assert!(hub.channel_moved("h1", "x").is_empty(), "same category");
-        assert!(hub.channel_moved("nope", "y").is_empty(), "no room");
+        assert!(hub.channel_moved("h1", "x").msgs.is_empty(), "same category");
+        assert!(hub.channel_moved("nope", "y").msgs.is_empty(), "no room");
         // "a" leaves the circle of "b" and joins the one of "c".
-        let moved = hub.channel_moved("h1", "y");
+        let moved = hub.channel_moved("h1", "y").changes;
         assert_eq!(
             moved.deltas,
             vec![delta("a", 9, "b", None), delta("a", 9, "c", Some(WhisperKind::Command)), delta("b", 9, "a", None), delta("c", 9, "a", Some(WhisperKind::Command))]
@@ -1562,8 +1660,8 @@ mod tests {
         hub.set_commander("o", "a", true).unwrap();
         assert!(!hub.ws_frame("s", &conn, frame(TARGET_COMMAND, true), now), "no commander");
         let took = hub.set_commander("o", "s", true).unwrap();
-        assert_eq!(took.targets.circles, vec!["s".to_string()]);
-        assert_eq!(took.targets.deltas, vec![delta("a", 9, "s", Some(WhisperKind::Command)), delta("s", 9, "a", Some(WhisperKind::Command))]);
+        assert_eq!(took.targets.changes.circles, vec!["s".to_string()]);
+        assert_eq!(took.targets.changes.deltas, vec![delta("a", 9, "s", Some(WhisperKind::Command)), delta("s", 9, "a", Some(WhisperKind::Command))]);
         assert!(hub.ws_frame("s", &conn, frame(TARGET_COMMAND, true), now));
         let (frames, heard) = whisper_tick(&hub);
         assert_eq!(frames, vec![(index_of(&hub, 1), TARGET_COMMAND)]);
@@ -1572,7 +1670,7 @@ mod tests {
         assert!(!hub.ws_frame("s", &conn, frame(TARGET_COMMAND, false), now));
         // The status ends: the next frame is dropped.
         let gave = hub.set_commander("s", "s", false).unwrap();
-        assert_eq!(gave.targets.deltas, vec![delta("a", 9, "s", None), delta("s", 9, "a", None)]);
+        assert_eq!(gave.targets.changes.deltas, vec![delta("a", 9, "s", None), delta("s", 9, "a", None)]);
         assert!(!hub.ws_frame("s", &conn, frame(TARGET_COMMAND, true), now));
         assert!(hub.take_tick().whispers.is_empty());
     }
@@ -1600,7 +1698,7 @@ mod tests {
         assert!(hub.ws_frame("s", &conn, frame(3, true), now));
         // Losing WHISPER_CHANNEL empties the channel target while it stands.
         let lost = hub.set_perms("s", SPEAK);
-        assert_eq!(lost.targets.deltas, vec![delta("s", 3, "a", None)]);
+        assert_eq!(lost.targets.changes.deltas, vec![delta("s", 3, "a", None)]);
         assert!(!hub.ws_frame("s", &conn, frame(3, true), now));
         // A deleted list is an unknown slot again.
         hub.set_perms("s", WHISPER);
@@ -1662,7 +1760,8 @@ mod tests {
         assert!(hub.member_for("s", "a", WhisperKind::Direct).unwrap().remote.is_some());
         // The snapshot of a target tells the same way.
         let _ = hub.set_list("s", 1, list(&["x"], &["h"])).unwrap();
-        let (members, dropped) = hub.target_snapshot("s", 1).unwrap();
+        let set = hub.set_list("s", 1, list(&["x"], &["h"])).unwrap();
+        let (members, dropped) = (set.members, set.dropped);
         assert!(dropped.is_empty());
         assert_eq!(members.iter().map(|m| (m.user_id.as_str(), m.kind, m.remote.is_some())).collect::<Vec<_>>(), vec![
             ("a", WhisperKind::Announce, false),
@@ -1675,42 +1774,114 @@ mod tests {
     fn targets_follow_join_leave_switch_and_deletion() {
         let hub = VoiceHub::new(100, 9000);
         let (home, x, y) = (chan("home", false), chan("x", false), chan("y", false));
-        assert_eq!(hub.set_list("s", 1, list(&["x"], &[])), Err(ERR_NOT_IN_VOICE));
+        assert_eq!(hub.set_list("s", 1, list(&["x"], &[])).unwrap_err(), ERR_NOT_IN_VOICE);
         join_as(&hub, "s", &home, 1, WHISPER);
-        assert_eq!(hub.set_list("s", 0, list(&["x"], &[])), Err(ERR_INVALID));
-        assert!(hub.set_list("s", 1, list(&["x"], &["p"])).unwrap().is_empty(), "nobody there yet");
+        assert_eq!(hub.set_list("s", 0, list(&["x"], &[])).unwrap_err(), ERR_INVALID);
+        assert!(hub.set_list("s", 1, list(&["x"], &["p"])).unwrap().news.msgs.is_empty(), "nobody there yet");
         // Join, leave.
-        assert_eq!(join(&hub, "a", &x, 2).targets.deltas, vec![delta("s", 1, "a", Some(WhisperKind::Announce))]);
+        assert_eq!(join(&hub, "a", &x, 2).targets.changes.deltas, vec![delta("s", 1, "a", Some(WhisperKind::Announce))]);
         assert!(hub.in_target("s", 1, "a"));
-        assert_eq!(hub.leave("a").unwrap().targets.deltas, vec![delta("s", 1, "a", None)]);
+        assert_eq!(hub.leave("a").unwrap().targets.changes.deltas, vec![delta("s", 1, "a", None)]);
         assert!(!hub.in_target("s", 1, "a"));
         // A switch ends the old session and starts a new recipient.
-        assert_eq!(join(&hub, "p", &y, 3).targets.deltas, vec![delta("s", 1, "p", Some(WhisperKind::Direct))]);
+        assert_eq!(join(&hub, "p", &y, 3).targets.changes.deltas, vec![delta("s", 1, "p", Some(WhisperKind::Direct))]);
         let switched = join(&hub, "p", &x, 4);
-        assert_eq!(switched.left.unwrap().targets.deltas, vec![delta("s", 1, "p", None)]);
-        assert_eq!(switched.targets.deltas, vec![delta("s", 1, "p", Some(WhisperKind::Announce))]);
+        assert_eq!(switched.left.unwrap().targets.changes.deltas, vec![delta("s", 1, "p", None)]);
+        assert_eq!(switched.targets.changes.deltas, vec![delta("s", 1, "p", Some(WhisperKind::Announce))]);
         // The same channel again is a new session too.
         let rejoined = join(&hub, "p", &x, 5);
-        assert_eq!(rejoined.left.unwrap().targets.deltas, vec![delta("s", 1, "p", None)]);
-        assert_eq!(rejoined.targets.deltas, vec![delta("s", 1, "p", Some(WhisperKind::Announce))]);
+        assert_eq!(rejoined.left.unwrap().targets.changes.deltas, vec![delta("s", 1, "p", None)]);
+        assert_eq!(rejoined.targets.changes.deltas, vec![delta("s", 1, "p", Some(WhisperKind::Announce))]);
         // A block applies to the direct kind only.
-        assert!(hub.set_block("p", "s", true).is_empty(), "announced, not direct");
+        assert!(hub.set_block("p", "s", true).msgs.is_empty(), "announced, not direct");
         let back = join(&hub, "p", &y, 6);
-        assert_eq!(back.left.unwrap().targets.deltas, vec![delta("s", 1, "p", None)]);
-        assert!(back.targets.is_empty(), "blocked as a direct recipient");
-        assert_eq!(hub.set_block("p", "s", false).deltas, vec![delta("s", 1, "p", Some(WhisperKind::Direct))]);
+        assert_eq!(back.left.unwrap().targets.changes.deltas, vec![delta("s", 1, "p", None)]);
+        assert!(back.targets.changes.is_empty(), "blocked as a direct recipient");
+        assert_eq!(hub.set_block("p", "s", false).changes.deltas, vec![delta("s", 1, "p", Some(WhisperKind::Direct))]);
         hub.load_blocks(vec![("p".into(), "s".into())]);
         hub.forget_blocks("p");
         assert!(hub.in_target("s", 1, "p"));
         // A deleted channel takes its occupants out of every target.
         join(&hub, "a", &x, 7);
         let (_, gone) = hub.drop_channel("x");
-        assert_eq!(gone.deltas, vec![delta("s", 1, "a", None)]);
+        assert_eq!(gone.changes.deltas, vec![delta("s", 1, "a", None)]);
         // The sender's own switch ends its lists: the client announces them again.
         let moved = join_as(&hub, "s", &y, 8, WHISPER);
-        assert_eq!(moved.left.unwrap().targets.deltas, vec![delta("s", 1, "p", None)]);
-        assert!(moved.targets.is_empty());
+        assert_eq!(moved.left.unwrap().targets.changes.deltas, vec![delta("s", 1, "p", None)]);
+        assert!(moved.targets.changes.is_empty());
         assert!(hub.target_snapshot("s", 1).is_none());
+    }
+
+    /// Each message as "to: what about-user/sid-byte on|off [+remote]".
+    fn brief(news: &TargetNews) -> Vec<String> {
+        let m = |m: &VoiceTargetMember, on: bool| {
+            format!("{}/{} {}{}", m.user_id, &m.sid[..2], if on { "on" } else { "off" }, if m.remote.is_some() { " +remote" } else { "" })
+        };
+        news.msgs
+            .iter()
+            .map(|(to, msg)| match msg {
+                ServerMsg::VoiceTarget { req, slot, members, dropped } => {
+                    let who: Vec<String> = members.iter().map(|x| m(x, true)).collect();
+                    format!("{to}: target {slot} req={req:?} [{}] dropped={dropped:?}", who.join(", "))
+                }
+                ServerMsg::VoiceTargetPeer { slot, member, on } => format!("{to}: peer {slot} {}", m(member, *on)),
+                ServerMsg::VoiceSource { slot, from, on } => format!("{to}: source {slot} {}", m(from, *on)),
+                ServerMsg::VoiceTargetDropped { slot, dropped } => format!("{to}: dropped {slot} {dropped:?}"),
+                other => panic!("not a target message: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn target_messages_name_the_session_and_carry_the_remote_once() {
+        let hub = VoiceHub::new(100, 9000);
+        let (home, x, y) = (chan("home", false), chan("x", false), chan("y", false));
+        join_as(&hub, "s", &home, 1, WHISPER);
+        join(&hub, "a", &x, 2);
+        // The sender's view is the reply; the recipient hears of its source.
+        let set = hub.set_list("s", 1, list(&["x"], &[])).unwrap();
+        assert_eq!(set.members.len(), 1);
+        assert!(set.members[0].remote.is_some());
+        assert_eq!(brief(&set.news), ["a: source 1 s/01 on +remote"]);
+        // A new recipient: both ends are told, each with the other's keys.
+        assert_eq!(brief(&join(&hub, "b", &x, 3).targets), ["s: peer 1 b/03 on +remote", "b: source 1 s/01 on +remote"]);
+        // A recipient that left: the sender learns which session; the leaver nothing.
+        assert_eq!(brief(&hub.leave("a").unwrap().targets), ["s: peer 1 a/02 off"]);
+        // A switch names the old session, though the user has a new one by now.
+        let switched = join(&hub, "b", &y, 4);
+        assert_eq!(brief(&switched.left.unwrap().targets), ["s: peer 1 b/03 off"]);
+        assert!(switched.targets.msgs.is_empty());
+        // Back in: a new session, so the remote is sent again; the sender's is known... to the old session only.
+        assert_eq!(brief(&join(&hub, "b", &x, 5).targets), ["s: peer 1 b/05 on +remote", "b: source 1 s/01 on +remote"]);
+        // Replacing the list tells only the recipients; the reply is the whole target.
+        let set = hub.set_list("s", 1, list(&["x"], &["b"])).unwrap();
+        assert!(set.news.msgs.is_empty(), "same recipient, same kind");
+        let set = hub.set_list("s", 1, list(&[], &["b"])).unwrap();
+        assert_eq!(brief(&set.news), ["b: source 1 s/01 on"], "the kind changed: told again, without the keys");
+        assert_eq!(set.members[0].kind, WhisperKind::Direct);
+        // The sender leaves: its recipients learn that the source is gone.
+        assert_eq!(brief(&hub.leave("s").unwrap().targets), ["b: source 1 s/01 off"]);
+    }
+
+    #[test]
+    fn a_new_commander_gets_its_circle_whole() {
+        let hub = VoiceHub::new(100, 9000);
+        join(&hub, "a", &chan("h1", false), 1);
+        join(&hub, "b", &chan("h2", false), 2);
+        assert_eq!(brief(&hub.set_commander("o", "a", true).unwrap().targets), ["a: target 9 req=None [] dropped=[]"]);
+        assert_eq!(
+            brief(&hub.set_commander("o", "b", true).unwrap().targets),
+            ["b: target 9 req=None [a/01 on +remote] dropped=[]", "a: peer 9 b/02 on +remote", "b: source 9 a/01 on", "a: source 9 b/02 on"]
+        );
+        // The status ends: both ends hear it, nobody gets a new circle.
+        assert_eq!(
+            brief(&hub.set_commander("b", "b", false).unwrap().targets),
+            ["a: peer 9 b/02 off", "b: source 9 a/01 off", "b: peer 9 a/01 off", "a: source 9 b/02 off"]
+        );
+        // A deleted channel takes its commander out of the others' circle.
+        let _ = hub.set_commander("o", "b", true).unwrap();
+        let (_, news) = hub.drop_channel("h2");
+        assert_eq!(brief(&news), ["a: source 9 b/02 off", "a: peer 9 b/02 off"], "its circle ended, and it left the other one");
     }
 
     #[test]
@@ -1724,7 +1895,7 @@ mod tests {
         }
         let left = hub.leave("a").unwrap();
         assert!(left.was_commander);
-        let mut deltas = left.targets.deltas;
+        let mut deltas = left.targets.changes.deltas;
         deltas.sort_by(|x, y| (&x.sender, &x.user).cmp(&(&y.sender, &y.user)));
         assert_eq!(deltas, vec![delta("a", 9, "b", None), delta("a", 9, "c", None), delta("b", 9, "a", None), delta("c", 9, "a", None)]);
         assert!(hub.target_snapshot("a", 9).is_none());
@@ -1734,7 +1905,7 @@ mod tests {
         match hub.mode_changed("h2", true).or_else(|| hub.mode_changed("h2", false)) {
             Some(Renewal::Reset { removed, targets }) => {
                 assert_eq!(removed, vec!["b".to_string()]);
-                assert!(targets.deltas.contains(&delta("c", 9, "b", None)) && targets.deltas.contains(&delta("b", 9, "c", None)));
+                assert!(targets.changes.deltas.contains(&delta("c", 9, "b", None)) && targets.changes.deltas.contains(&delta("b", 9, "c", None)));
             }
             _ => panic!("expected a reset"),
         }

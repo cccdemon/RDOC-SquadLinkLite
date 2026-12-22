@@ -218,6 +218,8 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     let gate = Gate::new();
     let hub = Hub::new();
     let voice = VoiceHub::new(cfg.voice_channel_max, public_port);
+    // Blocks apply from the first whisper list on; nobody is in voice yet.
+    voice.load_blocks(db.call(|c| Ok(store::all_whisper_blocks(c)?)).await?);
     #[cfg(feature = "test-hooks")]
     let voice_hooks = voice.hooks().clone();
     #[cfg(test)]
