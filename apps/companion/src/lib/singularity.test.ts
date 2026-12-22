@@ -27,6 +27,14 @@ import {
   kindLabel,
   modeNotice,
   occupantsOf,
+  channelOccupants,
+  longHidden,
+  nextHiddenDue,
+  shortId,
+  trackSince,
+  unlistedNotice,
+  unlistedPeers,
+  voiceCurrentGone,
   parseServerLink,
   permsOf,
   reduce,
@@ -499,7 +507,7 @@ describe("funkReducer", () => {
   it("join → commit → interrupted → joined → left", () => {
     let f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
     expect(f).toEqual({
-      serverId: "S", channelId: "h1", state: "joining", udp: null, speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [],
+      serverId: "S", channelId: "h1", state: "joining", udp: null, speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [], peers: {},
     });
     f = funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf);
     expect(f?.state).toBe("in");
@@ -700,7 +708,7 @@ describe("funk sessions (fix round 1)", () => {
     expect(f).toMatchObject({ channelId: "B", state: "joining", udp: null, speaking: {}, keyMissing: {}, lossBad: false });
     f = funkReducer(f, commit("B"), nameOf);
     expect(f).toEqual({
-      serverId: "S", channelId: "B", state: "in", udp: null, speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [],
+      serverId: "S", channelId: "B", state: "in", udp: null, speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [], peers: {},
     });
     // after the commit a left ends the session
     expect(funkReducer(f, ev({ t: "left", reason: "reset" }), nameOf)).toBeNull();
@@ -734,5 +742,139 @@ describe("funk sessions (fix round 1)", () => {
     expect(parsePeerVol("47.6")).toBe(48);
     expect(clampPeerVol(Number.NaN)).toBe(100);
     expect(clampPeerVol(201)).toBe(200);
+  });
+});
+
+describe("key recipients (final review B-C1)", () => {
+  const ev = (e: VoiceEvent) => ({ t: "voice", serverId: "S", ev: e }) as const;
+  const peer = (user_id: string, on: boolean) => ev({ t: "peer", user_id, on });
+  const inH1 = (): Funk =>
+    funkReducer(funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf), { t: "commit", serverId: "S", channelId: "h1" }, nameOf)!;
+
+  it("peer events build the recipient set", () => {
+    let f: Funk | null = inH1();
+    expect(f.peers).toEqual({});
+    f = funkReducer(f, peer("b", true), nameOf);
+    f = funkReducer(f, peer("c", true), nameOf);
+    expect(f?.peers).toEqual({ b: true, c: true });
+    f = funkReducer(f, peer("b", false), nameOf);
+    expect(f?.peers).toEqual({ c: true });
+  });
+  it("while joining, peers count only after the target's joined; commit keeps them", () => {
+    let f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
+    f = funkReducer(f, peer("old", true), nameOf); // the session being left
+    expect(f?.peers).toEqual({});
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1", e2e: true }), nameOf);
+    f = funkReducer(f, peer("b", true), nameOf);
+    f = funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf);
+    expect(f).toMatchObject({ state: "in", e2e: true, peers: { b: true } });
+    // a commit for another channel starts clean
+    let g = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
+    g = funkReducer(g, ev({ t: "joined", channel_id: "h1", e2e: false }), nameOf);
+    g = funkReducer(g, peer("b", true), nameOf);
+    expect(funkReducer(g, { t: "commit", serverId: "S", channelId: "h2" }, nameOf)?.peers).toEqual({});
+  });
+  it("interrupted resets the peers; the rejoin rebuilds them", () => {
+    let f: Funk | null = funkReducer(inH1(), peer("b", true), nameOf);
+    f = funkReducer(f, ev({ t: "interrupted" }), nameOf);
+    expect(f?.peers).toEqual({});
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1", e2e: true }), nameOf);
+    f = funkReducer(f, peer("c", true), nameOf);
+    expect(f?.peers).toEqual({ c: true });
+  });
+  it("the occupant list is the union of the snapshot and my peers", () => {
+    const s = snap();
+    s.members = [member("a", [], true), member("b", [], true), member("c", [], true)];
+    s.members[1].name = "Bert";
+    s.members[2].name = "Cora";
+    s.voice = [vs("a", "h1"), vs("b", "h1"), vs("c", "h2")];
+    const peers = { b: true, c: true, "zz-unknown-user-id": true } as Record<string, true>;
+    const occ = channelOccupants(s, "h1", peers);
+    expect(occ.map((o) => o.userId)).toEqual(["a", "b", "c", "zz-unknown-user-id"]);
+    expect(occ.find((o) => o.userId === "c")).toMatchObject({ member: { name: "Cora" }, state: null });
+    expect(occ.find((o) => o.userId === "zz-unknown-user-id")).toMatchObject({ member: null, state: null });
+    expect(occ.find((o) => o.userId === "b")?.state).toEqual(vs("b", "h1"));
+    // without a session (or for another channel) only the snapshot counts
+    expect(channelOccupants(s, "h1", null).map((o) => o.userId)).toEqual(["a", "b"]);
+    expect(unlistedPeers(s, "h1", peers)).toEqual(["c", "zz-unknown-user-id"]);
+    expect(unlistedPeers(s, "h1", { b: true })).toEqual([]);
+    expect(shortId("zz-unknown-user-id")).toBe("zz-unkno");
+  });
+  it("an unlisted recipient is tagged like a missing key", () => {
+    expect(occupantTags(null, false, true)).toEqual(["nicht in der Kanalliste"]);
+    expect(occupantTags(null, true, true)).toEqual(["Schlüssel fehlt", "nicht in der Kanalliste"]);
+    expect(occupantTags(vs("a", "h1"), false, false)).toEqual([]);
+  });
+  it("a mismatch counts only after it lasted more than 2 s", () => {
+    let since = trackSince({}, ["b"], 1000);
+    expect(since).toEqual({ b: 1000 });
+    expect(longHidden(since, ["b"], 3000)).toEqual([]);
+    expect(nextHiddenDue(since, ["b"], 3000)).toBe(1);
+    expect(longHidden(since, ["b"], 3001)).toEqual(["b"]);
+    expect(nextHiddenDue(since, ["b"], 3001)).toBeNull();
+    // still mismatching: the first time is kept; a new one starts its own clock
+    since = trackSince(since, ["b", "c"], 2500);
+    expect(since).toEqual({ b: 1000, c: 2500 });
+    expect(longHidden(since, ["b", "c"], 3500)).toEqual(["b"]);
+    expect(nextHiddenDue(since, ["b", "c"], 3500)).toBe(1001);
+    // resolved: forgotten, a later mismatch starts again
+    since = trackSince(since, ["c"], 4000);
+    expect(since).toEqual({ c: 2500 });
+    since = trackSince(since, ["b", "c"], 4100);
+    expect(longHidden(since, ["b", "c"], 5000)).toEqual(["c"]);
+    // ids no longer mismatching never count, even with an old entry
+    expect(longHidden({ b: 0 }, [], 10000)).toEqual([]);
+    expect(nextHiddenDue({}, [], 0)).toBeNull();
+  });
+  it("the bar notice names the count, singular and plural, by mode", () => {
+    expect(unlistedNotice(0, true)).toBeNull();
+    expect(unlistedNotice(1, true)).toBe("Dein Client sendet Schlüssel an einen Teilnehmer, den der Server nicht im Kanal anzeigt.");
+    expect(unlistedNotice(3, true)).toBe("Dein Client sendet Schlüssel an 3 Teilnehmer, die der Server nicht im Kanal anzeigt.");
+    expect(unlistedNotice(1, false)).toBe("Dein Client führt einen Teilnehmer im Kanal, den der Server nicht anzeigt.");
+    expect(unlistedNotice(2, null)).toBe("Dein Client führt 2 Teilnehmer im Kanal, die der Server nicht anzeigt.");
+  });
+});
+
+describe("final review (C items)", () => {
+  const ev = (e: VoiceEvent) => ({ t: "voice", serverId: "S", ev: e }) as const;
+  const inH1 = (): Funk =>
+    funkReducer(funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf), { t: "commit", serverId: "S", channelId: "h1" }, nameOf)!;
+
+  it("C-I1: a mode change across a reconnect gives one name-less notice", () => {
+    let f: Funk | null = funkReducer(inH1(), ev({ t: "joined", channel_id: "h1", e2e: true }), nameOf);
+    f = funkReducer(f, ev({ t: "interrupted" }), nameOf);
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1", e2e: false }), nameOf);
+    f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h1", e2e: false, by: "" }), nameOf);
+    expect(f?.notices).toEqual([modeNotice(false, "")]);
+    expect(f?.e2e).toBe(false);
+    expect(f?.state).toBe("in");
+  });
+  it("C-M2: interrupted forgets the transport and the loss warning", () => {
+    let f: Funk | null = funkReducer(inH1(), ev({ t: "transport", udp: true }), nameOf);
+    f = funkReducer(f, ev({ t: "loss", bad: true }), nameOf);
+    f = funkReducer(f, ev({ t: "interrupted" }), nameOf);
+    expect(f).toMatchObject({ udp: null, lossBad: false });
+  });
+  it("C-M1: restore takes mode and transport from the shell", () => {
+    const f = funkReducer(null, { t: "restore", serverId: "S", channelId: "h1", e2e: true, udp: false }, nameOf);
+    expect(f).toEqual({
+      serverId: "S", channelId: "h1", state: "in", udp: false, speaking: {}, keyMissing: {}, lossBad: false, e2e: true, notices: [], peers: {},
+    });
+    const g = funkReducer(null, { t: "restore", serverId: "S", channelId: "h1", e2e: null, udp: null }, nameOf);
+    expect(g).toMatchObject({ e2e: null, udp: null });
+  });
+  it("C-M5: a session the shell no longer has is over", () => {
+    expect(voiceCurrentGone(null, "S", "h1")).toBe(true);
+    expect(voiceCurrentGone({ server_id: "S", channel_id: "h2", e2e: null, udp: null }, "S", "h1")).toBe(true);
+    expect(voiceCurrentGone({ server_id: "T", channel_id: "h1", e2e: null, udp: null }, "S", "h1")).toBe(true);
+    expect(voiceCurrentGone({ server_id: "S", channel_id: "h1", e2e: true, udp: true }, "S", "h1")).toBe(false);
+  });
+  it("C-M7: voice texts", () => {
+    expect(errorText("voice-busy")).toBe("Funk ist gerade beschäftigt. Versuche es gleich noch einmal.");
+    expect(errorText("bad-identity")).toBe("Die Identität für diesen Server konnte nicht geladen werden.");
+    expect(errorText("invalid-device")).toBe("Das gewählte Audiogerät ist ungültig.");
+    expect(errorText("invalid-channel-id")).toBe("Ungültiger Kanal.");
+    expect(voiceLeftText("mode-changed")).toBe("Der Modus des Kanals hat sich geändert. Bitte erneut betreten.");
+    expect(voiceLeftText("reset")).toBe("Der Kanal wurde neu gestartet. Bitte erneut betreten.");
   });
 });

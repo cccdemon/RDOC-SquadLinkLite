@@ -32,6 +32,9 @@ services:
       # published straight from this container. The container side stays on
       # 8443 (VOICE_PORT default); set VOICE_PUBLIC_PORT in .env when the
       # port seen from outside differs, and tell the server the same value.
+      # VOICE_PUBLIC_PORT must not be 443: Caddy below publishes 443/udp
+      # (HTTP/3), so the two would collide. It must not be 0 either (a start
+      # error on the server).
       - "${VOICE_PUBLIC_PORT:-8443}:8443/udp"
     volumes:
       - singularity-data:/data

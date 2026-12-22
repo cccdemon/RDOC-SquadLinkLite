@@ -209,7 +209,11 @@ export type VoiceEvent =
   | { t: "key_missing"; user_id: string; missing: boolean }
   | { t: "loss"; bad: boolean }
   | { t: "mode_changed"; channel_id: string; e2e: boolean; by: string }
-  | { t: "interrupted" };
+  | { t: "interrupted" }
+  /** My client's own peer set for this session changed: `user_id` is (`on`)
+   *  or is no longer treated as in my channel; in the encrypted mode these
+   *  are the people my sender key goes to. */
+  | { t: "peer"; user_id: string; on: boolean };
 
 export type ClientEvent =
   | { t: "vault"; status: VaultStatus }
@@ -496,7 +500,10 @@ const ERROR_TEXTS: Record<string, string> = {
   "mesh-active": "Du bist noch in einem Mesh-Raum.",
   "funk-active": "Du bist noch in einem Funk-Kanal auf einem Server.",
   audio: "Mikrofon oder Lautsprecher konnten nicht geöffnet werden.",
-  "voice-busy": "Auf einem anderen Server läuft noch Funk.",
+  "voice-busy": "Funk ist gerade beschäftigt. Versuche es gleich noch einmal.",
+  "bad-identity": "Die Identität für diesen Server konnte nicht geladen werden.",
+  "invalid-device": "Das gewählte Audiogerät ist ungültig.",
+  "invalid-channel-id": "Ungültiger Kanal.",
   "bad-kem-signature": "Der Server hat den Funk-Schlüssel dieses Geräts abgelehnt.",
   // prefixed forms: matched by the part before the first ":"
   "cert-untrusted": "Das Zertifikat des Servers ist nicht vertrauenswürdig. Du kannst den Fingerabdruck prüfen und ihm vertrauen.",
@@ -630,7 +637,7 @@ export function inviteLink(url: string, code: string, certSha256: string | null)
 
 // ------------------------------------------------------------------------ funk
 
-/** Members in a voice channel, sorted by name. */
+/** Members in a voice channel as the server lists them, sorted by name. */
 export function occupantsOf(s: Snapshot, channelId: string): { member: Member; state: VoiceStateInfo }[] {
   const out: { member: Member; state: VoiceStateInfo }[] = [];
   for (const state of s.voice) {
@@ -663,6 +670,8 @@ export function voiceLeftText(reason: string): string | null {
       return "Du hast dich an einem anderen Gerät angemeldet.";
     case "reset":
       return "Der Kanal wurde neu gestartet. Bitte erneut betreten.";
+    case "mode-changed":
+      return "Der Modus des Kanals hat sich geändert. Bitte erneut betreten.";
     default:
       return errorText(reason);
   }
@@ -681,6 +690,9 @@ export interface Funk {
   e2e: boolean | null;
   /** Newest last, at most NOTICES_MAX. */
   notices: string[];
+  /** Who my client treats as in my channel (`peer` events); in the
+   *  encrypted mode the recipients of my sender key. Never myself. */
+  peers: Record<string, true>;
 }
 
 export type FunkAction =
@@ -689,6 +701,9 @@ export type FunkAction =
   /** `sg_voice_join` for this channel resolved: I am in, whatever the state
    *  was meanwhile. */
   | { t: "commit"; serverId: string; channelId: string }
+  /** A reloaded webview found the shell still in this session
+   *  (`sg_voice_current`). */
+  | { t: "restore"; serverId: string; channelId: string; e2e: boolean | null; udp: boolean | null }
   | { t: "voice"; serverId: string; ev: VoiceEvent }
   | { t: "removed"; serverId: string }
   /** The user closed the notice at `index` of `notices`. */
@@ -708,7 +723,7 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
     case "join":
       return {
         serverId: a.serverId, channelId: a.channelId, state: "joining", udp: null,
-        speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [],
+        speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [], peers: {},
       };
     case "join_failed":
       return null;
@@ -719,8 +734,14 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       return {
         serverId: a.serverId, channelId: a.channelId, state: "in", udp: null,
         speaking: {}, keyMissing: {}, lossBad: false, e2e: kept ? kept.e2e : null, notices: kept ? kept.notices : [],
+        peers: kept ? kept.peers : {},
       };
     }
+    case "restore":
+      return {
+        serverId: a.serverId, channelId: a.channelId, state: "in", udp: a.udp,
+        speaking: {}, keyMissing: {}, lossBad: false, e2e: a.e2e, notices: [], peers: {},
+      };
     case "removed":
       return f && f.serverId === a.serverId ? null : f;
     case "dismiss_notice":
@@ -733,10 +754,12 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       // starts the new session from a clean state.
       if (f.state === "joining") {
         // Kept: the target channel's `joined` (its mode) and, once that was
-        // kept (e2e known), its `mode_changed` (a core emits it only after
-        // `joined`; an earlier one belongs to an older session). All else drops.
+        // kept (e2e known), its `mode_changed` and `peer` events (a core
+        // emits them only after `joined`; earlier ones belong to an older
+        // session). All else drops.
         const e = a.ev;
-        if (e.t === "joined" && e.channel_id === f.channelId) return { ...f, e2e: e.e2e };
+        if (e.t === "joined" && e.channel_id === f.channelId) return { ...f, e2e: e.e2e, peers: {} };
+        if (e.t === "peer" && f.e2e !== null) return { ...f, peers: withFlag(f.peers, e.user_id, e.on) };
         if (e.t === "mode_changed" && e.channel_id === f.channelId && f.e2e !== null) {
           return {
             ...f,
@@ -749,11 +772,12 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       const ev = a.ev;
       switch (ev.t) {
         case "joined":
-          return { ...f, state: "in", channelId: ev.channel_id, speaking: {}, keyMissing: {}, e2e: ev.e2e };
+          // A new core: its `peer` events follow and rebuild the set.
+          return { ...f, state: "in", channelId: ev.channel_id, speaking: {}, keyMissing: {}, e2e: ev.e2e, peers: {} };
         case "left":
           return null;
         case "interrupted":
-          return { ...f, state: "interrupted", speaking: {}, e2e: null };
+          return { ...f, state: "interrupted", speaking: {}, e2e: null, udp: null, lossBad: false, peers: {} };
         case "transport":
           return { ...f, udp: ev.udp };
         case "speaking":
@@ -762,6 +786,8 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
           return { ...f, keyMissing: withFlag(f.keyMissing, ev.user_id, ev.missing) };
         case "loss":
           return { ...f, lossBad: ev.bad };
+        case "peer":
+          return { ...f, peers: withFlag(f.peers, ev.user_id, ev.on) };
         case "mode_changed":
           if (ev.channel_id !== f.channelId) return f;
           return {
@@ -799,13 +825,114 @@ export function encryptionItem(perms: number, ch: Channel): { label: string; on:
     : { label: "Verschlüsselten Modus einschalten", on: true, checked: false };
 }
 
-/** State words after an occupant's name (the speaking mark is separate). */
-export function occupantTags(state: VoiceStateInfo, keyMissing: boolean): string[] {
+/** Tag of a key recipient the server does not list in my channel. */
+export const UNLISTED_TAG = "nicht in der Kanalliste";
+
+/** State words after an occupant's name (the speaking mark is separate).
+ *  `state` is null for someone only my client has in the channel;
+ *  `unlisted` = that has lasted long enough to warn (`longHidden`). */
+export function occupantTags(state: VoiceStateInfo | null, keyMissing: boolean, unlisted = false): string[] {
   const out: string[] = [];
-  if (state.muted) out.push("Mikro aus");
-  if (state.deafened) out.push("Ton aus");
+  if (state?.muted) out.push("Mikro aus");
+  if (state?.deafened) out.push("Ton aus");
   if (keyMissing) out.push("Schlüssel fehlt");
+  if (unlisted) out.push(UNLISTED_TAG);
   return out;
+}
+
+/** One line under a voice channel. `member` is null for a user the snapshot
+ *  does not know; `state` is null for someone only in my client's peer set. */
+export interface Occupant {
+  userId: string;
+  member: Member | null;
+  state: VoiceStateInfo | null;
+}
+
+/** Occupants of a voice channel: the server's list (`occupantsOf`), plus,
+ *  for my own channel (`peers` = my session's peer set, else null), everyone
+ *  my client treats as in it that the list does not show. A server can hide
+ *  someone from the list; it cannot hide them from this. Listed members by
+ *  name first, then the others by name (unknown users by id). */
+export function channelOccupants(s: Snapshot, channelId: string, peers: Record<string, true> | null): Occupant[] {
+  const out: Occupant[] = occupantsOf(s, channelId).map(({ member, state }) => ({ userId: member.user_id, member, state }));
+  const extra: Occupant[] = [];
+  for (const userId of unlistedPeers(s, channelId, peers ?? {})) {
+    if (out.some((o) => o.userId === userId)) continue;
+    extra.push({ userId, member: s.members.find((m) => m.user_id === userId) ?? null, state: null });
+  }
+  const key = (o: Occupant) => o.member?.name ?? o.userId;
+  extra.sort((a, b) => (a.member === null ? 1 : 0) - (b.member === null ? 1 : 0) || key(a).localeCompare(key(b)));
+  return [...out, ...extra];
+}
+
+/** My peers the server does not list in `channelId`, sorted by id. */
+export function unlistedPeers(s: Snapshot, channelId: string, peers: Record<string, true>): string[] {
+  const listed = new Set(s.voice.filter((v) => v.channel_id === channelId).map((v) => v.user_id));
+  return Object.keys(peers)
+    .filter((id) => !listed.has(id))
+    .sort();
+}
+
+/** First 8 characters of an id, for a user the snapshot does not name. */
+export function shortId(id: string): string {
+  return id.slice(0, 8);
+}
+
+/** How long a peer may be missing from the server's list before it is
+ *  flagged: at a normal join the peer announcement arrives a moment before
+ *  the channel-state broadcast. */
+export const UNLISTED_GRACE_MS = 2000;
+
+/** When each currently unlisted peer (`ids`) was first seen unlisted: the
+ *  earlier time is kept for those still unlisted, `now` for new ones,
+ *  everyone else is forgotten. */
+export function trackSince(prev: Record<string, number>, ids: string[], now: number): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const id of ids) out[id] = prev[id] ?? now;
+  return out;
+}
+
+/** Those of `ids` that have been unlisted for more than UNLISTED_GRACE_MS. */
+export function longHidden(since: Record<string, number>, ids: string[], now: number): string[] {
+  return ids.filter((id) => id in since && now - since[id] > UNLISTED_GRACE_MS);
+}
+
+/** Milliseconds until the next of `ids` passes the grace, null if none waits. */
+export function nextHiddenDue(since: Record<string, number>, ids: string[], now: number): number | null {
+  let next: number | null = null;
+  for (const id of ids) {
+    if (!(id in since)) continue;
+    const wait = since[id] + UNLISTED_GRACE_MS + 1 - now;
+    if (wait > 0 && (next === null || wait < next)) next = wait;
+  }
+  return next;
+}
+
+/** Bar warning for `n` peers the server does not show in my channel; null
+ *  for none. `e2e` = my session really runs encrypted (`funk.e2e`). */
+export function unlistedNotice(n: number, e2e: boolean | null): string | null {
+  if (n <= 0) return null;
+  if (e2e === true) {
+    return n === 1
+      ? "Dein Client sendet Schlüssel an einen Teilnehmer, den der Server nicht im Kanal anzeigt."
+      : `Dein Client sendet Schlüssel an ${n} Teilnehmer, die der Server nicht im Kanal anzeigt.`;
+  }
+  return n === 1
+    ? "Dein Client führt einen Teilnehmer im Kanal, den der Server nicht anzeigt."
+    : `Dein Client führt ${n} Teilnehmer im Kanal, die der Server nicht anzeigt.`;
+}
+
+/** What `sg_voice_current` returns: the shell's running Funk session. */
+export interface VoiceCurrent {
+  server_id: string;
+  channel_id: string;
+  e2e: boolean | null;
+  udp: boolean | null;
+}
+
+/** The shell does not (or no longer) run the session `serverId`/`channelId`. */
+export function voiceCurrentGone(cur: VoiceCurrent | null, serverId: string, channelId: string): boolean {
+  return cur === null || cur.server_id !== serverId || cur.channel_id !== channelId;
 }
 
 /** Log line for a failed mesh connect: the shell's `funk-active` refusal is

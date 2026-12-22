@@ -10,6 +10,12 @@ Teil 4) ist für den Betreiber lesbar.
 müssen gemeinsam aktualisiert werden; eine ältere Gegenstelle wird beim
 Verbinden abgewiesen.
 
+**Das Update stellt die Datenbank auf Schema 2 um, und zwar nur in eine
+Richtung.** Vorher das Volume sichern (siehe [Sicherung](#sicherung)). Ein
+älterer Server startet mit der umgestellten Datenbank nicht mehr; zurück geht
+es nur, indem man diese Sicherung zurückspielt (Änderungen seit dem Update
+sind dann weg).
+
 ## Starten
 
 ```sh
@@ -120,8 +126,8 @@ direkt (`VOICE_PUBLIC_PORT`, Standard 8443). Er muss von außen erreichbar sein
 | `DATA_KEY` | – (Pflicht) | Schlüssel der Datenbank, mindestens 16 Zeichen |
 | `DATA_DIR` | `/data` | Ordner der Datenbank und des Zertifikats |
 | `PORT` | `8443` | Port des Servers |
-| `VOICE_PORT` | wie `PORT` | UDP-Port für Funk |
-| `VOICE_PUBLIC_PORT` | wie `VOICE_PORT` | UDP-Port, wie Clients ihn von außen sehen; nur setzen, wenn er außen anders heißt |
+| `VOICE_PORT` | wie `PORT` | UDP-Port für Funk; `0` ist ein Startfehler |
+| `VOICE_PUBLIC_PORT` | wie `VOICE_PORT` | UDP-Port, wie Clients ihn von außen sehen; nur setzen, wenn er außen anders heißt; `0` ist ein Startfehler |
 | `VOICE_CHANNEL_MAX` | `100` | Höchstzahl Personen pro Funk-Kanal, 2 bis 1000; alles andere ist ein Startfehler |
 | `TLS_CERT`, `TLS_KEY` | leer | eigenes Zertifikat, nur zusammen; die Dateien müssen für uid 10001 lesbar sein |
 | `TLS_SAN` | leer | zusätzliche Namen/IPs im selbstsignierten Zertifikat |
@@ -131,8 +137,8 @@ direkt (`VOICE_PUBLIC_PORT`, Standard 8443). Er muss von außen erreichbar sein
 | `ALLOW_PLAINTEXT_DATA` | aus | `1` = unverschlüsselte Datenbank, nur Entwicklung |
 
 Ohne `DATA_KEY` startet der Server nicht. Ein ungültiger Eintrag in
-`TRUSTED_PROXIES` oder ein `VOICE_CHANNEL_MAX` außerhalb von 2 bis 1000 ist
-ein Startfehler.
+`TRUSTED_PROXIES`, ein `VOICE_CHANNEL_MAX` außerhalb von 2 bis 1000 und
+`VOICE_PORT=0` oder `VOICE_PUBLIC_PORT=0` sind Startfehler.
 
 Ein eigenes Zertifikat (`TLS_CERT`/`TLS_KEY`) wird als Datei in den Container
 eingebunden. Der Server läuft als uid 10001: Beide Dateien müssen für diesen
@@ -162,7 +168,9 @@ mithören kann, hängt vom Modus des Kanals ab, siehe nächster Abschnitt.
 ## Funk
 
 Funk-Kanäle: Ein Klick betritt den Kanal, man hört und spricht mit allen
-darin. Ein Kanal pro Server und Nutzer. Es gibt **kein Sprecher-Limit**: Jeder
+darin. Ein Kanal pro Server und Nutzer. Funk und ein Mesh-Raum schließen sich
+aus: Wer im einen ist und das andere betritt, wird gefragt, ob er das erste
+verlassen will. Es gibt **kein Sprecher-Limit**: Jeder
 Hörer bekommt jede Stimme, auch wenn alle gleichzeitig sprechen. Ein Kanal
 fasst höchstens `VOICE_CHANNEL_MAX` Personen (Standard 100); ist er voll, wird
 das Betreten abgelehnt. Gesendet wird nur, solange PTT gehalten oder
@@ -179,6 +187,12 @@ Der Ton läuft über UDP auf `VOICE_PORT` (Standard wie `PORT`, also 8443).
   Hinter `docker-compose.proxy.yml` wird er deshalb direkt veröffentlicht.
 - Heißt der Port von außen anders als im Container, setzt `VOICE_PUBLIC_PORT`
   den Wert, den Clients sehen.
+- **Clients schicken UDP an denselben Hostnamen wie die WebSocket-Verbindung**
+  (die Serveradresse im Einladungslink), an `VOICE_PUBLIC_PORT`, und nur über
+  IPv4. Ein Hostname hinter einem CDN-Proxy (etwa Cloudflare mit orangener
+  Wolke) kann deshalb nie UDP tragen, ebenso wenig ein Name mit nur einem
+  AAAA-Eintrag oder eine UDP-Weiterleitung auf einer anderen IP als der des
+  WebSockets: Funk bleibt dann dauerhaft im Rückfall.
 - Der Server schickt Ton erst an eine Adresse, die ihre Herkunft bewiesen hat:
   Er antwortet einer neuen Adresse nur mit einem kleinen Prüfwert und sendet
   Ton erst, wenn der Client ihn von dieser Adresse zurückgeschickt hat. So
@@ -186,8 +200,37 @@ Der Ton läuft über UDP auf `VOICE_PORT` (Standard wie `PORT`, also 8443).
 - **Rückfall:** Kommt binnen 2 Sekunden keine Antwort auf die UDP-Proben, läuft
   der Ton über die bestehende WebSocket-Verbindung. Das geht durch jeden
   Proxy und jede Firewall, die die Verbindung zulässt, hat aber mehr
-  Verzögerung. Der Client probiert UDP im Hintergrund weiter und wechselt
-  zurück, sobald es geht. Die Leiste „Im Funk“ zeigt `UDP` oder `Rückfall`.
+  Verzögerung. Der Client probiert UDP alle 15 Sekunden erneut und wechselt
+  zurück, sobald es geht. Ein laufender UDP-Weg fällt nach etwa 3 Sekunden
+  ohne Antwort ebenfalls in den Rückfall. Der Server vergisst eine bestätigte
+  Adresse nach 12 Sekunden Stille; danach muss sie sich neu beweisen.
+
+### Was die Leiste „Im Funk“ zeigt
+
+- `UDP` oder `Rückfall`: der Transportweg.
+- `Verbinde…`: Der Kanal wird gerade betreten, der Weg steht noch nicht fest.
+- `Unterbrochen`: Die Verbindung zum Server ist weg. Während man im Funk ist,
+  merkt der Client eine tote Verbindung nach etwa 15 Sekunden. Er verbindet
+  sich selbst neu und betritt denselben Kanal wieder, auch nach einem
+  Neustart des Servers; gesendet wird bis dahin nicht. Hat sich der Modus des
+  Kanals in der Zwischenzeit geändert, erscheint danach dieselbe Zeile wie bei
+  einem Wechsel, nur ohne Namen.
+- „Anzeige und tatsächlicher Modus weichen ab“: Das Schild am Kanal (was der
+  Server über den Kanal sagt) und der Modus, in dem der eigene Client wirklich
+  sendet, passen nicht zusammen. Maßgeblich ist der Modus des Clients, den die
+  Zeile nennt; das gibt sich meist von selbst nach einem Wechsel. Bleibt es,
+  den Kanal verlassen und neu betreten.
+- „Dein Client sendet Schlüssel an … Teilnehmer, die der Server nicht im Kanal
+  anzeigt“ (im Standard: „Dein Client führt … Teilnehmer im Kanal, …“):
+  Der Client zeigt unter dem eigenen Kanal jeden, den er selbst im Kanal führt
+  und dem er im verschlüsselten Modus Schlüssel gibt, auch wenn die Kanalliste
+  des Servers ihn nicht nennt. Wer länger als zwei Sekunden nur beim Client
+  steht, trägt den Hinweis „nicht in der Kanalliste“, und die Leiste warnt
+  dauerhaft. Bei einem ehrlich arbeitenden Server sollte das nicht vorkommen. Für Nutzer: im
+  verschlüsselten Modus nichts Vertrauliches sagen, solange die Warnung steht.
+  Für Betreiber: Der Server hat diese Person im Kanal angemeldet, aber nicht
+  in der Kanalliste veröffentlicht; das deutet auf einen Fehler oder einen
+  Eingriff am Server.
 
 ### Die zwei Modi
 
@@ -204,9 +247,13 @@ verschlüsselten Modus an.
   Kanal weiter; der Server reicht die Schlüsselnachrichten nur durch und kann
   den Ton **nicht** öffnen. Es gibt keinen „Chef“: Fällt jemand aus, fehlt
   nur seine eigene Stimme. Wer neu dazukommt, kann nichts von vorher öffnen;
-  wer geht, kann spätere Frames nicht mehr öffnen. Jede Schlüsselnachricht ist
-  mit der Identität des Senders signiert, der Server kann keinen eigenen
-  Schlüssel „im Namen“ eines Mitglieds einschleusen.
+  wer geht, kann nach dem Schlüsselwechsel (wenige Sekunden) spätere Frames
+  nicht mehr öffnen. Jede Schlüsselnachricht ist mit der Identität des
+  Senders signiert, der Server kann keinen eigenen Schlüssel „im Namen“ eines
+  Mitglieds einschleusen. Die Schlüssel eines Mitglieds ändern sich während
+  einer Verbindung nie; meldet der Server neue, behält der Client die alten.
+  Fehlt jemandem ein Schlüssel und fragt er danach, wechselt der Sprecher
+  seinen Schlüssel neu.
 
 Umschalten darf, wer das Recht „Verschlüsselten Modus schalten“ hat. Bis die
 Rollen kommen (Teil 6), ist das nur der Besitzer. Jeder Wechsel erscheint für
@@ -224,9 +271,12 @@ Ehrlich gesagt, was der verschlüsselte Modus **nicht** leistet:
 - **Der Betreiber kann den Modus ausschalten.** Das ist für alle im Kanal
   sichtbar (Zeile mit Namen, Schild verschwindet), aber nicht verhinderbar. Wer
   auf den verschlüsselten Modus angewiesen ist, muss darauf achten.
-- **Ein Geistmitglied.** Ein böswilliger Betreiber kann ein Mitglied
-  einschleusen, das Schlüssel bekommt. Es steht sichtbar in der Liste des
-  Kanals; die Fingerabdrücke der Mitglieder lassen sich vergleichen.
+- **Ein Geistmitglied.** Ein böswilliger Betreiber kann weiterhin ein Konto
+  in einen Kanal setzen, das dann Schlüssel bekommt. Verstecken kann er es
+  nicht: Jeder Client zeigt unter dem eigenen Kanal jeden, dem er Schlüssel
+  gibt, und warnt („nicht in der Kanalliste“), wenn die Kanalliste des
+  Servers dieses Konto verschweigt. Die Fingerabdrücke der Mitglieder lassen
+  sich vergleichen.
 - **Metadaten sind sichtbar.** Der Server sieht in beiden Modi, wer wann in
   welchem Kanal ist, wer wann sendet und wie viel.
 - **Gefälschter Sprecher.** Jeder Hörer kennt den Sende-Schlüssel jedes
@@ -263,6 +313,17 @@ Messung steht noch aus.
 
 ## Wartung
 
+- Beim Start schreibt der Server `voice on udp <Adresse>, clients are told port
+  <Port>` ins Log: die Adresse, auf der er UDP empfängt, und den Port, den er
+  Clients nennt. Mit `RUST_LOG=subraum_singularity=debug` kommen Zeilen für Funk-Beitritt,
+  bestätigte UDP-Adresse und Wechsel in den Rückfall dazu (nur Nutzer- und
+  Kanal-ID, keine Schlüssel).
+- Endet ein Funk-Teil des Servers unerwartet, beendet sich der ganze Server
+  mit einem Fehler, statt ohne Funk weiterzulaufen; `restart: unless-stopped`
+  startet ihn neu.
+- Jede Verbindung darf höchstens 20 Befehle pro Sekunde schicken (kurz bis
+  40); darüber antwortet der Server mit `limit`, ohne die Verbindung zu
+  trennen.
 - Gesundheitsprüfung: `GET /healthz` antwortet `ok`. Das Image enthält kein
   `curl`; eine Prüfung in Compose braucht ein eigenes Werkzeug.
 - Stoppen: `docker compose stop` (SIGTERM, der Server schließt sauber).

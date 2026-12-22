@@ -10,7 +10,19 @@
 // other; the shell refuses the second one, the questions here just ask first.
 
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { errorText, funkEndsTransmit, tabMark, type Funk, type ServerLink, type ServerView as View } from "../lib/singularity";
+import {
+  errorText,
+  funkEndsTransmit,
+  longHidden,
+  nextHiddenDue,
+  tabMark,
+  trackSince,
+  unlistedPeers,
+  type Funk,
+  type ServerLink,
+  type ServerView as View,
+  type Snapshot,
+} from "../lib/singularity";
 import { AddServerDialog } from "./AddServerDialog";
 import { FunkBar, readPeerVol, storePeerVol } from "./FunkBar";
 import { VaultDialog } from "./VaultDialog";
@@ -37,6 +49,26 @@ function sortedViews(views: Record<string, View>): View[] {
   return Object.values(views).sort(
     (a, b) => a.server_name.localeCompare(b.server_name) || (a.server_id < b.server_id ? -1 : a.server_id > b.server_id ? 1 : 0),
   );
+}
+
+/** Peers of my voice session that the server has not listed in my channel
+ *  for longer than the grace (`longHidden`); a timer re-renders when the
+ *  next one passes it. */
+function useUnlisted(funk: Funk | null, snapshot: Snapshot | null | undefined): string[] {
+  const ids = funk && snapshot ? unlistedPeers(snapshot, funk.channelId, funk.peers) : [];
+  const key = ids.join("\n");
+  const since = useRef<Record<string, number>>({});
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    const list = key ? key.split("\n") : [];
+    const now = Date.now();
+    since.current = trackSince(since.current, list, now);
+    const wait = nextHiddenDue(since.current, list, now);
+    if (wait === null) return;
+    const t = setTimeout(() => setTick((n) => n + 1), wait);
+    return () => clearTimeout(t);
+  }, [key, tick]);
+  return longHidden(since.current, ids, Date.now());
 }
 
 /** What the shell needs of App's audio state (App owns mute, deafen and
@@ -71,9 +103,17 @@ export function ServerShell(props: {
   notice?: string | null;
   onNoticeDismissed?(): void;
 }) {
-  const sg = useSingularity(true);
-  const { vault, vaultError, views, call, failure, funk } = sg;
   const { audio } = props;
+  const audioRef = useRef(audio);
+  audioRef.current = audio;
+  // A reloaded webview took over a running session: nothing is sent until
+  // pressed again, and the shell gets this webview's audio settings (deafen
+  // is the master volume). The server's mute/deafen follows on "in" below.
+  const sg = useSingularity(true, () => {
+    audioRef.current.stopTransmit();
+    audioRef.current.pushSettings();
+  });
+  const { vault, vaultError, views, call, failure, funk } = sg;
   const alive = useAlive();
 
   const [tab, setTabState] = useState<string>(storedTab);
@@ -142,8 +182,6 @@ export function ServerShell(props: {
   const [voiceAsk, setVoiceAsk] = useState<{ serverId: string; channelId: string } | null>(null);
   const [voiceErr, setVoiceErr] = useState<string | null>(null);
   const joining = useRef(false);
-  const audioRef = useRef(audio);
-  audioRef.current = audio;
 
   const join = async (serverId: string, channelId: string, leaveMesh: boolean) => {
     if (joining.current) return;
@@ -182,14 +220,21 @@ export function ServerShell(props: {
     prevFunk.current = funk;
   }, [funk]);
 
-  // Per-person volume: pushed for everyone in my channel after a join and
-  // whenever someone (re)appears in it.
+  // Key recipients the server does not show in my channel (B-C1).
+  const unlisted = useUnlisted(funk, funk ? views[funk.serverId]?.snapshot : null);
+
+  // Per-person volume: pushed for everyone in my channel (the server's list
+  // and my client's peers) after a join and whenever someone (re)appears.
   const meId = funk ? views[funk.serverId]?.user_id : undefined;
   const occIds =
     inVoice && funk
-      ? (views[funk.serverId]?.snapshot?.voice ?? [])
-          .filter((v) => v.channel_id === funk.channelId && v.user_id !== meId)
-          .map((v) => v.user_id)
+      ? [
+          ...new Set([
+            ...(views[funk.serverId]?.snapshot?.voice ?? []).filter((v) => v.channel_id === funk.channelId).map((v) => v.user_id),
+            ...Object.keys(funk.peers),
+          ]),
+        ]
+          .filter((id) => id !== meId)
           .sort()
           .join("\n")
       : "";
@@ -219,7 +264,14 @@ export function ServerShell(props: {
   useEffect(() => {
     audioRef.current.onFunkChange(funkChannelName === null ? null : { channel: funkChannelName, leave: sg.leaveFunk });
   }, [funkChannelName, sg.leaveFunk]);
-  useEffect(() => () => audioRef.current.onFunkChange(null), []);
+  // Unmounted (server mode off): no Funk, and nothing keeps sending.
+  useEffect(
+    () => () => {
+      audioRef.current.onFunkChange(null);
+      audioRef.current.stopTransmit();
+    },
+    [],
+  );
 
   const tabButton = (id: string, label: ReactNode, mark?: string) => (
     <button
@@ -283,6 +335,7 @@ export function ServerShell(props: {
         vault={vault}
         call={call}
         funk={funk && funk.serverId === sid ? funk : null}
+        unlisted={funk && funk.serverId === sid ? unlisted : []}
         onVoice={(channelId) => onVoice(sid, channelId)}
         onPeerVolume={(userId, percent) => onPeerVolume(sid, userId, percent)}
       />
@@ -337,6 +390,7 @@ export function ServerShell(props: {
           funk={funk}
           channelName={funkChannelName ?? "…"}
           channelE2e={funkChannel?.e2e}
+          unlistedCount={unlisted.length}
           serverName={funkView?.server_name ?? "…"}
           audio={audio}
           onLeave={() => void sg.leaveFunk()}

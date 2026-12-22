@@ -44,3 +44,11 @@ export function transmitIntent(s: TxState, a: TxAction): TxState {
 export function isTransmitting(s: TxState): boolean {
   return s.held || s.latched;
 }
+
+/** `transmitting` for the control API (Stream Deck, overlay controllers):
+ *  in Funk the mesh engine's status is always off, so the transmit intent
+ *  counts there (a muted mic never sends); otherwise the mesh engine's own
+ *  status. */
+export function controlTransmitting(inFunk: boolean, intent: boolean, micMuted: boolean, meshTransmitting: boolean): boolean {
+  return inFunk ? intent && !micMuted : meshTransmitting;
+}
