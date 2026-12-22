@@ -27,9 +27,9 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 ## Tasks
 
 ### R1: SG-02 — owner code never in the log
-- [ ] `server/singularity/src/main.rs`: replace the `OWNER CODE` line by a hint without the code ("no owner yet: run `subraum-singularity owner-code`"). The code stays out of every log level.
-- [ ] Test: the start path yields no string containing the code (pure function for the start lines); existing tests for redeem, replace and single use stay green.
-- [ ] `deploy/singularity/README.md`, `e2e/singularity.sh`: obtain the code with the `owner-code` subcommand. The e2e script cannot be run here; it is run with the whisper plan's Task 11.
+- [x] `server/singularity/src/main.rs`: replace the `OWNER CODE` line by a hint without the code ("no owner yet: run `subraum-singularity owner-code`"). The code stays out of every log level.
+- [x] Test: the start path yields no string containing the code (pure function for the start lines); existing tests for redeem, replace and single use stay green.
+- [x] `deploy/singularity/README.md`, `e2e/singularity.sh`: obtain the code with the `owner-code` subcommand. The e2e script cannot be run here; it is run with the whisper plan's Task 11.
 
 ### R2: SUB-04 — bounded control queue
 - [ ] `server/singularity/src/ws.rs`, `hub.rs`: `mpsc::channel(CONN_QUEUE_MAX)`, `try_send` everywhere (never wait under the hub lock). On overflow the connection is marked and closed by its own task; presence and voice end through the normal close path; the client reconnects and gets a fresh snapshot.

@@ -17,8 +17,10 @@ Der Flüsterplan definiert ab Zeile 131 neue Zielnachrichten. `crates/singularit
 
 Fundament-Spezifikation Zeile 120 und `deploy/singularity/README.md:50` sehen Logausgabe vor. `server/singularity/src/main.rs:143` schreibt den Einmalcode auf Info-Ebene. Bis zur Einlösung oder Ersetzung haben Logleser damit Zugriff auf den Berechtigungsnachweis. Zur Einlösung ist eine angemeldete Sitzung erforderlich (`server/singularity/src/ws.rs:868`). Der separat gespeicherte Hash schützt die Logkopie nicht. Betroffen ist insbesondere der erste Start mit zentraler Logweiterleitung.
 
-- [ ] Den vorhandenen lokalen Befehl `owner-code` als expliziten administrativen Ausgabekanal verwenden. Startprotokoll, Betriebsanleitung und E2E-Skript gemeinsam ändern.
-- [ ] Bei Erststart und Neustart ohne Besitzer darf kein Code im regulären Log erscheinen. Einlösung, Ersetzung und einmalige Gültigkeit automatisiert prüfen.
+- [x] Den vorhandenen lokalen Befehl `owner-code` als expliziten administrativen Ausgabekanal verwenden. Startprotokoll, Betriebsanleitung und E2E-Skript gemeinsam ändern.
+- [x] Bei Erststart und Neustart ohne Besitzer darf kein Code im regulären Log erscheinen. Einlösung, Ersetzung und einmalige Gültigkeit automatisiert prüfen.
+
+**Stand 22.12.2026:** Behoben. Der Server erzeugt beim Start keinen Code mehr und schreibt nie einen ins Log, nur den Hinweis auf `subraum-singularity owner-code`. Ein abgeholter Code übersteht jetzt einen Neustart (vorher ersetzte ihn jeder Start ohne Besitzer). Test `a_start_mints_no_owner_code_and_keeps_a_fetched_one` (Abholen, Neustart, Einlösen, zweite Einlösung abgelehnt); Betriebsanleitung und `e2e/singularity.sh` umgestellt. Das E2E-Skript ist auf dem Notebook nicht gelaufen (braucht den Client-Build, siehe SG-01).
 
 ### SG-03 | Hoch bei vertraulichen Durchsagen | Empfängeranzeige und Freigabe
 

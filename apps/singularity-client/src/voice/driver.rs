@@ -686,7 +686,7 @@ mod tests {
                 }
             }
         };
-        ask(&mut sock, ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await;
+        ask(&mut sock, ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await;
         let cat = ask(&mut sock, ClientMsg::CreateCategory { name: "Einsatz".into() }).await;
         let cat_id = find_event(&mut sock, cat, |m| if let ServerMsg::CategoryUpserted { category } = m { Some(category.id.clone()) } else { None }).await;
         let mut out = Vec::new();
