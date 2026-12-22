@@ -21,6 +21,10 @@ struct AppState {
     serverless: Mutex<Option<Arc<Serverless>>>,
     /// Server voice (Singularity Funk); excludes `engine` and `serverless`.
     funk: Mutex<Option<funk::Funk>>,
+    /// Join marker and session number the voice event sink stamps events
+    /// with, so a late event of an old session never ends a newer Funk.
+    /// Lock order: `voice_mark` before `funk`, never the other way round.
+    voice_mark: Mutex<funk::VoiceMark>,
     /// Held by session starts (mesh, serverless, Funk) from the `busy` check
     /// until the new session is stored, so two starts cannot both see "free"
     /// and open two audio rigs. Never taken by stop/transmit/setter commands.
@@ -1583,6 +1587,7 @@ pub fn run() {
             engine: Mutex::new(None),
             serverless: Mutex::new(None),
             funk: Mutex::new(None),
+            voice_mark: Mutex::new(funk::VoiceMark::default()),
             audio_owner: tokio::sync::Mutex::new(()),
             control: Mutex::new(None),
         })
@@ -1724,7 +1729,11 @@ pub fn run() {
             singularity::sg_export,
             singularity::sg_import_pick,
             singularity::sg_import,
-            singularity::sg_import_cancel
+            singularity::sg_import_cancel,
+            singularity::sg_voice_join,
+            singularity::sg_voice_leave,
+            singularity::sg_voice_set_state,
+            singularity::sg_voice_current
         ])
         .run(tauri::generate_context!())
         .expect("error running tauri app");

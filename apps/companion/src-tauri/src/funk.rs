@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use companion_core::{audio, AudioRig};
+use singularity_client::voice::VoiceEvent;
 use tokio::sync::mpsc;
 
 /// What currently owns the audio: nothing, a mesh/serverless session, or Funk.
@@ -28,7 +29,6 @@ pub(crate) enum Busy {
 }
 
 /// Joining Funk is refused while a mesh or serverless session runs.
-#[allow(dead_code)] // used by 12b (sg_voice_join)
 pub(crate) fn may_join_funk(b: &Busy) -> Result<(), &'static str> {
     match b {
         Busy::Mesh => Err("mesh-active"),
@@ -79,7 +79,6 @@ pub(crate) fn apply_transmit(tx: &audio::TxPrefix, on: bool) {
 }
 
 /// The transport ends of the rig, handed out once per Funk session.
-#[allow(dead_code)] // used by 12b (becomes the client crate's VoiceIo)
 pub(crate) struct FunkIo {
     /// Encoded outgoing frames (only while transmitting: DTX is on).
     pub(crate) opus_rx: mpsc::UnboundedReceiver<Bytes>,
@@ -93,9 +92,7 @@ pub(crate) struct FunkIo {
 /// A live Funk session's audio side. Dropping it stops the rig's threads
 /// (closing the microphone) and clears transmit.
 pub(crate) struct Funk {
-    #[allow(dead_code)] // used by 12b (sg_voice_current)
     pub(crate) server_id: String,
-    #[allow(dead_code)] // used by 12b (sg_voice_current)
     pub(crate) channel_id: String,
     tx: audio::TxPrefix,
     gains: Arc<audio::Gains>,
@@ -120,7 +117,9 @@ impl Funk {
     /// voice never sends silent frames, so DTX is switched on here.
     pub(crate) fn new(rig: AudioRig, server_id: String, channel_id: String) -> (Funk, FunkIo) {
         rig.dtx.store(true, Ordering::SeqCst);
-        let io = FunkIo { opus_rx: rig.opus_rx, decode_tx: rig.decode_tx, bitrate: rig.bitrate };
+        // Every session starts silent, whatever the rig was handed over with.
+        apply_transmit(&rig.tx, false);
+        let io =FunkIo { opus_rx: rig.opus_rx, decode_tx: rig.decode_tx, bitrate: rig.bitrate };
         let funk = Funk {
             server_id,
             channel_id,
@@ -206,7 +205,6 @@ impl Funk {
 ///
 /// The caller holds `AppState::audio_owner` from its `busy` check until the
 /// returned `Funk` is stored (see the module's lock rule).
-#[allow(dead_code)] // used by 12b (sg_voice_join)
 pub(crate) async fn join_with<A, J, Fut>(
     server_id: String,
     channel_id: String,
@@ -243,6 +241,182 @@ where
 pub(crate) fn end_funk(state: &crate::AppState) -> bool {
     let f = state.funk.lock().unwrap().take();
     f.is_some()
+}
+
+/// `(server_id, channel_id)` of the stored Funk session: the shell's truth.
+pub(crate) fn current(state: &crate::AppState) -> Option<(String, String)> {
+    state.funk.lock().unwrap().as_ref().map(|f| (f.server_id.clone(), f.channel_id.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle: which voice events end the audio
+// ---------------------------------------------------------------------------
+//
+// The client crate's sink runs while the Manager holds its voice lock, so the
+// sink only stamps the event and hands it to a task (`run_teardown`), which
+// decides with `voice_action` and acts on `AppState.funk`.
+//
+// Old-session events must never tear down a newer Funk. The event carries no
+// session number, so the shell stamps it at emission time with its own
+// `VoiceMark`:
+// - `sg_voice_join` sets `joining` (under `audio_owner`) before it leaves the
+//   old session, and clears it when the new Funk is stored, with `session`
+//   bumped in the same step. The client crate emits every event of a previous
+//   session before `voice_join` resolves, so all of them carry
+//   `joining = true` and are ignored.
+// - An event stamped with another `session` than the one stored now was
+//   emitted for an earlier Funk (the task may run late): ignored.
+// - Otherwise, for the stored Funk's server: `Left` ends the Funk (the rig
+//   stops, transmit is cleared); `Interrupted` keeps the rig (the client
+//   crate rejoins with the same `VoiceIo`) but clears transmit.
+// - The only gap is a new session ending between `voice_join` resolving and
+//   the Funk being stored (its `Left` is stamped `joining`). `sg_voice_join`
+//   closes it by checking `Manager::voice_channel()` after storing.
+// Every event still reaches the webview; nothing is swallowed.
+
+/// The shell's view of the voice session, as the event sink stamps it.
+#[derive(Default)]
+pub(crate) struct VoiceMark {
+    /// Number of the stored Funk session; bumped each time one is stored.
+    session: u64,
+    /// A `sg_voice_join` runs between its start and storing its Funk.
+    joining: bool,
+    /// The last `Transport` seen since the current join started.
+    transport: Option<(String, bool)>,
+}
+
+/// What the sink knew when an event was emitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    session: u64,
+    joining: bool,
+}
+
+/// A voice event on its way from the sink to the teardown task.
+pub(crate) struct VoiceNote {
+    server_id: String,
+    ev: VoiceEvent,
+    stamp: Stamp,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VoiceAction {
+    Keep,
+    End,
+    StopTransmit,
+}
+
+/// The teardown rule (see the section comment). `session` is the number of
+/// the Funk stored now, `funk_server` its server (`None` = no Funk).
+pub(crate) fn voice_action(
+    ev: &VoiceEvent,
+    ev_server: &str,
+    stamp: Stamp,
+    session: u64,
+    funk_server: Option<&str>,
+) -> VoiceAction {
+    if stamp.joining || stamp.session != session || funk_server != Some(ev_server) {
+        return VoiceAction::Keep;
+    }
+    match ev {
+        VoiceEvent::Left { .. } => VoiceAction::End,
+        VoiceEvent::Interrupted => VoiceAction::StopTransmit,
+        _ => VoiceAction::Keep,
+    }
+}
+
+/// Sink side: stamp one voice event and remember its transport. One short
+/// shell lock, never a call into the Manager.
+#[cfg_attr(mobile, allow(dead_code))]
+pub(crate) fn note_voice(state: &crate::AppState, server_id: &str, ev: &VoiceEvent) -> VoiceNote {
+    let mut mark = state.voice_mark.lock().unwrap();
+    if let VoiceEvent::Transport { udp } = ev {
+        mark.transport = Some((server_id.to_string(), *udp));
+    }
+    let stamp = Stamp { session: mark.session, joining: mark.joining };
+    VoiceNote { server_id: server_id.to_string(), ev: ev.clone(), stamp }
+}
+
+/// Teardown side: apply `voice_action` to the stored Funk. Locks the mark,
+/// then the Funk (the only nested order; `store` uses the same one).
+pub(crate) fn on_voice(state: &crate::AppState, note: &VoiceNote) -> VoiceAction {
+    let ended = {
+        let mark = state.voice_mark.lock().unwrap();
+        let mut slot = state.funk.lock().unwrap();
+        let action = voice_action(&note.ev, &note.server_id, note.stamp, mark.session, slot.as_ref().map(|f| f.server_id.as_str()));
+        match action {
+            VoiceAction::End => slot.take(),
+            VoiceAction::StopTransmit => {
+                if let Some(f) = slot.as_ref() {
+                    apply_transmit(&f.tx, false);
+                }
+                return action;
+            }
+            VoiceAction::Keep => return action,
+        }
+    };
+    // Dropped outside the locks: the rig stops and transmit is cleared.
+    drop(ended);
+    VoiceAction::End
+}
+
+/// The teardown task: applies every note in order until the sink is gone.
+#[cfg_attr(mobile, allow(dead_code))]
+pub(crate) async fn run_teardown(mut rx: mpsc::UnboundedReceiver<VoiceNote>, apply: impl Fn(&VoiceNote)) {
+    while let Some(note) = rx.recv().await {
+        apply(&note);
+    }
+}
+
+/// A `sg_voice_join` in progress (taken under `audio_owner`). Dropping it
+/// without `store` (error, cancel) just ends the join marker.
+pub(crate) struct Joining<'a>(&'a crate::AppState);
+
+pub(crate) fn begin_join(state: &crate::AppState) -> Joining<'_> {
+    let mut mark = state.voice_mark.lock().unwrap();
+    mark.joining = true;
+    mark.transport = None;
+    Joining(state)
+}
+
+impl Joining<'_> {
+    /// Store the joined Funk as a new session; returns its number.
+    pub(crate) fn store(self, funk: Funk) -> u64 {
+        let mut mark = self.0.voice_mark.lock().unwrap();
+        let old = {
+            let mut slot = self.0.funk.lock().unwrap();
+            mark.session += 1;
+            mark.joining = false;
+            slot.replace(funk)
+        };
+        let session = mark.session;
+        drop(mark);
+        drop(old); // none expected (the join ended it); stop it anyway
+        // `Drop` runs next and only clears `joining` again.
+        session
+    }
+}
+
+impl Drop for Joining<'_> {
+    fn drop(&mut self) {
+        self.0.voice_mark.lock().unwrap().joining = false;
+    }
+}
+
+/// The transport state to repeat for `session` on `server_id`: the UI drops
+/// a `transport` that overtakes the `sg_voice_join` result, so the command
+/// repeats the last one shortly after it returned. `None` once that session
+/// is gone or nothing was seen yet.
+#[cfg_attr(mobile, allow(dead_code))]
+pub(crate) fn transport_to_repeat(state: &crate::AppState, session: u64, server_id: &str) -> Option<bool> {
+    let mark = state.voice_mark.lock().unwrap();
+    if mark.session != session || mark.joining || state.funk.lock().unwrap().is_none() {
+        return None;
+    }
+    match &mark.transport {
+        Some((s, udp)) if s == server_id => Some(*udp),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -324,9 +498,138 @@ mod tests {
             engine: Mutex::new(None),
             serverless: Mutex::new(None),
             funk: Mutex::new(funk),
+            voice_mark: Mutex::new(VoiceMark::default()),
             audio_owner: tokio::sync::Mutex::new(()),
             control: Mutex::new(None),
         }
+    }
+
+    fn left() -> VoiceEvent {
+        VoiceEvent::Left { reason: "left".into() }
+    }
+
+    /// A stored Funk on server "s" via the real join bookkeeping; returns its
+    /// stop flag and transmit handle.
+    fn store_funk(state: &crate::AppState, server: &str) -> (Arc<AtomicBool>, audio::TxPrefix, u64) {
+        let (rig, _mix, _dev) = fake_rig();
+        let (f, _io) = Funk::new(rig, server.into(), "c".into());
+        let (stop, tx) = (f.stop.clone(), f.tx.clone());
+        let session = begin_join(state).store(f);
+        (stop, tx, session)
+    }
+
+    #[test]
+    fn the_teardown_rule() {
+        let now = Stamp { session: 3, joining: false };
+        let ev_int = VoiceEvent::Interrupted;
+        // The stored session's server: Left ends, Interrupted stops transmit.
+        assert_eq!(voice_action(&left(), "s", now, 3, Some("s")), VoiceAction::End);
+        assert_eq!(voice_action(&ev_int, "s", now, 3, Some("s")), VoiceAction::StopTransmit);
+        assert_eq!(voice_action(&VoiceEvent::Transport { udp: true }, "s", now, 3, Some("s")), VoiceAction::Keep);
+        // Emitted while a join was in progress: an old session's, ignored.
+        let joining = Stamp { session: 3, joining: true };
+        assert_eq!(voice_action(&left(), "s", joining, 3, Some("s")), VoiceAction::Keep);
+        assert_eq!(voice_action(&ev_int, "s", joining, 3, Some("s")), VoiceAction::Keep);
+        // Emitted for an earlier session, processed late: ignored.
+        assert_eq!(voice_action(&left(), "s", Stamp { session: 2, joining: false }, 3, Some("s")), VoiceAction::Keep);
+        // Another server, or no Funk at all: nothing to end.
+        assert_eq!(voice_action(&left(), "other", now, 3, Some("s")), VoiceAction::Keep);
+        assert_eq!(voice_action(&left(), "s", now, 3, None), VoiceAction::Keep);
+    }
+
+    #[tokio::test]
+    async fn a_left_event_for_the_active_server_stops_the_audio() {
+        let state = Arc::new(app_state(None));
+        let (stop, tx, _) = store_funk(&state, "s");
+        apply_transmit(&tx, true);
+        let (notes_tx, notes_rx) = mpsc::unbounded_channel();
+        let st = state.clone();
+        let task = tokio::spawn(run_teardown(notes_rx, move |n| {
+            on_voice(&st, n);
+        }));
+        // Other events and other servers leave it running.
+        notes_tx.send(note_voice(&state, "s", &VoiceEvent::Transport { udp: true })).unwrap();
+        notes_tx.send(note_voice(&state, "other", &left())).unwrap();
+        notes_tx.send(note_voice(&state, "s", &left())).unwrap();
+        drop(notes_tx);
+        task.await.unwrap();
+        assert!(state.funk.lock().unwrap().is_none(), "the Funk is gone");
+        assert!(stop.load(Ordering::SeqCst), "the rig was told to stop");
+        assert!(tx.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn interrupted_clears_transmit_but_keeps_the_session() {
+        let state = app_state(None);
+        let (stop, tx, _) = store_funk(&state, "s");
+        apply_transmit(&tx, true);
+        let n = note_voice(&state, "s", &VoiceEvent::Interrupted);
+        assert_eq!(on_voice(&state, &n), VoiceAction::StopTransmit);
+        assert!(tx.lock().unwrap().is_none());
+        assert!(state.funk.lock().unwrap().is_some() && !stop.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn rejoining_replaces_the_old_session_and_clears_transmit() {
+        let state = app_state(None);
+        let (old_stop, old_tx, first) = store_funk(&state, "s");
+        apply_transmit(&old_tx, true);
+        // sg_voice_join's order: mark the join, leave the old session.
+        let joining = begin_join(&state);
+        assert!(end_funk(&state));
+        assert!(old_stop.load(Ordering::SeqCst) && old_tx.lock().unwrap().is_none());
+        // The old session's Left is emitted during the join (the client crate
+        // guarantees it comes before voice_join resolves)...
+        let old_left = note_voice(&state, "s", &left());
+        let old_int = note_voice(&state, "s", &VoiceEvent::Interrupted);
+        let (rig, _mix, _dev) = fake_rig();
+        let (new_stop, new_tx) = (rig.stop.clone(), rig.tx.clone());
+        *new_tx.lock().unwrap() = Some(Bytes::new()); // whatever the rig came with
+        let f = join_with("s".into(), "c2".into(), move || Ok(rig), |_io| async { Ok(()) }).await.unwrap();
+        let second = joining.store(f);
+        assert_eq!(second, first + 1);
+        assert!(new_tx.lock().unwrap().is_none(), "a new session starts silent");
+        // ...and processed only now: the new session survives.
+        assert_eq!(on_voice(&state, &old_left), VoiceAction::Keep);
+        assert_eq!(on_voice(&state, &old_int), VoiceAction::Keep);
+        assert_eq!(current(&state), Some(("s".into(), "c2".into())));
+        assert!(!new_stop.load(Ordering::SeqCst));
+        // A Left stamped before that join (first session) also spares it.
+        let stale = VoiceNote { server_id: "s".into(), ev: left(), stamp: Stamp { session: first, joining: false } };
+        assert_eq!(on_voice(&state, &stale), VoiceAction::Keep);
+        // The new session's own Left ends it.
+        assert_eq!(on_voice(&state, &note_voice(&state, "s", &left())), VoiceAction::End);
+        assert!(new_stop.load(Ordering::SeqCst) && current(&state).is_none());
+    }
+
+    #[test]
+    fn a_failed_join_clears_the_join_marker() {
+        let state = app_state(None);
+        drop(begin_join(&state));
+        let (stop, _tx, _) = store_funk(&state, "s");
+        // Not stamped "joining" any more: the Left counts.
+        assert_eq!(on_voice(&state, &note_voice(&state, "s", &left())), VoiceAction::End);
+        assert!(stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn transport_is_repeated_only_for_the_live_session() {
+        let state = app_state(None);
+        let joining = begin_join(&state);
+        note_voice(&state, "s", &VoiceEvent::Transport { udp: false }); // overtook the result
+        let (rig, _mix, _dev) = fake_rig();
+        let session = joining.store(Funk::new(rig, "s".into(), "c".into()).0);
+        assert_eq!(transport_to_repeat(&state, session, "s"), Some(false));
+        note_voice(&state, "s", &VoiceEvent::Transport { udp: true });
+        assert_eq!(transport_to_repeat(&state, session, "s"), Some(true));
+        assert_eq!(transport_to_repeat(&state, session, "other"), None);
+        assert_eq!(transport_to_repeat(&state, session + 1, "s"), None, "another session");
+        // A new join forgets the old transport.
+        drop(begin_join(&state));
+        assert_eq!(transport_to_repeat(&state, session, "s"), None);
+        note_voice(&state, "s", &VoiceEvent::Transport { udp: true });
+        end_funk(&state);
+        assert_eq!(transport_to_repeat(&state, session, "s"), None, "session gone");
     }
 
     /// Poll a flag for up to 5 s (the blocking pool finishes asynchronously).

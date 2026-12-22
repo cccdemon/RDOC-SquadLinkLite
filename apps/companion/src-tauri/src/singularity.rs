@@ -29,10 +29,11 @@ use std::sync::{Arc, Mutex};
 use singularity_client::conn::ConnectError;
 use singularity_client::keystore::{Keystore, OsKeystore};
 use singularity_client::manager::{
-    ConnState, ImportReport, Manager as SgManager, Prepared, ServerView, SgError, Sink, VaultStatus,
+    ClientEvent, ConnState, ImportReport, Manager as SgManager, Prepared, ServerView, SgError, Sink, VaultStatus,
 };
 use singularity_client::tls::server_url_ok;
 use singularity_client::vault::VaultError;
+use singularity_client::voice::{VoiceEvent, VoiceIo};
 use singularity_protocol::{clean_name, ClientMsg, ServerMsg};
 use tauri::{AppHandle, Emitter, Manager, State};
 #[cfg(desktop)]
@@ -126,10 +127,27 @@ pub fn install(app: &AppHandle) {
     let (tx, rx) = watch::channel(Init::Pending);
     app.manage(Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()) });
     let app = app.clone();
+    // Voice events also feed the Funk teardown task (funk.rs, "Session
+    // lifecycle"). The sink runs under the Manager's voice lock, so it only
+    // stamps and hands off; the task does the work.
+    let (notes_tx, notes_rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn(crate::funk::run_teardown(notes_rx, move |note| {
+            if let Some(st) = app.try_state::<crate::AppState>() {
+                crate::funk::on_voice(&st, note);
+            }
+        }));
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let built = app.path().app_config_dir().map_err(|e| e.to_string()).and_then(|dir| {
             let handle = app.clone();
             let sink: Sink = Arc::new(move |ev| {
+                if let ClientEvent::Voice { server_id, ev: v } = &ev {
+                    if let Some(st) = handle.try_state::<crate::AppState>() {
+                        let _ = notes_tx.send(crate::funk::note_voice(&st, server_id, v));
+                    }
+                }
                 let _ = handle.emit(EVENT, ev);
             });
             build_manager(dir, Arc::new(OsKeystore::new()), sink)
@@ -205,8 +223,10 @@ fn valid_request(msg: &ClientMsg) -> bool {
     use ClientMsg::*;
     match msg {
         Hello { .. } | Register { .. } | Login { .. } | Leave => false,
-        // Voice commands arrive with the voice client (Singularity part 2).
-        VoiceJoin { .. } | VoiceLeave | VoiceSetState { .. } | SetVoiceEncryption { .. } | VoiceKeys { .. } | VoiceKeyRequest { .. } => false,
+        // The voice session is the manager's (`sg_voice_*`); only the
+        // channel's mode switch is a plain request.
+        VoiceJoin { .. } | VoiceLeave | VoiceSetState { .. } | VoiceKeys { .. } | VoiceKeyRequest { .. } => false,
+        SetVoiceEncryption { channel_id, .. } => valid_id(channel_id),
         Ping | ListInvites => true,
         ClaimOwner { code } => (1..=128).contains(&code.len()),
         SetName { name } | SetServerName { name } | CreateCategory { name } => name_ok(name),
@@ -422,7 +442,20 @@ pub async fn sg_leave(app: AppHandle, server_id: String) -> Result<(), String> {
     if !valid_server_id(&server_id) {
         return Err(bad("server-id"));
     }
-    mgr(&app).await?.leave(&server_id).await.map_err(|e| err_string(&e))
+    mgr(&app).await?.leave(&server_id).await.map_err(|e| err_string(&e))?;
+    end_funk_on(&app, &server_id);
+    Ok(())
+}
+
+/// The server is gone from this client: its voice session ends with it. The
+/// manager emits `Left` for that itself; the audio stops here even if that
+/// event were lost.
+fn end_funk_on(app: &AppHandle, server_id: &str) {
+    if let Some(st) = app.try_state::<crate::AppState>() {
+        if crate::funk::current(&st).is_some_and(|(s, _)| s == server_id) {
+            crate::funk::end_funk(&st);
+        }
+    }
 }
 
 /// Pool: vault seal.
@@ -432,7 +465,10 @@ pub async fn sg_remove_local(app: AppHandle, server_id: String) -> Result<(), St
         return Err(bad("server-id"));
     }
     let m = mgr(&app).await?;
-    blocking(move || m.remove_local(&server_id)).await
+    let id = server_id.clone();
+    blocking(move || m.remove_local(&id)).await?;
+    end_funk_on(&app, &server_id);
+    Ok(())
 }
 
 /// Pool: vault seal. Only accepted for a server that is stopped on a changed
@@ -467,11 +503,143 @@ pub async fn sg_reconnect(app: AppHandle, server_id: String) -> Result<(), Strin
 /// only in memory cannot be written first. Takes the KDF single-flight: an
 /// unlock still running would otherwise finish after the lock and reconnect
 /// every server with the mode off, so that case is refused as `"busy"`.
+/// Funk ends first: with server mode off the microphone closes even if the
+/// lock itself is refused.
 #[tauri::command]
 pub async fn sg_lock(app: AppHandle) -> Result<(), String> {
     let m = mgr(&app).await?;
     let _g = state(&app)?.kdf.try_enter().ok_or(BUSY)?;
+    if let Some(st) = app.try_state::<crate::AppState>() {
+        crate::funk::end_funk(&st);
+    }
     blocking(move || m.lock()).await
+}
+
+// ---------------------------------------------------------------------------
+// Server voice ("Funk")
+// ---------------------------------------------------------------------------
+
+/// How long after a successful `sg_voice_join` the last transport state is
+/// repeated (the UI drops a `transport` that overtakes the join result).
+const TRANSPORT_REPEAT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The shell's app state (audio ownership, Funk); `"unavailable"` if absent.
+fn app_state(app: &AppHandle) -> Result<State<'_, crate::AppState>, String> {
+    app.try_state::<crate::AppState>().ok_or_else(|| UNAVAILABLE.to_string())
+}
+
+/// Validated `sg_voice_join` arguments: ids and the two device names (the
+/// mesh `connect` rule: trimmed, empty = default, at most 256 bytes).
+type VoiceJoinArgs = (Option<String>, Option<String>);
+
+fn voice_join_args(
+    server_id: &str,
+    channel_id: &str,
+    input_device: Option<String>,
+    output_device: Option<String>,
+) -> Result<VoiceJoinArgs, String> {
+    if !valid_server_id(server_id) {
+        return Err(bad("server-id"));
+    }
+    if !valid_id(channel_id) {
+        return Err(bad("channel-id"));
+    }
+    let input = crate::clean_device(input_device).map_err(|_| bad("device"))?;
+    let output = crate::clean_device(output_device).map_err(|_| bad("device"))?;
+    Ok((input, output))
+}
+
+/// Async worker: enters the voice channel `channel_id` of `server_id`.
+/// Refused with `"mesh-active"` while a mesh/serverless session runs,
+/// `"audio"` if the devices cannot be opened, otherwise the manager's code
+/// (`"voice-busy"`, `"channel-full"`, `"forbidden"`, …). A Funk session that
+/// already runs is left first: switching channels is one call. Resolves as
+/// soon as the server accepted the session.
+#[tauri::command]
+pub async fn sg_voice_join(
+    app: AppHandle,
+    server_id: String,
+    channel_id: String,
+    input_device: Option<String>,
+    output_device: Option<String>,
+) -> Result<(), String> {
+    let (input, output) = voice_join_args(&server_id, &channel_id, input_device, output_device)?;
+    let m = mgr(&app).await?;
+    let st = app_state(&app)?;
+    // Held until the Funk is stored (lock rule in funk.rs).
+    let _owner = st.audio_owner.lock().await;
+    crate::funk::may_join_funk(&crate::funk::busy(&st))?;
+    let joining = crate::funk::begin_join(&st);
+    if let Some((old, _)) = crate::funk::current(&st) {
+        // Leaving must succeed locally whatever the server says.
+        let _ = m.voice_leave(&old).await;
+        crate::funk::end_funk(&st);
+    }
+    let (sid, cid, m2) = (server_id.clone(), channel_id.clone(), m.clone());
+    let funk = crate::funk::join_with(
+        server_id.clone(),
+        channel_id.clone(),
+        move || companion_core::AudioRig::open(input, output),
+        |io| async move {
+            let io = VoiceIo { opus_rx: io.opus_rx, play_tx: io.decode_tx, bitrate: io.bitrate };
+            m2.voice_join(&sid, &cid, io).await.map_err(|e| err_string(&e))
+        },
+    )
+    .await?;
+    let session = joining.store(funk);
+    // A session that ended between `voice_join` resolving and the store had
+    // its `Left` stamped as "joining" (ignored): catch it here.
+    if m.voice_channel() != Some((server_id.clone(), channel_id)) {
+        crate::funk::end_funk(&st);
+        return Ok(());
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(TRANSPORT_REPEAT).await;
+        let Some(st) = handle.try_state::<crate::AppState>() else { return };
+        if let Some(udp) = crate::funk::transport_to_repeat(&st, session, &server_id) {
+            let _ = handle.emit(EVENT, ClientEvent::Voice { server_id, ev: VoiceEvent::Transport { udp } });
+        }
+    });
+    Ok(())
+}
+
+/// Async worker: leaves server voice. Always ends the audio locally; a
+/// refusal or an offline server is ignored.
+#[tauri::command]
+pub async fn sg_voice_leave(app: AppHandle) -> Result<(), String> {
+    let st = app_state(&app)?;
+    let m = match mgr(&app).await {
+        Ok(m) => m,
+        Err(e) => {
+            crate::funk::end_funk(&st);
+            return Err(e);
+        }
+    };
+    let server = crate::funk::current(&st).or_else(|| m.voice_channel()).map(|(s, _)| s);
+    if let Some(server) = server {
+        let _ = m.voice_leave(&server).await;
+    }
+    crate::funk::end_funk(&st);
+    Ok(())
+}
+
+/// Async worker: mute / deafen in the running voice session; nothing to do
+/// without one.
+#[tauri::command]
+pub async fn sg_voice_set_state(app: AppHandle, muted: bool, deafened: bool) -> Result<(), String> {
+    state(&app)?;
+    let st = app_state(&app)?;
+    let Some((server, _)) = crate::funk::current(&st) else { return Ok(()) };
+    mgr(&app).await?.voice_set_state(&server, muted, deafened).await.map_err(|e| err_string(&e))
+}
+
+/// `[serverId, channelId]` of the running Funk session (the shell's truth,
+/// not the manager's).
+#[tauri::command]
+pub async fn sg_voice_current(app: AppHandle) -> Result<Option<(String, String)>, String> {
+    state(&app)?;
+    Ok(crate::funk::current(&*app_state(&app)?))
 }
 
 /// Pool + single-flight. Opens a native save dialog, then writes the export
@@ -758,6 +926,34 @@ mod tests {
             sig: "c".into()
         }));
         assert!(!ok(ClientMsg::DeleteChannel { id: "x".repeat(65) }));
+    }
+
+    #[test]
+    fn voice_request_validation() {
+        assert!(valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "c".into(), on: true }));
+        assert!(!valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "".into(), on: true }));
+        assert!(!valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "x".repeat(65), on: false }));
+        assert!(!valid_request(&ClientMsg::VoiceLeave));
+        assert!(!valid_request(&ClientMsg::VoiceKeys { keys: vec![] }));
+        assert!(!valid_request(&ClientMsg::VoiceJoin { channel_id: "c".into(), sid: "00112233aabbccdd".into(), kem_pub: "k".into(), kem_sig: "s".into() }));
+        assert!(!valid_request(&ClientMsg::VoiceSetState { muted: true, deafened: false }));
+        assert!(!valid_request(&ClientMsg::VoiceKeyRequest { from: "u".into() }));
+    }
+
+    #[test]
+    fn voice_join_arguments() {
+        let sid = "ab".repeat(32);
+        assert_eq!(voice_join_args(&sid, "c", None, None), Ok((None, None)));
+        assert_eq!(
+            voice_join_args(&sid, "c", Some(" Mic ".into()), Some("  ".into())),
+            Ok((Some("Mic".into()), None)),
+            "trimmed; blank = default device"
+        );
+        assert_eq!(voice_join_args("nope", "c", None, None), Err("invalid-server-id".into()));
+        assert_eq!(voice_join_args(&sid, "", None, None), Err("invalid-channel-id".into()));
+        assert_eq!(voice_join_args(&sid, &"c".repeat(65), None, None), Err("invalid-channel-id".into()));
+        assert_eq!(voice_join_args(&sid, "c", Some("x".repeat(257)), None), Err("invalid-device".into()));
+        assert_eq!(voice_join_args(&sid, "c", None, Some("x".repeat(257))), Err("invalid-device".into()));
     }
 
     fn view(id: &str, conn: ConnState) -> ServerView {
