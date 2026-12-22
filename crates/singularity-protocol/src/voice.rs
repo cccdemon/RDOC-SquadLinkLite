@@ -8,6 +8,9 @@
 //!   key (`key_c2s` / `key_s2c`), so equal counters never share a nonce.
 //! - Body: one kind byte, then the kind's payload (see [`Body`]).
 //! - Inner frame: `flags[1] (bit0 = e2e) ‖ epoch[4] ‖ counter[4] ‖ sealed`.
+//! - A frame names its target slot: 0 = the sender's channel, 1..=8 one of
+//!   its whisper lists, 9 = the command circle. A bundle entry repeats the
+//!   sender's slot so the listener picks the right key.
 //! - WebSocket fallback: the binary WS message is the body without the
 //!   outer layer.
 //!
@@ -17,12 +20,28 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
+use crate::WhisperKind;
+
 pub const MAX_OPUS_BYTES: usize = 400;
 pub const MAX_DATAGRAM_BYTES: usize = 1200;
 pub const SID_LEN: usize = 8;
 /// sid + ctr + AEAD tag.
 pub const OUTER_OVERHEAD: usize = 8 + 8 + 16;
 pub const TARGET_CHANNEL: u8 = 0;
+pub const TARGET_LIST_FIRST: u8 = 1;
+pub const TARGET_LIST_LAST: u8 = 8;
+/// The command circle: the commanders of the sender's category.
+pub const TARGET_COMMAND: u8 = 9;
+
+/// A whisper list or the command circle.
+pub fn is_whisper_slot(slot: u8) -> bool {
+    (TARGET_LIST_FIRST..=TARGET_COMMAND).contains(&slot)
+}
+
+/// One of the sender's own whisper lists.
+pub fn is_list_slot(slot: u8) -> bool {
+    (TARGET_LIST_FIRST..=TARGET_LIST_LAST).contains(&slot)
+}
 /// X25519 ephemeral public key ‖ ML-KEM-768 ciphertext.
 pub const KEM_CT_LEN: usize = 32 + 1088;
 /// Wrapped 32-byte sender key plus its AEAD tag.
@@ -32,7 +51,7 @@ const TAG_LEN: usize = 16;
 const INNER_HEADER: usize = 1 + 4 + 4;
 const FLAG_E2E: u8 = 0x01;
 const PROBE_PAD: usize = 24;
-const ENTRY_HEADER: usize = 2 + 2;
+const ENTRY_HEADER: usize = 2 + 1 + 2;
 
 const KIND_PROBE: u8 = 0x01;
 const KIND_COOKIE: u8 = 0x02;
@@ -45,6 +64,9 @@ const KIND_BUNDLE: u8 = 0x11;
 
 const KEM_SIG_LABEL: &[u8] = b"subraum-singularity-voice-kem-v1";
 const KEY_SIG_LABEL: &[u8] = b"subraum-singularity-voice-key-v1";
+const WHISPER_KEY_SIG_LABEL: &[u8] = b"subraum-singularity-whisper-key-v1";
+const WHISPER_FRAME_LABEL: &[u8] = b"subraum-singularity-whisper-frame-v1";
+const WRAP_LABEL: &[u8] = b"subraum-singularity-voice-wrap-v1";
 
 /// Packs a key generation and a step within it; ordered by generation first.
 pub fn epoch(gen: u16, step: u16) -> u32 {
@@ -95,7 +117,7 @@ pub enum Body<'a> {
     Ping,
     Pong,
     Frame { target: u8, inner: Inner<'a> },
-    /// Raw entries `speaker[2] ‖ len[2] ‖ inner`; read with [`bundle_entries`].
+    /// Raw entries `speaker[2] ‖ slot[1] ‖ len[2] ‖ inner`; read with [`bundle_entries`].
     Bundle(&'a [u8]),
 }
 
@@ -158,7 +180,7 @@ pub fn encode_body(b: &Body, out: &mut Vec<u8>) {
 }
 
 /// Parses a body. Fixed-size kinds must have exactly their size; the probe
-/// padding must be zero.
+/// padding must be zero; a frame's slot must be one that exists.
 pub fn parse_body(b: &[u8]) -> Option<Body<'_>> {
     let (&kind, rest) = b.split_first()?;
     match kind {
@@ -170,6 +192,9 @@ pub fn parse_body(b: &[u8]) -> Option<Body<'_>> {
         KIND_PONG => rest.is_empty().then_some(Body::Pong),
         KIND_FRAME => {
             let (&target, inner) = rest.split_first()?;
+            if target > TARGET_COMMAND {
+                return None;
+            }
             Some(Body::Frame { target, inner: parse_inner(inner)? })
         }
         KIND_BUNDLE => Some(Body::Bundle(rest)),
@@ -177,23 +202,27 @@ pub fn parse_body(b: &[u8]) -> Option<Body<'_>> {
     }
 }
 
-/// Iterates `(speaker, inner)` over a bundle's entries; stops at the first
-/// malformed entry.
-pub fn bundle_entries(bundle: &[u8]) -> impl Iterator<Item = (u16, Inner<'_>)> {
+/// Iterates `(speaker, slot, inner)` over a bundle's entries; stops at the
+/// first malformed entry (a slot that does not exist is malformed).
+pub fn bundle_entries(bundle: &[u8]) -> impl Iterator<Item = (u16, u8, Inner<'_>)> {
     let mut rest = bundle;
     std::iter::from_fn(move || {
         let parsed = (|| {
             let head = rest.get(..ENTRY_HEADER)?;
             let speaker = u16::from_be_bytes([head[0], head[1]]);
-            let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+            let slot = head[2];
+            if slot > TARGET_COMMAND {
+                return None;
+            }
+            let len = usize::from(u16::from_be_bytes([head[3], head[4]]));
             let end = ENTRY_HEADER.checked_add(len)?;
             let inner = parse_inner(rest.get(ENTRY_HEADER..end)?)?;
-            Some((speaker, inner, end))
+            Some((speaker, slot, inner, end))
         })();
         match parsed {
-            Some((speaker, inner, end)) => {
+            Some((speaker, slot, inner, end)) => {
                 rest = &rest[end..];
-                Some((speaker, inner))
+                Some((speaker, slot, inner))
             }
             None => {
                 rest = &[];
@@ -203,15 +232,15 @@ pub fn bundle_entries(bundle: &[u8]) -> impl Iterator<Item = (u16, Inner<'_>)> {
     })
 }
 
-/// Packs `(speaker, inner bytes)` into as few bodies as possible, each ≤
+/// Packs `(speaker, slot, inner bytes)` into as few bodies as possible, each ≤
 /// `max_body` bytes. Frames are kept in order. An entry that cannot fit even
 /// alone in a body (or whose length does not fit 16 bits) is a caller bug:
 /// it trips a debug assertion and is dropped in release builds. Valid inner
 /// frames are far below that size.
-pub fn pack_bundles<'a>(frames: impl Iterator<Item = (u16, &'a [u8])>, max_body: usize) -> Vec<Vec<u8>> {
+pub fn pack_bundles<'a>(frames: impl Iterator<Item = (u16, u8, &'a [u8])>, max_body: usize) -> Vec<Vec<u8>> {
     let mut bodies = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
-    for (speaker, inner) in frames {
+    for (speaker, slot, inner) in frames {
         let entry = ENTRY_HEADER + inner.len();
         let len = match u16::try_from(inner.len()) {
             // The body also needs its kind byte.
@@ -230,6 +259,7 @@ pub fn pack_bundles<'a>(frames: impl Iterator<Item = (u16, &'a [u8])>, max_body:
             cur.push(KIND_BUNDLE);
         }
         cur.extend_from_slice(&speaker.to_be_bytes());
+        cur.push(slot);
         cur.extend_from_slice(&len.to_be_bytes());
         cur.extend_from_slice(inner);
     }
@@ -406,6 +436,82 @@ pub fn frame_aad(channel_id: &str, sender: &str, sender_sid: &[u8; 8], e2e: bool
     v
 }
 
+fn kind_byte(kind: WhisperKind) -> u8 {
+    match kind {
+        WhisperKind::Direct => 1,
+        WhisperKind::Announce => 2,
+        WhisperKind::Command => 3,
+    }
+}
+
+/// `b"subraum-singularity-whisper-key-v1" ‖ slot ‖ kind ‖ from_sid ‖ to_sid ‖ epoch ‖ len16(kem) ‖ kem ‖ wrapped`
+///
+/// The signed payload of a key message for a whisper target (slot 1..=9).
+/// It names no channel: sender and recipient stand in different ones. The
+/// sender signs the kind the server told it for this recipient; the
+/// recipient verifies with the kind the server announced to it, so a key
+/// signed for another kind does not verify. Total like [`key_sig_payload`]:
+/// `None` for a slot that is no whisper target or for wrong lengths.
+pub fn whisper_key_sig_payload(
+    slot: u8,
+    kind: WhisperKind,
+    from_sid: &[u8; 8],
+    to_sid: &[u8; 8],
+    epoch: u32,
+    kem: Option<&[u8]>,
+    wrapped: &[u8],
+) -> Option<Vec<u8>> {
+    if !is_whisper_slot(slot) {
+        return None;
+    }
+    let kem = match kem {
+        Some(k) if k.len() == KEM_CT_LEN => k,
+        Some(_) => return None,
+        None => &[],
+    };
+    if wrapped.len() != WRAPPED_KEY_LEN {
+        return None;
+    }
+    let kem_len = u16::try_from(kem.len()).ok()?;
+    let mut v = Vec::new();
+    v.extend_from_slice(WHISPER_KEY_SIG_LABEL);
+    v.push(slot);
+    v.push(kind_byte(kind));
+    v.extend_from_slice(from_sid);
+    v.extend_from_slice(to_sid);
+    v.extend_from_slice(&epoch.to_be_bytes());
+    v.extend_from_slice(&kem_len.to_be_bytes());
+    v.extend_from_slice(kem);
+    v.extend_from_slice(wrapped);
+    Some(v)
+}
+
+/// `b"subraum-singularity-whisper-frame-v1" ‖ sender_user_id ‖ 0 ‖ sender_sid ‖ slot ‖ epoch`
+///
+/// The AAD of a whisper frame. The label keeps it apart from every
+/// [`frame_aad`] (which starts with a channel id, a UUID). `sender` must not
+/// contain a 0 byte.
+pub fn whisper_frame_aad(sender: &str, sender_sid: &[u8; 8], slot: u8, epoch: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(WHISPER_FRAME_LABEL.len() + sender.len() + 1 + SID_LEN + 1 + 4);
+    v.extend_from_slice(WHISPER_FRAME_LABEL);
+    v.extend_from_slice(sender.as_bytes());
+    v.push(0);
+    v.extend_from_slice(sender_sid);
+    v.push(slot);
+    v.extend_from_slice(&epoch.to_be_bytes());
+    v
+}
+
+/// `b"subraum-singularity-voice-wrap-v1" ‖ slot`: the HKDF info that derives
+/// the key wrapping sender keys of one slot from a pair key. Every slot has
+/// its own epoch chain, so under one shared wrap key two slots would reuse
+/// the epoch nonce.
+pub fn wrap_info(slot: u8) -> Vec<u8> {
+    let mut v = WRAP_LABEL.to_vec();
+    v.push(slot);
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,7 +564,7 @@ mod tests {
         let inner = Inner { e2e: true, epoch: epoch(2, 7), counter: 11, sealed: &sealed };
         let mut entry = vec![];
         encode_inner(&inner, &mut entry);
-        let bundle = pack_bundles(std::iter::once((3u16, entry.as_slice())), 1000).remove(0);
+        let bundle = pack_bundles(std::iter::once((3u16, 4u8, entry.as_slice())), 1000).remove(0);
         let Some(Body::Bundle(raw)) = parse_body(&bundle) else { panic!() };
         let all = [
             Body::Probe,
@@ -475,7 +581,7 @@ mod tests {
             encode_body(b, &mut v);
             assert_eq!(parse_body(&v).as_ref(), Some(b));
         }
-        assert_eq!(bundle_entries(raw).collect::<Vec<_>>(), vec![(3, inner)]);
+        assert_eq!(bundle_entries(raw).collect::<Vec<_>>(), vec![(3, 4, inner)]);
     }
 
     #[test]
@@ -498,15 +604,15 @@ mod tests {
             encode_inner(&Inner { e2e: true, epoch: epoch(1, 0), counter: 5, sealed: &[0u8; 96] }, &mut v);
             v
         };
-        let frames: Vec<(u16, &[u8])> = (0..99u16).map(|i| (i, inner.as_slice())).collect();
+        let frames: Vec<(u16, u8, &[u8])> = (0..99u16).map(|i| (i, TARGET_CHANNEL, inner.as_slice())).collect();
         let max = MAX_DATAGRAM_BYTES - OUTER_OVERHEAD;
         let bodies = pack_bundles(frames.iter().cloned(), max);
         assert!(bodies.iter().all(|b| b.len() <= max));
-        assert!(bodies.len() <= 11, "99 frames of 105 bytes fit in 11 datagrams, got {}", bodies.len());
+        assert!(bodies.len() <= 11, "99 entries of 110 bytes fit in 11 datagrams, got {}", bodies.len());
         let mut seen = vec![];
         for b in &bodies {
             let Some(Body::Bundle(x)) = parse_body(b) else { panic!() };
-            seen.extend(bundle_entries(x).map(|(s, _)| s));
+            seen.extend(bundle_entries(x).map(|(s, _, _)| s));
         }
         assert_eq!(seen, (0..99).collect::<Vec<u16>>());
     }
@@ -517,15 +623,134 @@ mod tests {
         encode_inner(&Inner { e2e: false, epoch: 1, counter: 1, sealed: &[0u8; 16] }, &mut good);
         let mut b = vec![];
         b.extend(1u16.to_be_bytes());
+        b.push(0);
         b.extend((good.len() as u16).to_be_bytes());
         b.extend(&good);
         b.extend(2u16.to_be_bytes());
+        b.push(0);
         b.extend(500u16.to_be_bytes()); // claims more than is there
         b.extend(&good);
         b.extend(3u16.to_be_bytes());
+        b.push(0);
         b.extend((good.len() as u16).to_be_bytes());
         b.extend(&good);
-        assert_eq!(bundle_entries(&b).map(|(s, _)| s).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(bundle_entries(&b).map(|(s, _, _)| s).collect::<Vec<_>>(), vec![1]);
+    }
+
+    fn entry(speaker: u16, slot: u8, inner: &[u8]) -> Vec<u8> {
+        let mut b = speaker.to_be_bytes().to_vec();
+        b.push(slot);
+        b.extend((inner.len() as u16).to_be_bytes());
+        b.extend(inner);
+        b
+    }
+
+    #[test]
+    fn bundle_round_trip_keeps_the_slot() {
+        let mut inner = vec![];
+        encode_inner(&Inner { e2e: true, epoch: 1, counter: 1, sealed: &[0u8; 16] }, &mut inner);
+        let frames = [(7u16, TARGET_CHANNEL, inner.as_slice()), (300, 3, inner.as_slice()), (9, TARGET_COMMAND, inner.as_slice())];
+        let bodies = pack_bundles(frames.iter().cloned(), 1000);
+        assert_eq!(bodies.len(), 1);
+        let Some(Body::Bundle(raw)) = parse_body(&bodies[0]) else { panic!() };
+        assert_eq!(bundle_entries(raw).map(|(s, slot, _)| (s, slot)).collect::<Vec<_>>(), vec![(7, 0), (300, 3), (9, 9)]);
+        assert_eq!(raw, [entry(7, 0, &inner), entry(300, 3, &inner), entry(9, 9, &inner)].concat());
+    }
+
+    #[test]
+    fn bundle_entry_with_a_bad_slot_stops_the_iteration() {
+        let mut inner = vec![];
+        encode_inner(&Inner { e2e: true, epoch: 1, counter: 1, sealed: &[0u8; 16] }, &mut inner);
+        let b = [entry(1, 2, &inner), entry(2, 10, &inner), entry(3, 0, &inner)].concat();
+        assert_eq!(bundle_entries(&b).map(|(s, _, _)| s).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn frame_with_slot_above_9_is_rejected() {
+        let inner = Inner { e2e: true, epoch: 1, counter: 1, sealed: &[0u8; 16] };
+        for slot in 0..=u8::MAX {
+            let mut v = vec![KIND_FRAME, slot];
+            encode_inner(&inner, &mut v);
+            assert_eq!(parse_body(&v).is_some(), slot <= TARGET_COMMAND, "slot {slot}");
+        }
+        assert!(!is_whisper_slot(0) && is_whisper_slot(1) && is_whisper_slot(9) && !is_whisper_slot(10));
+        assert!(!is_list_slot(0) && is_list_slot(1) && is_list_slot(8) && !is_list_slot(9));
+    }
+
+    #[test]
+    fn whisper_aad_differs_by_slot_sender_sid_and_epoch() {
+        let base = whisper_frame_aad("u1", &[1; 8], 3, 7);
+        assert_each_field_matters(
+            &base,
+            &[
+                whisper_frame_aad("u2", &[1; 8], 3, 7),
+                whisper_frame_aad("u1", &[2; 8], 3, 7),
+                whisper_frame_aad("u1", &[1; 8], 4, 7),
+                whisper_frame_aad("u1", &[1; 8], 3, 8),
+            ],
+        );
+        let mut want = b"subraum-singularity-whisper-frame-v1u1\0".to_vec();
+        want.extend([1u8; 8]);
+        want.push(3);
+        want.extend(7u32.to_be_bytes());
+        assert_eq!(base, want);
+    }
+
+    #[test]
+    fn whisper_and_channel_aad_never_collide() {
+        // A channel AAD starts with a channel id (a server-generated UUID),
+        // a whisper AAD with the label. Even a channel id shaped like the
+        // label gives other bytes: its two separators sit elsewhere.
+        let w = whisper_frame_aad("u", &[1; 8], 1, 0);
+        assert!(w.starts_with(WHISPER_FRAME_LABEL));
+        for e2e in [false, true] {
+            assert_ne!(frame_aad("c", "u", &[1; 8], e2e, 0), w);
+            assert_ne!(frame_aad("subraum-singularity-whisper-frame-v1u", "", &[1; 8], e2e, 0), w);
+        }
+    }
+
+    #[test]
+    fn whisper_key_payload_binds_slot_and_kind() {
+        let kem = [5u8; KEM_CT_LEN];
+        let wrapped = [6u8; WRAPPED_KEY_LEN];
+        let p = |slot, kind, from: u8, to: u8, epoch, kem: Option<&[u8]>| {
+            whisper_key_sig_payload(slot, kind, &[from; 8], &[to; 8], epoch, kem, &wrapped).unwrap()
+        };
+        let base = p(2, WhisperKind::Direct, 1, 2, 9, Some(&kem));
+        assert_each_field_matters(
+            &base,
+            &[
+                p(3, WhisperKind::Direct, 1, 2, 9, Some(&kem)),
+                p(2, WhisperKind::Announce, 1, 2, 9, Some(&kem)),
+                p(2, WhisperKind::Command, 1, 2, 9, Some(&kem)),
+                p(2, WhisperKind::Direct, 3, 2, 9, Some(&kem)),
+                p(2, WhisperKind::Direct, 1, 3, 9, Some(&kem)),
+                p(2, WhisperKind::Direct, 1, 2, 10, Some(&kem)),
+                p(2, WhisperKind::Direct, 1, 2, 9, None),
+            ],
+        );
+        assert!(base.starts_with(b"subraum-singularity-whisper-key-v1\x02\x01"));
+        // Never the bytes of a channel key message.
+        assert_ne!(Some(base), key_sig_payload("c", &[1; 8], &[2; 8], 9, Some(&kem), &wrapped));
+    }
+
+    #[test]
+    fn whisper_key_payload_is_total() {
+        let wrapped = [6u8; WRAPPED_KEY_LEN];
+        let ok = |slot| whisper_key_sig_payload(slot, WhisperKind::Direct, &[1; 8], &[2; 8], 1, None, &wrapped).is_some();
+        assert!(!ok(0) && ok(1) && ok(9) && !ok(10) && !ok(255));
+        assert!(whisper_key_sig_payload(1, WhisperKind::Direct, &[1; 8], &[2; 8], 1, Some(&[0u8; 5]), &wrapped).is_none());
+        assert!(whisper_key_sig_payload(1, WhisperKind::Direct, &[1; 8], &[2; 8], 1, None, &wrapped[1..]).is_none());
+        assert!(whisper_key_sig_payload(1, WhisperKind::Direct, &[1; 8], &[2; 8], 1, None, &[]).is_none());
+    }
+
+    #[test]
+    fn wrap_info_differs_per_slot() {
+        let all: Vec<Vec<u8>> = (0..=TARGET_COMMAND).map(wrap_info).collect();
+        for (i, a) in all.iter().enumerate() {
+            assert!(a.starts_with(b"subraum-singularity-voice-wrap-v1"));
+            assert!(all.iter().skip(i + 1).all(|b| b != a));
+        }
     }
 
     #[test]
@@ -674,7 +899,7 @@ mod tests {
     #[should_panic(expected = "cannot fit")]
     fn pack_bundles_flags_an_entry_that_cannot_fit_in_debug_builds() {
         let inner = [0u8; 200];
-        let _ = pack_bundles(std::iter::once((1u16, &inner[..])), 100);
+        let _ = pack_bundles(std::iter::once((1u16, 0u8, &inner[..])), 100);
     }
 
     #[test]
