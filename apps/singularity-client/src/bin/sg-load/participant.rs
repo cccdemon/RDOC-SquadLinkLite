@@ -196,6 +196,7 @@ pub async fn run(
                 Err(e) => break Err(format!("connection lost: {e}")),
                 Ok(Incoming::Voice(b)) => driver.on_ws_body(&b),
                 Ok(Incoming::Msg(m)) => {
+                    let m = *m;
                     if let ServerMsg::Error { req: Some(JOIN_REQ), code, text } = &m {
                         break Err(format!("voice join refused: {code} ({text})"));
                     }
@@ -295,9 +296,12 @@ async fn leave_server(sock: &mut Socket, req: u32) -> Result<(), String> {
         match tokio::time::timeout_at(deadline, sock.recv_any()).await {
             Err(_) => return Err("no answer".into()),
             Ok(Err(e)) => return Err(e.to_string()),
-            Ok(Ok(Incoming::Msg(ServerMsg::Ok { req: r }))) if r == req => return Ok(()),
-            Ok(Ok(Incoming::Msg(ServerMsg::Error { req: Some(r), code, text }))) if r == req => return Err(format!("{code} ({text})")),
-            Ok(Ok(_)) => {}
+            Ok(Ok(Incoming::Msg(m))) => match *m {
+                ServerMsg::Ok { req: r } if r == req => return Ok(()),
+                ServerMsg::Error { req: Some(r), code, text } if r == req => return Err(format!("{code} ({text})")),
+                _ => {}
+            },
+            Ok(Ok(Incoming::Voice(_))) => {}
         }
     }
 }

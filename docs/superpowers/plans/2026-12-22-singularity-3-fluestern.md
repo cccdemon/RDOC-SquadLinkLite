@@ -332,6 +332,8 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 - `server_cannot_open_a_tapped_whisper` moved to **Task 10** (client crate, real keys): in the server crate a fake client makes it a tautology. Here: `a_whisper_is_tapped_with_its_slot_and_adds_no_secret` (`TappedFrame.slot`, E2E flag, no secret issued).
 - Also from the security review, already in: per-connection queue bound (`hub::CONN_QUEUE_MAX`), no owner code at start (`Running::new_owner_code`).
 
+**Before Task 8 (done 2026-12-22):** the client crate compiles against protocol 3 again with slot-0 stop-gaps: `VoiceCore` ignores `VoiceKey`/`VoiceKeyRequested` of slots 1..=9 and skips bundle entries with a slot ≠ 0; every key message and request it sends carries `slot: 0`. `conn::Incoming::Msg` is boxed (clippy, `ServerMsg` grew). `cargo test --locked -p singularity-protocol -p subraum-singularity -p singularity-client` is green: 46, 267 + 4, 225 + 24 (sg-load, which also settles Task 4's deferred load check at test scale). The wrap key is still the pair key itself; Task 8 changes that for every slot.
+
 ### Task 8: Client — key ring with one chain per target
 
 **Files:**

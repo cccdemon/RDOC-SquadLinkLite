@@ -744,6 +744,7 @@ mod tests {
                         Err(_) => return,
                         Ok(Incoming::Voice(b)) => driver.on_ws_body(&b),
                         Ok(Incoming::Msg(m)) => {
+                            let m = *m;
                             if let ServerMsg::VoiceJoined { session, .. } = &m {
                                 *s2.lock().unwrap() = Some(session.clone());
                             }

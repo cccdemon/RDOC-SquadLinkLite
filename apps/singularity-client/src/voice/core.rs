@@ -328,8 +328,10 @@ impl VoiceCore {
             // may be replaced by a later `MemberUpserted`, her session not.
             ServerMsg::MemberLeft { user_id } => self.peer_left(user_id, now, &mut out),
             ServerMsg::VoiceSecret { secret } => self.install_secret(secret, now),
-            ServerMsg::VoiceKey { from, epoch, kem, wrapped, sig } => self.take_key(from, *epoch, kem.as_deref(), wrapped, sig, now),
-            ServerMsg::VoiceKeyRequested { by } => {
+            // Whisper slots (1..=9) are not handled yet: their keys and
+            // requests fall through to the catch-all and are ignored.
+            ServerMsg::VoiceKey { from, slot: TARGET_CHANNEL, epoch, kem, wrapped, sig } => self.take_key(from, *epoch, kem.as_deref(), wrapped, sig, now),
+            ServerMsg::VoiceKeyRequested { by, slot: TARGET_CHANNEL } => {
                 let due = self.ring.mode()
                     && self.peers.get(by).is_some_and(|p| {
                         p.e2e_ok && p.last_answer.is_none_or(|t| now.saturating_duration_since(t) >= KEY_ANSWER_INTERVAL)
@@ -378,7 +380,11 @@ impl VoiceCore {
         let Some(Body::Bundle(entries)) = parse_body(body) else {
             return out;
         };
-        for (speaker, inner) in bundle_entries(entries) {
+        for (speaker, slot, inner) in bundle_entries(entries) {
+            // A whisper frame is never opened with a channel key.
+            if slot != TARGET_CHANNEL {
+                continue;
+            }
             match self.ring.open(speaker, &inner, now) {
                 Ok((user, opus)) => self.opened(&user, inner.e2e, inner.epoch, inner.counter, opus, now, &mut out),
                 Err(OpenError::NoKey) => {
@@ -423,7 +429,7 @@ impl VoiceCore {
                         out.push(Out::Event(VoiceEvent::KeyMissing { user_id: user.clone(), missing: true }));
                     }
                     if e2e && p.e2e_ok {
-                        out.push(Out::Control(ClientMsg::VoiceKeyRequest { from: user.clone() }));
+                        out.push(Out::Control(ClientMsg::VoiceKeyRequest { from: user.clone(), slot: TARGET_CHANNEL }));
                     }
                 }
             }
@@ -992,13 +998,13 @@ mod tests {
                             continue;
                         }
                         if let Some(n) = self.nodes.iter_mut().find(|n| n.user == k.to) {
-                            n.inbox.push_back(ServerMsg::VoiceKey { from: from.clone(), epoch: k.epoch, kem: k.kem, wrapped: k.wrapped, sig: k.sig });
+                            n.inbox.push_back(ServerMsg::VoiceKey { from: from.clone(), slot: 0, epoch: k.epoch, kem: k.kem, wrapped: k.wrapped, sig: k.sig });
                         }
                     }
                 }
-                ClientMsg::VoiceKeyRequest { from: target } => {
+                ClientMsg::VoiceKeyRequest { from: target, slot: 0 } => {
                     if let Some(n) = self.nodes.iter_mut().find(|n| n.user == target) {
-                        n.inbox.push_back(ServerMsg::VoiceKeyRequested { by: from });
+                        n.inbox.push_back(ServerMsg::VoiceKeyRequested { by: from, slot: 0 });
                     }
                 }
                 other => panic!("unexpected control message {other:?}"),
@@ -1021,7 +1027,7 @@ mod tests {
                 if self.drop_frame.as_ref().is_some_and(|d| d(&from, &to, *n)) {
                     continue;
                 }
-                for b in pack_bundles(std::iter::once((idx, ib.as_slice())), MAX_BODY) {
+                for b in pack_bundles(std::iter::once((idx, 0u8, ib.as_slice())), MAX_BODY) {
                     let out = self.nodes[j].core.on_body(&b, self.t);
                     self.nodes[j].pending.extend(out);
                 }
@@ -1103,7 +1109,7 @@ mod tests {
     }
 
     fn voice_state(user: &str, channel: Option<&str>) -> ServerMsg {
-        let state = channel.map(|c| VoiceStateInfo { user_id: user.into(), channel_id: c.into(), muted: false, deafened: false });
+        let state = channel.map(|c| VoiceStateInfo { user_id: user.into(), channel_id: c.into(), muted: false, deafened: false, commander: false });
         ServerMsg::VoiceState { user_id: user.into(), state }
     }
 
@@ -1208,7 +1214,7 @@ mod tests {
         net.swallow = None;
         net.run(ms(200), &["a"]);
         assert_eq!(net.key_missing("b", "a"), [true, false]);
-        assert!(net.node("b").controls.contains(&ClientMsg::VoiceKeyRequest { from: "a".into() }));
+        assert!(net.node("b").controls.contains(&ClientMsg::VoiceKeyRequest { from: "a".into(), slot: 0 }));
         net.all_hear_all();
     }
 
@@ -1341,7 +1347,7 @@ mod tests {
             assert!(!net.keys_from(n).iter().any(|m| m.iter().any(|k| k.to == "c")), "{n} sent a key to c");
         }
         net.run(ms(4000), &["a", "c"]);
-        assert!(net.node("c").controls.contains(&ClientMsg::VoiceKeyRequest { from: "a".into() }));
+        assert!(net.node("c").controls.contains(&ClientMsg::VoiceKeyRequest { from: "a".into(), slot: 0 }));
         assert!(!net.key_log.iter().any(|(f, m)| f != "c" && m.iter().any(|k| k.to == "c")), "requests from c are not answered");
         assert!(!net.node("a").plays.iter().any(|(u, _)| u == "c"), "c's own keys are not taken");
         assert_eq!(net.key_missing("a", "c"), [true], "reported once");
@@ -1356,7 +1362,7 @@ mod tests {
         assert!(n.core.ring.key_for(&n.identity, "c", t).is_empty());
         assert!(!n.core.ring.key_for(&n.identity, "b", t).is_empty());
         // ... and chunking drops anything addressed to c.
-        let k = |to: &str| VoiceKeyOut { to: to.into(), epoch: 1, kem: None, wrapped: String::new(), sig: String::new() };
+        let k = |to: &str| VoiceKeyOut { to: to.into(), slot: 0, epoch: 1, kem: None, wrapped: String::new(), sig: String::new() };
         assert_eq!(n.core.chunk(vec![k("c"), k("b")]), [Out::Control(ClientMsg::VoiceKeys { keys: vec![k("b")] })]);
     }
 
@@ -1404,7 +1410,7 @@ mod tests {
         net.swallow = Some(("c".into(), "b".into()));
         net.run(ms(4500), &["c"]);
         assert_eq!(net.key_missing("b", "c"), [true]);
-        assert!(net.node("b").controls.contains(&ClientMsg::VoiceKeyRequest { from: "c".into() }));
+        assert!(net.node("b").controls.contains(&ClientMsg::VoiceKeyRequest { from: "c".into(), slot: 0 }));
     }
 
     #[test]
@@ -1440,7 +1446,7 @@ mod tests {
         let ask = |net: &mut Net, at: Instant| {
             let sign_pubs = net.sign_pubs.clone();
             let n = net.node("a");
-            n.core.on_server(&n.identity, &ServerMsg::VoiceKeyRequested { by: "b".into() }, &|u| sign_pubs.get(u).copied(), at)
+            n.core.on_server(&n.identity, &ServerMsg::VoiceKeyRequested { by: "b".into(), slot: 0 }, &|u| sign_pubs.get(u).copied(), at)
         };
         let keys_to_b = |out: &[Out]| out.iter().any(|o| matches!(o, Out::Control(ClientMsg::VoiceKeys { keys }) if keys.iter().any(|k| k.to == "b")));
         assert!(keys_to_b(&ask(&mut net, t)));
@@ -1450,7 +1456,7 @@ mod tests {
         // Requests from someone who is not a peer are ignored.
         let sign_pubs = net.sign_pubs.clone();
         let n = net.node("a");
-        assert!(n.core.on_server(&n.identity, &ServerMsg::VoiceKeyRequested { by: "x".into() }, &|u| sign_pubs.get(u).copied(), t).is_empty());
+        assert!(n.core.on_server(&n.identity, &ServerMsg::VoiceKeyRequested { by: "x".into(), slot: 0 }, &|u| sign_pubs.get(u).copied(), t).is_empty());
     }
 
     #[test]
@@ -1471,7 +1477,7 @@ mod tests {
 
     #[test]
     fn chunking_splits_at_24_and_never_repeats_a_recipient() {
-        let key = |to: &str| VoiceKeyOut { to: to.into(), epoch: 1, kem: None, wrapped: String::new(), sig: String::new() };
+        let key = |to: &str| VoiceKeyOut { to: to.into(), slot: 0, epoch: 1, kem: None, wrapped: String::new(), sig: String::new() };
         let mut keys: Vec<VoiceKeyOut> = (0..30).map(|i| key(&format!("p{i}"))).collect();
         keys.insert(1, key("p0"));
         let out = chunk(keys, |_| true);
@@ -1559,7 +1565,7 @@ mod tests {
         encode_inner(&inner, &mut ib);
         let idx = net.node("a").info.index;
         let t = net.t;
-        for b in pack_bundles(std::iter::once((idx, ib.as_slice())), MAX_BODY) {
+        for b in pack_bundles(std::iter::once((idx, 0u8, ib.as_slice())), MAX_BODY) {
             assert!(net.node("b").core.on_body(&b, t).is_empty());
         }
         net.run(ms(200), &[]);
@@ -1577,8 +1583,8 @@ mod tests {
         let mut probe = Vec::new();
         encode_body(&Body::Probe, &mut probe);
         garbage.push(probe);
-        garbage.extend(pack_bundles(std::iter::once((999u16, ib.as_slice())), MAX_BODY));
-        let mut truncated = pack_bundles(std::iter::once((net.node("a").info.index, ib.as_slice())), MAX_BODY).remove(0);
+        garbage.extend(pack_bundles(std::iter::once((999u16, 0u8, ib.as_slice())), MAX_BODY));
+        let mut truncated = pack_bundles(std::iter::once((net.node("a").info.index, 0u8, ib.as_slice())), MAX_BODY).remove(0);
         truncated.pop();
         garbage.push(truncated);
         let mut seed = 0x9e37_79b9u32;
@@ -1620,10 +1626,10 @@ mod tests {
         let good = net.keys_from("a")[0][0].clone();
         assert_eq!(good.to, "b");
         let bad = [
-            ServerMsg::VoiceKey { from: "a".into(), epoch: good.epoch, kem: Some("!!".into()), wrapped: good.wrapped.clone(), sig: good.sig.clone() },
-            ServerMsg::VoiceKey { from: "a".into(), epoch: good.epoch, kem: good.kem.clone(), wrapped: B64.encode([0u8; 47]), sig: good.sig.clone() },
-            ServerMsg::VoiceKey { from: "a".into(), epoch: good.epoch, kem: good.kem.clone(), wrapped: good.wrapped.clone(), sig: B64.encode([0u8; 63]) },
-            ServerMsg::VoiceKey { from: "x".into(), epoch: good.epoch, kem: good.kem.clone(), wrapped: good.wrapped.clone(), sig: good.sig.clone() },
+            ServerMsg::VoiceKey { from: "a".into(), slot: 0, epoch: good.epoch, kem: Some("!!".into()), wrapped: good.wrapped.clone(), sig: good.sig.clone() },
+            ServerMsg::VoiceKey { from: "a".into(), slot: 0, epoch: good.epoch, kem: good.kem.clone(), wrapped: B64.encode([0u8; 47]), sig: good.sig.clone() },
+            ServerMsg::VoiceKey { from: "a".into(), slot: 0, epoch: good.epoch, kem: good.kem.clone(), wrapped: good.wrapped.clone(), sig: B64.encode([0u8; 63]) },
+            ServerMsg::VoiceKey { from: "x".into(), slot: 0, epoch: good.epoch, kem: good.kem.clone(), wrapped: good.wrapped.clone(), sig: good.sig.clone() },
         ];
         for m in bad {
             net.deliver("b", m);
@@ -1631,7 +1637,7 @@ mod tests {
         net.speak("a");
         assert!(!net.node("b").plays.iter().any(|(u, _)| u == "a"));
         // The genuine message is.
-        net.deliver("b", ServerMsg::VoiceKey { from: "a".into(), epoch: good.epoch, kem: good.kem, wrapped: good.wrapped, sig: good.sig });
+        net.deliver("b", ServerMsg::VoiceKey { from: "a".into(), slot: 0, epoch: good.epoch, kem: good.kem, wrapped: good.wrapped, sig: good.sig });
         net.all_hear_all();
     }
 
@@ -1882,7 +1888,7 @@ mod tests {
             ServerMsg::VoicePeerJoined { peer: info.clone() },
             ServerMsg::VoicePeerLeft { user_id: "a".into() },
             ServerMsg::VoiceSecret { secret: VoiceSecretInfo { epoch: epoch(5, 0), secret: B64.encode([1u8; 32]) } },
-            ServerMsg::VoiceKeyRequested { by: "a".into() },
+            ServerMsg::VoiceKeyRequested { by: "a".into(), slot: 0 },
             ServerMsg::VoiceModeChanged { channel_id: CH.into(), e2e: true, by: OP.into() },
             ServerMsg::ChannelUpserted { channel: channel(true) },
         ];

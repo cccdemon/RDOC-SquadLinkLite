@@ -2052,6 +2052,7 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                         }
                     }
                     Ok(Incoming::Msg(msg)) => {
+                        let msg = *msg;
                         last_rx = Instant::now();
                         let consumed = voice_message(&msg, voice, shared, &mut outbox);
                         let mut sent = true;
@@ -2551,7 +2552,7 @@ mod tests {
             ClientMsg::VoiceLeave,
             ClientMsg::VoiceSetState { muted: true, deafened: false },
             ClientMsg::VoiceKeys { keys: vec![] },
-            ClientMsg::VoiceKeyRequest { from: "u".into() },
+            ClientMsg::VoiceKeyRequest { from: "u".into(), slot: 0 },
         ] {
             assert!(matches!(t.m.request(&id, msg).await, Err(SgError::Other(s)) if s == "not allowed"));
         }
@@ -3802,8 +3803,8 @@ mod tests {
             ServerMsg::VoicePeerJoined { peer },
             ServerMsg::VoicePeerLeft { user_id: "p".into() },
             ServerMsg::VoiceSecret { secret },
-            ServerMsg::VoiceKey { from: "p".into(), epoch: 1, kem: None, wrapped: "w".into(), sig: "s".into() },
-            ServerMsg::VoiceKeyRequested { by: "p".into() },
+            ServerMsg::VoiceKey { from: "p".into(), slot: 0, epoch: 1, kem: None, wrapped: "w".into(), sig: "s".into() },
+            ServerMsg::VoiceKeyRequested { by: "p".into(), slot: 0 },
             ServerMsg::VoiceModeChanged { channel_id: "c".into(), e2e: true, by: "p".into() },
             ServerMsg::VoiceEnded { reason: "superseded".into() },
         ];
@@ -3847,6 +3848,7 @@ mod tests {
             roles: vec![],
             members: vec![],
             voice: vec![],
+            whisper_blocks: vec![],
         };
         let shared = Shared {
             server_id: "sid".into(),
@@ -4033,7 +4035,7 @@ mod tests {
             ServerMsg::VoiceEnded { reason: "channel-deleted".into() },
             ServerMsg::VoicePeerLeft { user_id: "p".into() },
             ServerMsg::VoiceSecret { secret: singularity_protocol::VoiceSecretInfo { epoch: 9, secret: B64.encode([3u8; 32]) } },
-            ServerMsg::VoiceKeyRequested { by: "p".into() },
+            ServerMsg::VoiceKeyRequested { by: "p".into(), slot: 0 },
         ];
         for m in &stale {
             assert!(voice_message(m, &mut voice, &shared, &mut outbox), "{m:?}");
