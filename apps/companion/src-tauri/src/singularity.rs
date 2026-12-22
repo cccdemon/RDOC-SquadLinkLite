@@ -256,6 +256,7 @@ fn err_string(e: &SgError) -> String {
         SgError::AlreadyMember => "already-member".into(),
         SgError::Offline => "offline".into(),
         SgError::Timeout => "timeout".into(),
+        SgError::VoiceBusy => "voice-busy".into(),
         SgError::Other(text) if text == "join expired" => "join-expired".into(),
         SgError::Other(text) => format!("error:{text}"),
     }
@@ -667,6 +668,7 @@ mod tests {
         assert_eq!(err_string(&SgError::AlreadyMember), "already-member");
         assert_eq!(err_string(&SgError::Offline), "offline");
         assert_eq!(err_string(&SgError::Timeout), "timeout");
+        assert_eq!(err_string(&SgError::VoiceBusy), "voice-busy");
         assert_eq!(err_string(&SgError::Other("join expired".into())), "join-expired");
         assert_eq!(err_string(&SgError::Other("unknown server".into())), "error:unknown server");
     }
@@ -697,6 +699,7 @@ mod tests {
             ClientEvent::View { view: view.clone() },
             ClientEvent::Delta { server_id: "s".into(), msg: ServerMsg::Ok { req: 1 } },
             ClientEvent::Removed { server_id: "s".into() },
+            ClientEvent::Voice { server_id: "s".into(), ev: singularity_client::voice::VoiceEvent::Left { reason: "left".into() } },
         ];
         let mut all: Vec<String> = events.iter().map(|e| serde_json::to_string(e).unwrap()).collect();
         all.push(serde_json::to_string(&view).unwrap());
