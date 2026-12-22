@@ -146,6 +146,7 @@ Number"-Stil), erkennt einen Mann-in-der-Mitte, auch wenn der Server feindlich w
 | `PUBLIC_BASE` / `PUBLIC_WS` | Öffentliche URLs für Share-Links + zurückgegebene ws-URL. |
 | `TURN_SECRET` / `TURN_URLS` | optionale coturn-Creds (NAT-Relay-Fallback; im Client opt-in). |
 | `EXTRA_CORS_ORIGINS` | zusätzliche erlaubte Origins (kommagetrennt). |
+| `TRUSTED_PROXIES` | IPs/CIDRs (kommagetrennt), deren `X-Forwarded-For` geglaubt wird; Loopback gilt immer. **Hinter einem Proxy vor einem Docker-Port nötig** (der Container sieht das Bridge-Gateway): sonst teilen sich alle Nutzer ein IP-Limit. Nur die eine Proxy-Adresse eintragen, kein ganzes privates Netz. Ungültiger Eintrag = Startfehler. |
 | `TLS_CERT` / `TLS_KEY` | Pfade für das selbstsignierte Zertifikat + Key (Default `init-cert.pem` / `init-key.pem` im Arbeitsverzeichnis). Werden beim ersten Start erzeugt und **behalten**, damit der gepinnte Fingerprint stabil bleibt. |
 | `TLS_SAN` | zusätzliche SANs für dieses Zertifikat (kommagetrennt; `localhost` und `127.0.0.1` sind immer drin). |
 | `DOWNLOADS_DIR` | Installer-Spiegel für `/get` (Default `/srv/downloads/subraum`; gefüllt von `deploy/pull-installer.sh`). |

@@ -28,6 +28,14 @@ services:
       # Public URLs used to build share links + the ws URL returned on join.
       - PUBLIC_BASE=https://subraum.cc
       - PUBLIC_WS=wss://subraum.cc/ws
+      # The host's Caddy reaches this container through the published port, so
+      # the peer init sees is the Docker bridge gateway, not loopback. Without
+      # that address here X-Forwarded-For is ignored and ALL clients share one
+      # rate-limit budget. Put exactly the gateway in .env (never a whole
+      # private range):
+      #   docker network inspect deploy_default -f '{{(index .IPAM.Config 0).Gateway}}'
+      # An invalid entry is a start error.
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
       # Where pull-installer.sh writes manifest.json (the /get download page).
       - DOWNLOADS_DIR=/srv/downloads/subraum
     # Read-only view of the Caddy download folder so /get can list artifacts +
