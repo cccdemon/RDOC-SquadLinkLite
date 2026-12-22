@@ -85,6 +85,10 @@ fn main() -> ExitCode {
     }
 }
 
+/// Logged at start while the server has no owner. The code itself goes to
+/// the terminal of whoever runs the subcommand, never into the service log.
+const NO_OWNER_HINT: &str = "no owner yet: run `subraum-singularity owner-code` on this host to get a one-time code";
+
 fn run(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Serve => serve(),
@@ -140,8 +144,8 @@ fn serve() -> Result<()> {
         if let Some(fp) = &run.cert_sha256 {
             tracing::info!("TLS fingerprint (SHA-256): {fp}");
         }
-        if let Some(code) = &run.owner_code {
-            tracing::info!("OWNER CODE: {code}");
+        if run.needs_owner {
+            tracing::info!("{NO_OWNER_HINT}");
         }
         let failed = tokio::select! {
             _ = wait_for_shutdown() => None,

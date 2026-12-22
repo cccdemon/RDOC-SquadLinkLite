@@ -43,32 +43,19 @@ docker compose logs singularity | grep "TLS fingerprint"
 
 ## Besitzer werden
 
-Solange der Server keinen Besitzer hat, schreibt er beim Start einen
-einmaligen Code ins Log:
-
-```sh
-docker compose logs singularity | grep "OWNER CODE"
-# OWNER CODE: 7KQ4-M2XD-9WTE
-```
-
-Wer sich zuerst registriert und diesen Code im Client eingibt, wird Besitzer
-(alle Rechte). Der Code gilt einmal. Ist schon ein Besitzer da, erzeugt ein
-Neustart keinen neuen Code.
-
-**Solange es keinen Besitzer gibt, erzeugt jeder Neustart einen NEUEN Code und
-macht den vorigen ungültig.** `grep "OWNER CODE"` zeigt dann mehrere Zeilen;
-gültig ist nur die letzte:
-
-```sh
-docker compose logs singularity | grep "OWNER CODE" | tail -1
-```
-
-Einen **neuen Code** (zusätzlicher Besitzer, oder der alte ging verloren)
-gibt es auf Abruf, auch bei laufendem Server:
+Der Server schreibt den Besitzer-Code **nicht** ins Log. Solange es keinen
+Besitzer gibt, steht beim Start nur ein Hinweis dort. Den einmaligen Code
+holst du auf dem Host ab, auch bei laufendem Server:
 
 ```sh
 docker compose exec singularity subraum-singularity owner-code
+# 7KQ4-M2XD-9WTE
 ```
+
+Wer registriert ist und diesen Code im Client eingibt, wird Besitzer (alle
+Rechte). Der Code gilt einmal. Jeder Aufruf erzeugt einen neuen Code und
+macht den vorigen ungültig; ein Neustart des Servers ändert ihn nicht. Auf
+demselben Weg gibt es später einen Code für einen weiteren Besitzer.
 
 ## Erste Einladung
 

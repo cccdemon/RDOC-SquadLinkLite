@@ -2491,7 +2491,7 @@ mod tests {
         let (run, _sd) = server(false).await;
         let mut t = unlocked().await;
         let id = join(&mut t, &run, "Deimos").await;
-        let code = run.owner_code.clone().unwrap();
+        let code = run.new_owner_code().await.unwrap();
         assert!(matches!(t.m.request(&id, ClientMsg::ClaimOwner { code }).await, Ok(ServerMsg::Ok { .. })));
         assert!(matches!(t.m.request(&id, ClientMsg::CreateCategory { name: "Einsatz".into() }).await, Ok(ServerMsg::Ok { .. })));
         let ev = wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::CategoryUpserted { .. }, .. })).await;
@@ -2522,7 +2522,7 @@ mod tests {
         let (run, _sd) = server(false).await;
         let mut a = unlocked().await;
         let id = join(&mut a, &run, "A").await;
-        a.m.request(&id, ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await.unwrap();
+        a.m.request(&id, ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await.unwrap();
         let mut b = unlocked().await;
         join(&mut b, &run, "B").await;
         match b.m.request(&id, ClientMsg::CreateCategory { name: "X".into() }).await {
@@ -2568,7 +2568,7 @@ mod tests {
         let run = server_at(sd.path(), port, false).await;
         let mut t = unlocked().await;
         let id = join(&mut t, &run, "Deimos").await;
-        t.m.request(&id, ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await.unwrap();
+        t.m.request(&id, ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await.unwrap();
         t.m.request(&id, ClientMsg::CreateCategory { name: "Bleibt".into() }).await.unwrap();
         run.shutdown().await;
         wait_for(&mut t.rx, 5, offline).await;
@@ -2691,7 +2691,7 @@ mod tests {
         let (run, _sd) = server(false).await;
         let mut owner = unlocked().await;
         let id = join(&mut owner, &run, "Owner").await;
-        owner.m.request(&id, ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await.unwrap();
+        owner.m.request(&id, ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await.unwrap();
         let mut t = unlocked().await;
         join(&mut t, &run, "Leaver").await;
         let me = t.m.state()[0].user_id.clone();
@@ -2709,7 +2709,7 @@ mod tests {
         let (run, _sd) = server(false).await;
         let mut t = unlocked().await;
         let id = join(&mut t, &run, "Owner").await;
-        t.m.request(&id, ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await.unwrap();
+        t.m.request(&id, ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await.unwrap();
         match t.m.leave(&id).await {
             Err(SgError::Server { code, .. }) => assert_eq!(code, "last-owner"),
             other => panic!("{other:?}"),
@@ -3295,7 +3295,7 @@ mod tests {
     /// Claims the owner role on `id` (first member) and creates one voice
     /// channel per name; returns their ids.
     async fn voice_channels(t: &mut T, run: &Running, id: &str, names: &[&str]) -> Vec<String> {
-        t.m.request(id, ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await.unwrap();
+        t.m.request(id, ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await.unwrap();
         t.m.request(id, ClientMsg::CreateCategory { name: "Funk".into() }).await.unwrap();
         let ev = wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::CategoryUpserted { .. }, .. })).await;
         let ClientEvent::Delta { msg: ServerMsg::CategoryUpserted { category }, .. } = ev else { unreachable!() };

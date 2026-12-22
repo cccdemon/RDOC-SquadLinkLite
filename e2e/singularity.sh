@@ -97,9 +97,14 @@ echo "== server =="
 "$DOCKER" volume create "$VAULT" >/dev/null
 "$DOCKER" run -d --name "$SRV" --network "$NET" --network-alias sg-server \
   -v "$DATA:/data" -e DATA_KEY="$KEY_A" -e TLS_SAN=sg-server "$SERVER_IMG" >/dev/null
-OWNER_CODE=$(wait_log "$SRV" 'OWNER CODE: [A-Z0-9-]+' 20 | sed 's/^OWNER CODE: //')
 FP=$(wait_log "$SRV" 'TLS fingerprint \(SHA-256\): [0-9a-fA-F]+' 20 | sed 's/^.*: //')
-[ -n "$OWNER_CODE" ] && [ -n "$FP" ] || fail "no owner code or fingerprint in the server log"
+[ -n "$FP" ] || fail "no fingerprint in the server log"
+# The owner code comes from the subcommand only; the service log never has one.
+OWNER_CODE=$("$DOCKER" exec "$SRV" subraum-singularity owner-code | tr -d '[:space:]')
+[ -n "$OWNER_CODE" ] || fail "no owner code"
+if "$DOCKER" logs "$SRV" 2>&1 | grep -qF -e 'OWNER CODE' -e "$OWNER_CODE"; then
+  fail "the server log contains an owner code"
+fi
 INVITE=$("$DOCKER" exec "$SRV" subraum-singularity invite | tr -d '[:space:]')
 [ -n "$INVITE" ] || fail "no invite code"
 

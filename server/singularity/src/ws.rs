@@ -1802,12 +1802,33 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn owner_code_is_generated_only_without_owner() {
-        let (run, _d) = spawn(None).await;
-        let code = run.owner_code.clone().expect("fresh server has no owner");
-        assert_eq!(code.len(), 14);
+    async fn a_start_mints_no_owner_code_and_keeps_a_fetched_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(config(&dir, None)).await.unwrap();
+        assert!(run.needs_owner, "fresh server has no owner");
         let (_c, ch) = hello(&run).await;
         assert!(!ch.has_owner);
+        // The operator fetches a code, then the server restarts before it is
+        // used: the code still works, the start did not replace it.
+        let code = run.new_owner_code().await.unwrap();
+        assert_eq!(code.len(), 14);
+        let (a, a_id) = member(&run, "A").await;
+        let sign = a.sign.clone();
+        run.shutdown().await;
+        let run = start(config(&dir, None)).await.unwrap();
+        assert!(run.needs_owner);
+        let (mut a, reply) = login(&run, &sign, &a_id).await;
+        assert!(matches!(reply, ServerMsg::Welcome { .. }), "{reply:?}");
+        let req = a.send(ClientMsg::ClaimOwner { code: code.clone() }).await;
+        ok(&mut a, req).await;
+        assert!(matches!(a.next().await, ServerMsg::MemberUpserted { .. }));
+        // Once, and with an owner the next start asks for none.
+        let req = a.send(ClientMsg::ClaimOwner { code }).await;
+        assert!(matches!(a.next().await, ServerMsg::Error { req: r, .. } if r == Some(req)));
+        run.shutdown().await;
+        let run = start(config(&dir, None)).await.unwrap();
+        assert!(!run.needs_owner);
+        run.shutdown().await;
     }
 
     #[tokio::test]
@@ -1990,7 +2011,7 @@ pub(crate) mod tests {
         let (mut o, oid) = member(run, "Owner").await;
         let (mut m, mid) = member(run, "Member").await;
         assert!(matches!(o.next().await, ServerMsg::MemberUpserted { .. }), "the owner sees the member arrive");
-        let code = run.owner_code.clone().expect("fresh server");
+        let code = run.new_owner_code().await.unwrap();
         let req = o.send(ClientMsg::ClaimOwner { code }).await;
         ok(&mut o, req).await;
         for c in [&mut o, &mut m] {
@@ -2037,7 +2058,7 @@ pub(crate) mod tests {
         let (mut a, a_id) = member(&run, "A").await;
         let (mut b, _) = member(&run, "B").await;
         assert!(matches!(a.next().await, ServerMsg::MemberUpserted { .. }));
-        let code = run.owner_code.clone().unwrap();
+        let code = run.new_owner_code().await.unwrap();
         let req = a.send(ClientMsg::ClaimOwner { code: code.clone() }).await;
         assert_eq!(a.next().await, ServerMsg::Ok { req }, "the reply comes first");
         for c in [&mut a, &mut b] {
@@ -2126,7 +2147,7 @@ pub(crate) mod tests {
         }
         let (mut c, ch) = hello(&run).await;
         assert_eq!(code_of(&c.register(&ch, "nope", None, "X").await), ERR_TOO_MANY_ATTEMPTS);
-        let req = a.send(ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await;
+        let req = a.send(ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await;
         assert_eq!(err_code(&a.next().await, req), ERR_TOO_MANY_ATTEMPTS);
         a.expect_closed().await;
     }
@@ -2646,7 +2667,7 @@ pub(crate) mod tests {
         drop((o, m));
 
         let run2 = start(config(&dir, None)).await.unwrap();
-        assert!(run2.owner_code.is_none(), "an owner exists: no owner code is minted after a restart");
+        assert!(!run2.needs_owner, "an owner exists");
         assert_eq!(run2.server_id, server_id);
         let (_o, reply) = login(&run2, &osign, &oid).await;
         match reply {
@@ -2667,18 +2688,6 @@ pub(crate) mod tests {
         let (_m, reply) = login(&run2, &msign, &mid).await;
         assert!(matches!(reply, ServerMsg::Welcome { .. }));
         run2.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_server_without_owner_mints_a_code_on_every_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let run = start(config(&dir, None)).await.unwrap();
-        let first = run.owner_code.clone().expect("no owner yet");
-        run.shutdown().await;
-        let run = start(config(&dir, None)).await.unwrap();
-        let second = run.owner_code.clone().expect("still no owner");
-        assert_ne!(first, second, "a restart replaces the unused code");
-        run.shutdown().await;
     }
 
     // ------------------------------------------------------------------ voice
@@ -3369,7 +3378,7 @@ pub(crate) mod tests {
         joined(voice_join_as(&mut a, &ch.id, sid, &sign).await);
         settle(&mut a).await;
         assert!(!run.voice.session(&sid).unwrap().can_speak);
-        let req = a.send(ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await;
+        let req = a.send(ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await;
         assert_eq!(a.next().await, ServerMsg::Ok { req });
         assert!(run.voice.session(&sid).unwrap().can_speak, "re-evaluated with the MemberUpserted");
         assert!(matches!(a.next().await, ServerMsg::MemberUpserted { .. }));

@@ -370,7 +370,7 @@ mod tests {
         };
         sock.send(&ClientFrame { req: 0, msg: reg }).await.unwrap();
         assert!(matches!(sock.recv_timeout().await.unwrap(), ServerMsg::Welcome { .. }));
-        ask(&mut sock, 1, ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await;
+        ask(&mut sock, 1, ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await;
         let seen = ask(&mut sock, 2, ClientMsg::CreateCategory { name: "Einsatz".into() }).await;
         let mut cat = seen.iter().find_map(|m| if let ServerMsg::CategoryUpserted { category } = m { Some(category.id.clone()) } else { None });
         while cat.is_none() {

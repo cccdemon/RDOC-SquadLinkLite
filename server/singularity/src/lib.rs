@@ -51,8 +51,10 @@ pub struct Running {
     pub addr: SocketAddr,
     /// This server's identity (`Challenge.server_id`), for the startup log.
     pub server_id: String,
-    /// Set when the server had no owner at start: the fresh one-time code.
-    pub owner_code: Option<String>,
+    /// The server had no owner at start. The code to become one is never
+    /// made or logged by the server itself: see [`Running::new_owner_code`]
+    /// and the `owner-code` subcommand.
+    pub needs_owner: bool,
     /// SHA-256 of the served certificate (lower hex) in the two TLS modes.
     pub cert_sha256: Option<String>,
     /// The bound voice UDP socket (`0.0.0.0:<voice_port>`).
@@ -85,6 +87,16 @@ pub struct Running {
 }
 
 impl Running {
+    /// A fresh one-time owner code, replacing any earlier one; what the
+    /// `owner-code` subcommand does, for an embedding process (tests, the
+    /// load tool).
+    pub async fn new_owner_code(&self) -> Result<String> {
+        let code = codes::new_owner_code();
+        let stored = code.clone();
+        self.db.call(move |c| Ok(store::set_owner_code(c, &stored)?)).await?;
+        Ok(code)
+    }
+
     /// `ws://127.0.0.1:<port>/ws`, or `wss://…` in the TLS modes.
     pub fn local_url(&self) -> String {
         format!("{}://127.0.0.1:{}/ws", if self.tls { "wss" } else { "ws" }, self.addr.port())
@@ -164,16 +176,9 @@ pub async fn start_with(cfg: Config, limits: Limits) -> Result<Running> {
 
 async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     let server_id = db.call(|c| Ok(store::server_meta(c)?.server_id)).await?;
-    let owner_code = db
-        .call(|c| {
-            if store::has_owner(c)? {
-                return Ok(None);
-            }
-            let code = codes::new_owner_code();
-            store::set_owner_code(c, &code)?;
-            Ok(Some(code))
-        })
-        .await?;
+    // No owner code is minted here: a start must neither put a credential
+    // into the log nor replace a code the operator has already fetched.
+    let needs_owner = db.call(|c| Ok(!store::has_owner(c)?)).await?;
 
     let tls = match &cfg.tls {
         TlsMode::Plain => None,
@@ -243,7 +248,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     Ok(Running {
         addr,
         server_id,
-        owner_code,
+        needs_owner,
         cert_sha256: tls.map(|t| t.fingerprint),
         voice_addr,
         voice_public_port: public_port,
