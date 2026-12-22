@@ -4,10 +4,16 @@
 //!
 //! Pure state machine: no IO, no clock (time is passed in), nothing spawned.
 //!
-//! Invariant: a sending key is used at most once with each counter. Every
-//! sending key belongs to exactly one epoch of this session, epochs only
-//! move forward, the counter restarts at 0 with each new key, and `seal`
-//! refuses rather than wrap the 32-bit counter.
+//! Invariants:
+//! - A sending key is used at most once with each counter: every sending
+//!   key belongs to exactly one epoch of this session, epochs only move
+//!   forward, the counter restarts at 0 with each new key, and `seal`
+//!   refuses rather than wrap the 32-bit counter.
+//! - A peer session is never given a key of ours older than the moment it
+//!   joined (`entry_epoch`): a key that already sealed frames is ratcheted
+//!   one step when a new session is added.
+//! - Per sender session, an epoch once erased never comes back (`floor`),
+//!   and an older key never outlives a newer one by more than `GRACE`.
 
 #![allow(clippy::result_unit_err)] // `Result<(), ()>` is the interface the callers were specified against.
 
@@ -34,6 +40,8 @@ const STD_INFO: &[u8] = b"subraum-singularity-voice-std-v1";
 const RATCHET_INFO: &[u8] = b"subraum-singularity-voice-ratchet-v1";
 /// How long an older epoch keeps opening frames once a newer one is in use.
 const GRACE: Duration = Duration::from_secs(5);
+/// How long a fresh key is distributed before we send with it.
+const ROTATE_SEND_DELAY: Duration = Duration::from_millis(500);
 /// Most ratchet steps a receiver computes to catch up with a sender.
 const MAX_RATCHET: u16 = 64;
 /// Width of the per-(sender, flag, epoch) replay window, in counters.
@@ -88,13 +96,17 @@ fn hkdf32(salt: Option<&[u8]>, ikm: &[u8], info: &[u8]) -> Secret {
     out
 }
 
-/// Standard mode: `HKDF(salt = secret, ikm = user_id ‖ 0 ‖ sid, info)`.
-fn std_key(secret: &[u8; 32], user_id: &str, sid: &[u8; 8]) -> Secret {
+/// Standard mode: `HKDF(salt = secret, ikm = user_id ‖ 0 ‖ sid,
+/// info = label ‖ epoch)`. The epoch in `info` keeps the same secret bytes
+/// under a later epoch from repeating a (key, nonce) pair.
+fn std_key(secret: &[u8; 32], epoch: u32, user_id: &str, sid: &[u8; 8]) -> Secret {
     let mut ikm = Vec::with_capacity(user_id.len() + 1 + sid.len());
     ikm.extend_from_slice(user_id.as_bytes());
     ikm.push(0);
     ikm.extend_from_slice(sid);
-    hkdf32(Some(secret), &ikm, STD_INFO)
+    let mut info = STD_INFO.to_vec();
+    info.extend_from_slice(&epoch.to_be_bytes());
+    hkdf32(Some(secret), &ikm, &info)
 }
 
 /// One end-to-end ratchet step.
@@ -106,6 +118,10 @@ fn random_key() -> Secret {
     let mut k = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(k.as_mut_slice());
     k
+}
+
+fn gen_of(e: u32) -> u16 {
+    epoch_parts(e).0
 }
 
 fn seal_with(key: &[u8; 32], n: u32, aad: &[u8], msg: &[u8]) -> Option<Vec<u8>> {
@@ -123,6 +139,20 @@ fn wrap_aad(channel_id: &str, from_sid: &[u8; 8], to_sid: &[u8; 8], epoch: u32, 
     let mut v = key_sig_payload(channel_id, from_sid, to_sid, epoch, kem, &[0u8; WRAPPED_KEY_LEN])?;
     v.truncate(v.len() - WRAPPED_KEY_LEN);
     Some(v)
+}
+
+/// Sets an expiry to `at` unless it is already earlier, and keeps the
+/// ring's wake-up time (the earliest expiry anywhere) in step.
+fn set_expiry(expires: &mut Option<Instant>, at: Instant, wake: &mut Option<Instant>) {
+    let e = expires.map_or(at, |e| e.min(at));
+    *expires = Some(e);
+    earliest(wake, Some(e));
+}
+
+fn earliest(acc: &mut Option<Instant>, e: Option<Instant>) {
+    if let Some(e) = e {
+        *acc = Some(acc.map_or(e, |a| a.min(e)));
+    }
 }
 
 /// Replay window over the last `WINDOW` counters; bit `d` = counter `highest - d`.
@@ -183,13 +213,25 @@ impl Window {
 // Send state
 // ---------------------------------------------------------------------------
 
-/// Our current sending key. `next` is the next counter; past `u32::MAX`
-/// nothing is sealed any more.
+/// A sending key. `next` is the next counter; past `u32::MAX` nothing is
+/// sealed with it any more.
 struct SendKey {
     e2e: bool,
     epoch: u32,
     key: Secret,
     next: u64,
+}
+
+impl SendKey {
+    fn exhausted(&self) -> bool {
+        self.next > u64::from(u32::MAX)
+    }
+}
+
+/// A fresh key already distributed but not yet used for sending.
+struct Pending {
+    key: SendKey,
+    since: Instant,
 }
 
 /// A server secret (standard mode).
@@ -208,29 +250,82 @@ struct RecvKey {
     epoch: u32,
     key: Secret,
     window: Window,
-    /// A frame has opened under it: older epochs are now on the grace clock.
-    used: bool,
     expires: Option<Instant>,
 }
 
-/// Everything we hold for one sender session. Replaced wholesale when the
-/// user shows up with a new session.
+/// Everything held for one peer session. Replaced wholesale when the user
+/// shows up with a new session.
 struct PeerState {
     peer: Peer,
     /// Us → peer, from our encapsulation to the peer's session KEM key.
     send_pair: Option<Secret>,
     /// Peer → us, from the peer's encapsulation to our session KEM key.
     recv_pair: Option<Secret>,
+    /// The lowest epoch of ours this peer may be given (`None`: any).
+    entry_epoch: Option<u32>,
     /// Highest epoch learned by key message (not by ratchet).
     max_msg_epoch: Option<u32>,
+    /// Highest epoch a frame of this sender has opened under.
+    max_used: Option<u32>,
+    /// Highest epoch ever erased; nothing at or below it is used again.
+    floor: Option<u32>,
     keys: Vec<RecvKey>,
     /// Standard-mode replay windows per server epoch.
     std_windows: Vec<(u32, Window)>,
 }
 
 impl PeerState {
-    fn new(peer: Peer) -> PeerState {
-        PeerState { peer, send_pair: None, recv_pair: None, max_msg_epoch: None, keys: Vec::new(), std_windows: Vec::new() }
+    fn new(peer: Peer, entry_epoch: Option<u32>) -> PeerState {
+        PeerState {
+            peer,
+            send_pair: None,
+            recv_pair: None,
+            entry_epoch,
+            max_msg_epoch: None,
+            max_used: None,
+            floor: None,
+            keys: Vec::new(),
+            std_windows: Vec::new(),
+        }
+    }
+
+    fn below_floor(&self, e: u32) -> bool {
+        self.floor.is_some_and(|f| e <= f)
+    }
+
+    /// Erases every key at or below `e` and raises the floor to it.
+    fn erase_through(&mut self, e: u32) {
+        let f = self.floor.map_or(e, |f| f.max(e));
+        self.floor = Some(f);
+        self.keys.retain(|k| k.epoch > f);
+    }
+
+    /// Stores a key learned by message or ratchet. A key below an epoch
+    /// already in use goes on the clock at once; the oldest keys beyond the
+    /// cap are erased.
+    fn store(&mut self, mut k: RecvKey, now: Instant, wake: &mut Option<Instant>) {
+        if self.max_used.is_some_and(|u| u > k.epoch) {
+            set_expiry(&mut k.expires, now + GRACE, wake);
+        }
+        self.keys.push(k);
+        while self.keys.len() > MAX_KEYS_PER_PEER {
+            let Some(lowest) = self.keys.iter().map(|k| k.epoch).min() else {
+                break;
+            };
+            self.erase_through(lowest);
+        }
+    }
+
+    /// A frame opened at `epoch`: if it is the newest in use, older keys
+    /// start their grace.
+    fn mark_used(&mut self, epoch: u32, now: Instant, wake: &mut Option<Instant>) {
+        if self.max_used.is_some_and(|u| u >= epoch) {
+            return;
+        }
+        self.max_used = Some(epoch);
+        for k in self.keys.iter_mut().filter(|k| k.epoch < epoch) {
+            set_expiry(&mut k.expires, now + GRACE, wake);
+        }
     }
 }
 
@@ -246,6 +341,7 @@ pub struct KeyRing {
     kem: SessionKem,
     e2e: bool,
     send: Option<SendKey>,
+    pending: Option<Pending>,
     /// Last end-to-end generation used; never restarts within the session.
     gen: u16,
     std: Vec<StdSecret>,
@@ -253,6 +349,8 @@ pub struct KeyRing {
     std_high: Option<u32>,
     peers: HashMap<Id, PeerState>,
     by_index: HashMap<u16, Id>,
+    /// Earliest expiry anywhere; `prune` does nothing before it.
+    wake: Option<Instant>,
 }
 
 impl KeyRing {
@@ -264,11 +362,13 @@ impl KeyRing {
             kem,
             e2e,
             send: None,
+            pending: None,
             gen: 0,
             std: Vec::new(),
             std_high: None,
             peers: HashMap::new(),
             by_index: HashMap::new(),
+            wake: None,
         }
     }
 
@@ -293,9 +393,9 @@ impl KeyRing {
         }
         self.prune(now);
         for s in &mut self.std {
-            s.expires.get_or_insert(now + GRACE);
+            set_expiry(&mut s.expires, now + GRACE, &mut self.wake);
         }
-        self.send = Some(SendKey { e2e: false, epoch, key: std_key(&kept, &self.me, &self.my_sid), next: 0 });
+        self.send = Some(SendKey { e2e: false, epoch, key: std_key(&kept, epoch, &self.me, &self.my_sid), next: 0 });
         self.std.push(StdSecret { epoch, secret: kept, expires: None });
         self.std_high = Some(epoch);
         Ok(())
@@ -304,8 +404,10 @@ impl KeyRing {
     // --- membership ---
 
     /// Registers a peer under its speaker index. The same session again only
-    /// updates the index; a new session of the same user drops everything
-    /// held for the old one (keys, pair keys, replay windows, epochs).
+    /// updates the index. A new session (new user, or a new sid) drops
+    /// everything held for an old one, and — if our current end-to-end key
+    /// has already sealed frames — ratchets it one step first, so the
+    /// newcomer can never be given a key that opens earlier frames.
     pub fn add_peer(&mut self, p: Peer) {
         if p.user_id == self.me {
             return;
@@ -319,12 +421,35 @@ impl KeyRing {
         let same_session = self.peers.get(&p.user_id).is_some_and(|ps| {
             ps.peer.sid == p.sid && ps.peer.sign_pub == p.sign_pub && ps.peer.kem_pub == p.kem_pub
         });
-        match self.peers.get_mut(&p.user_id) {
-            Some(ps) if same_session => ps.peer.index = p.index,
-            _ => {
-                self.peers.insert(p.user_id.clone(), PeerState::new(p));
+        if same_session {
+            if let Some(ps) = self.peers.get_mut(&p.user_id) {
+                ps.peer.index = p.index;
             }
+            return;
         }
+        let entry = self.admit_newcomer();
+        self.peers.insert(p.user_id.clone(), PeerState::new(p, entry));
+    }
+
+    /// The entry epoch for a new peer session, stepping our key if it was used.
+    fn admit_newcomer(&mut self) -> Option<u32> {
+        if !self.e2e {
+            return None;
+        }
+        let cur = self.send.as_ref()?;
+        if cur.next == 0 {
+            return Some(cur.epoch);
+        }
+        let (g, s) = epoch_parts(cur.epoch);
+        if s == u16::MAX {
+            // No step left: stop sending until the next fresh rotation.
+            self.send = None;
+            return Some(epoch(g.saturating_add(1), 0));
+        }
+        let next = SendKey { e2e: true, epoch: epoch(g, s + 1), key: ratchet(&cur.key), next: 0 };
+        let entry = next.epoch;
+        self.send = Some(next);
+        Some(entry)
     }
 
     pub fn remove_peer(&mut self, user_id: &str) {
@@ -337,53 +462,84 @@ impl KeyRing {
 
     // --- E2E send side ---
 
-    /// A peer joined: ratchet one step and hand the new key to the newcomer
-    /// only (the others ratchet themselves). Nothing before our first key.
-    pub fn on_peer_joined(&mut self, identity: &Identity, newcomer: &str) -> Vec<VoiceKeyOut> {
-        if !self.e2e || !self.peers.contains_key(newcomer) {
+    /// A peer joined (after `add_peer`): our current key — already stepped
+    /// for it — and a pending one, if a rotation is under way. Uses the
+    /// established pair key when there is one.
+    pub fn on_peer_joined(&mut self, identity: &Identity, newcomer: &str, now: Instant) -> Vec<VoiceKeyOut> {
+        if !self.e2e {
             return Vec::new();
         }
-        let Some(cur) = &self.send else {
-            return Vec::new();
-        };
-        let (g, s) = epoch_parts(cur.epoch);
-        if s == u16::MAX {
-            return self.rotate_fresh(identity);
-        }
-        let next = SendKey { e2e: true, epoch: epoch(g, s + 1), key: ratchet(&cur.key), next: 0 };
-        self.send = Some(next);
-        self.key_for(identity, newcomer).into_iter().collect()
+        self.advance(now);
+        self.keys_for(identity, newcomer)
     }
 
     /// Somebody left or the mode switched to E2E: a fresh random key in the
-    /// next generation, for everyone. Once the 16-bit generation is used up
-    /// the ring stops sending rather than keep a key a departed member holds.
-    pub fn rotate_fresh(&mut self, identity: &Identity) -> Vec<VoiceKeyOut> {
+    /// next generation, for everyone. It becomes the sending key at once if
+    /// there is no usable one, else `ROTATE_SEND_DELAY` later (receivers
+    /// first need the message). A rotation still pending is superseded.
+    /// Once the 16-bit generation is used up the ring stops sending rather
+    /// than keep a key a departed member holds.
+    pub fn rotate_fresh(&mut self, identity: &Identity, now: Instant) -> Vec<VoiceKeyOut> {
         if !self.e2e {
             return Vec::new();
         }
+        self.advance(now);
         let Some(g) = self.gen.checked_add(1) else {
             self.send = None;
+            self.pending = None;
             return Vec::new();
         };
         self.gen = g;
-        self.send = Some(SendKey { e2e: true, epoch: epoch(g, 0), key: random_key(), next: 0 });
+        let key = SendKey { e2e: true, epoch: epoch(g, 0), key: random_key(), next: 0 };
         let mut ids: Vec<Id> = self.peers.keys().cloned().collect();
         ids.sort();
-        ids.iter().filter_map(|id| self.key_for(identity, id)).collect()
-    }
-
-    /// Our current key for one peer (also the answer to a key request).
-    pub fn key_for(&mut self, identity: &Identity, peer: &str) -> Option<VoiceKeyOut> {
-        if !self.e2e {
-            return None;
+        let out = ids
+            .iter()
+            .filter_map(|id| {
+                let ps = self.peers.get_mut(id)?;
+                wrap_key(&self.channel_id, &self.my_sid, identity, &key, ps)
+            })
+            .collect();
+        if self.send.as_ref().is_none_or(SendKey::exhausted) {
+            self.send = Some(key);
+            self.pending = None;
+        } else {
+            self.pending = Some(Pending { key, since: now });
         }
-        let send = self.send.as_ref()?;
-        let ps = self.peers.get_mut(peer)?;
-        wrap_key(&self.channel_id, &self.my_sid, identity, send, ps)
+        out
     }
 
-    /// Switches the mode. Either way our sending key is dropped; the other
+    /// Answer to a key request: our current key (and a pending one) for one
+    /// peer, always under a fresh encapsulation, so a first message the
+    /// peer never got cannot leave it deaf for the session.
+    pub fn key_for(&mut self, identity: &Identity, peer: &str, now: Instant) -> Vec<VoiceKeyOut> {
+        if !self.e2e {
+            return Vec::new();
+        }
+        self.advance(now);
+        let Some(ps) = self.peers.get_mut(peer) else {
+            return Vec::new();
+        };
+        debug_assert!(
+            self.send.as_ref().is_none_or(|s| ps.entry_epoch.is_none_or(|e| s.epoch >= e)),
+            "the current key is never older than a peer's entry"
+        );
+        ps.send_pair = None;
+        self.keys_for(identity, peer)
+    }
+
+    fn keys_for(&mut self, identity: &Identity, peer: &str) -> Vec<VoiceKeyOut> {
+        let Some(ps) = self.peers.get_mut(peer) else {
+            return Vec::new();
+        };
+        [self.send.as_ref(), self.pending.as_ref().map(|p| &p.key)]
+            .into_iter()
+            .flatten()
+            .filter_map(|k| wrap_key(&self.channel_id, &self.my_sid, identity, k, ps))
+            .collect()
+    }
+
+    /// Switches the mode. Either way our sending keys are dropped; the other
     /// mode's receive keys keep opening frames for `GRACE`. Turning E2E on
     /// thus stops using the server secret at once.
     pub fn set_mode(&mut self, e2e: bool, now: Instant) {
@@ -393,15 +549,28 @@ impl KeyRing {
         self.prune(now);
         self.e2e = e2e;
         self.send = None;
+        self.pending = None;
         let until = now + GRACE;
         if e2e {
             for s in &mut self.std {
-                s.expires.get_or_insert(until);
+                set_expiry(&mut s.expires, until, &mut self.wake);
             }
         } else {
             for k in self.peers.values_mut().flat_map(|ps| ps.keys.iter_mut()) {
-                k.expires.get_or_insert(until);
+                set_expiry(&mut k.expires, until, &mut self.wake);
             }
+        }
+    }
+
+    /// Makes a pending key the sending key once it is due, or at once if
+    /// the current one is gone or used up.
+    fn advance(&mut self, now: Instant) {
+        let Some(p) = &self.pending else {
+            return;
+        };
+        let usable = self.send.as_ref().is_some_and(|s| !s.exhausted());
+        if !usable || now >= p.since + ROTATE_SEND_DELAY {
+            self.send = self.pending.take().map(|p| p.key);
         }
     }
 
@@ -410,10 +579,11 @@ impl KeyRing {
     /// Seals one Opus frame and appends the encoded inner frame to `out`.
     /// `None` (and nothing appended) without a send key, for an oversized
     /// payload, or once the epoch's counter is used up.
-    pub fn seal(&mut self, opus: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    pub fn seal(&mut self, opus: &[u8], out: &mut Vec<u8>, now: Instant) -> Option<()> {
         if opus.len() > MAX_OPUS_BYTES {
             return None;
         }
+        self.advance(now);
         let s = self.send.as_mut()?;
         let counter = u32::try_from(s.next).ok()?;
         // Consumed before sealing: no path can hand out this counter again.
@@ -431,17 +601,28 @@ impl KeyRing {
         let user = self.by_index.get(&speaker_index).ok_or(OpenError::Bad)?;
         let ps = self.peers.get_mut(user).ok_or(OpenError::Bad)?;
         let aad = frame_aad(&self.channel_id, &ps.peer.user_id, &ps.peer.sid, inner.e2e, inner.epoch);
-        let opus = if inner.e2e { open_e2e(ps, inner, &aad, now)? } else { open_std(&self.std, ps, inner, &aad)? };
+        let opus = if inner.e2e {
+            open_e2e(ps, inner, &aad, now, &mut self.wake)?
+        } else {
+            open_std(&self.std, ps, inner, &aad)?
+        };
         Ok((ps.peer.user_id.clone(), opus))
     }
 
     // --- key messages ---
 
     /// A relayed key message from `from`. Checked in this order: lengths and
-    /// signature (over our session and the sender's), epoch strictly above
-    /// every epoch this sender session sent us by message, then the wrapped
-    /// key. Nothing is stored unless every check passes.
-    pub fn on_key(&mut self, from: &str, epoch: u32, kem: Option<&[u8]>, wrapped: &[u8], sig: &[u8]) -> Result<(), ()> {
+    /// signature (over our session and the sender's), not at or below an
+    /// erased epoch, epoch strictly above every epoch this sender session
+    /// sent us by message, then the wrapped key. Nothing is stored unless
+    /// every check passes.
+    ///
+    /// One exception to the epoch rule: a message for an epoch we already
+    /// hold, with a fresh `kem` and exactly the key we hold, is a key-request
+    /// answer that crossed the original. Only its pair key is taken over, so
+    /// the sender's later messages (which use it) still decrypt.
+    pub fn on_key(&mut self, from: &str, epoch: u32, kem: Option<&[u8]>, wrapped: &[u8], sig: &[u8], now: Instant) -> Result<(), ()> {
+        self.prune(now);
         let ps = self.peers.get_mut(from).ok_or(())?;
         let from_sid = ps.peer.sid;
         // `None` also for a kem or wrapped of the wrong length.
@@ -449,7 +630,11 @@ impl KeyRing {
         if !identity::verify(&ps.peer.sign_pub, &payload, sig) {
             return Err(());
         }
-        if ps.max_msg_epoch.is_some_and(|m| epoch <= m) {
+        if ps.below_floor(epoch) {
+            return Err(());
+        }
+        let stale = ps.max_msg_epoch.is_some_and(|m| epoch <= m);
+        if stale && kem.is_none() {
             return Err(());
         }
         let fresh_pair = match kem {
@@ -461,46 +646,68 @@ impl KeyRing {
         };
         let pair = fresh_pair.as_ref().or(ps.recv_pair.as_ref()).ok_or(())?;
         let aad = wrap_aad(&self.channel_id, &from_sid, &self.my_sid, epoch, kem).ok_or(())?;
-        let plain = Zeroizing::new(open_with(pair, epoch, &aad, wrapped).ok_or(())?);
-        if plain.len() != 32 {
-            return Err(());
+        let key = open_wrapped(pair, epoch, &aad, wrapped).ok_or(())?;
+        if stale {
+            let held = ps.keys.iter().find(|k| k.epoch == epoch).ok_or(())?;
+            if *held.key != *key {
+                return Err(());
+            }
+            ps.recv_pair = fresh_pair;
+            return Ok(());
         }
-        let mut key = Zeroizing::new([0u8; 32]);
-        key.copy_from_slice(&plain);
         if fresh_pair.is_some() {
             ps.recv_pair = fresh_pair;
         }
         ps.max_msg_epoch = Some(epoch);
+        // A newer generation retires the older ones now, whether or not the
+        // sender has spoken with it yet.
+        let g = gen_of(epoch);
+        for k in ps.keys.iter_mut().filter(|k| gen_of(k.epoch) < g) {
+            set_expiry(&mut k.expires, now + GRACE, &mut self.wake);
+        }
         match ps.keys.iter_mut().find(|k| k.epoch == epoch) {
             Some(k) => k.key = key,
-            None => {
-                ps.keys.push(RecvKey { epoch, key, window: Window::default(), used: false, expires: None });
-                cap_keys(&mut ps.keys);
-            }
+            None => ps.store(RecvKey { epoch, key, window: Window::default(), expires: None }, now, &mut self.wake),
         }
         Ok(())
     }
 
-    /// Whether frames of this peer can be opened in the current mode.
+    /// Whether frames of this peer can be opened in the current mode: in
+    /// E2E, a key of the sender's newest generation we know of is held.
     pub fn has_key_for(&self, user_id: &str) -> bool {
         let Some(ps) = self.peers.get(user_id) else {
             return false;
         };
         if self.e2e {
-            ps.keys.iter().any(|k| k.expires.is_none())
+            ps.max_msg_epoch.is_some_and(|m| ps.keys.iter().any(|k| gen_of(k.epoch) == gen_of(m)))
         } else {
             self.std.iter().any(|s| s.expires.is_none())
         }
     }
 
-    /// Erases every key whose grace ran out.
+    /// Erases every key whose grace ran out. Cheap until the earliest
+    /// expiry has passed.
     fn prune(&mut self, now: Instant) {
+        if self.wake.is_none_or(|w| now < w) {
+            return;
+        }
         self.std.retain(|s| s.expires.is_none_or(|e| now < e));
         let live: Vec<u32> = self.std.iter().map(|s| s.epoch).collect();
-        for ps in self.peers.values_mut() {
-            ps.keys.retain(|k| k.expires.is_none_or(|e| now < e));
-            ps.std_windows.retain(|(e, _)| live.contains(e));
+        let mut wake = None;
+        for s in &self.std {
+            earliest(&mut wake, s.expires);
         }
+        for ps in self.peers.values_mut() {
+            let expired = ps.keys.iter().filter(|k| k.expires.is_some_and(|e| now >= e)).map(|k| k.epoch).max();
+            if let Some(top) = expired {
+                ps.erase_through(top);
+            }
+            ps.std_windows.retain(|(e, _)| live.contains(e));
+            for k in &ps.keys {
+                earliest(&mut wake, k.expires);
+            }
+        }
+        self.wake = wake;
     }
 
     #[cfg(test)]
@@ -515,11 +722,15 @@ impl KeyRing {
 // Key messages
 // ---------------------------------------------------------------------------
 
-/// The key message carrying `send` to one peer. The first one to a peer
-/// session encapsulates to its session KEM key and fixes the pair key; later
-/// ones reuse it. Under one pair key an epoch only ever wraps the one key of
+/// The key message carrying `send` to one peer, or `None` if that key is
+/// older than the peer's entry. Without a pair key for the peer, it
+/// encapsulates to the peer's session KEM key and fixes a new one; otherwise
+/// it reuses it. Under one pair key an epoch only ever wraps the one key of
 /// that epoch, so the epoch nonce never covers two plaintexts.
 fn wrap_key(channel_id: &str, my_sid: &[u8; 8], identity: &Identity, send: &SendKey, ps: &mut PeerState) -> Option<VoiceKeyOut> {
+    if ps.entry_epoch.is_some_and(|e| send.epoch < e) {
+        return None;
+    }
     let (kem_ct, fresh_pair) = match ps.send_pair {
         Some(_) => (None, None),
         None => {
@@ -544,25 +755,37 @@ fn wrap_key(channel_id: &str, my_sid: &[u8; 8], identity: &Identity, send: &Send
     })
 }
 
+fn open_wrapped(pair: &[u8; 32], epoch: u32, aad: &[u8], wrapped: &[u8]) -> Option<Secret> {
+    let plain = Zeroizing::new(open_with(pair, epoch, aad, wrapped)?);
+    if plain.len() != 32 {
+        return None;
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&plain);
+    Some(key)
+}
+
 // ---------------------------------------------------------------------------
 // Frames
 // ---------------------------------------------------------------------------
 
-fn open_e2e(ps: &mut PeerState, inner: &Inner, aad: &[u8], now: Instant) -> Result<Vec<u8>, OpenError> {
+fn open_e2e(ps: &mut PeerState, inner: &Inner, aad: &[u8], now: Instant, wake: &mut Option<Instant>) -> Result<Vec<u8>, OpenError> {
     let c = inner.counter;
+    if ps.below_floor(inner.epoch) {
+        return Err(OpenError::NoKey);
+    }
     if let Some(k) = ps.keys.iter_mut().find(|k| k.epoch == inner.epoch) {
         if !k.window.fresh(c) {
             return Err(OpenError::Replay);
         }
         let opus = open_with(&k.key, c, aad, inner.sealed).ok_or(OpenError::Bad)?;
         k.window.set(c);
-        if !std::mem::replace(&mut k.used, true) {
-            start_grace(&mut ps.keys, inner.epoch, now);
-        }
+        ps.mark_used(inner.epoch, now, wake);
         return Ok(opus);
     }
     // Same generation, a later step: ratchet forward from the closest
-    // earlier step. The result is kept only if the frame authenticates.
+    // earlier step (never across generations; everything held is above the
+    // floor). The result is kept only if the frame authenticates.
     let (g, s) = epoch_parts(inner.epoch);
     let base = ps
         .keys
@@ -580,9 +803,8 @@ fn open_e2e(ps: &mut PeerState, inner: &Inner, aad: &[u8], now: Instant) -> Resu
     let opus = open_with(&key, c, aad, inner.sealed).ok_or(OpenError::Bad)?;
     let mut window = Window::default();
     window.set(c);
-    ps.keys.push(RecvKey { epoch: inner.epoch, key, window, used: true, expires: None });
-    start_grace(&mut ps.keys, inner.epoch, now);
-    cap_keys(&mut ps.keys);
+    ps.store(RecvKey { epoch: inner.epoch, key, window, expires: None }, now, wake);
+    ps.mark_used(inner.epoch, now, wake);
     Ok(opus)
 }
 
@@ -593,7 +815,7 @@ fn open_std(secrets: &[StdSecret], ps: &mut PeerState, inner: &Inner, aad: &[u8]
     if wi.is_some_and(|i| !ps.std_windows[i].1.fresh(c)) {
         return Err(OpenError::Replay);
     }
-    let key = std_key(&secret.secret, &ps.peer.user_id, &ps.peer.sid);
+    let key = std_key(&secret.secret, inner.epoch, &ps.peer.user_id, &ps.peer.sid);
     let opus = open_with(&key, c, aad, inner.sealed).ok_or(OpenError::Bad)?;
     match wi {
         Some(i) => ps.std_windows[i].1.set(c),
@@ -606,22 +828,6 @@ fn open_std(secrets: &[StdSecret], ps: &mut PeerState, inner: &Inner, aad: &[u8]
     Ok(opus)
 }
 
-/// A newer epoch is in use: older ones keep working for `GRACE`.
-fn start_grace(keys: &mut [RecvKey], epoch: u32, now: Instant) {
-    for k in keys.iter_mut().filter(|k| k.epoch < epoch) {
-        k.expires.get_or_insert(now + GRACE);
-    }
-}
-
-fn cap_keys(keys: &mut Vec<RecvKey>) {
-    while keys.len() > MAX_KEYS_PER_PEER {
-        let Some(i) = keys.iter().enumerate().min_by_key(|(_, k)| k.epoch).map(|(i, _)| i) else {
-            return;
-        };
-        keys.swap_remove(i);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,6 +837,10 @@ mod tests {
 
     fn secs(s: f64) -> Duration {
         Duration::from_secs_f64(s)
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
     }
 
     /// One participant: identity, ring, and the public data others register.
@@ -663,6 +873,17 @@ mod tests {
         Peer { user_id: m.name.into(), index: m.index, sid: m.sid, sign_pub: m.id.sign_pub(), kem_pub: m.kem_pub.clone() }
     }
 
+    /// A newcomer nobody in the test needs to hear from.
+    fn stranger(i: usize, like: &M) -> Peer {
+        Peer {
+            user_id: format!("n{i}"),
+            index: 1000 + i as u16,
+            sid: random_sid(),
+            sign_pub: like.id.sign_pub(),
+            kem_pub: like.kem_pub.clone(),
+        }
+    }
+
     fn link(a: &mut M, b: &mut M) {
         a.ring.add_peer(peer(b));
         b.ring.add_peer(peer(a));
@@ -686,22 +907,22 @@ mod tests {
         }
     }
 
-    fn on(to: &mut M, from: &M, m: &Msg) -> Result<(), ()> {
-        to.ring.on_key(from.name, m.epoch, m.kem.as_deref(), &m.wrapped, &m.sig)
+    fn on(to: &mut M, from: &M, m: &Msg, now: Instant) -> Result<(), ()> {
+        to.ring.on_key(from.name, m.epoch, m.kem.as_deref(), &m.wrapped, &m.sig, now)
     }
 
     /// Feeds the messages addressed to `to` into its ring; each must be accepted.
-    fn deliver(msgs: &[VoiceKeyOut], from: &M, to: &mut M) {
+    fn deliver(msgs: &[VoiceKeyOut], from: &M, to: &mut M, now: Instant) {
         let mine: Vec<Msg> = msgs.iter().filter(|m| m.to == to.name).map(decode).collect();
         assert!(!mine.is_empty(), "no message for {}", to.name);
         for m in &mine {
-            assert_eq!(on(to, from, m), Ok(()), "message {} -> {} rejected", from.name, to.name);
+            assert_eq!(on(to, from, m, now), Ok(()), "message {} -> {} rejected", from.name, to.name);
         }
     }
 
-    fn seal(m: &mut M, opus: &[u8]) -> Vec<u8> {
+    fn seal(m: &mut M, opus: &[u8], now: Instant) -> Vec<u8> {
         let mut out = Vec::new();
-        m.ring.seal(opus, &mut out).expect("a send key");
+        m.ring.seal(opus, &mut out, now).expect("a send key");
         out
     }
 
@@ -717,10 +938,25 @@ mod tests {
         Ok((from.name.into(), opus.to_vec()))
     }
 
-    fn cannot_seal(m: &mut M) -> bool {
+    fn cannot_seal(m: &mut M, now: Instant) -> bool {
         let mut out = Vec::new();
-        m.ring.seal(b"x", &mut out).is_none() && out.is_empty()
+        m.ring.seal(b"x", &mut out, now).is_none() && out.is_empty()
     }
+
+    /// A frame sealed in `sender`'s name by whoever holds `key`.
+    fn forge(key: &[u8; 32], sender: &M, ep: u32, counter: u32, opus: &[u8]) -> Vec<u8> {
+        let aad = frame_aad(CH, sender.name, &sender.sid, true, ep);
+        let sealed = seal_with(key, counter, &aad, opus).unwrap();
+        let mut out = Vec::new();
+        encode_inner(&Inner { e2e: true, epoch: ep, counter, sealed: &sealed }, &mut out);
+        out
+    }
+
+    fn current_epoch(m: &M) -> u32 {
+        m.ring.send.as_ref().unwrap().epoch
+    }
+
+    // --- standard mode ---
 
     #[test]
     fn standard_mode_round_trip_and_sender_binding() {
@@ -732,13 +968,13 @@ mod tests {
         for m in [&mut a, &mut b, &mut c] {
             m.ring.set_secret(epoch(1, 0), [7; 32], t).unwrap();
         }
-        let f = seal(&mut a, b"hello");
+        let f = seal(&mut a, b"hello", t);
         assert!(!inner(&f).e2e);
         assert_eq!(inner(&f).epoch, epoch(1, 0));
         // The server relabels a's frame as c's.
         assert_eq!(open(&mut b, &c, &f, t), Err(OpenError::Bad));
         assert_eq!(open(&mut b, &a, &f, t), heard(&a, b"hello"));
-        let g = seal(&mut c, b"c here");
+        let g = seal(&mut c, b"c here", t);
         assert_eq!(open(&mut b, &c, &g, t), heard(&c, b"c here"));
         assert!(b.ring.has_key_for("a"));
     }
@@ -752,26 +988,81 @@ mod tests {
         for m in [&mut old, &mut new, &mut b] {
             m.ring.set_secret(epoch(3, 0), [7; 32], t).unwrap();
         }
-        let (f_old, f_new) = (seal(&mut old, b"same"), seal(&mut new, b"same"));
-        assert_eq!((inner(&f_old).counter, inner(&f_new).counter), (0, 0));
-        assert_ne!(inner(&f_old).sealed, inner(&f_new).sealed);
+        let (f_old, f_new) = (seal(&mut old, b"same", t), seal(&mut new, b"same", t));
+        let (i_old, i_new) = (inner(&f_old), inner(&f_new));
+        assert_eq!((i_old.counter, i_new.counter), (0, 0));
+        // Same secret, epoch, counter and plaintext: only a different key
+        // changes the ciphertext body (the tag would differ by the AAD alone).
+        let body = |s: &[u8]| s[..s.len() - 16].to_vec();
+        assert_ne!(body(i_old.sealed), body(i_new.sealed));
         assert_eq!(open(&mut b, &new, &f_old, t), Err(OpenError::Bad));
         assert_eq!(open(&mut b, &new, &f_new, t), heard(&new, b"same"));
     }
+
+    #[test]
+    fn standard_keys_differ_per_epoch() {
+        let (s, sid) = ([7u8; 32], [1u8; 8]);
+        assert_ne!(*std_key(&s, epoch(1, 0), "a", &sid), *std_key(&s, epoch(2, 0), "a", &sid));
+        assert_eq!(*std_key(&s, epoch(1, 0), "a", &sid), *std_key(&s, epoch(1, 0), "a", &sid));
+    }
+
+    #[test]
+    fn stale_server_secret_is_ignored_and_the_previous_one_has_grace() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        link(&mut a, &mut b);
+        for m in [&mut a, &mut b] {
+            m.ring.set_secret(epoch(5, 0), [1; 32], t).unwrap();
+        }
+        assert_eq!(a.ring.set_secret(epoch(4, 0), [2; 32], t), Ok(()));
+        assert_eq!(a.ring.set_secret(epoch(5, 0), [2; 32], t), Ok(()));
+        let old: Vec<Vec<u8>> = (0..3).map(|_| seal(&mut a, b"5", t)).collect();
+        assert!(old.iter().all(|f| inner(f).epoch == epoch(5, 0)));
+        assert_eq!(open(&mut b, &a, &old[0], t), heard(&a, b"5"), "the stale secret changed nothing");
+        for m in [&mut a, &mut b] {
+            m.ring.set_secret(epoch(6, 0), [3; 32], t).unwrap();
+        }
+        let g = seal(&mut a, b"6", t);
+        assert_eq!((inner(&g).epoch, inner(&g).counter), (epoch(6, 0), 0));
+        assert_eq!(open(&mut b, &a, &g, t), heard(&a, b"6"));
+        assert_eq!(open(&mut b, &a, &old[1], t + secs(4.9)), heard(&a, b"5"));
+        assert_eq!(open(&mut b, &a, &old[2], t + secs(5.0)), Err(OpenError::NoKey));
+        // A dropped epoch never comes back.
+        assert_eq!(b.ring.set_secret(epoch(5, 0), [1; 32], t + secs(6.0)), Ok(()));
+        assert_eq!(open(&mut b, &a, &old[2], t + secs(6.0)), Err(OpenError::NoKey));
+    }
+
+    #[test]
+    fn unknown_speaker_is_bad() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        for m in [&mut a, &mut b] {
+            m.ring.set_secret(epoch(1, 0), [7; 32], t).unwrap();
+        }
+        let f = seal(&mut a, b"x", t);
+        assert_eq!(open(&mut b, &a, &f, t), Err(OpenError::Bad));
+        b.ring.add_peer(peer(&a));
+        assert_eq!(open(&mut b, &a, &f, t), heard(&a, b"x"));
+        b.ring.remove_peer("a");
+        assert!(!b.ring.has_key_for("a"));
+    }
+
+    // --- modes ---
 
     #[test]
     fn e2e_round_trip() {
         let t = Instant::now();
         let (mut a, mut b) = (ring("a", true), ring("b", true));
         link(&mut a, &mut b);
-        assert!(cannot_seal(&mut a), "no frame before the first key");
-        let msgs = a.ring.rotate_fresh(&a.id);
-        let f = seal(&mut a, b"hi");
+        assert!(cannot_seal(&mut a, t), "no frame before the first key");
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        // The first key is used at once: there is nothing to keep sending with.
+        let f = seal(&mut a, b"hi", t);
         assert!(inner(&f).e2e);
         assert_eq!(inner(&f).epoch, epoch(1, 0));
         assert!(!b.ring.has_key_for("a"));
         assert_eq!(open(&mut b, &a, &f, t), Err(OpenError::NoKey));
-        deliver(&msgs, &a, &mut b);
+        deliver(&msgs, &a, &mut b, t);
         assert!(b.ring.has_key_for("a"));
         assert_eq!(open(&mut b, &a, &f, t), heard(&a, b"hi"));
     }
@@ -781,7 +1072,7 @@ mod tests {
         let t = Instant::now();
         let mut a = ring("a", true);
         assert!(a.ring.set_secret(epoch(1, 0), [1; 32], t).is_err());
-        assert!(cannot_seal(&mut a));
+        assert!(cannot_seal(&mut a, t));
         assert!(ring("a", false).ring.set_secret(epoch(1, 0), [1; 32], t).is_ok());
     }
 
@@ -793,39 +1084,94 @@ mod tests {
         for m in [&mut a, &mut b] {
             m.ring.set_secret(epoch(1, 0), [7; 32], t).unwrap();
         }
-        let (f1, f2) = (seal(&mut a, b"1"), seal(&mut a, b"2"));
+        let (f1, f2) = (seal(&mut a, b"1", t), seal(&mut a, b"2", t));
         b.ring.set_mode(true, t);
         assert!(b.ring.mode());
-        assert!(cannot_seal(&mut b), "the server key is no longer used to send");
+        assert!(cannot_seal(&mut b, t), "the server key is no longer used to send");
         assert!(b.ring.set_secret(epoch(2, 0), [8; 32], t).is_err());
         assert!(!b.ring.has_key_for("a"));
         assert_eq!(open(&mut b, &a, &f1, t + secs(4.9)), heard(&a, b"1"));
         assert_eq!(open(&mut b, &a, &f2, t + secs(5.0)), Err(OpenError::NoKey));
-        b.ring.rotate_fresh(&b.id);
-        assert!(inner(&seal(&mut b, b"x")).e2e);
+        b.ring.rotate_fresh(&b.id, t);
+        assert!(inner(&seal(&mut b, b"x", t)).e2e);
     }
+
+    #[test]
+    fn switching_off_e2e_drops_the_pending_key() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        a.ring.rotate_fresh(&a.id, t);
+        a.ring.rotate_fresh(&a.id, t);
+        assert!(a.ring.pending.is_some());
+        a.ring.set_mode(false, t);
+        assert!(a.ring.pending.is_none());
+        assert!(cannot_seal(&mut a, t + secs(1.0)));
+        a.ring.set_secret(epoch(1, 0), [1; 32], t).unwrap();
+        assert!(!inner(&seal(&mut a, b"x", t + secs(1.0))).e2e);
+    }
+
+    // --- membership and forward secrecy ---
 
     #[test]
     fn a_newcomer_cannot_open_earlier_frames() {
         let t = Instant::now();
         let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
         link(&mut a, &mut b);
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
-        let old = seal(&mut a, b"before");
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        let old = seal(&mut a, b"before", t);
         link(&mut a, &mut c);
         link(&mut b, &mut c);
-        let msgs = a.ring.on_peer_joined(&a.id, "c");
+        assert_eq!(current_epoch(&a), epoch(1, 1), "a used key is stepped for the newcomer");
+        let msgs = a.ring.on_peer_joined(&a.id, "c", t);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].to, "c");
-        deliver(&msgs, &a, &mut c);
+        assert_eq!(msgs[0].epoch, epoch(1, 1));
+        assert!(a.ring.on_peer_joined(&a.id, "nobody", t).is_empty());
+        assert_eq!(current_epoch(&a), epoch(1, 1), "joining does not step a second time");
+        deliver(&msgs, &a, &mut c, t);
         assert_eq!(open(&mut c, &a, &old, t), Err(OpenError::NoKey));
-        let new = seal(&mut a, b"after");
+        let new = seal(&mut a, b"after", t);
         assert_eq!(inner(&new).epoch, epoch(1, 1));
         assert_eq!(inner(&new).counter, 0);
         assert_eq!(open(&mut c, &a, &new, t), heard(&a, b"after"));
         assert_eq!(open(&mut b, &a, &new, t), heard(&a, b"after"), "b ratchets without a message");
         assert_eq!(open(&mut b, &a, &old, t), heard(&a, b"before"));
+    }
+
+    #[test]
+    fn add_then_key_for_does_not_reveal_earlier_frames() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
+        link(&mut a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        let before = seal(&mut a, b"before", t);
+        // A key request racing the join: no on_peer_joined at all.
+        link(&mut a, &mut c);
+        let r = a.ring.key_for(&a.id, "c", t);
+        assert!(r.iter().all(|m| m.epoch > inner(&before).epoch));
+        deliver(&r, &a, &mut c, t);
+        assert_eq!(open(&mut c, &a, &before, t), Err(OpenError::NoKey));
+        let after = seal(&mut a, b"after", t);
+        assert_eq!(open(&mut c, &a, &after, t), heard(&a, b"after"));
+    }
+
+    #[test]
+    fn joins_while_silent_do_not_advance_the_ratchet() {
+        let t = Instant::now();
+        let (mut a, b) = (ring("a", true), ring("b", true));
+        a.ring.rotate_fresh(&a.id, t);
+        for i in 0..70 {
+            a.ring.add_peer(stranger(i, &b));
+        }
+        assert_eq!(current_epoch(&a), epoch(1, 0));
+        seal(&mut a, b"x", t);
+        a.ring.add_peer(stranger(70, &b));
+        assert_eq!(current_epoch(&a), epoch(1, 1));
+        a.ring.add_peer(stranger(71, &b));
+        assert_eq!(current_epoch(&a), epoch(1, 1));
     }
 
     #[test]
@@ -835,19 +1181,21 @@ mod tests {
         link(&mut a, &mut b);
         link(&mut a, &mut c);
         link(&mut b, &mut c);
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
-        deliver(&msgs, &a, &mut c);
-        let f0 = seal(&mut a, b"all");
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        deliver(&msgs, &a, &mut c, t);
+        let f0 = seal(&mut a, b"all", t);
         assert_eq!(open(&mut c, &a, &f0, t), heard(&a, b"all"));
         a.ring.remove_peer("c");
         b.ring.remove_peer("c");
-        let msgs = a.ring.rotate_fresh(&a.id);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
         assert_eq!(msgs.iter().map(|m| m.to.as_str()).collect::<Vec<_>>(), ["b"]);
-        deliver(&msgs, &a, &mut b);
-        let f1 = seal(&mut a, b"without c");
-        assert_eq!(open(&mut b, &a, &f1, t), heard(&a, b"without c"));
-        assert_eq!(open(&mut c, &a, &f1, t), Err(OpenError::NoKey));
+        deliver(&msgs, &a, &mut b, t);
+        let at = t + ROTATE_SEND_DELAY;
+        let f1 = seal(&mut a, b"without c", at);
+        assert_eq!(inner(&f1).epoch, epoch(2, 0));
+        assert_eq!(open(&mut b, &a, &f1, at), heard(&a, b"without c"));
+        assert_eq!(open(&mut c, &a, &f1, at), Err(OpenError::NoKey));
         // Ratcheting its last key of a forward gets c nowhere either.
         let i = inner(&f1);
         let aad = frame_aad(CH, "a", &a.sid, true, i.epoch);
@@ -862,16 +1210,47 @@ mod tests {
     }
 
     #[test]
+    fn a_new_session_of_a_peer_drops_the_old_sessions_state() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        let (f1, f2) = (seal(&mut a, b"1", t), seal(&mut a, b"2", t));
+        assert_eq!(open(&mut b, &a, &f1, t), heard(&a, b"1"));
+        // Registering the same session again keeps everything.
+        b.ring.add_peer(peer(&a));
+        assert!(b.ring.has_key_for("a"));
+        // Same user and identity, new session.
+        let (sk, kk) = a.id.secret_parts();
+        let mut a2 = ring("a", true);
+        a2.id = Identity::from_parts(sk, kk).unwrap();
+        b.ring.add_peer(peer(&a2));
+        assert!(!b.ring.has_key_for("a"));
+        assert_eq!(open(&mut b, &a, &f2, t), Err(OpenError::NoKey));
+        let m = decode(&a.ring.rotate_fresh(&a.id, t)[0]);
+        assert!(m.kem.is_none());
+        assert_eq!(on(&mut b, &a, &m, t), Err(()), "bound to the old session");
+        a2.ring.add_peer(peer(&b));
+        let msgs = a2.ring.rotate_fresh(&a2.id, t);
+        deliver(&msgs, &a2, &mut b, t);
+        let g = seal(&mut a2, b"new session", t);
+        assert_eq!(open(&mut b, &a2, &g, t), heard(&a2, b"new session"));
+    }
+
+    // --- key messages ---
+
+    #[test]
     fn forged_key_message_is_rejected() {
         let t = Instant::now();
         let (mut a, mut b) = (ring("a", true), ring("b", true));
         link(&mut a, &mut b);
         let server = Identity::generate();
-        let m = decode(&a.ring.rotate_fresh(&a.id)[0]);
+        let m = decode(&a.ring.rotate_fresh(&a.id, t)[0]);
         // a's genuine message, re-signed by the server.
         let payload = key_sig_payload(CH, &a.sid, &b.sid, m.epoch, m.kem.as_deref(), &m.wrapped).unwrap();
         let resigned = Msg { sig: server.sign(&payload).to_vec(), ..m.clone() };
-        assert_eq!(on(&mut b, &a, &resigned), Err(()));
+        assert_eq!(on(&mut b, &a, &resigned, t), Err(()));
         // The server's own key, correctly wrapped for b's session, claiming to be a's.
         let (ct, shared) = kem::encapsulate(&b.kem_pub).unwrap();
         let pair = kem::pair_key(&shared, &a.sid, &b.sid);
@@ -879,18 +1258,19 @@ mod tests {
         let aad = wrap_aad(CH, &a.sid, &b.sid, ep, Some(&ct)).unwrap();
         let wrapped = seal_with(&pair, ep, &aad, &[5u8; 32]).unwrap();
         let sig = server.sign(&key_sig_payload(CH, &a.sid, &b.sid, ep, Some(&ct), &wrapped).unwrap());
-        assert_eq!(b.ring.on_key("a", ep, Some(&ct), &wrapped, &sig), Err(()));
+        assert_eq!(b.ring.on_key("a", ep, Some(&ct), &wrapped, &sig, t), Err(()));
         // Neither left a trace: the genuine message is still accepted.
-        assert_eq!(on(&mut b, &a, &m), Ok(()));
-        let f = seal(&mut a, b"real");
+        assert_eq!(on(&mut b, &a, &m, t), Ok(()));
+        let f = seal(&mut a, b"real", t);
         assert_eq!(open(&mut b, &a, &f, t), heard(&a, b"real"));
     }
 
     #[test]
     fn tampered_or_malformed_key_messages_are_rejected() {
+        let t = Instant::now();
         let (mut a, mut b) = (ring("a", true), ring("b", true));
         link(&mut a, &mut b);
-        let m = decode(&a.ring.rotate_fresh(&a.id)[0]);
+        let m = decode(&a.ring.rotate_fresh(&a.id, t)[0]);
         let kem = m.kem.clone().unwrap();
         assert_eq!(kem.len(), KEM_CT_LEN);
         let bad = |f: &dyn Fn(&mut Msg)| {
@@ -906,15 +1286,15 @@ mod tests {
             bad(&|x| x.wrapped[0] ^= 1),
             bad(&|x| x.epoch += 1),
         ] {
-            assert_eq!(on(&mut b, &a, &x), Err(()));
+            assert_eq!(on(&mut b, &a, &x, t), Err(()));
         }
         // Signed by a, but the wrapped key does not decrypt.
         let mut w = m.wrapped.clone();
         w[0] ^= 1;
         let sig = a.id.sign(&key_sig_payload(CH, &a.sid, &b.sid, m.epoch, Some(&kem), &w).unwrap());
-        assert_eq!(b.ring.on_key("a", m.epoch, Some(&kem), &w, &sig), Err(()));
-        assert_eq!(b.ring.on_key("nobody", m.epoch, Some(&kem), &m.wrapped, &m.sig), Err(()));
-        assert_eq!(on(&mut b, &a, &m), Ok(()));
+        assert_eq!(b.ring.on_key("a", m.epoch, Some(&kem), &w, &sig, t), Err(()));
+        assert_eq!(b.ring.on_key("nobody", m.epoch, Some(&kem), &m.wrapped, &m.sig, t), Err(()));
+        assert_eq!(on(&mut b, &a, &m, t), Ok(()));
     }
 
     #[test]
@@ -929,70 +1309,206 @@ mod tests {
         assert_ne!(b.sid, b2.sid);
         link(&mut a, &mut b);
         b2.ring.add_peer(peer(&a));
-        let m = decode(&a.ring.rotate_fresh(&a.id)[0]);
-        assert_eq!(on(&mut b2, &a, &m), Err(()));
-        assert_eq!(on(&mut b, &a, &m), Ok(()));
-        let f = seal(&mut a, b"x");
+        let m = decode(&a.ring.rotate_fresh(&a.id, t)[0]);
+        assert_eq!(on(&mut b2, &a, &m, t), Err(()));
+        assert_eq!(on(&mut b, &a, &m, t), Ok(()));
+        let f = seal(&mut a, b"x", t);
         assert_eq!(open(&mut b2, &a, &f, t), Err(OpenError::NoKey));
         assert_eq!(open(&mut b, &a, &f, t), heard(&a, b"x"));
     }
 
-    /// a rotates three times. b takes the first (it carries the KEM), then
+    /// a rotates three times (the second and third while pending, the third
+    /// superseding the second). b takes the first (it carries the KEM), then
     /// the second — after the third if `late`. Returns b's verdict on the
     /// second.
-    fn deliver_second(late: bool) -> (Result<(), ()>, M, M, Vec<Msg>) {
+    fn deliver_second(late: bool, t: Instant) -> (Result<(), ()>, M, M, Vec<Msg>) {
         let (mut a, mut b) = (ring("a", true), ring("b", true));
         link(&mut a, &mut b);
-        let m: Vec<Msg> = (0..3).map(|_| decode(&a.ring.rotate_fresh(&a.id)[0])).collect();
+        let m: Vec<Msg> = (0..3).map(|_| decode(&a.ring.rotate_fresh(&a.id, t)[0])).collect();
         assert_eq!(m.iter().map(|m| m.epoch).collect::<Vec<_>>(), [epoch(1, 0), epoch(2, 0), epoch(3, 0)]);
-        assert_eq!(on(&mut b, &a, &m[0]), Ok(()));
+        assert_eq!(on(&mut b, &a, &m[0], t), Ok(()));
         if late {
-            assert_eq!(on(&mut b, &a, &m[2]), Ok(()));
+            assert_eq!(on(&mut b, &a, &m[2], t), Ok(()));
         }
-        (on(&mut b, &a, &m[1]), a, b, m)
+        (on(&mut b, &a, &m[1], t), a, b, m)
     }
 
     #[test]
     fn stale_epoch_is_rejected() {
         let t = Instant::now();
-        assert_eq!(deliver_second(false).0, Ok(()));
-        let (late, mut a, mut b, m) = deliver_second(true);
+        assert_eq!(deliver_second(false, t).0, Ok(()));
+        let (late, mut a, mut b, m) = deliver_second(true, t);
         assert_eq!(late, Err(()));
-        assert_eq!(on(&mut b, &a, &m[2]), Err(()), "an equal epoch is stale too");
-        let f = seal(&mut a, b"x");
-        assert_eq!(inner(&f).epoch, epoch(3, 0));
-        assert_eq!(open(&mut b, &a, &f, t), heard(&a, b"x"));
+        assert_eq!(on(&mut b, &a, &m[2], t), Err(()), "an equal epoch is stale too");
+        let at = t + ROTATE_SEND_DELAY;
+        let f = seal(&mut a, b"x", at);
+        assert_eq!(inner(&f).epoch, epoch(3, 0), "the superseded pending key is never used");
+        assert_eq!(open(&mut b, &a, &f, at), heard(&a, b"x"));
     }
 
     #[test]
-    fn a_fresh_generation_is_accepted_after_ratcheting_ahead() {
+    fn first_message_carries_kem_later_ones_do_not() {
         let t = Instant::now();
         let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
         link(&mut a, &mut b);
         link(&mut a, &mut c);
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
-        for _ in 0..3 {
-            a.ring.on_peer_joined(&a.id, "c");
+        let m1 = a.ring.rotate_fresh(&a.id, t);
+        assert_eq!(m1.len(), 2);
+        assert!(m1.iter().all(|m| m.kem.is_some()));
+        deliver(&m1, &a, &mut b, t);
+        deliver(&m1, &a, &mut c, t);
+        let m2 = a.ring.rotate_fresh(&a.id, t);
+        assert!(m2.iter().all(|m| m.kem.is_none()));
+        deliver(&m2, &a, &mut b, t);
+        deliver(&m2, &a, &mut c, t);
+        // A newcomer during the pending rotation: both keys, KEM on the first only.
+        let mut d = ring("d", true);
+        link(&mut a, &mut d);
+        let j = a.ring.on_peer_joined(&a.id, "d", t);
+        assert_eq!(j.iter().map(|m| m.epoch).collect::<Vec<_>>(), [epoch(1, 0), epoch(2, 0)]);
+        assert_eq!(j.iter().map(|m| m.kem.is_some()).collect::<Vec<_>>(), [true, false]);
+        deliver(&j, &a, &mut d, t);
+        let at = t + ROTATE_SEND_DELAY;
+        let m3 = a.ring.rotate_fresh(&a.id, at);
+        assert_eq!(m3.len(), 3);
+        assert!(m3.iter().all(|m| m.kem.is_none()));
+        for x in [&mut b, &mut c, &mut d] {
+            deliver(&m3, &a, x, at);
         }
-        let f = seal(&mut a, b"ratcheted");
-        assert_eq!(inner(&f).epoch, epoch(1, 3));
-        assert_eq!(open(&mut b, &a, &f, t), heard(&a, b"ratcheted"));
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
-        let g = seal(&mut a, b"fresh");
-        assert_eq!(inner(&g).epoch, epoch(2, 0));
-        assert_eq!(open(&mut b, &a, &g, t), heard(&a, b"fresh"));
+        // b comes back with a new session: KEM again, for b only.
+        let mut b2 = ring("b", true);
+        link(&mut a, &mut b2);
+        let m4 = a.ring.rotate_fresh(&a.id, at);
+        assert!(m4.iter().all(|m| m.kem.is_some() == (m.to == "b")));
+        deliver(&m4, &a, &mut b2, at);
     }
+
+    #[test]
+    fn key_request_answer_matches_the_current_key() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        let _lost = a.ring.rotate_fresh(&a.id, t);
+        let at = t + ROTATE_SEND_DELAY;
+        let f = seal(&mut a, b"now", at);
+        assert_eq!(open(&mut b, &a, &f, at), Err(OpenError::NoKey));
+        let r = a.ring.key_for(&a.id, "b", at);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].epoch, inner(&f).epoch);
+        assert!(r[0].kem.is_some(), "an answer always re-encapsulates");
+        deliver(&r, &a, &mut b, at);
+        assert_eq!(open(&mut b, &a, &f, at), heard(&a, b"now"));
+        assert!(a.ring.key_for(&a.id, "nobody", at).is_empty());
+        let mut s = ring("s", false);
+        s.ring.add_peer(peer(&b));
+        s.ring.set_secret(epoch(1, 0), [1; 32], t).unwrap();
+        assert!(s.ring.key_for(&s.id, "b", t).is_empty(), "standard mode sends no keys");
+        assert!(s.ring.rotate_fresh(&s.id, t).is_empty());
+        assert!(s.ring.on_peer_joined(&s.id, "b", t).is_empty());
+    }
+
+    #[test]
+    fn a_lost_first_key_message_is_repaired_by_a_key_request() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        a.ring.add_peer(peer(&b));
+        // b does not know a yet: the KEM-carrying first message is lost.
+        let m1 = decode(&a.ring.rotate_fresh(&a.id, t)[0]);
+        assert!(m1.kem.is_some());
+        assert_eq!(on(&mut b, &a, &m1, t), Err(()));
+        b.ring.add_peer(peer(&a));
+        let m2 = decode(&a.ring.rotate_fresh(&a.id, t)[0]);
+        assert!(m2.kem.is_none());
+        assert_eq!(on(&mut b, &a, &m2, t), Err(()), "no pair key yet");
+        let at = t + ROTATE_SEND_DELAY;
+        let f = seal(&mut a, b"hear me", at);
+        assert_eq!(open(&mut b, &a, &f, at), Err(OpenError::NoKey));
+        let r = a.ring.key_for(&a.id, "b", at);
+        deliver(&r, &a, &mut b, at);
+        assert_eq!(open(&mut b, &a, &f, at), heard(&a, b"hear me"));
+        // Later regular messages use the new pair key.
+        let m3 = a.ring.rotate_fresh(&a.id, at);
+        assert!(m3[0].kem.is_none());
+        deliver(&m3, &a, &mut b, at);
+    }
+
+    #[test]
+    fn a_key_request_answer_after_the_original_keeps_the_pair_in_step() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        let m1 = a.ring.rotate_fresh(&a.id, t);
+        deliver(&m1, &a, &mut b, t);
+        // b asked just before the original arrived; the answer comes after it.
+        let r = a.ring.key_for(&a.id, "b", t);
+        assert_eq!((r.len(), r[0].epoch, r[0].kem.is_some()), (1, epoch(1, 0), true));
+        deliver(&r, &a, &mut b, t);
+        let m2 = a.ring.rotate_fresh(&a.id, t);
+        assert!(m2[0].kem.is_none());
+        deliver(&m2, &a, &mut b, t);
+        let at = t + ROTATE_SEND_DELAY;
+        let f = seal(&mut a, b"x", at);
+        assert_eq!(open(&mut b, &a, &f, at), heard(&a, b"x"));
+    }
+
+    // --- rotation timing ---
+
+    #[test]
+    fn fresh_rotation_sends_with_the_new_key_only_after_the_delay() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        // b has not processed the new key yet and still hears a.
+        let f = seal(&mut a, b"old key", t + ms(499));
+        assert_eq!(inner(&f).epoch, epoch(1, 0));
+        assert_eq!(open(&mut b, &a, &f, t + ms(499)), heard(&a, b"old key"));
+        deliver(&msgs, &a, &mut b, t + ms(499));
+        let g = seal(&mut a, b"new key", t + ms(500));
+        assert_eq!((inner(&g).epoch, inner(&g).counter), (epoch(2, 0), 0));
+        assert_eq!(open(&mut b, &a, &g, t + ms(500)), heard(&a, b"new key"));
+    }
+
+    #[test]
+    fn a_peer_joining_during_a_pending_rotation_hears_both_sides_of_the_switch() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
+        link(&mut a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        let f0 = seal(&mut a, b"before c", t);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        link(&mut a, &mut c);
+        let j = a.ring.on_peer_joined(&a.id, "c", t);
+        assert_eq!(j.iter().map(|m| m.epoch).collect::<Vec<_>>(), [epoch(1, 1), epoch(2, 0)]);
+        deliver(&j, &a, &mut c, t);
+        let f1 = seal(&mut a, b"pending", t + ms(100));
+        let f2 = seal(&mut a, b"switched", t + ms(600));
+        assert_eq!((inner(&f1).epoch, inner(&f2).epoch), (epoch(1, 1), epoch(2, 0)));
+        let at = t + ms(600);
+        assert_eq!(open(&mut c, &a, &f0, at), Err(OpenError::NoKey));
+        assert_eq!(open(&mut c, &a, &f1, at), heard(&a, b"pending"));
+        assert_eq!(open(&mut c, &a, &f2, at), heard(&a, b"switched"));
+        assert_eq!(open(&mut b, &a, &f0, at), heard(&a, b"before c"));
+        assert_eq!(open(&mut b, &a, &f1, at), heard(&a, b"pending"));
+        assert_eq!(open(&mut b, &a, &f2, at), heard(&a, b"switched"));
+    }
+
+    // --- frames ---
 
     #[test]
     fn repeated_frame_is_dropped() {
         let t = Instant::now();
         let (mut a, mut b) = (ring("a", true), ring("b", true));
         link(&mut a, &mut b);
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
-        let frames: Vec<Vec<u8>> = (0..300).map(|_| seal(&mut a, b"x")).collect();
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        let frames: Vec<Vec<u8>> = (0..300).map(|_| seal(&mut a, b"x", t)).collect();
         assert_eq!(open(&mut b, &a, &frames[0], t), heard(&a, b"x"));
         assert_eq!(open(&mut b, &a, &frames[0], t), Err(OpenError::Replay));
         assert_eq!(open(&mut b, &a, &frames[299], t), heard(&a, b"x"));
@@ -1012,7 +1528,7 @@ mod tests {
         for m in [&mut s, &mut r] {
             m.ring.set_secret(epoch(1, 0), [3; 32], t).unwrap();
         }
-        let f = seal(&mut s, b"y");
+        let f = seal(&mut s, b"y", t);
         assert_eq!(open(&mut r, &s, &f, t), heard(&s, b"y"));
         assert_eq!(open(&mut r, &s, &f, t), Err(OpenError::Replay));
     }
@@ -1023,10 +1539,11 @@ mod tests {
         let (mut a, mut b) = (ring("a", true), ring("b", true));
         link(&mut a, &mut b);
         let mut frames = Vec::new();
-        for _ in 0..2 {
-            let msgs = a.ring.rotate_fresh(&a.id);
-            deliver(&msgs, &a, &mut b);
-            frames.push((0..3).map(|_| seal(&mut a, b"z")).collect::<Vec<_>>());
+        for i in 0..2u32 {
+            let at = t + ROTATE_SEND_DELAY * (2 * i);
+            let msgs = a.ring.rotate_fresh(&a.id, at);
+            deliver(&msgs, &a, &mut b, at);
+            frames.push((0..3).map(|_| seal(&mut a, b"z", at + ROTATE_SEND_DELAY)).collect::<Vec<_>>());
         }
         for group in &frames {
             assert_eq!(group.iter().map(|f| inner(f).counter).collect::<Vec<_>>(), [0, 1, 2]);
@@ -1035,7 +1552,7 @@ mod tests {
         assert_ne!(inner(&frames[0][0]).epoch, inner(&frames[1][0]).epoch);
         assert_ne!(inner(&frames[0][0]).sealed, inner(&frames[1][0]).sealed);
         for f in frames.iter().flatten() {
-            assert_eq!(open(&mut b, &a, f, t), heard(&a, b"z"));
+            assert_eq!(open(&mut b, &a, f, t + secs(2.0)), heard(&a, b"z"));
         }
     }
 
@@ -1044,17 +1561,18 @@ mod tests {
         let t = Instant::now();
         let (mut a, mut b) = (ring("a", true), ring("b", true));
         link(&mut a, &mut b);
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
         a.ring.set_send_counter(u64::from(u32::MAX));
-        let f = seal(&mut a, b"last");
+        let f = seal(&mut a, b"last", t);
         assert_eq!(inner(&f).counter, u32::MAX);
-        assert!(cannot_seal(&mut a));
-        assert!(cannot_seal(&mut a));
+        assert!(cannot_seal(&mut a, t));
+        assert!(cannot_seal(&mut a, t));
         assert_eq!(open(&mut b, &a, &f, t), heard(&a, b"last"));
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
-        assert_eq!(inner(&seal(&mut a, b"x")).counter, 0);
+        // A used-up key is replaced at once, not after the delay.
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        assert_eq!(inner(&seal(&mut a, b"x", t)).counter, 0);
     }
 
     #[test]
@@ -1062,172 +1580,150 @@ mod tests {
         let t = Instant::now();
         let (mut a, mut b) = (ring("a", true), ring("b", true));
         link(&mut a, &mut b);
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
         let mut out = Vec::new();
-        assert!(a.ring.seal(&[1u8; MAX_OPUS_BYTES + 1], &mut out).is_none());
+        assert!(a.ring.seal(&[1u8; MAX_OPUS_BYTES + 1], &mut out, t).is_none());
         assert!(out.is_empty());
-        let f = seal(&mut a, &[1u8; MAX_OPUS_BYTES]);
+        let f = seal(&mut a, &[1u8; MAX_OPUS_BYTES], t);
         assert_eq!(inner(&f).counter, 0, "the refused frame used no counter");
         assert_eq!(open(&mut b, &a, &f, t), heard(&a, &[1u8; MAX_OPUS_BYTES]));
     }
+
+    #[test]
+    fn ratchet_is_capped() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        for i in 0..usize::from(MAX_RATCHET) {
+            seal(&mut a, b"-", t);
+            a.ring.add_peer(stranger(i, &b));
+        }
+        let f64 = seal(&mut a, b"64", t);
+        a.ring.add_peer(stranger(99, &b));
+        let f65 = seal(&mut a, b"65", t);
+        assert_eq!((inner(&f64).epoch, inner(&f65).epoch), (epoch(1, 64), epoch(1, 65)));
+        assert_eq!(open(&mut b, &a, &f65, t), Err(OpenError::NoKey));
+        assert_eq!(open(&mut b, &a, &f64, t), heard(&a, b"64"));
+        assert_eq!(open(&mut b, &a, &f65, t), heard(&a, b"65"));
+    }
+
+    // --- grace and erasure ---
 
     #[test]
     fn previous_epoch_works_for_five_seconds_only() {
         let t = Instant::now();
         let (mut a, mut b) = (ring("a", true), ring("b", true));
         link(&mut a, &mut b);
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
-        let old: Vec<Vec<u8>> = (0..3).map(|_| seal(&mut a, b"old")).collect();
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
-        let new = seal(&mut a, b"new");
-        // Until the new epoch is used, the old one is not on the clock.
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        // Same generation: the clock starts when the newer step is first used.
+        let old: Vec<Vec<u8>> = (0..3).map(|_| seal(&mut a, b"old", t)).collect();
+        a.ring.add_peer(stranger(0, &b));
+        let new = seal(&mut a, b"new", t);
         assert_eq!(open(&mut b, &a, &old[0], t + secs(100.0)), heard(&a, b"old"));
         assert_eq!(open(&mut b, &a, &new, t + secs(100.0)), heard(&a, b"new"));
         assert_eq!(open(&mut b, &a, &old[1], t + secs(104.9)), heard(&a, b"old"));
         assert_eq!(open(&mut b, &a, &old[2], t + secs(105.0)), Err(OpenError::NoKey));
+        // A newer generation: the clock starts when its key message is accepted.
+        let t2 = t + secs(200.0);
+        let olds: Vec<Vec<u8>> = (0..2).map(|_| seal(&mut a, b"gen 1", t2)).collect();
+        let msgs = a.ring.rotate_fresh(&a.id, t2);
+        deliver(&msgs, &a, &mut b, t2);
+        assert_eq!(open(&mut b, &a, &olds[0], t2 + secs(4.9)), heard(&a, b"gen 1"));
+        assert_eq!(open(&mut b, &a, &olds[1], t2 + secs(5.0)), Err(OpenError::NoKey));
     }
 
     #[test]
-    fn ratchet_is_capped() {
+    fn a_delayed_key_message_cannot_reopen_an_erased_epoch() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        seal(&mut a, b"-", t);
+        a.ring.add_peer(stranger(0, &b));
+        let recorded: Vec<Vec<u8>> = (0..3).map(|_| seal(&mut a, b"(1,1)", t)).collect();
+        assert_eq!(inner(&recorded[0]).epoch, epoch(1, 1));
+        assert_eq!(open(&mut b, &a, &recorded[0], t), heard(&a, b"(1,1)"));
+        // The server fakes a key request from b and holds the answer back.
+        let held = decode(&a.ring.key_for(&a.id, "b", t)[0]);
+        assert_eq!(held.epoch, epoch(1, 1));
+        a.ring.add_peer(stranger(1, &b));
+        let f2 = seal(&mut a, b"(1,2)", t);
+        assert_eq!(open(&mut b, &a, &f2, t), heard(&a, b"(1,2)"));
+        // (1,1) is erased 5 s later; the held message must not bring it back.
+        let later = t + secs(6.0);
+        assert_eq!(open(&mut b, &a, &recorded[1], later), Err(OpenError::NoKey));
+        assert_eq!(on(&mut b, &a, &held, later), Err(()));
+        for f in &recorded {
+            assert!(open(&mut b, &a, f, later).is_err());
+        }
+    }
+
+    #[test]
+    fn a_late_lower_step_frame_does_not_outlive_the_higher_step() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        seal(&mut a, b"-", t);
+        a.ring.add_peer(stranger(0, &b));
+        let f1: Vec<Vec<u8>> = (0..2).map(|_| seal(&mut a, b"1", t)).collect();
+        a.ring.add_peer(stranger(1, &b));
+        let f2: Vec<Vec<u8>> = (0..2).map(|_| seal(&mut a, b"2", t)).collect();
+        a.ring.add_peer(stranger(2, &b));
+        let f3 = seal(&mut a, b"3", t);
+        assert_eq!(inner(&f3).epoch, epoch(1, 3));
+        // (1,3) arrives first; the lower steps are derived afterwards.
+        assert_eq!(open(&mut b, &a, &f3, t), heard(&a, b"3"));
+        assert_eq!(open(&mut b, &a, &f1[0], t), heard(&a, b"1"));
+        assert_eq!(open(&mut b, &a, &f2[0], t), heard(&a, b"2"));
+        let later = t + GRACE;
+        assert!(open(&mut b, &a, &f1[1], later).is_err());
+        assert!(open(&mut b, &a, &f2[1], later).is_err());
+        assert!(open(&mut b, &a, &f2[0], later).is_err());
+        let g = seal(&mut a, b"still 3", t);
+        assert_eq!(open(&mut b, &a, &g, later), heard(&a, b"still 3"));
+    }
+
+    #[test]
+    fn a_silent_senders_old_generation_expires_after_the_new_key_message() {
         let t = Instant::now();
         let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
         link(&mut a, &mut b);
         link(&mut a, &mut c);
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
-        for _ in 0..MAX_RATCHET {
-            a.ring.on_peer_joined(&a.id, "c");
-        }
-        let f64 = seal(&mut a, b"64");
-        a.ring.on_peer_joined(&a.id, "c");
-        let f65 = seal(&mut a, b"65");
-        assert_eq!(inner(&f65).epoch, epoch(1, 65));
-        assert_eq!(open(&mut b, &a, &f65, t), Err(OpenError::NoKey));
-        assert_eq!(open(&mut b, &a, &f64, t), heard(&a, b"64"));
-        assert_eq!(open(&mut b, &a, &f65, t), heard(&a, b"65"));
-    }
-
-    #[test]
-    fn first_message_carries_kem_later_ones_do_not() {
-        let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
-        link(&mut a, &mut b);
-        link(&mut a, &mut c);
-        let m1 = a.ring.rotate_fresh(&a.id);
-        assert_eq!(m1.len(), 2);
-        assert!(m1.iter().all(|m| m.kem.is_some()));
-        deliver(&m1, &a, &mut b);
-        deliver(&m1, &a, &mut c);
-        let m2 = a.ring.rotate_fresh(&a.id);
-        assert!(m2.iter().all(|m| m.kem.is_none()));
-        deliver(&m2, &a, &mut b);
-        deliver(&m2, &a, &mut c);
-        let j = a.ring.on_peer_joined(&a.id, "c");
-        assert!(j[0].kem.is_none());
-        deliver(&j, &a, &mut c);
-        let r = a.ring.key_for(&a.id, "b").unwrap();
-        assert!(r.kem.is_none());
-        deliver(&[r], &a, &mut b);
-        // b comes back with a new session: KEM again.
-        let mut b2 = ring("b", true);
-        link(&mut a, &mut b2);
-        let r = a.ring.key_for(&a.id, "b").unwrap();
-        assert!(r.kem.is_some());
-        deliver(&[r], &a, &mut b2);
-    }
-
-    #[test]
-    fn key_request_answer_matches_the_current_key() {
-        let t = Instant::now();
-        let (mut a, mut b) = (ring("a", true), ring("b", true));
-        link(&mut a, &mut b);
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
-        let _lost = a.ring.rotate_fresh(&a.id);
-        let f = seal(&mut a, b"now");
-        assert_eq!(open(&mut b, &a, &f, t), Err(OpenError::NoKey));
-        let r = a.ring.key_for(&a.id, "b").unwrap();
-        assert_eq!(r.epoch, inner(&f).epoch);
-        deliver(&[r], &a, &mut b);
-        assert_eq!(open(&mut b, &a, &f, t), heard(&a, b"now"));
-        assert!(a.ring.key_for(&a.id, "nobody").is_none());
-        let mut s = ring("s", false);
-        s.ring.add_peer(peer(&b));
-        s.ring.set_secret(epoch(1, 0), [1; 32], t).unwrap();
-        assert!(s.ring.key_for(&s.id, "b").is_none(), "standard mode sends no keys");
-        assert!(s.ring.rotate_fresh(&s.id).is_empty());
-        assert!(s.ring.on_peer_joined(&s.id, "b").is_empty());
-    }
-
-    #[test]
-    fn stale_server_secret_is_ignored_and_the_previous_one_has_grace() {
-        let t = Instant::now();
-        let (mut a, mut b) = (ring("a", false), ring("b", false));
-        link(&mut a, &mut b);
-        for m in [&mut a, &mut b] {
-            m.ring.set_secret(epoch(5, 0), [1; 32], t).unwrap();
-        }
-        assert_eq!(a.ring.set_secret(epoch(4, 0), [2; 32], t), Ok(()));
-        assert_eq!(a.ring.set_secret(epoch(5, 0), [2; 32], t), Ok(()));
-        let old: Vec<Vec<u8>> = (0..3).map(|_| seal(&mut a, b"5")).collect();
-        assert!(old.iter().all(|f| inner(f).epoch == epoch(5, 0)));
-        assert_eq!(open(&mut b, &a, &old[0], t), heard(&a, b"5"), "the stale secret changed nothing");
-        for m in [&mut a, &mut b] {
-            m.ring.set_secret(epoch(6, 0), [3; 32], t).unwrap();
-        }
-        let g = seal(&mut a, b"6");
-        assert_eq!((inner(&g).epoch, inner(&g).counter), (epoch(6, 0), 0));
-        assert_eq!(open(&mut b, &a, &g, t), heard(&a, b"6"));
-        assert_eq!(open(&mut b, &a, &old[1], t + secs(4.9)), heard(&a, b"5"));
-        assert_eq!(open(&mut b, &a, &old[2], t + secs(5.0)), Err(OpenError::NoKey));
-        // A dropped epoch never comes back.
-        assert_eq!(b.ring.set_secret(epoch(5, 0), [1; 32], t + secs(6.0)), Ok(()));
-        assert_eq!(open(&mut b, &a, &old[2], t + secs(6.0)), Err(OpenError::NoKey));
-    }
-
-    #[test]
-    fn a_new_session_of_a_peer_drops_the_old_sessions_state() {
-        let t = Instant::now();
-        let (mut a, mut b) = (ring("a", true), ring("b", true));
-        link(&mut a, &mut b);
-        let msgs = a.ring.rotate_fresh(&a.id);
-        deliver(&msgs, &a, &mut b);
-        let (f1, f2) = (seal(&mut a, b"1"), seal(&mut a, b"2"));
-        assert_eq!(open(&mut b, &a, &f1, t), heard(&a, b"1"));
-        // Registering the same session again keeps everything.
-        b.ring.add_peer(peer(&a));
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        deliver(&msgs, &a, &mut c, t);
+        a.ring.remove_peer("c");
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
         assert!(b.ring.has_key_for("a"));
-        // Same user and identity, new session.
-        let (sk, kk) = a.id.secret_parts();
-        let mut a2 = ring("a", true);
-        a2.id = Identity::from_parts(sk, kk).unwrap();
-        b.ring.add_peer(peer(&a2));
-        assert!(!b.ring.has_key_for("a"));
-        assert_eq!(open(&mut b, &a, &f2, t), Err(OpenError::NoKey));
-        let m = decode(&a.ring.rotate_fresh(&a.id)[0]);
-        assert!(m.kem.is_none());
-        assert_eq!(on(&mut b, &a, &m), Err(()), "bound to the old session");
-        a2.ring.add_peer(peer(&b));
-        let msgs = a2.ring.rotate_fresh(&a2.id);
-        deliver(&msgs, &a2, &mut b);
-        let g = seal(&mut a2, b"new session");
-        assert_eq!(open(&mut b, &a2, &g, t), heard(&a2, b"new session"));
+        // c still holds a's generation-1 key; a never speaks with generation 2.
+        let old = Zeroizing::new(*c.ring.peers["a"].keys[0].key);
+        let e = epoch(1, 0);
+        assert_eq!(open(&mut b, &a, &forge(&old, &a, e, 1000, b"fake"), t + secs(4.9)), heard(&a, b"fake"));
+        let later = t + GRACE;
+        assert!(open(&mut b, &a, &forge(&old, &a, e, 1001, b"fake"), later).is_err());
+        let stepped = ratchet(&old);
+        assert!(open(&mut b, &a, &forge(&stepped, &a, epoch(1, 1), 0, b"fake"), later).is_err());
     }
 
     #[test]
-    fn unknown_speaker_is_bad() {
+    fn key_material_stays_bounded_over_many_rotations() {
         let t = Instant::now();
-        let (mut a, mut b) = (ring("a", false), ring("b", false));
-        for m in [&mut a, &mut b] {
-            m.ring.set_secret(epoch(1, 0), [7; 32], t).unwrap();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        for i in 0..100u32 {
+            let at = t + Duration::from_secs(u64::from(i));
+            let msgs = a.ring.rotate_fresh(&a.id, at);
+            deliver(&msgs, &a, &mut b, at);
+            let held = b.ring.peers["a"].keys.len();
+            assert!(held <= 6, "round {i}: {held} keys held");
         }
-        let f = seal(&mut a, b"x");
-        assert_eq!(open(&mut b, &a, &f, t), Err(OpenError::Bad));
-        b.ring.add_peer(peer(&a));
-        assert_eq!(open(&mut b, &a, &f, t), heard(&a, b"x"));
-        b.ring.remove_peer("a");
-        assert!(!b.ring.has_key_for("a"));
     }
 }
