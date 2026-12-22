@@ -51,10 +51,12 @@ function sortedViews(views: Record<string, View>): View[] {
   );
 }
 
-/** Peers of my voice session that the server has not listed in my channel
- *  for longer than the grace (`longHidden`); a timer re-renders when the
- *  next one passes it. */
-function useUnlisted(funk: Funk | null, snapshot: Snapshot | null | undefined): string[] {
+/** Peers of my voice session that the server does not list in my channel:
+ *  `now` = all of them (the occupant tag, shown at once, so toggling the
+ *  list cannot keep it away); `long` = those unlisted for longer than the
+ *  grace (`longHidden`, the bar notice), a timer re-renders when the next
+ *  one passes it. */
+function useUnlisted(funk: Funk | null, snapshot: Snapshot | null | undefined): { now: string[]; long: string[] } {
   const ids = funk && snapshot ? unlistedPeers(snapshot, funk.channelId, funk.peers) : [];
   const key = ids.join("\n");
   const since = useRef<Record<string, number>>({});
@@ -68,7 +70,7 @@ function useUnlisted(funk: Funk | null, snapshot: Snapshot | null | undefined): 
     const t = setTimeout(() => setTick((n) => n + 1), wait);
     return () => clearTimeout(t);
   }, [key, tick]);
-  return longHidden(since.current, ids, Date.now());
+  return { now: ids, long: longHidden(since.current, ids, Date.now()) };
 }
 
 /** What the shell needs of App's audio state (App owns mute, deafen and
@@ -335,7 +337,7 @@ export function ServerShell(props: {
         vault={vault}
         call={call}
         funk={funk && funk.serverId === sid ? funk : null}
-        unlisted={funk && funk.serverId === sid ? unlisted : []}
+        unlisted={funk && funk.serverId === sid ? unlisted.now : []}
         onVoice={(channelId) => onVoice(sid, channelId)}
         onPeerVolume={(userId, percent) => onPeerVolume(sid, userId, percent)}
       />
@@ -390,7 +392,7 @@ export function ServerShell(props: {
           funk={funk}
           channelName={funkChannelName ?? "…"}
           channelE2e={funkChannel?.e2e}
-          unlistedCount={unlisted.length}
+          unlistedCount={unlisted.long.length}
           serverName={funkView?.server_name ?? "…"}
           audio={audio}
           onLeave={() => void sg.leaveFunk()}

@@ -569,7 +569,8 @@ fn leave_after_failed_join(e: &SgError) -> bool {
 /// channels is one call. Resolves as soon as the server accepted the session.
 ///
 /// Contract with the UI: while this call is in flight the UI drops every
-/// voice event except `joined` / `mode_changed` of the target channel. So
+/// voice event except `joined` / `mode_changed` of the target channel and
+/// `peer`. So
 /// every outcome is carried by the result itself (an error means "not in
 /// voice"), and ~200 ms after a success the shell re-sends what may have been
 /// dropped: the session's `Left` if it already ended, else its last

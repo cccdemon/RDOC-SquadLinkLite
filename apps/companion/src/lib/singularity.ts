@@ -505,6 +505,8 @@ const ERROR_TEXTS: Record<string, string> = {
   "invalid-device": "Das gewählte Audiogerät ist ungültig.",
   "invalid-channel-id": "Ungültiger Kanal.",
   "bad-kem-signature": "Der Server hat den Funk-Schlüssel dieses Geräts abgelehnt.",
+  "mode-changed": "Der Modus des Kanals hat sich geändert. Bitte erneut betreten.",
+  reset: "Der Kanal wurde neu gestartet. Bitte erneut betreten.",
   // prefixed forms: matched by the part before the first ":"
   "cert-untrusted": "Das Zertifikat des Servers ist nicht vertrauenswürdig. Du kannst den Fingerabdruck prüfen und ihm vertrauen.",
   "cert-changed": "Das Zertifikat des Servers hat sich geändert. Prüfe den Fingerabdruck, bevor du ihm vertraust.",
@@ -830,7 +832,8 @@ export const UNLISTED_TAG = "nicht in der Kanalliste";
 
 /** State words after an occupant's name (the speaking mark is separate).
  *  `state` is null for someone only my client has in the channel;
- *  `unlisted` = that has lasted long enough to warn (`longHidden`). */
+ *  `unlisted` = the server does not list them in my channel (`unlistedPeers`),
+ *  shown at once: only the bar notice waits for the grace (`longHidden`). */
 export function occupantTags(state: VoiceStateInfo | null, keyMissing: boolean, unlisted = false): string[] {
   const out: string[] = [];
   if (state?.muted) out.push("Mikro aus");

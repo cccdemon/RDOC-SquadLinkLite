@@ -51,7 +51,7 @@ export function ServerView({
   call: Call;
   /** My voice session if it is on this server. */
   funk: Funk | null;
-  /** Peers of that session the server has long not listed in its channel. */
+  /** Peers of that session the server does not list in its channel (no grace). */
   unlisted: string[];
   onVoice(channelId: string): void;
   onPeerVolume(userId: string, percent: number): void;

@@ -319,7 +319,7 @@ describe("errorText", () => {
     "offline", "timeout", "server-id-changed", "join-expired", "unavailable", "busy", "invalid-fingerprint",
     "invalid-passphrase", "invalid-url", "invalid-invite", "invalid-password", "invalid-name", "invalid-server-id",
     "invalid-request", "channel-full", "not-in-voice", "mesh-active", "funk-active", "audio", "voice-busy", "bad-kem-signature",
-    "cert-untrusted:abc", "cert-changed:abc", "error:whatever",
+    "mode-changed", "reset", "cert-untrusted:abc", "cert-changed:abc", "error:whatever",
   ];
   it("covers every code", () => {
     for (const c of codes) {
@@ -805,7 +805,17 @@ describe("key recipients (final review B-C1)", () => {
     expect(occupantTags(null, true, true)).toEqual(["Schlüssel fehlt", "nicht in der Kanalliste"]);
     expect(occupantTags(vs("a", "h1"), false, false)).toEqual([]);
   });
-  it("a mismatch counts only after it lasted more than 2 s", () => {
+  it("the occupant tag needs no grace, only the bar notice waits", () => {
+    // A server toggling the list faster than the grace cannot keep the tag away.
+    const s = snap();
+    s.members = [member("c", [], true)];
+    const ids = unlistedPeers(s, "h1", { c: true });
+    expect(ids).toEqual(["c"]);
+    const occ = channelOccupants(s, "h1", { c: true });
+    expect(occupantTags(occ[0].state, false, ids.includes(occ[0].userId))).toEqual(["nicht in der Kanalliste"]);
+    expect(longHidden(trackSince({}, ids, 0), ids, 0)).toEqual([]);
+  });
+  it("a mismatch counts for the bar only after it lasted more than 2 s", () => {
     let since = trackSince({}, ["b"], 1000);
     expect(since).toEqual({ b: 1000 });
     expect(longHidden(since, ["b"], 3000)).toEqual([]);
