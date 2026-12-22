@@ -321,9 +321,11 @@ Messung steht noch aus.
 - Endet ein Funk-Teil des Servers unerwartet, beendet sich der ganze Server
   mit einem Fehler, statt ohne Funk weiterzulaufen; `restart: unless-stopped`
   startet ihn neu.
-- Jede Verbindung darf höchstens 20 Befehle pro Sekunde schicken (kurz bis
-  40); darüber antwortet der Server mit `limit`, ohne die Verbindung zu
-  trennen.
+- Jede Verbindung darf höchstens 20 Befehle pro Sekunde schicken, kurzzeitig
+  bis zu 2 × `VOICE_CHANNEL_MAX` + 50, mindestens 100 (also 250 bei 100 Plätzen
+  pro Kanal), damit Schlüssel auch dann ankommen, wenn nach einem Neustart
+  alle gleichzeitig zurückkommen; darüber antwortet der Server mit `limit`,
+  ohne die Verbindung zu trennen.
 - Gesundheitsprüfung: `GET /healthz` antwortet `ok`. Das Image enthält kein
   `curl`; eine Prüfung in Compose braucht ein eigenes Werkzeug.
 - Stoppen: `docker compose stop` (SIGTERM, der Server schließt sauber).

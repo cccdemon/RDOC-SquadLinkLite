@@ -60,28 +60,36 @@ pub const MAX_UNAUTH_CONNS_PER_IP: usize = 8;
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a refused socket waits for the client's close reply.
 const CLOSE_LINGER: Duration = Duration::from_secs(1);
-/// Commands per second an authenticated connection may send, and the burst
-/// it may save up. Every command after `Welcome` counts (voice bodies over
-/// the WebSocket have their own limit). The largest legitimate burst is a
-/// join to a full end-to-end channel: five `VoiceKeys` plus a few others.
+/// Commands per second an authenticated connection may send. Every command
+/// after `Welcome` counts (voice bodies over the WebSocket have their own
+/// limit).
 pub const COMMANDS_PER_SEC: f64 = 20.0;
-pub const COMMAND_BURST: f64 = 40.0;
 
-/// Token bucket for [`COMMANDS_PER_SEC`]/[`COMMAND_BURST`].
+/// The burst a connection may save up, for a server whose voice channels
+/// hold `voice_channel_max`. The largest legitimate burst is a mass rejoin
+/// into a full end-to-end channel (a server restart, everyone reconnecting
+/// at once): a present member sends one `VoiceKeys` per newcomer, two while
+/// a rotation is pending, plus a few other commands.
+pub fn command_burst(voice_channel_max: usize) -> f64 {
+    (2 * voice_channel_max + 50).max(100) as f64
+}
+
+/// Token bucket for [`COMMANDS_PER_SEC`] and a [`command_burst`].
 pub(crate) struct CommandBucket {
     tokens: f64,
+    burst: f64,
     at: Instant,
 }
 
 impl CommandBucket {
-    pub(crate) fn new(now: Instant) -> Self {
-        CommandBucket { tokens: COMMAND_BURST, at: now }
+    pub(crate) fn new(burst: f64, now: Instant) -> Self {
+        CommandBucket { tokens: burst, burst, at: now }
     }
 
     /// One command's worth; false when the bucket is empty.
     pub(crate) fn take(&mut self, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * COMMANDS_PER_SEC).min(COMMAND_BURST);
+        self.tokens = (self.tokens + elapsed * COMMANDS_PER_SEC).min(self.burst);
         self.at = self.at.max(now);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -173,6 +181,8 @@ pub(crate) struct AppState {
     /// command, so events reach everyone in the order they were committed.
     pub mutate: tokio::sync::Mutex<()>,
     pub limits: Limits,
+    /// Every authenticated connection's [`command_burst`], from the config.
+    pub command_burst: f64,
     /// Flips to true on shutdown; every socket task watches it.
     pub shutdown: watch::Receiver<bool>,
     /// Dropped with the state; `Running::shutdown` waits for that.
@@ -706,7 +716,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
             failures: 0,
             tx,
             voice_out: Arc::default(),
-            commands: CommandBucket::new(Instant::now()),
+            commands: CommandBucket::new(st.command_burst, Instant::now()),
         };
         run(st, &mut s, &mut sink, &mut stream, &mut rx).await;
         end_voice_on_close(st, &user_id, conn_id).await;
@@ -1362,7 +1372,7 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        client_ip, Gate, GateGuard, CLOSE_LINGER, COMMAND_BURST, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS,
+        client_ip, command_burst, Gate, GateGuard, CLOSE_LINGER, COMMANDS_PER_SEC, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS,
         MAX_UNAUTH_CONNS_PER_IP,
     };
     use crate::test_util::*;
@@ -3147,29 +3157,55 @@ pub(crate) mod tests {
         assert_eq!(err_code(&next_non_event(&mut w.o).await, req), ERR_INVALID);
     }
 
+    /// The test servers' `VOICE_CHANNEL_MAX` for the command-limit tests:
+    /// small, so the burst is the floor of 100 and the tests stay fast.
+    const SMALL_MAX: usize = 10;
+
+    /// The most commands that may pass the bucket in `elapsed`: the burst,
+    /// the refill, and a token of slack for rounding.
+    fn command_allowance(elapsed: Duration) -> usize {
+        command_burst(SMALL_MAX) as usize + (elapsed.as_secs_f64() * COMMANDS_PER_SEC).ceil() as usize + 1
+    }
+
+    #[test]
+    fn the_command_burst_covers_two_keys_per_occupant() {
+        assert_eq!(command_burst(100), 250.0, "the default VOICE_CHANNEL_MAX");
+        assert_eq!(command_burst(SMALL_MAX), 100.0, "the floor");
+        assert_eq!(command_burst(1000), 2050.0);
+        for max in [1, 10, 100, 1000] {
+            assert!(command_burst(max) >= (2 * max) as f64);
+        }
+    }
+
     #[tokio::test]
     async fn commands_beyond_the_burst_get_limit_and_the_connection_stays() {
-        let (run, _d) = spawn(None).await;
+        let (run, _d) = spawn_cfg(|cfg| cfg.voice_channel_max = SMALL_MAX).await;
         let (mut a, _) = member(&run, "A").await;
         settle(&mut a).await;
+        let burst = command_burst(SMALL_MAX) as usize;
+        let start = std::time::Instant::now();
         let mut reqs = Vec::new();
-        for _ in 0..60 {
+        for _ in 0..burst + 40 {
             reqs.push(a.send(ClientMsg::Ping).await);
         }
-        let mut limited = 0;
+        let (mut accepted, mut limited) = (0, 0);
         for (i, req) in reqs.into_iter().enumerate() {
             match a.next().await {
-                ServerMsg::Pong { req: r } => assert_eq!(r, req),
+                ServerMsg::Pong { req: r } => {
+                    assert_eq!(r, req);
+                    accepted += 1;
+                }
                 ServerMsg::Error { req: r, code, .. } => {
-                    assert!(i >= COMMAND_BURST as usize, "command {i} refused within the burst");
+                    assert!(i >= burst, "command {i} refused within the burst");
                     assert_eq!((r, code.as_str()), (Some(req), ERR_LIMIT));
                     limited += 1;
                 }
                 other => panic!("{other:?}"),
             }
         }
-        // A few tokens may have come back while the 60 were read.
-        assert!(limited >= 17, "only {limited} of the 20 beyond the burst were refused");
+        let allowed = command_allowance(start.elapsed());
+        assert!(limited >= 1, "nothing beyond the burst was refused ({accepted} accepted)");
+        assert!(accepted <= allowed, "{accepted} accepted, at most {allowed} allowed");
         tokio::time::sleep(Duration::from_millis(1000)).await;
         let req = a.send(ClientMsg::Ping).await;
         assert_eq!(a.next().await, ServerMsg::Pong { req }, "not closed, and usable again");
@@ -3177,7 +3213,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_voice_keys_flood_is_bounded_by_the_command_limit() {
-        let (run, _d) = spawn(None).await;
+        let (run, _d) = spawn_cfg(|cfg| cfg.voice_channel_max = SMALL_MAX).await;
         let mut w = world(&run, &["A", "B"]).await;
         let ch = w.v1.id.clone();
         set_e2e(&mut w.o, &ch, true).await;
@@ -3187,15 +3223,53 @@ pub(crate) mod tests {
         for (c, _) in &mut w.m {
             settle(c).await;
         }
+        let burst = command_burst(SMALL_MAX) as usize;
+        let sent = 3 * burst;
+        let start = std::time::Instant::now();
         let a = &mut w.m[0].0;
-        for _ in 0..200 {
+        for _ in 0..sent {
             a.send(ClientMsg::VoiceKeys { keys: vec![key_out(&b_id, false)] }).await;
         }
         let mut relayed = 0;
         while !w.m[1].0.quiet(300).await {
             relayed += 1;
         }
-        assert!((COMMAND_BURST as usize..=COMMAND_BURST as usize + 5).contains(&relayed), "{relayed} key messages reached B");
+        let allowed = command_allowance(start.elapsed());
+        assert!(relayed >= burst, "{relayed} key messages reached B, the burst is {burst}");
+        assert!(relayed < sent, "nothing of {sent} was refused");
+        assert!(relayed <= allowed, "{relayed} key messages reached B, at most {allowed} allowed");
+    }
+
+    #[tokio::test]
+    async fn keys_for_every_occupant_twice_pass_in_one_burst() {
+        // A present member answers a mass rejoin (a server restart): one
+        // `VoiceKeys` per newcomer, two while a rotation is pending.
+        let (run, _d) = spawn_cfg(|cfg| cfg.voice_channel_max = SMALL_MAX).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let ch = w.v1.id.clone();
+        set_e2e(&mut w.o, &ch, true).await;
+        let b_id = w.m[1].1.clone();
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        joined(voice_join(&mut w.m[1].0, &ch).await);
+        for (c, _) in &mut w.m {
+            settle(c).await;
+        }
+        // Two key messages for every possible occupant, plus room for the
+        // rest of a rejoin, all at once.
+        let n = 2 * SMALL_MAX + 50;
+        let a = &mut w.m[0].0;
+        let mut reqs = Vec::new();
+        for _ in 0..n {
+            reqs.push(a.send(ClientMsg::VoiceKeys { keys: vec![key_out(&b_id, false)] }).await);
+        }
+        for req in reqs {
+            assert_eq!(next_non_event(a).await, ServerMsg::Ok { req }, "refused within the burst");
+        }
+        let mut relayed = 0;
+        while !w.m[1].0.quiet(300).await {
+            relayed += 1;
+        }
+        assert_eq!(relayed, n, "every key message reached B");
     }
 
     #[tokio::test]

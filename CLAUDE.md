@@ -445,6 +445,10 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
     port differs; `VOICE_CHANNEL_MAX` 2–1000, default 100, anything else is a
     start error). When UDP is blocked, audio falls back to binary WebSocket
     frames.
+  - Command limit per authenticated connection: 20 commands/s, burst
+    `max(100, 2 × VOICE_CHANNEL_MAX + 50)` (250 at the default) — sized for a
+    mass rejoin (server restart) into a full E2E channel, where a present
+    member sends up to two `VoiceKeys` per newcomer. Don't shrink it.
   - Address validation: the server never sends voice to a UDP address that has
     not echoed its cookie (reply to a new address is a cookie no larger than
     the probe; same on every address change, audio keeps going to the old

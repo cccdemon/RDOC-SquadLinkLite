@@ -224,6 +224,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         trusted_proxies: cfg.trusted_proxies.clone(),
         mutate: tokio::sync::Mutex::new(()),
         limits,
+        command_burst: ws::command_burst(cfg.voice_channel_max),
         shutdown: stop_rx,
         _alive: alive_tx,
         #[cfg(test)]
