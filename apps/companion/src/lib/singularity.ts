@@ -202,7 +202,7 @@ export interface ImportReport {
 
 /** Events of my own voice session (mirrors the engine's voice event enum). */
 export type VoiceEvent =
-  | { t: "joined"; channel_id: string }
+  | { t: "joined"; channel_id: string; e2e: boolean }
   | { t: "left"; reason: string }
   | { t: "transport"; udp: boolean }
   | { t: "speaking"; user_id: string; on: boolean }
@@ -642,6 +642,11 @@ export function occupantsOf(s: Snapshot, channelId: string): { member: Member; s
 }
 
 export function modeNotice(e2e: boolean, byName: string): string {
+  if (byName === "") {
+    return e2e
+      ? "Der verschlüsselte Modus wurde eingeschaltet. Der Server kann diesen Kanal nicht mehr mithören."
+      : "Der verschlüsselte Modus wurde ausgeschaltet. Der Server kann diesen Kanal jetzt mithören.";
+  }
   return e2e
     ? `${byName} hat den verschlüsselten Modus eingeschaltet. Der Server kann diesen Kanal nicht mehr mithören.`
     : `${byName} hat den verschlüsselten Modus ausgeschaltet. Der Server kann diesen Kanal jetzt mithören.`;
@@ -672,6 +677,8 @@ export interface Funk {
   speaking: Record<string, true>;
   keyMissing: Record<string, true>;
   lossBad: boolean;
+  /** The mode the voice core really uses; null = not known yet. */
+  e2e: boolean | null;
   /** Newest last, at most NOTICES_MAX. */
   notices: string[];
 }
@@ -701,15 +708,19 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
     case "join":
       return {
         serverId: a.serverId, channelId: a.channelId, state: "joining", udp: null,
-        speaking: {}, keyMissing: {}, lossBad: false, notices: [],
+        speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [],
       };
     case "join_failed":
       return null;
-    case "commit":
+    case "commit": {
+      // The `joined` event may beat the join call's resolution; it was kept on
+      // the joining state (same server and channel only).
+      const early = f && f.state === "joining" && f.serverId === a.serverId && f.channelId === a.channelId ? f.e2e : null;
       return {
         serverId: a.serverId, channelId: a.channelId, state: "in", udp: null,
-        speaking: {}, keyMissing: {}, lossBad: false, notices: [],
+        speaking: {}, keyMissing: {}, lossBad: false, e2e: early, notices: [],
       };
+    }
     case "removed":
       return f && f.serverId === a.serverId ? null : f;
     case "dismiss_notice":
@@ -720,11 +731,14 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       // Events carry no session identity: while a join is on its way they may
       // still belong to the session being left, so all are dropped; "commit"
       // starts the new session from a clean state.
-      if (f.state === "joining") return f;
+      if (f.state === "joining") {
+        // Only the target channel's `joined` is kept (its mode); all else drops.
+        return a.ev.t === "joined" && a.ev.channel_id === f.channelId ? { ...f, e2e: a.ev.e2e } : f;
+      }
       const ev = a.ev;
       switch (ev.t) {
         case "joined":
-          return { ...f, state: "in", channelId: ev.channel_id, speaking: {}, keyMissing: {} };
+          return { ...f, state: "in", channelId: ev.channel_id, speaking: {}, keyMissing: {}, e2e: ev.e2e };
         case "left":
           return null;
         case "interrupted":
@@ -739,7 +753,11 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
           return { ...f, lossBad: ev.bad };
         case "mode_changed":
           if (ev.channel_id !== f.channelId) return f;
-          return { ...f, notices: [...f.notices, modeNotice(ev.e2e, names(ev.by))].slice(-NOTICES_MAX) };
+          return {
+            ...f,
+            e2e: ev.e2e,
+            notices: [...f.notices, modeNotice(ev.e2e, ev.by === "" ? "" : names(ev.by).trim())].slice(-NOTICES_MAX),
+          };
         default: {
           const _never: never = ev;
           return _never;
@@ -794,12 +812,25 @@ export function funkEndsTransmit(prev: Funk | null, next: Funk | null): boolean 
   return next.state === "interrupted" && prev.state !== "interrupted";
 }
 
-/** Footer of a server view; `inE2e` = I am in a channel of this server that
- *  is in the encrypted mode. */
+/** Mismatch hint between the mode my voice core reports and the snapshot's
+ *  channel flag; null when unknown or equal. */
+export function modeMismatchText(funkE2e: boolean | null, channelE2e: boolean | undefined): string | null {
+  if (funkE2e === null || channelE2e === undefined || funkE2e === channelE2e) return null;
+  return `Anzeige und tatsächlicher Modus weichen ab. Maßgeblich ist: ${funkE2e ? "verschlüsselter Modus" : "Standard, Server kann mithören"}`;
+}
+
+/** Footer of a server view; `inE2e` = my voice session on this server really
+ *  runs in the encrypted mode (`funk.e2e === true`). */
 export function encFooterText(inE2e: boolean): string {
   return inE2e
     ? "Funk in diesem Kanal Ende-zu-Ende verschlüsselt · Text für Serverbetreiber lesbar"
     : "Funk Standard: Server kann mithören · E2E-Kanäle: Server kann nicht mithören · Text für Serverbetreiber lesbar";
+}
+
+/** My voice session on `serverId` really runs in the encrypted mode, as
+ *  reported by the voice core (never the snapshot flag). */
+export function funkInE2e(f: Funk | null, serverId: string): boolean {
+  return f !== null && f.serverId === serverId && f.e2e === true;
 }
 
 /** localStorage key of one person's Funk volume on one server. */

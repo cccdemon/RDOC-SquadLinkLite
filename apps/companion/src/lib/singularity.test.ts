@@ -8,6 +8,8 @@ import {
   clampPeerVol,
   dropTarget,
   encFooterText,
+  funkInE2e,
+  modeMismatchText,
   encryptionItem,
   errorPayload,
   errorText,
@@ -497,7 +499,7 @@ describe("funkReducer", () => {
   it("join → commit → interrupted → joined → left", () => {
     let f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
     expect(f).toEqual({
-      serverId: "S", channelId: "h1", state: "joining", udp: null, speaking: {}, keyMissing: {}, lossBad: false, notices: [],
+      serverId: "S", channelId: "h1", state: "joining", udp: null, speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [],
     });
     f = funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf);
     expect(f?.state).toBe("in");
@@ -505,7 +507,7 @@ describe("funkReducer", () => {
     f = funkReducer(f, ev({ t: "interrupted" }), nameOf);
     expect(f?.state).toBe("interrupted");
     expect(f?.speaking).toEqual({});
-    f = funkReducer(f, ev({ t: "joined", channel_id: "h1" }), nameOf);
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1", e2e: false }), nameOf);
     expect(f?.state).toBe("in");
     f = funkReducer(f, ev({ t: "speaking", user_id: "b", on: true }), nameOf);
     f = funkReducer(f, ev({ t: "left", reason: "left" }), nameOf);
@@ -522,14 +524,14 @@ describe("funkReducer", () => {
     f = funkReducer(f, ev({ t: "key_missing", user_id: "c", missing: false }), nameOf);
     f = funkReducer(f, ev({ t: "loss", bad: false }), nameOf);
     expect(f).toMatchObject({ speaking: {}, keyMissing: {}, lossBad: false });
-    const again = funkReducer(f, ev({ t: "joined", channel_id: "h1" }), nameOf);
+    const again = funkReducer(f, ev({ t: "joined", channel_id: "h1", e2e: false }), nameOf);
     expect(again?.keyMissing).toEqual({});
   });
   it("ignores events of another server", () => {
     const f = joined();
     expect(funkReducer(f, { t: "voice", serverId: "OTHER", ev: { t: "left", reason: "left" } }, nameOf)).toBe(f);
     expect(funkReducer(f, { t: "removed", serverId: "OTHER" }, nameOf)).toBe(f);
-    expect(funkReducer(null, ev({ t: "joined", channel_id: "h1" }), nameOf)).toBeNull();
+    expect(funkReducer(null, ev({ t: "joined", channel_id: "h1", e2e: false }), nameOf)).toBeNull();
   });
   it("mode change adds a notice with the member's name, at most five kept", () => {
     let f: Funk | null = joined();
@@ -561,6 +563,53 @@ describe("funkReducer", () => {
   it("mode notices use the exact wording", () => {
     expect(modeNotice(true, "Anna")).toBe("Anna hat den verschlüsselten Modus eingeschaltet. Der Server kann diesen Kanal nicht mehr mithören.");
     expect(modeNotice(false, "Anna")).toBe("Anna hat den verschlüsselten Modus ausgeschaltet. Der Server kann diesen Kanal jetzt mithören.");
+  });
+  it("name-less mode notices use the exact wording", () => {
+    expect(modeNotice(true, "")).toBe("Der verschlüsselte Modus wurde eingeschaltet. Der Server kann diesen Kanal nicht mehr mithören.");
+    expect(modeNotice(false, "")).toBe("Der verschlüsselte Modus wurde ausgeschaltet. Der Server kann diesen Kanal jetzt mithören.");
+    let f: Funk | null = joined();
+    f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h1", e2e: true, by: "" }), nameOf);
+    f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h1", e2e: false, by: "unknown" }), () => "");
+    expect(f?.notices).toEqual([modeNotice(true, ""), modeNotice(false, "")]);
+  });
+  it("joined sets e2e, mode_changed follows only my channel, commit resets", () => {
+    let f: Funk | null = joined();
+    expect(f.e2e).toBeNull();
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1", e2e: true }), nameOf);
+    expect(f?.e2e).toBe(true);
+    f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h2", e2e: false, by: "a" }), nameOf);
+    expect(f?.e2e).toBe(true);
+    f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h1", e2e: false, by: "a" }), nameOf);
+    expect(f?.e2e).toBe(false);
+    f = funkReducer(f, ev({ t: "interrupted" }), nameOf);
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1", e2e: true }), nameOf);
+    expect(f?.e2e).toBe(true);
+    f = funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf);
+    expect(f?.e2e).toBeNull();
+  });
+  it("a joined event that beats the join call is kept for the commit", () => {
+    let f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
+    f = funkReducer(f, ev({ t: "joined", channel_id: "hX", e2e: true }), nameOf);
+    expect(f?.e2e).toBeNull();
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1", e2e: true }), nameOf);
+    f = funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf);
+    expect(f).toMatchObject({ state: "in", e2e: true });
+  });
+  it("modeMismatchText", () => {
+    expect(modeMismatchText(null, true)).toBeNull();
+    expect(modeMismatchText(true, undefined)).toBeNull();
+    expect(modeMismatchText(true, true)).toBeNull();
+    expect(modeMismatchText(false, false)).toBeNull();
+    expect(modeMismatchText(true, false)).toBe("Anzeige und tatsächlicher Modus weichen ab. Maßgeblich ist: verschlüsselter Modus");
+    expect(modeMismatchText(false, true)).toBe("Anzeige und tatsächlicher Modus weichen ab. Maßgeblich ist: Standard, Server kann mithören");
+  });
+  it("the footer follows funk.e2e of a session on this server", () => {
+    const f = { ...joined(), e2e: true };
+    expect(funkInE2e(f, "S")).toBe(true);
+    expect(funkInE2e(f, "T")).toBe(false);
+    expect(funkInE2e({ ...f, e2e: false }, "S")).toBe(false);
+    expect(funkInE2e({ ...f, e2e: null }, "S")).toBe(false);
+    expect(funkInE2e(null, "S")).toBe(false);
   });
   it("voiceLeftText", () => {
     expect(voiceLeftText("left")).toBeNull();
@@ -634,7 +683,7 @@ describe("funk sessions (fix round 1)", () => {
     expect(f).toMatchObject({ channelId: "B", state: "joining", udp: null, speaking: {}, keyMissing: {}, lossBad: false });
     f = funkReducer(f, commit("B"), nameOf);
     expect(f).toEqual({
-      serverId: "S", channelId: "B", state: "in", udp: null, speaking: {}, keyMissing: {}, lossBad: false, notices: [],
+      serverId: "S", channelId: "B", state: "in", udp: null, speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [],
     });
     // after the commit a left ends the session
     expect(funkReducer(f, ev({ t: "left", reason: "reset" }), nameOf)).toBeNull();

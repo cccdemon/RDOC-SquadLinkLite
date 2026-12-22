@@ -129,7 +129,7 @@ export function useSingularity(enabled: boolean): Singularity {
     (a: FunkAction) => {
       const sid = a.t === "voice" || a.t === "removed" || a.t === "join" ? a.serverId : funkRef.current?.serverId ?? "";
       const names = (userId: string) =>
-        viewsRef.current[sid]?.snapshot?.members.find((m) => m.user_id === userId)?.name ?? "Jemand";
+        viewsRef.current[sid]?.snapshot?.members.find((m) => m.user_id === userId)?.name ?? "";
       commitFunk(funkReducer(funkRef.current, a, names));
     },
     [commitFunk],
