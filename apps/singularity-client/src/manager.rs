@@ -1302,6 +1302,16 @@ impl Shared {
         }
     }
 
+    /// Takes back [`Self::set_voice`] for a join nobody waits for any more;
+    /// emits nothing.
+    fn clear_voice(&self) {
+        let Some(inner) = self.mgr.upgrade() else { return };
+        let mut g = lock(&inner.voice);
+        if g.as_ref().is_some_and(|(s, _)| *s == self.server_id) {
+            *g = None;
+        }
+    }
+
     fn set_conn(&self, c: ConnState) {
         lock(&self.view).conn = c;
         self.emit_view();
@@ -1623,17 +1633,19 @@ fn voice_message(msg: &ServerMsg, voice: &mut Voice, shared: &Shared, outbox: &m
                 }
                 return true;
             }
+            // Before the caller's `Ok`: it may use the session at once.
+            shared.set_voice(&a.channel_id);
             if let Some((_, Some(reply))) = a.join.take() {
                 let (ack, wait) = oneshot::channel();
                 if reply.send(Ok(ack)).is_err() {
                     // The caller gave up meanwhile: no zombie session.
+                    shared.clear_voice();
                     outbox.push(ClientMsg::VoiceLeave);
                     *voice = Voice::None;
                     return true;
                 }
                 a.hold = Some(wait);
             }
-            shared.set_voice(&a.channel_id);
             if a.state != (false, false) {
                 outbox.push(ClientMsg::VoiceSetState { muted: a.state.0, deafened: a.state.1 });
             }
@@ -3064,7 +3076,7 @@ mod tests {
 
     use crate::voice::VoiceEvent;
     use bytes::Bytes;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
 
     /// The application's audio side in a test: push captured frames, read
     /// played ones.
@@ -3297,11 +3309,28 @@ mod tests {
         // Still in voice for the UI while it waits; a state change is taken over.
         assert_eq!(f.a.m.voice_channel(), Some((f.id.clone(), f.chans[0].clone())));
         f.a.m.voice_set_state(&f.id, true, true).await.unwrap();
-        // Frames captured during the outage are never sent.
-        for _ in 0..50 {
-            au_a.opus_tx.send(Bytes::from(vec![0x55u8; 60])).unwrap();
+        // Frames captured during the outage are never sent, and they are
+        // consumed (dropped) while the server is still down: nothing piles up.
+        struct Counted(Arc<AtomicUsize>);
+        impl AsRef<[u8]> for Counted {
+            fn as_ref(&self) -> &[u8] {
+                &[0x55; 60]
+            }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        for _ in 0..50 {
+            au_a.opus_tx.send(Bytes::from_owner(Counted(dropped.clone()))).unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        while dropped.load(Ordering::SeqCst) < 50 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "only {} of 50 outage frames consumed while interrupted", dropped.load(Ordering::SeqCst));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let run = server_at(sd.path(), port, false).await;
         wait_voice(&mut f.a.rx, 15, &f.id, joined).await;
         wait_voice(&mut f.b.rx, 15, &f.id, joined).await;
@@ -3631,6 +3660,29 @@ mod tests {
         assert!(events.try_recv().is_err(), "nothing shown for a join nobody waits for");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_caller_is_answered_only_after_the_record_is_set() {
+        let t = unlocked().await;
+        let (shared, _events) = bare_shared(&t);
+        let (reply, mut res) = oneshot::channel();
+        let (mut voice, joined) = pending_session(Some(reply), (false, false));
+        let rt = tokio::runtime::Handle::current();
+        // While the record cannot be written, the caller must not have its `Ok`.
+        let record = lock(&t.m.inner.voice);
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| {
+                let _rt = rt.enter();
+                voice_message(&joined, &mut voice, &shared, &mut Vec::new())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(res.try_recv().is_err(), "the caller was answered before the voice record was set");
+            drop(record);
+            assert!(worker.join().unwrap());
+        });
+        assert!(matches!(res.try_recv(), Ok(Ok(_))), "the join succeeds");
+        assert_eq!(t.m.voice_channel(), Some(("sid".into(), "ch".into())));
+    }
+
     #[tokio::test]
     async fn a_rejoin_sends_the_kept_mute_state() {
         let t = unlocked().await;
@@ -3644,6 +3696,19 @@ mod tests {
         let mut outbox = Vec::new();
         voice_message(&joined, &mut voice, &shared, &mut outbox);
         assert!(outbox.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_session_is_usable_as_soon_as_the_join_returns() {
+        let (f, _sd) = funk().await;
+        for i in 0..8 {
+            let (io, _au) = audio();
+            f.a.m.voice_join(&f.id, &f.chans[i % 2], io).await.unwrap();
+            assert_eq!(f.a.m.voice_channel(), Some((f.id.clone(), f.chans[i % 2].clone())), "round {i}");
+            f.a.m.voice_set_state(&f.id, true, false).await.unwrap_or_else(|e| panic!("round {i}: {e:?}"));
+        }
+        f.a.m.voice_leave(&f.id).await.unwrap();
+        f.run.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

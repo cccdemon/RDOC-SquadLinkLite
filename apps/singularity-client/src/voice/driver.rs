@@ -88,7 +88,8 @@ pub(crate) struct Timing {
     pub reprobe_every: Duration,
     /// No datagram from the server this long while on UDP: fallback.
     pub udp_silence: Duration,
-    /// On UDP, a `Ping` after this much receive silence (at most this often).
+    /// On UDP, a `Ping` after this much receive silence, and while an earlier
+    /// `Ping` is unanswered (at most this often).
     pub liveness_ping: Duration,
     /// On UDP, a `Ping` at least this often, whatever else flows.
     pub ping_every: Duration,
@@ -471,7 +472,11 @@ impl VoiceDriver {
                 let since_ping = now.saturating_duration_since(l.last_ping);
                 if silence >= t.udp_silence || l.unanswered.is_some_and(|p| now.saturating_duration_since(p) >= t.pong_timeout) {
                     self.switch_to_fallback(now);
-                } else if since_ping >= t.ping_every || (silence >= t.liveness_ping && since_ping >= t.liveness_ping) {
+                } else if since_ping >= t.ping_every || ((silence >= t.liveness_ping || l.unanswered.is_some()) && since_ping >= t.liveness_ping) {
+                    // While a ping is unanswered, retry every `liveness_ping`
+                    // whatever else flows: a fallback then needs about
+                    // `pong_timeout / liveness_ping` lost round trips in a
+                    // row, not one. `unanswered` keeps the first ping's time.
                     l.last_ping = now;
                     l.unanswered.get_or_insert(now);
                     l.send(&body_of(&Body::Ping));
@@ -887,6 +892,10 @@ mod tests {
         answer_pings: AtomicBool,
         /// Sends an (empty) bundle every 100 ms once it knows the client.
         bundles: AtomicBool,
+        /// This many pings are left unanswered before `answer_pings` applies.
+        lose_pings: AtomicUsize,
+        /// When each ping arrived.
+        pings: Mutex<Vec<Instant>>,
         /// Every client address a datagram came from.
         seen: Mutex<Vec<SocketAddr>>,
     }
@@ -921,10 +930,18 @@ mod tests {
                         let Some((_, _, body)) = open_datagram(&C2S, &buf[..n]) else { continue };
                         fake.seen.lock().unwrap().push(from);
                         client = Some(from);
-                        let reply = match parse_body(&body) {
+                        let parsed = parse_body(&body);
+                        let lost = matches!(parsed, Some(Body::Ping)) && {
+                            fake.pings.lock().unwrap().push(Instant::now());
+                            // Only this task writes it.
+                            let n = fake.lose_pings.load(Ordering::SeqCst);
+                            fake.lose_pings.store(n.saturating_sub(1), Ordering::SeqCst);
+                            n > 0
+                        };
+                        let reply = match parsed {
                             Some(Body::Probe) if fake.answer_probes.load(Ordering::SeqCst) => Some(Body::Cookie([9; 16])),
                             Some(Body::CookieEcho(_)) => Some(Body::Ready),
-                            Some(Body::Ping) if fake.answer_pings.load(Ordering::SeqCst) => Some(Body::Pong),
+                            Some(Body::Ping) if !lost && fake.answer_pings.load(Ordering::SeqCst) => Some(Body::Pong),
                             _ => None,
                         };
                         if let Some(b) = reply {
@@ -1004,6 +1021,27 @@ mod tests {
         let (mut d, _task) = standalone(fast(), fake(true, true, true)).await;
         outputs_until(&mut d, 5, is_transport(true)).await;
         assert!(tokio::time::timeout(Duration::from_secs(3), outputs_until(&mut d, 60, is_transport(false))).await.is_err(), "fell back although pongs came");
+    }
+
+    #[tokio::test]
+    async fn a_single_lost_pong_does_not_leave_udp() {
+        // Production ratios, scaled down: keepalive 5x and deadline 3x the
+        // liveness interval. Bundles every 100 ms keep receive silence short.
+        let liveness = Duration::from_millis(300);
+        let deadline = 3 * liveness;
+        let timing = Timing { liveness_ping: liveness, ping_every: 5 * liveness, pong_timeout: deadline, ..fast() };
+        let f = fake(true, true, true);
+        f.lose_pings.store(1, Ordering::SeqCst);
+        let (mut d, _task) = standalone(timing, f.clone()).await;
+        outputs_until(&mut d, 5, is_transport(true)).await;
+        // Well past the first keepalive ping plus its deadline.
+        let window = 5 * liveness + 4 * deadline;
+        let left = tokio::time::timeout(window, outputs_until(&mut d, 60, is_transport(false))).await;
+        assert!(left.is_err(), "fell back after a single lost pong");
+        let pings = f.pings.lock().unwrap().clone();
+        assert!(!pings.is_empty(), "no ping at all");
+        let retried = pings.iter().filter(|p| p.saturating_duration_since(pings[0]) < deadline).count();
+        assert!(retried >= 2, "only {retried} ping(s) within the deadline after the lost one: {pings:?}");
     }
 
     #[tokio::test]
