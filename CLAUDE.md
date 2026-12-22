@@ -98,7 +98,9 @@ bash e2e/desktop.sh   # REAL Linux desktop app (webkit2gtk) under Xvfb; probes
                       # proves boot + webview
 bash e2e/singularity.sh   # Singularity server + sg-smoke client in containers:
                           # pinned-cert join, owner claim, structure, restart
-                          # survives, wrong DATA_KEY refuses to start
+                          # survives, wrong DATA_KEY refuses to start; voice
+                          # (Funk) with sg-load in both modes (standard, E2E),
+                          # each over UDP and over the WS fallback
 ```
 
 `docker build` re-copies the tree, so every edit means a cold build. For an
@@ -357,13 +359,22 @@ selection and mic gain versus a webview-based client).
   the headless client `e2e/singularity.sh` drives. `kem.rs` is the per-session
   X25519 + ML-KEM-768 key exchange and `src/voice/` the voice engine without
   audio devices (`keys`, `jitter`, `core`, `driver`: UDP session, WS fallback,
-  sender keys, reorder buffer); its interface is Opus frames. `bin/sg-load.rs`
-  is the headless load tool (N simulated members in one process, real
-  sealing and packet sizes). In src-tauri, `funk.rs` joins the voice engine to
-  the shared audio path (mesh OR server voice owns it, never both). The UI lives in
-  `apps/companion/src/singularity/` (pure logic in `src/lib/singularity.ts`),
-  behind the off-by-default `sa.servermode` switch — with it off, App renders
-  exactly as before.
+  sender keys, reorder buffer); its interface is Opus frames. `bin/sg-load/`
+  (`main.rs`, `args.rs`, `participant.rs`, `stats.rs`) is the headless load
+  tool (N simulated members in one process, real sealing and packet sizes).
+  In src-tauri, `funk.rs` joins the voice engine to the shared audio path
+  (mesh OR server voice owns it, never both) and the `sg_voice_*` commands
+  (`sg_voice_join`, `sg_voice_leave`, `sg_voice_set_state`,
+  `sg_voice_current`) in `singularity.rs` drive it. Every session start
+  (mesh `connect`, the serverless offers, `sg_voice_join`) holds
+  `AppState.audio_owner` from its busy check until the session is stored;
+  stop, transmit and setter commands never take it. The audio pipeline is
+  `companion_core::AudioRig`: dropping it does NOT stop its threads, its
+  owner must set `stop` (the mesh engine's and `funk::Funk`'s `Drop` do).
+  The UI lives in `apps/companion/src/singularity/` (pure logic in
+  `src/lib/singularity.ts`; the transmit intent shared by mesh and Funk in
+  `src/lib/transmit.ts`), behind the off-by-default `sa.servermode` switch —
+  with it off, App renders exactly as before.
 
 - **`streamdeck-plugin`** — the Stream Deck plugin, plain Node/JS (no Rust, no
   build step): `org.raumdock.subraum.sdPlugin` is the shipped folder —
@@ -444,8 +455,18 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
     the sender + one epoch). No speaker cap anywhere ("loudest N" etc.).
   - Server voice is **push-to-talk only** — no open mic, no voice activation —
     so "who is silent sends nothing". Mesh behaviour is unchanged.
-  - For `bash e2e/*.sh` from Git Bash, `MSYS_NO_PATHCONV` must be **unset**
-    (it breaks the scripts); the docker-run examples above need it set.
+  - The client shows every user its voice core treats as in my channel (its
+    key recipients in E2E mode, `peer` voice events) and flags anyone the
+    server's channel list does not show ("nicht in der Kanalliste"). A
+    member's keys never change within a connection.
+  - Server-to-client voice peer lists (`VoiceJoined.peers`) are not chunked:
+    about 170 KB at 100 occupants. Accepted.
+  - Do not export `MSYS_NO_PATHCONV` in the Git Bash session that runs
+    `bash e2e/*.sh`: `bash e2e/test-all.sh` from a session with
+    `MSYS_NO_PATHCONV=1` exported failed at `docker build` with
+    `path "/d/Projekte/…/e2e" not found`; without the export it passes. The
+    scripts set the variable themselves where they need it. Only the bare
+    `docker run` examples above need it set.
 - **Pinned TLS: Singularity verifies, the mesh does not (known open issue).** The
   Singularity client's pinned-cert verifier (`apps/singularity-client/src/tls.rs`)
   checks the fingerprint **and** the handshake signature against the pinned

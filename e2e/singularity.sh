@@ -152,8 +152,9 @@ grep -qF '"members":1,' <<<"$STATUS" || fail "the owner is gone after a refused 
 grep -qF '"has_owner":true' <<<"$STATUS" || fail "owner role lost after a refused leave: $STATUS"
 
 echo "== voice: 4 participants over UDP, standard mode =="
-# 4 here, 2 + 2 for the self-check, 2 for the WebSocket fallback.
-VINVITE=$("$DOCKER" exec "$SRV" subraum-singularity invite --max-uses 10 | tr -d '[:space:]')
+# 4 here, 2 + 2 for the self-check, 2 + 2 for the WebSocket fallback (standard
+# and end-to-end mode).
+VINVITE=$("$DOCKER" exec "$SRV" subraum-singularity invite --max-uses 12 | tr -d '[:space:]')
 [ -n "$VINVITE" ] || fail "no voice invite code"
 OUT=$(sgload --invite "$VINVITE" --count 4 --secs 6 --require-udp) || fail "sg-load (standard, UDP) failed: $OUT"
 echo "$OUT"
@@ -177,6 +178,13 @@ fi
 grep -qF '"joined":2,' <<<"$OUT" || fail "the self-check run did not join: $OUT"
 echo "PASS: an impossible delivery threshold is reported as a failure"
 
+echo "== voice: WebSocket fallback without UDP, standard mode =="
+OUT=$(sgload --invite "$VINVITE" --count 2 --secs 6 --no-udp) || fail "sg-load (standard, no UDP) failed: $OUT"
+echo "$OUT"
+grep -qF '"udp":0,' <<<"$OUT" || fail "expected no participant on UDP: $OUT"
+grep -qF '"e2e":false,' <<<"$OUT" || fail "expected a standard-mode channel: $OUT"
+echo "PASS: voice over the WebSocket fallback, standard mode"
+
 echo "== voice: end-to-end mode =="
 E2E=$(sg set-e2e --channel Brücke --on true)
 grep -qE '"name":"Brücke","position":[0-9]+,"e2e":true' <<<"$E2E" || fail "set-e2e did not switch the channel: $E2E"
@@ -188,11 +196,12 @@ grep -qF '"e2e":true,' <<<"$OUT" || fail "the sessions did not run end-to-end: $
 grep -qF '"udp":4,' <<<"$OUT" || fail "expected all 4 participants on UDP: $OUT"
 echo "PASS: voice over UDP, end-to-end mode"
 
-echo "== voice: WebSocket fallback without UDP =="
-OUT=$(sgload --invite "$VINVITE" --count 2 --secs 6 --no-udp) || fail "sg-load (no UDP) failed: $OUT"
+echo "== voice: WebSocket fallback without UDP, end-to-end mode =="
+OUT=$(sgload --invite "$VINVITE" --count 2 --secs 6 --no-udp) || fail "sg-load (end-to-end, no UDP) failed: $OUT"
 echo "$OUT"
 grep -qF '"udp":0,' <<<"$OUT" || fail "expected no participant on UDP: $OUT"
-echo "PASS: voice over the WebSocket fallback"
+grep -qF '"e2e":true,' <<<"$OUT" || fail "the fallback sessions did not run end-to-end: $OUT"
+echo "PASS: voice over the WebSocket fallback, end-to-end mode"
 
 echo "== voice: the snapshot shows the end-to-end channel =="
 SNAP=$(sg snapshot)

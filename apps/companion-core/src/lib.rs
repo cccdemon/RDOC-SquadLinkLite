@@ -700,6 +700,11 @@ pub(crate) fn build_api() -> Result<API> {
 
 /// The running audio pipeline: devices, encoder, decoder, mixer. Transport-
 /// agnostic: the mesh, the serverless 1:1 mode and server voice all drive it.
+///
+/// Teardown contract: `AudioRig` has no `Drop`. Dropping it does **not**
+/// stop the audio threads or close the devices; whoever owns the rig must set
+/// `stop` when the session ends (the mesh engine's
+/// `Drop`, `StopGuard` for a failed start, the shell's `Funk` `Drop`).
 pub struct AudioRig {
     /// Transmit flag: `Some(prefix)` = transmitting; frames are prefix ‖ opus.
     pub tx: audio::TxPrefix,
@@ -729,6 +734,8 @@ pub struct AudioRig {
 impl AudioRig {
     /// Spin up the audio rig (device + encode/decode/mix threads). Blocks until
     /// the devices are open or the device thread reports why they could not be.
+    /// The threads run until `stop` is set; dropping the returned rig does not
+    /// stop them (see the type's teardown contract).
     pub fn open(in_name: Option<String>, out_name: Option<String>) -> Result<AudioRig> {
         let cap: Buf = Arc::new(Mutex::new(VecDeque::new()));
         let play: Buf = Arc::new(Mutex::new(VecDeque::new()));

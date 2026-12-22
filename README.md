@@ -186,8 +186,11 @@ dort: Kanäle betreten, mit PTT sprechen, kein Sprecher-Limit. Im Standard
 kann der Serverbetreiber mithören (wie bei TeamSpeak oder Mumble); pro Kanal
 lässt sich ein verschlüsselter Modus einschalten, in dem der Server nicht
 mithören kann. Text gibt es noch nicht und wird für den Serverbetreiber
-lesbar sein. Funk braucht einen direkt erreichbaren UDP-Port, mit Rückfall
-über die normale Verbindung, wenn UDP gesperrt ist.
+lesbar sein. Funk braucht einen direkt erreichbaren UDP-Port unter demselben
+Hostnamen wie die Serveradresse (ein Name hinter einem CDN-Proxy trägt kein
+UDP), mit Rückfall über die normale Verbindung, wenn UDP gesperrt ist. Unter
+dem eigenen Kanal zeigt die App jeden, mit dem ihr Client im Kanal spricht,
+und warnt, wenn die Kanalliste des Servers jemanden davon verschweigt.
 
 Betrieb, Einstellungen (`DATA_KEY` ist Pflicht, `TRUSTED_PROXIES` hinter einem
 Proxy, UDP-Port für Funk), Besitzer-Code und erste Einladung:

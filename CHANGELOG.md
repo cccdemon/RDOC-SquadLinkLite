@@ -74,8 +74,29 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   nicht verhinderbar. Die Verschlüsselung gilt nur für Funk, nicht für Text.
   Der Ton läuft über UDP (`VOICE_PORT`, `VOICE_PUBLIC_PORT`) und fällt auf
   die normale Verbindung zurück, wenn UDP gesperrt ist (mehr Verzögerung).
-  Hinter einem Reverse-Proxy muss der UDP-Port direkt veröffentlicht werden.
+  Hinter einem Reverse-Proxy muss der UDP-Port direkt veröffentlicht werden;
+  Clients erreichen ihn unter demselben Hostnamen wie den Server, ein Name
+  hinter einem CDN-Proxy bleibt deshalb immer im Rückfall.
+  Unter dem eigenen Kanal steht jeder, mit dem der eigene Client im Kanal
+  spricht (im verschlüsselten Modus: jeder, der Schlüssel bekommt), auch wenn
+  der Server ihn in der Kanalliste verschweigt; dann steht dort „nicht in der
+  Kanalliste“, und die Leiste warnt dauerhaft. Bricht die Verbindung ab,
+  betritt der Client den Kanal nach dem Wiederverbinden selbst wieder; hat
+  sich der Modus inzwischen geändert, wird das angezeigt. Ausschalten des
+  verschlüsselten Modus fragt vorher nach. Funk und ein Mesh-Raum schließen
+  sich aus: Wer im einen ist, wird vor dem Betreten des anderen gefragt.
+  Overlay und Stream Deck folgen dem Funk-Kanal; „Trennen“ verlässt dort den
+  Funk, und die Sende-Anzeige stimmt auch im Funk.
   Details: `deploy/singularity/README.md`.
+
+### Geändert
+- **Stummschalten bricht einen laufenden langen Tastendruck ab.** Wer die
+  Sprechtaste gedrückt hält und dabei das Mikro stumm schaltet, rastet nicht
+  mehr nachträglich ins Dauersenden ein.
+- **Ein eingerastetes Dauersenden endet mit der Mesh-Sitzung**, statt in die
+  nächste Sitzung mitgenommen zu werden.
+- **Ein zweiter Verbindungsaufbau zum Mesh wartet**, bis der erste fertig
+  ist, statt gleichzeitig ein zweites Mal Mikrofon und Lautsprecher zu öffnen.
 
 ### Intern
 - **Abhängigkeiten mit Sicherheitshinweisen aktualisiert** (Dependabot-Fund
