@@ -8,7 +8,11 @@ Server side of subraum. **Untested scaffold** — verify before relying on it.
    - `ROOM_AUTH_SECRET` — HMAC secret for room join tokens.
    - `TURN_SECRET` — coturn shared secret (≥32 chars).
    - `PUBLIC_HOST` — the server's FQDN (used for TLS SAN + `turns:` URL).
-2. Put `TURN_SECRET` into `turnserver.conf` → `static-auth-secret=` (must match).
+2. Nothing else to edit: `turnserver.conf` is a template **without** the
+   secret. `turn-entrypoint.sh` renders the running config inside the coturn
+   container from `.env` (`TURN_SECRET`, optional `TURN_EXTERNAL_IP`). Never
+   write a secret into a tracked file. A missing or `change-me…` secret
+   refuses to start (both services).
 3. `docker compose up -d --build`.
    - `init` auto-generates `certs/init-cert.pem` + `init-key.pem` on first run and
      **prints the cert SHA-256** in its logs (`docker compose logs init`).

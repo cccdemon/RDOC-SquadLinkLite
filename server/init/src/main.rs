@@ -279,6 +279,9 @@ async fn main() -> anyhow::Result<()> {
     if matches!(auth, AuthConfig::Open) {
         tracing::warn!("ALLOW_OPEN_AUTH set: OPEN mode, any client may join any room (dev only)");
     }
+    if std::env::var("TURN_SECRET").is_ok_and(|s| auth::is_placeholder(&s)) {
+        anyhow::bail!("TURN_SECRET is still the placeholder from .env.example. Generate a real one: openssl rand -hex 32.");
+    }
     let turn = TurnConfig::from_env();
     tracing::info!("TURN minting: {}", if turn.is_some() { "enabled" } else { "disabled" });
 

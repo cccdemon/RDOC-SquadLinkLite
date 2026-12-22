@@ -15,3 +15,13 @@ nsis
 **/.env
 **/.env.*
 !**/.env.example
+
+# Operating data: private keys, certificates and local config never enter a
+# build stage or its cache (deploy/certs holds the servers' TLS keys).
+**/certs
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.local
+deploy/**/data

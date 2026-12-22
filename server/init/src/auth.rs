@@ -7,6 +7,12 @@ use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// A secret copied unchanged from `.env.example` (`change-me-…`). Everyone
+/// who can read the repository knows it, so starting with it is refused.
+pub fn is_placeholder(secret: &str) -> bool {
+    secret.trim().to_ascii_lowercase().starts_with("change-me")
+}
+
 pub enum AuthConfig {
     /// Dev mode: no token required. Loudly warned at startup.
     Open,
@@ -26,6 +32,9 @@ impl AuthConfig {
     /// fail-closed rule can be tested without touching process environment.
     fn from_values(secret: Option<String>, allow_open: Option<String>) -> Result<Self, String> {
         match secret {
+            Some(s) if is_placeholder(&s) => Err("ROOM_AUTH_SECRET is still the placeholder from .env.example. \
+Generate a real one: openssl rand -hex 32."
+                .into()),
             Some(s) if !s.is_empty() => Ok(Self::Hmac(s.into_bytes())),
             _ => {
                 let allow_open = allow_open
@@ -82,6 +91,19 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_placeholder_secret_refuses_to_start() {
+        for s in ["change-me-room-auth-hmac-secret", "CHANGE-ME", " change-me-x"] {
+            assert!(is_placeholder(s), "{s}");
+            let err = AuthConfig::from_values(Some(s.into()), None).err().expect("refused");
+            assert!(err.contains("placeholder"), "{err}");
+            // Not even with open auth allowed: a set secret means it is meant.
+            assert!(AuthConfig::from_values(Some(s.into()), Some("1".into())).is_err());
+        }
+        assert!(!is_placeholder("5f2c9a0e1b7d4c3a8e6f"));
+        assert!(matches!(AuthConfig::from_values(Some("5f2c9a0e1b7d4c3a8e6f".into()), None), Ok(AuthConfig::Hmac(_))));
+    }
 
     fn hmac() -> AuthConfig {
         AuthConfig::Hmac(b"test-secret".to_vec())
