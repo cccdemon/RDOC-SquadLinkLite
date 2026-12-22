@@ -15,7 +15,9 @@ use tokio::sync::mpsc;
 /// The audio side, supplied by the application. The client crate never
 /// touches audio devices.
 pub struct VoiceIo {
-    /// Captured Opus frames, only while transmitting (PTT held).
+    /// Captured Opus frames, only while transmitting (PTT held). Frames
+    /// captured while no session is live (joining, or interrupted until the
+    /// rejoin) are discarded, never sent late.
     pub opus_rx: mpsc::UnboundedReceiver<Bytes>,
     /// `(speaker user id, Opus)` to decode and mix; an EMPTY `Bytes` is a
     /// lost frame (run Opus loss concealment).

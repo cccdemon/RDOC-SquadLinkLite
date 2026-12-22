@@ -277,6 +277,7 @@ fn err_string(e: &SgError) -> String {
         SgError::Offline => "offline".into(),
         SgError::Timeout => "timeout".into(),
         SgError::VoiceBusy => "voice-busy".into(),
+        SgError::NotInVoice => "not-in-voice".into(),
         SgError::Other(text) if text == "join expired" => "join-expired".into(),
         SgError::Other(text) => format!("error:{text}"),
     }
@@ -865,6 +866,7 @@ mod tests {
         assert_eq!(err_string(&SgError::Offline), "offline");
         assert_eq!(err_string(&SgError::Timeout), "timeout");
         assert_eq!(err_string(&SgError::VoiceBusy), "voice-busy");
+        assert_eq!(err_string(&SgError::NotInVoice), "not-in-voice");
         assert_eq!(err_string(&SgError::Other("join expired".into())), "join-expired");
         assert_eq!(err_string(&SgError::Other("unknown server".into())), "error:unknown server");
     }

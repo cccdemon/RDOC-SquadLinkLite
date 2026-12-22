@@ -26,11 +26,15 @@ commands:
   claim           --code <owner code>
   create-category --name <name>
   create-channel  --category <category name> --kind voice|text|forum --name <name>
+  set-e2e         --channel <voice channel name> --on true|false
+                  switch the channel's voice end-to-end encryption
   snapshot        print the snapshot of the single server in the vault
   leave           leave the single server in the vault (removes this member on the
                   server and the vault entry); prints {\"left\":\"<server_id>\"}
   status          print {server_id,server_name,conn,members,categories,channels,
-                  has_owner,saved}; exit 0 only when the server is Online
+                  has_owner,saved,channel_e2e,voice}; exit 0 only when the server
+                  is Online (channel_e2e: [{name,e2e}] per voice channel; voice:
+                  who is in which voice channel)
 
 Prints one JSON line on stdout. Exit codes: 0 ok, 1 failure, 2 usage.";
 
@@ -82,6 +86,7 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "claim" => &["code"],
         "create-category" => &["name"],
         "create-channel" => &["category", "kind", "name"],
+        "set-e2e" => &["channel", "on"],
         "snapshot" | "status" | "leave" => &[],
         _ => return None,
     })
@@ -218,6 +223,23 @@ async fn run(args: Args) -> Result<(), Failure> {
             send(&m, &sid, ClientMsg::CreateChannel { category_id: category.id.clone(), kind, name: name.clone() }).await?;
             wait_view(&m, SETTLE_WAIT, "the new channel", |v| v.snapshot.as_ref().is_some_and(|s| s.channels.iter().any(|c| c.name == name))).await?;
         }
+        "set-e2e" => {
+            let name = args.need("channel")?.to_string();
+            let on = match args.need("on")? {
+                "true" => true,
+                "false" => false,
+                other => return usage(format!("--on must be true or false, not {other:?}")),
+            };
+            let Some(channel) = snap(&v).channels.iter().find(|c| c.kind == ChannelKind::Voice && c.name == name) else {
+                return run_err(format!("no voice channel named {name:?}"));
+            };
+            let id = channel.id.clone();
+            send(&m, &sid, ClientMsg::SetVoiceEncryption { channel_id: id.clone(), on }).await?;
+            wait_view(&m, SETTLE_WAIT, "the new encryption mode", |v| {
+                v.snapshot.as_ref().is_some_and(|s| s.channels.iter().any(|c| c.id == id && c.e2e == on))
+            })
+            .await?;
+        }
         "leave" => {
             m.leave(&sid).await?;
             return print_json(&serde_json::json!({ "left": sid }));
@@ -233,6 +255,13 @@ async fn run(args: Args) -> Result<(), Failure> {
                 "channels": s.channels.len(),
                 "has_owner": s.has_owner(),
                 "saved": v.saved,
+                "channel_e2e": s
+                    .channels
+                    .iter()
+                    .filter(|c| c.kind == ChannelKind::Voice)
+                    .map(|c| serde_json::json!({ "name": c.name, "e2e": c.e2e }))
+                    .collect::<Vec<_>>(),
+                "voice": s.voice,
             }));
         }
         _ => unreachable!("validated in parse"),

@@ -33,14 +33,22 @@
 //! echoed; `Ready` means the server confirmed this address and sends voice
 //! over UDP from then on. Without `Ready` within 2 s the session runs on
 //! the fallback: frames go as binary WebSocket bodies, a `Ping` body `[0x05]`
-//! tells the server to deliver over the WebSocket (once at the switch and
-//! every 5 s while on the fallback), and a probe goes out every 15 s; `Ready`
-//! switches back. On UDP a `Ping` datagram goes out after 5 s of send
-//! silence (NAT mapping, the server's 12 s consent) and after 1 s of
-//! receive silence (so a live path always answers within the 3 s below);
-//! 3 s without any datagram from the server switches to the fallback.
+//! tells the server to deliver over the WebSocket (in the same step as the
+//! switch, then every 5 s while on the fallback), and a probe goes out
+//! every 15 s; `Ready` switches back. A socket that failed is bound anew
+//! at the next probe round.
+//!
+//! On UDP the path counts as alive only while the server answers: a `Ping`
+//! datagram goes out at least every 5 s (NAT mapping, the server's 12 s
+//! consent) and after 1 s of receive silence; a `Ping` without a `Pong`
+//! for 3 s, or 3 s without any datagram from the server, switches to the
+//! fallback. So a path that only works server → client is noticed too.
 //! `Event(Transport)` is emitted when the path is first decided and on
 //! every change.
+//!
+//! Captured frames that arrive while the session is not live yet (before
+//! `VoiceJoined`) are discarded, and so is whatever is still queued when it
+//! goes live.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -63,22 +71,46 @@ use super::{VoiceEvent, VoiceIo};
 use crate::identity::Identity;
 use crate::tls::url_host;
 
-/// Probe interval while the path is being decided.
-const PROBE_EVERY: Duration = Duration::from_millis(250);
-/// No `Ready` this long after the join: fallback.
-const DECIDE_AFTER: Duration = Duration::from_secs(2);
 /// Probe interval while on the fallback.
 pub const REPROBE_EVERY: Duration = Duration::from_secs(15);
-/// No datagram from the server this long while on UDP: fallback.
-const UDP_SILENCE: Duration = Duration::from_secs(3);
-/// On UDP, a `Ping` after this much receive silence (at most this often).
-const LIVENESS_PING: Duration = Duration::from_secs(1);
-/// On UDP, a `Ping` after this much send silence.
-const KEEPALIVE: Duration = Duration::from_secs(5);
-/// On the fallback, the WebSocket `Ping` body repeats this often.
-const WS_PING_EVERY: Duration = Duration::from_secs(5);
 /// The core's timer period.
 const TICK: Duration = Duration::from_millis(20);
+
+/// The transport's intervals. Fixed in production ([`Timing::PRODUCTION`]);
+/// only tests shorten them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timing {
+    /// Probe interval while the path is being decided.
+    pub probe_every: Duration,
+    /// No `Ready` this long after the join: fallback.
+    pub decide_after: Duration,
+    /// Probe interval while on the fallback.
+    pub reprobe_every: Duration,
+    /// No datagram from the server this long while on UDP: fallback.
+    pub udp_silence: Duration,
+    /// On UDP, a `Ping` after this much receive silence, and while an earlier
+    /// `Ping` is unanswered (at most this often).
+    pub liveness_ping: Duration,
+    /// On UDP, a `Ping` at least this often, whatever else flows.
+    pub ping_every: Duration,
+    /// A `Ping` unanswered this long while on UDP: fallback.
+    pub pong_timeout: Duration,
+    /// On the fallback, the WebSocket `Ping` body repeats this often.
+    pub ws_ping_every: Duration,
+}
+
+impl Timing {
+    pub(crate) const PRODUCTION: Timing = Timing {
+        probe_every: Duration::from_millis(250),
+        decide_after: Duration::from_secs(2),
+        reprobe_every: REPROBE_EVERY,
+        udp_silence: Duration::from_secs(3),
+        liveness_ping: Duration::from_secs(1),
+        ping_every: Duration::from_secs(5),
+        pong_timeout: Duration::from_secs(3),
+        ws_ping_every: Duration::from_secs(5),
+    };
+}
 
 /// What the caller must do for the driver.
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +138,9 @@ struct Link {
     sid: [u8; 8],
     key_c2s: Zeroizing<[u8; 32]>,
     key_s2c: Zeroizing<[u8; 32]>,
+    /// False when UDP is not used at all (the session keys did not decode,
+    /// or the driver runs [`VoiceDriver::without_udp`]).
+    keys_ok: bool,
     port: u16,
     socket: Option<UdpSocket>,
     target: Option<SocketAddr>,
@@ -116,8 +151,10 @@ struct Link {
     path: Path,
     next_probe: Instant,
     last_rx: Instant,
-    last_tx: Instant,
-    last_liveness: Instant,
+    /// The last `Ping` datagram sent.
+    last_ping: Instant,
+    /// Since when a `Ping` waits for its `Pong`.
+    unanswered: Option<Instant>,
     next_ws_ping: Instant,
 }
 
@@ -135,7 +172,9 @@ pub struct VoiceDriver {
     opus_open: bool,
     tick: tokio::time::Interval,
     buf: Box<[u8; MAX_DATAGRAM_BYTES + 1]>,
-    reprobe_every: Duration,
+    timing: Timing,
+    /// Set by [`VoiceDriver::without_udp`].
+    no_udp: bool,
 }
 
 fn decode_key(b64: &str) -> Option<Zeroizing<[u8; 32]>> {
@@ -154,6 +193,16 @@ fn lookup(host: String, port: u16) -> Lookup {
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port)).await.ok()?.collect();
         addrs.iter().find(|a| a.is_ipv4()).copied()
     })
+}
+
+fn bind_udp() -> Option<UdpSocket> {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.set_nonblocking(true)?;
+            UdpSocket::from_std(s)
+        })
+        .map_err(|e| tracing::debug!("voice: no UDP socket: {e}"))
+        .ok()
 }
 
 fn body_of(b: &Body) -> Vec<u8> {
@@ -196,7 +245,8 @@ impl VoiceDriver {
             opus_open: true,
             tick,
             buf: Box::new([0u8; MAX_DATAGRAM_BYTES + 1]),
-            reprobe_every: REPROBE_EVERY,
+            timing: Timing::PRODUCTION,
+            no_udp: false,
         };
         (d, join)
     }
@@ -205,7 +255,25 @@ impl VoiceDriver {
     /// [`REPROBE_EVERY`]).
     #[cfg(test)]
     pub(crate) fn with_reprobe(mut self, d: Duration) -> Self {
-        self.reprobe_every = d;
+        self.timing.reprobe_every = d;
+        self
+    }
+
+    /// Other intervals (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_timing(mut self, t: Timing) -> Self {
+        self.timing = t;
+        self
+    }
+
+    /// Runs the session as if UDP were blocked (load tests): no socket is
+    /// ever bound and nothing is probed. Once the join is accepted the path
+    /// is decided as the fallback at once (`Transport { udp: false }`, after
+    /// `Joined`, with the WebSocket `Ping` body `[0x05]` in the same step and
+    /// every 5 s after), and the driver never tries UDP again. Call it right
+    /// after [`VoiceDriver::start`].
+    pub fn without_udp(mut self) -> Self {
+        self.no_udp = true;
         self
     }
 
@@ -235,9 +303,12 @@ impl VoiceDriver {
         self.io
     }
 
-    /// A server message of the WebSocket this session was joined on.
-    /// Everything is passed on to the core, which ignores what does not
-    /// concern it.
+    /// A server message of the WebSocket this session was joined on, in
+    /// the order it arrived. Everything is passed on to the core, which
+    /// ignores what does not concern it. A caller that may still receive
+    /// messages of an older session on the same socket (a channel switch)
+    /// should hold back the session-only ones (`VoiceEnded`, peer, secret
+    /// and key messages) until this session's `VoiceJoined` arrived.
     pub fn on_server(&mut self, msg: &ServerMsg, sign_pub_of: &dyn Fn(&str) -> Option<[u8; 32]>) {
         let now = Instant::now();
         let Some(core) = self.core.as_mut() else { return };
@@ -252,7 +323,11 @@ impl VoiceDriver {
             }
             m => core.on_server(&self.identity, m, sign_pub_of, now),
         };
-        self.handle(outs, now);
+        self.handle(outs);
+        // Without UDP the path is decided right after `Joined`.
+        if self.no_udp && self.link.as_ref().is_some_and(|l| matches!(l.path, Path::Probing { .. })) {
+            self.switch_to_fallback(now);
+        }
     }
 
     /// A binary WebSocket message (a voice body without the outer layer).
@@ -260,7 +335,7 @@ impl VoiceDriver {
         let now = Instant::now();
         let Some(core) = self.core.as_mut() else { return };
         let outs = core.on_body(body, now);
-        self.handle(outs, now);
+        self.handle(outs);
     }
 
     /// The next thing the caller must do. Cancel-safe. Pending forever once
@@ -292,7 +367,7 @@ impl VoiceDriver {
                         let now = Instant::now();
                         if let Some(core) = self.core.as_mut() {
                             let outs = core.on_opus(&opus, now);
-                            self.handle(outs, now);
+                            self.handle(outs);
                         }
                     }
                     None => self.opus_open = false,
@@ -304,30 +379,22 @@ impl VoiceDriver {
     // --- internals ---
 
     fn link_up(&mut self, sid: [u8; 8], c2s: &str, s2c: &str, port: u16, now: Instant) {
-        let (Some(key_c2s), Some(key_s2c)) = (decode_key(c2s), decode_key(s2c)) else {
+        // Frames captured before the session was live belong to nobody.
+        while self.io.opus_rx.try_recv().is_ok() {}
+        let mut link = match (decode_key(c2s), decode_key(s2c)) {
+            (Some(c2s), Some(s2c)) => Link::new(sid, c2s, s2c, !self.no_udp, port, now, &self.timing),
             // Unusable keys: no UDP. The path is decided as fallback.
-            self.link = Some(Link::new(sid, Zeroizing::new([0; 32]), Zeroizing::new([0; 32]), port, None, None, now));
-            return;
+            _ => Link::new(sid, Zeroizing::new([0; 32]), Zeroizing::new([0; 32]), false, port, now, &self.timing),
         };
-        let socket = std::net::UdpSocket::bind("0.0.0.0:0")
-            .and_then(|s| {
-                s.set_nonblocking(true)?;
-                UdpSocket::from_std(s)
-            })
-            .map_err(|e| tracing::debug!("voice: no UDP socket: {e}"))
-            .ok();
-        let lookup = match (&socket, &self.host) {
-            (Some(_), Some(h)) => Some(lookup(h.clone(), port)),
-            _ => None,
-        };
-        self.link = Some(Link::new(sid, key_c2s, key_s2c, port, socket, lookup, now));
+        link.ensure_socket(&self.host);
+        self.link = Some(link);
     }
 
-    fn handle(&mut self, outs: Vec<Out>, now: Instant) {
+    fn handle(&mut self, outs: Vec<Out>) {
         for o in outs {
             match o {
                 Out::Control(m) => self.queue.push_back(DriverOut::Send(m)),
-                Out::Frame(body) => self.send_frame(body, now),
+                Out::Frame(body) => self.send_frame(body),
                 Out::Play { user_id, opus } => {
                     let _ = self.io.play_tx.send((user_id, opus.map(Bytes::from).unwrap_or_default()));
                 }
@@ -344,9 +411,9 @@ impl VoiceDriver {
         }
     }
 
-    fn send_frame(&mut self, body: Vec<u8>, now: Instant) {
+    fn send_frame(&mut self, body: Vec<u8>) {
         match self.link.as_mut() {
-            Some(l) if l.path == Path::Udp => l.send(&body, now),
+            Some(l) if l.path == Path::Udp => l.send(&body),
             _ => self.queue.push_back(DriverOut::SendBody(body)),
         }
     }
@@ -358,12 +425,15 @@ impl VoiceDriver {
         }
     }
 
+    /// Onto the WebSocket: the `Ping` body that tells the server goes out
+    /// in the same step as the `Transport` event.
     fn switch_to_fallback(&mut self, now: Instant) {
-        let reprobe = self.reprobe_every;
+        let t = self.timing;
         let Some(l) = self.link.as_mut() else { return };
         l.path = Path::Fallback;
-        l.next_ws_ping = now + WS_PING_EVERY;
-        l.next_probe = now + reprobe;
+        l.unanswered = None;
+        l.next_ws_ping = now + t.ws_ping_every;
+        l.next_probe = now + t.reprobe_every;
         self.queue.push_back(DriverOut::SendBody(body_of(&Body::Ping)));
         self.announce(false);
     }
@@ -375,8 +445,8 @@ impl VoiceDriver {
         }
         l.path = Path::Udp;
         l.last_rx = now;
-        l.last_tx = now;
-        l.last_liveness = now;
+        l.last_ping = now;
+        l.unanswered = None;
         self.announce(true);
     }
 
@@ -384,44 +454,44 @@ impl VoiceDriver {
         let now = Instant::now();
         if let Some(core) = self.core.as_mut() {
             let outs = core.tick(&self.identity, now);
-            self.handle(outs, now);
+            self.handle(outs);
         }
-        let reprobe = self.reprobe_every;
-        let host = self.host.clone();
+        let t = self.timing;
         let Some(l) = self.link.as_mut() else { return };
         match l.path {
             Path::Probing { until } if now >= until => self.switch_to_fallback(now),
             Path::Probing { .. } => {
                 if now >= l.next_probe {
-                    l.next_probe = now + PROBE_EVERY;
-                    l.send(&body_of(&Body::Probe), now);
+                    l.next_probe = now + t.probe_every;
+                    l.ensure_socket(&self.host);
+                    l.send(&body_of(&Body::Probe));
                 }
             }
             Path::Udp => {
-                if now.saturating_duration_since(l.last_rx) >= UDP_SILENCE {
+                let silence = now.saturating_duration_since(l.last_rx);
+                let since_ping = now.saturating_duration_since(l.last_ping);
+                if silence >= t.udp_silence || l.unanswered.is_some_and(|p| now.saturating_duration_since(p) >= t.pong_timeout) {
                     self.switch_to_fallback(now);
-                } else if (now.saturating_duration_since(l.last_rx) >= LIVENESS_PING
-                    && now.saturating_duration_since(l.last_liveness) >= LIVENESS_PING)
-                    || now.saturating_duration_since(l.last_tx) >= KEEPALIVE
-                {
-                    l.last_liveness = now;
-                    l.send(&body_of(&Body::Ping), now);
+                } else if since_ping >= t.ping_every || ((silence >= t.liveness_ping || l.unanswered.is_some()) && since_ping >= t.liveness_ping) {
+                    // While a ping is unanswered, retry every `liveness_ping`
+                    // whatever else flows: a fallback then needs about
+                    // `pong_timeout / liveness_ping` lost round trips in a
+                    // row, not one. `unanswered` keeps the first ping's time.
+                    l.last_ping = now;
+                    l.unanswered.get_or_insert(now);
+                    l.send(&body_of(&Body::Ping));
                 }
             }
             Path::Fallback => {
                 if now >= l.next_ws_ping {
-                    l.next_ws_ping = now + WS_PING_EVERY;
+                    l.next_ws_ping = now + t.ws_ping_every;
                     self.queue.push_back(DriverOut::SendBody(body_of(&Body::Ping)));
                 }
                 let Some(l) = self.link.as_mut() else { return };
                 if now >= l.next_probe {
-                    l.next_probe = now + reprobe;
-                    if l.target.is_none() && l.lookup.is_none() && l.socket.is_some() {
-                        if let Some(h) = host {
-                            l.lookup = Some(lookup(h, l.port));
-                        }
-                    }
-                    l.send(&body_of(&Body::Probe), now);
+                    l.next_probe = now + t.reprobe_every;
+                    l.ensure_socket(&self.host);
+                    l.send(&body_of(&Body::Probe));
                 }
             }
         }
@@ -435,7 +505,8 @@ impl VoiceDriver {
             // this way; the socket is fine.
             Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => return,
             Err(e) => {
-                tracing::debug!("voice: UDP receive failed, staying on the WebSocket: {e}");
+                // The next probe round binds a fresh socket.
+                tracing::debug!("voice: UDP receive failed, rebinding at the next probe: {e}");
                 if let Some(l) = self.link.as_mut() {
                     l.socket = None;
                 }
@@ -456,12 +527,13 @@ impl VoiceDriver {
         }
         l.last_rx = now;
         match parse_body(&body) {
-            Some(Body::Cookie(c)) => l.send(&body_of(&Body::CookieEcho(c)), now),
+            Some(Body::Cookie(c)) => l.send(&body_of(&Body::CookieEcho(c))),
             Some(Body::Ready) => self.switch_to_udp(now),
+            Some(Body::Pong) => l.unanswered = None,
             Some(Body::Bundle(_)) => {
                 if let Some(core) = self.core.as_mut() {
                     let outs = core.on_body(&body, now);
-                    self.handle(outs, now);
+                    self.handle(outs);
                 }
             }
             _ => {}
@@ -470,44 +542,51 @@ impl VoiceDriver {
 }
 
 impl Link {
-    fn new(
-        sid: [u8; 8],
-        key_c2s: Zeroizing<[u8; 32]>,
-        key_s2c: Zeroizing<[u8; 32]>,
-        port: u16,
-        socket: Option<UdpSocket>,
-        lookup: Option<Lookup>,
-        now: Instant,
-    ) -> Link {
+    fn new(sid: [u8; 8], key_c2s: Zeroizing<[u8; 32]>, key_s2c: Zeroizing<[u8; 32]>, keys_ok: bool, port: u16, now: Instant, t: &Timing) -> Link {
         Link {
             sid,
             key_c2s,
             key_s2c,
+            keys_ok,
             port,
-            socket,
+            socket: None,
             target: None,
-            lookup,
+            lookup: None,
             ctr: 0,
             replay: ReplayWindow::new(),
-            path: Path::Probing { until: now + DECIDE_AFTER },
+            path: Path::Probing { until: now + t.decide_after },
             next_probe: now,
             last_rx: now,
-            last_tx: now,
-            last_liveness: now,
+            last_ping: now,
+            unanswered: None,
             next_ws_ping: now,
+        }
+    }
+
+    /// Binds a socket if there is none (at most once per call, i.e. per
+    /// probe round) and starts resolving the target if it is unknown.
+    fn ensure_socket(&mut self, host: &Option<String>) {
+        if !self.keys_ok {
+            return;
+        }
+        if self.socket.is_none() {
+            self.socket = bind_udp();
+        }
+        if self.socket.is_some() && self.target.is_none() && self.lookup.is_none() {
+            if let Some(h) = host {
+                self.lookup = Some(lookup(h.clone(), self.port));
+            }
         }
     }
 
     /// Seals and sends one body to the server; dropped if there is no
     /// socket or target yet, or the socket is busy (voice is realtime).
-    fn send(&mut self, body: &[u8], now: Instant) {
+    fn send(&mut self, body: &[u8]) {
         let (Some(s), Some(to)) = (&self.socket, self.target) else { return };
         let d = seal_datagram(&self.key_c2s, &self.sid, self.ctr, body);
         // Never reused, sent or not.
         self.ctr += 1;
-        if s.try_send_to(&d, to).is_ok() {
-            self.last_tx = now;
-        }
+        let _ = s.try_send_to(&d, to);
     }
 }
 
@@ -604,11 +683,16 @@ mod tests {
     }
 
     async fn bare(run: &Running, name: &str, channel: &Channel) -> Bare {
+        bare_with(run, name, channel, false).await
+    }
+
+    async fn bare_with(run: &Running, name: &str, channel: &Channel, no_udp: bool) -> Bare {
         let (mut sock, identity, user_id, mut snapshot) = member(run, name).await;
         let (opus_tx, opus_rx) = mpsc::unbounded_channel();
         let (play_tx, played) = mpsc::unbounded_channel();
         let io = VoiceIo { opus_rx, play_tx, bitrate: Arc::new(AtomicU32::new(0)) };
-        let (mut driver, join) = VoiceDriver::start(identity, user_id.clone(), channel, &run.local_url(), io);
+        let (driver, join) = VoiceDriver::start(identity, user_id.clone(), channel, &run.local_url(), io);
+        let mut driver = if no_udp { driver.without_udp() } else { driver };
         sock.send(&ClientFrame { req: 1, msg: join }).await.unwrap();
         let (ev_tx, events) = mpsc::unbounded_channel();
         let session = Arc::new(Mutex::new(None));
@@ -791,6 +875,213 @@ mod tests {
         // The same procedure on a standard-mode channel succeeds: the test
         // can tell the difference.
         assert!(server_opens(&run, &chans[1]).await, "the procedure fails even where the server holds the key");
+        run.shutdown().await;
+    }
+
+    // --- a driver against a fake UDP server (no WebSocket at all) ---
+
+    use std::sync::atomic::AtomicBool;
+
+    const C2S: [u8; 32] = [1; 32];
+    const S2C: [u8; 32] = [2; 32];
+
+    /// What the fake server answers.
+    #[derive(Default)]
+    struct Fake {
+        answer_probes: AtomicBool,
+        answer_pings: AtomicBool,
+        /// Sends an (empty) bundle every 100 ms once it knows the client.
+        bundles: AtomicBool,
+        /// This many pings are left unanswered before `answer_pings` applies.
+        lose_pings: AtomicUsize,
+        /// When each ping arrived.
+        pings: Mutex<Vec<Instant>>,
+        /// Every client address a datagram came from.
+        seen: Mutex<Vec<SocketAddr>>,
+    }
+
+    /// A joined standalone driver whose UDP target is a fake server.
+    async fn standalone(timing: Timing, fake: Arc<Fake>) -> (VoiceDriver, tokio::task::AbortHandle) {
+        standalone_with(timing, fake, false).await
+    }
+
+    async fn standalone_with(timing: Timing, fake: Arc<Fake>, no_udp: bool) -> (VoiceDriver, tokio::task::AbortHandle) {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let port = sock.local_addr().unwrap().port();
+        let channel = Channel { id: "ch".into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e: false };
+        let (_opus_tx, opus_rx) = mpsc::unbounded_channel();
+        let (play_tx, _played) = mpsc::unbounded_channel();
+        let io = VoiceIo { opus_rx, play_tx, bitrate: Arc::new(AtomicU32::new(0)) };
+        let (driver, _join) = VoiceDriver::start(Identity::generate(), "me".into(), &channel, "ws://127.0.0.1:1/ws", io);
+        let driver = driver.with_timing(timing);
+        let mut driver = if no_udp { driver.without_udp() } else { driver };
+        let sid = driver.sid().unwrap();
+        let session = VoiceSession { sid: hex::encode(sid), key_c2s: B64.encode(C2S), key_s2c: B64.encode(S2C), udp_port: port, index: 1 };
+        driver.on_server(&ServerMsg::VoiceJoined { req: 1, channel_id: "ch".into(), session, peers: vec![], secret: None }, &|_| None);
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut ctr = 0u64;
+            let mut client: Option<SocketAddr> = None;
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    r = sock.recv_from(&mut buf) => {
+                        let Ok((n, from)) = r else { continue };
+                        let Some((_, _, body)) = open_datagram(&C2S, &buf[..n]) else { continue };
+                        fake.seen.lock().unwrap().push(from);
+                        client = Some(from);
+                        let parsed = parse_body(&body);
+                        let lost = matches!(parsed, Some(Body::Ping)) && {
+                            fake.pings.lock().unwrap().push(Instant::now());
+                            // Only this task writes it.
+                            let n = fake.lose_pings.load(Ordering::SeqCst);
+                            fake.lose_pings.store(n.saturating_sub(1), Ordering::SeqCst);
+                            n > 0
+                        };
+                        let reply = match parsed {
+                            Some(Body::Probe) if fake.answer_probes.load(Ordering::SeqCst) => Some(Body::Cookie([9; 16])),
+                            Some(Body::CookieEcho(_)) => Some(Body::Ready),
+                            Some(Body::Ping) if !lost && fake.answer_pings.load(Ordering::SeqCst) => Some(Body::Pong),
+                            _ => None,
+                        };
+                        if let Some(b) = reply {
+                            ctr += 1;
+                            let _ = sock.send_to(&seal_datagram(&S2C, &sid, ctr, &body_of(&b)), from).await;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if let (Some(c), true) = (client, fake.bundles.load(Ordering::SeqCst)) {
+                            ctr += 1;
+                            let _ = sock.send_to(&seal_datagram(&S2C, &sid, ctr, &body_of(&Body::Bundle(&[]))), c).await;
+                        }
+                    }
+                }
+            }
+        })
+        .abort_handle();
+        (driver, task)
+    }
+
+    /// Every output up to and including the first matching `pred`.
+    async fn outputs_until(d: &mut VoiceDriver, secs: u64, pred: impl Fn(&DriverOut) -> bool) -> Vec<DriverOut> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        let mut all = Vec::new();
+        loop {
+            let o = tokio::time::timeout_at(deadline, d.next()).await.unwrap_or_else(|_| panic!("not within {secs} s; saw {all:?}"));
+            let hit = pred(&o);
+            all.push(o);
+            if hit {
+                return all;
+            }
+        }
+    }
+
+    fn is_transport(udp: bool) -> impl Fn(&DriverOut) -> bool {
+        move |o| *o == DriverOut::Event(VoiceEvent::Transport { udp })
+    }
+
+    fn fast() -> Timing {
+        Timing {
+            probe_every: Duration::from_millis(100),
+            decide_after: Duration::from_millis(500),
+            reprobe_every: Duration::from_millis(300),
+            ping_every: Duration::from_millis(500),
+            pong_timeout: Duration::from_secs(1),
+            ..Timing::PRODUCTION
+        }
+    }
+
+    fn fake(probes: bool, pings: bool, bundles: bool) -> Arc<Fake> {
+        let f = Fake::default();
+        f.answer_probes.store(probes, Ordering::SeqCst);
+        f.answer_pings.store(pings, Ordering::SeqCst);
+        f.bundles.store(bundles, Ordering::SeqCst);
+        Arc::new(f)
+    }
+
+    #[tokio::test]
+    async fn the_fallback_signal_goes_out_with_the_transport_event() {
+        // Nobody answers: the path is decided as fallback.
+        let (mut d, _task) = standalone(fast(), fake(false, false, false)).await;
+        let outs = outputs_until(&mut d, 5, is_transport(false)).await;
+        let before = &outs[outs.len() - 2];
+        assert_eq!(*before, DriverOut::SendBody(vec![0x05]), "the WS Ping body must come in the same step: {outs:?}");
+    }
+
+    #[tokio::test]
+    async fn a_one_way_path_without_pongs_falls_back() {
+        // Bundles keep arriving, but the server never hears our pings.
+        let (mut d, _task) = standalone(fast(), fake(true, false, true)).await;
+        outputs_until(&mut d, 5, is_transport(true)).await;
+        let t0 = Instant::now();
+        let outs = outputs_until(&mut d, 8, is_transport(false)).await;
+        assert!(t0.elapsed() < Duration::from_secs(4), "took {:?}", t0.elapsed());
+        assert!(outs.contains(&DriverOut::SendBody(vec![0x05])));
+        // Control: with pongs the same path stays up.
+        let (mut d, _task) = standalone(fast(), fake(true, true, true)).await;
+        outputs_until(&mut d, 5, is_transport(true)).await;
+        assert!(tokio::time::timeout(Duration::from_secs(3), outputs_until(&mut d, 60, is_transport(false))).await.is_err(), "fell back although pongs came");
+    }
+
+    #[tokio::test]
+    async fn a_single_lost_pong_does_not_leave_udp() {
+        // Production ratios, scaled down: keepalive 5x and deadline 3x the
+        // liveness interval. Bundles every 100 ms keep receive silence short.
+        let liveness = Duration::from_millis(300);
+        let deadline = 3 * liveness;
+        let timing = Timing { liveness_ping: liveness, ping_every: 5 * liveness, pong_timeout: deadline, ..fast() };
+        let f = fake(true, true, true);
+        f.lose_pings.store(1, Ordering::SeqCst);
+        let (mut d, _task) = standalone(timing, f.clone()).await;
+        outputs_until(&mut d, 5, is_transport(true)).await;
+        // Well past the first keepalive ping plus its deadline.
+        let window = 5 * liveness + 4 * deadline;
+        let left = tokio::time::timeout(window, outputs_until(&mut d, 60, is_transport(false))).await;
+        assert!(left.is_err(), "fell back after a single lost pong");
+        let pings = f.pings.lock().unwrap().clone();
+        assert!(!pings.is_empty(), "no ping at all");
+        let retried = pings.iter().filter(|p| p.saturating_duration_since(pings[0]) < deadline).count();
+        assert!(retried >= 2, "only {retried} ping(s) within the deadline after the lost one: {pings:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_socket_is_bound_anew_at_the_next_probe() {
+        let f = fake(true, true, true);
+        let (mut d, _task) = standalone(fast(), f.clone()).await;
+        outputs_until(&mut d, 5, is_transport(true)).await;
+        let first = *f.seen.lock().unwrap().last().unwrap();
+        d.on_recv(Err(io::Error::other("broken socket")));
+        outputs_until(&mut d, 5, is_transport(false)).await;
+        outputs_until(&mut d, 5, is_transport(true)).await;
+        let last = *f.seen.lock().unwrap().last().unwrap();
+        assert_ne!(first.port(), last.port(), "a fresh socket");
+    }
+
+    #[tokio::test]
+    async fn without_udp_runs_on_the_websocket_only() {
+        // Against a fake UDP server: nothing is ever sent there.
+        let f = fake(true, true, true);
+        let (driver, _task) = standalone_with(fast(), f.clone(), true).await;
+        let mut d = driver;
+        let outs = outputs_until(&mut d, 5, |o| matches!(o, DriverOut::Event(VoiceEvent::Transport { .. }))).await;
+        assert_eq!(outs.last(), Some(&DriverOut::Event(VoiceEvent::Transport { udp: false })), "the first path is the fallback: {outs:?}");
+        assert!(outs.contains(&DriverOut::SendBody(vec![0x05])), "{outs:?}");
+        let joined_at = outs.iter().position(|o| matches!(o, DriverOut::Event(VoiceEvent::Joined { .. }))).expect("Joined");
+        assert!(joined_at < outs.len() - 1, "Transport comes after Joined: {outs:?}");
+        // A second of probe rounds and pings: still no UDP, never back to UDP.
+        let quiet = tokio::time::timeout(Duration::from_secs(1), outputs_until(&mut d, 60, is_transport(true))).await;
+        assert!(quiet.is_err(), "went to UDP");
+        assert!(f.seen.lock().unwrap().is_empty(), "a datagram reached the UDP address");
+
+        // Against the real server: frames flow both ways over the WebSocket.
+        let (run, _d) = server(false).await;
+        let ch = setup(&run, &[false]).await.remove(0);
+        let mut a = bare_with(&run, "A", &ch, true).await;
+        let mut b = bare(&run, "B", &ch).await;
+        wait_event(&mut a, 5, |e| matches!(e, VoiceEvent::Transport { .. })).await;
+        until_heard(&a, &mut b).await;
+        until_heard(&b, &mut a).await;
+        assert!(tokio::time::timeout(Duration::from_millis(500), wait_event(&mut a, 60, |e| matches!(e, VoiceEvent::Transport { udp: true }))).await.is_err());
         run.shutdown().await;
     }
 }
