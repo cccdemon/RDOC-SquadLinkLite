@@ -1,8 +1,8 @@
 //! Server voice ("Funk") on the client side.
-pub mod core;
+pub(crate) mod core;
 pub mod driver;
-pub mod jitter;
-pub mod keys;
+pub(crate) mod jitter;
+pub(crate) mod keys;
 
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;

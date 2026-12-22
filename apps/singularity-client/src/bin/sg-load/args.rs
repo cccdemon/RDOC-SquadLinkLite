@@ -5,7 +5,7 @@ usage: sg-load --url <wss://host:port/ws> [--fp <sha256 hex>] --invite <code>
                --channel <voice channel name> --count <N> --secs <S>
                [--senders <M>] [--no-udp | --require-udp] [--min-delivery <percent>]
                [--max-p99-ms <ms>] [--min-send-rate <percent>]
-               [--settle-secs <s>] [--report-every <s>]
+               [--settle-secs <s>] [--report-every <s>] [--keep-members]
 
 Simulates N voice participants (load-001 … load-N) in one voice channel of a
 Singularity server, with real encryption and real packet sizes but no audio
@@ -37,6 +37,11 @@ frame every 20 ms.
                      a host too slow to keep the 20 ms pace fails instead of
                      quietly measuring a lighter load
   --report-every S   a progress line on stderr every S seconds (default 0: off)
+  --keep-members     do not leave the server at the end; without it every
+                     participant leaves the server after the measurement (the
+                     server removes the member), so a run leaves no load-…
+                     members behind. A leave that fails is reported on stderr
+                     and does not change the exit code
 
 Prints one JSON line on stdout:
   {count,senders,secs,joined,finished,e2e,udp,fallbacks,delivery_min,
@@ -70,6 +75,7 @@ pub struct Args {
     pub require_udp: bool,
     pub settle_secs: u64,
     pub report_every: u64,
+    pub keep_members: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -94,7 +100,7 @@ fn finite(name: &str, v: &str) -> Result<f64, String> {
 
 pub fn parse(argv: Vec<String>) -> Result<Parsed, String> {
     let mut seen: Vec<(String, String)> = Vec::new();
-    let (mut no_udp, mut require_udp) = (false, false);
+    let (mut no_udp, mut require_udp, mut keep_members) = (false, false, false);
     let mut it = argv.into_iter();
     while let Some(a) = it.next() {
         let Some(name) = a.strip_prefix("--") else { return Err(format!("unexpected argument {a:?}")) };
@@ -104,6 +110,8 @@ pub fn parse(argv: Vec<String>) -> Result<Parsed, String> {
             "no-udp" => no_udp = true,
             "require-udp" if require_udp => return Err("--require-udp given twice".into()),
             "require-udp" => require_udp = true,
+            "keep-members" if keep_members => return Err("--keep-members given twice".into()),
+            "keep-members" => keep_members = true,
             "url" | "fp" | "invite" | "channel" | "count" | "secs" | "senders" | "min-delivery" | "max-p99-ms" | "min-send-rate" | "settle-secs" | "report-every" => {
                 if seen.iter().any(|(k, _)| k == name) {
                     return Err(format!("--{name} given twice"));
@@ -154,6 +162,7 @@ pub fn parse(argv: Vec<String>) -> Result<Parsed, String> {
         require_udp,
         settle_secs,
         report_every,
+        keep_members,
     }))
 }
 
@@ -193,6 +202,7 @@ mod tests {
                 require_udp: false,
                 settle_secs: 3,
                 report_every: 0,
+                keep_members: false,
             }
         );
         let Parsed::Run(b) = parse(with(&[
@@ -205,6 +215,10 @@ mod tests {
         assert_eq!((b.min_delivery, b.max_p99_ms, b.settle_secs, b.report_every), (101.0, 80.5, 0, 1));
         let Parsed::Run(c) = parse(with(&["--require-udp", "--min-send-rate", "50"])).unwrap() else { panic!("help") };
         assert_eq!((c.require_udp, c.no_udp, c.min_send_rate), (true, false, 50.0));
+        let Parsed::Run(k) = parse(with(&["--keep-members"])).unwrap() else { panic!("help") };
+        assert!(k.keep_members);
+        assert!(parse(with(&["--keep-members", "--keep-members"])).unwrap_err().contains("twice"));
+        assert!(USAGE.contains("--keep-members"));
         assert_eq!(parse(argv(&["--help"])), Ok(Parsed::Help));
         for missing in ["--url", "--invite", "--channel", "--count", "--secs"] {
             let i = BASE.iter().position(|a| *a == missing).unwrap();

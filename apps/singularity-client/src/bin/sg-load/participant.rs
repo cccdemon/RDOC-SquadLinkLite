@@ -24,6 +24,8 @@ pub const FRAME_EVERY: Duration = Duration::from_millis(20);
 const KEEPALIVE: Duration = conn::PING_EVERY;
 /// Request id of the `VoiceJoin`.
 const JOIN_REQ: u32 = 1;
+/// How long the server may take to confirm a `Leave`.
+const LEAVE_WAIT: Duration = Duration::from_secs(5);
 
 /// Counters every participant bumps, for the progress line.
 #[derive(Default)]
@@ -130,6 +132,8 @@ pub struct Plan {
     pub no_udp: bool,
     pub url: String,
     pub channel: Channel,
+    /// Leave the server (remove the member) at the end.
+    pub leave: bool,
 }
 
 fn sign_pub_of(snap: &Snapshot, user: &str) -> Option<[u8; 32]> {
@@ -274,6 +278,26 @@ pub async fn run(
         Ok(()) => None,
     };
     drop(driver);
+    if plan.leave {
+        if let Err(e) = leave_server(&mut sock, req.wrapping_add(1)).await {
+            eprintln!("sg-load: load-{:03}: leaving the server failed: {e}", plan.number);
+        }
+    }
     sock.close().await;
     (part, err)
+}
+
+/// Leaves the server (it removes the member) and waits for the confirmation.
+async fn leave_server(sock: &mut Socket, req: u32) -> Result<(), String> {
+    sock.send(&ClientFrame { req, msg: ClientMsg::Leave }).await.map_err(|e| e.to_string())?;
+    let deadline = tokio::time::Instant::now() + LEAVE_WAIT;
+    loop {
+        match tokio::time::timeout_at(deadline, sock.recv_any()).await {
+            Err(_) => return Err("no answer".into()),
+            Ok(Err(e)) => return Err(e.to_string()),
+            Ok(Ok(Incoming::Msg(ServerMsg::Ok { req: r }))) if r == req => return Ok(()),
+            Ok(Ok(Incoming::Msg(ServerMsg::Error { req: Some(r), code, text }))) if r == req => return Err(format!("{code} ({text})")),
+            Ok(Ok(_)) => {}
+        }
+    }
 }

@@ -35,8 +35,12 @@
 //! the fallback: frames go as binary WebSocket bodies, a `Ping` body `[0x05]`
 //! tells the server to deliver over the WebSocket (in the same step as the
 //! switch, then every 5 s while on the fallback), and a probe goes out
-//! every 15 s; `Ready` switches back. A socket that failed is bound anew
-//! at the next probe round.
+//! every 15 s; `Ready` switches back. While such a probe round is in flight
+//! (until `Ready`, at most 2 s) no `[0x05]` goes out, and the next one
+//! follows 5 s after the probe: it would make the server drop the cookie
+//! or the address it just confirmed. A socket that failed (3 receive
+//! errors in a row; an oversized datagram does not count) is bound anew at
+//! the next probe round.
 //!
 //! On UDP the path counts as alive only while the server answers: a `Ping`
 //! datagram goes out at least every 5 s (NAT mapping, the server's 12 s
@@ -75,6 +79,11 @@ use crate::tls::url_host;
 pub const REPROBE_EVERY: Duration = Duration::from_secs(15);
 /// The core's timer period.
 const TICK: Duration = Duration::from_millis(20);
+/// This many receive errors in a row drop the UDP socket.
+const RECV_ERRORS_DROP: u32 = 3;
+/// Windows' `WSAEMSGSIZE`: a datagram larger than the buffer (Linux
+/// truncates it silently). Not a socket error.
+const WSAEMSGSIZE: i32 = 10040;
 
 /// The transport's intervals. Fixed in production ([`Timing::PRODUCTION`]);
 /// only tests shorten them.
@@ -97,6 +106,9 @@ pub(crate) struct Timing {
     pub pong_timeout: Duration,
     /// On the fallback, the WebSocket `Ping` body repeats this often.
     pub ws_ping_every: Duration,
+    /// On the fallback, a re-probe round (probe, cookie, echo, `Ready`) is
+    /// given this long; no WebSocket `Ping` body goes out meanwhile.
+    pub probe_round: Duration,
 }
 
 impl Timing {
@@ -109,6 +121,7 @@ impl Timing {
         ping_every: Duration::from_secs(5),
         pong_timeout: Duration::from_secs(3),
         ws_ping_every: Duration::from_secs(5),
+        probe_round: Duration::from_secs(2),
     };
 }
 
@@ -156,6 +169,10 @@ struct Link {
     /// Since when a `Ping` waits for its `Pong`.
     unanswered: Option<Instant>,
     next_ws_ping: Instant,
+    /// On the fallback: a re-probe round is in flight until then (no
+    /// WebSocket `Ping` body may race it: the server would drop the cookie
+    /// or the address it just confirmed).
+    round_until: Option<Instant>,
 }
 
 /// One voice session's IO. Deliberately no `Debug`: it owns the identity,
@@ -175,6 +192,8 @@ pub struct VoiceDriver {
     timing: Timing,
     /// Set by [`VoiceDriver::without_udp`].
     no_udp: bool,
+    /// UDP receive errors since the last datagram.
+    recv_errors: u32,
 }
 
 fn decode_key(b64: &str) -> Option<Zeroizing<[u8; 32]>> {
@@ -247,6 +266,7 @@ impl VoiceDriver {
             buf: Box::new([0u8; MAX_DATAGRAM_BYTES + 1]),
             timing: Timing::PRODUCTION,
             no_udp: false,
+            recv_errors: 0,
         };
         (d, join)
     }
@@ -432,6 +452,7 @@ impl VoiceDriver {
         let Some(l) = self.link.as_mut() else { return };
         l.path = Path::Fallback;
         l.unanswered = None;
+        l.round_until = None;
         l.next_ws_ping = now + t.ws_ping_every;
         l.next_probe = now + t.reprobe_every;
         self.queue.push_back(DriverOut::SendBody(body_of(&Body::Ping)));
@@ -444,6 +465,7 @@ impl VoiceDriver {
             return;
         }
         l.path = Path::Udp;
+        l.round_until = None;
         l.last_rx = now;
         l.last_ping = now;
         l.unanswered = None;
@@ -483,15 +505,19 @@ impl VoiceDriver {
                 }
             }
             Path::Fallback => {
-                if now >= l.next_ws_ping {
-                    l.next_ws_ping = now + t.ws_ping_every;
-                    self.queue.push_back(DriverOut::SendBody(body_of(&Body::Ping)));
-                }
-                let Some(l) = self.link.as_mut() else { return };
+                // The probe first: a round in flight holds the WebSocket
+                // `Ping` body back until it succeeded (`Ready`) or timed out,
+                // and the next one comes a full interval after the probe.
                 if now >= l.next_probe {
                     l.next_probe = now + t.reprobe_every;
+                    l.round_until = Some(now + t.probe_round);
+                    l.next_ws_ping = now + t.ws_ping_every;
                     l.ensure_socket(&self.host);
                     l.send(&body_of(&Body::Probe));
+                } else if l.round_until.is_none_or(|r| now >= r) && now >= l.next_ws_ping {
+                    l.round_until = None;
+                    l.next_ws_ping = now + t.ws_ping_every;
+                    self.queue.push_back(DriverOut::SendBody(body_of(&Body::Ping)));
                 }
             }
         }
@@ -500,11 +526,22 @@ impl VoiceDriver {
     fn on_recv(&mut self, r: io::Result<(usize, SocketAddr)>) {
         let now = Instant::now();
         let (n, from) = match r {
-            Ok(x) => x,
+            Ok(x) => {
+                self.recv_errors = 0;
+                x
+            }
             // Windows reports an ICMP port-unreachable for an earlier send
-            // this way; the socket is fine.
+            // this way, and an oversized datagram; the socket is fine.
             Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => return,
+            Err(e) if e.raw_os_error() == Some(WSAEMSGSIZE) => return,
+            // A single error may be transient.
+            Err(e) if self.recv_errors + 1 < RECV_ERRORS_DROP => {
+                self.recv_errors += 1;
+                tracing::debug!("voice: UDP receive failed: {e}");
+                return;
+            }
             Err(e) => {
+                self.recv_errors = 0;
                 // The next probe round binds a fresh socket.
                 tracing::debug!("voice: UDP receive failed, rebinding at the next probe: {e}");
                 if let Some(l) = self.link.as_mut() {
@@ -560,6 +597,7 @@ impl Link {
             last_ping: now,
             unanswered: None,
             next_ws_ping: now,
+            round_until: None,
         }
     }
 
@@ -880,7 +918,7 @@ mod tests {
 
     // --- a driver against a fake UDP server (no WebSocket at all) ---
 
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
 
     const C2S: [u8; 32] = [1; 32];
     const S2C: [u8; 32] = [2; 32];
@@ -898,6 +936,28 @@ mod tests {
         pings: Mutex<Vec<Instant>>,
         /// Every client address a datagram came from.
         seen: Mutex<Vec<SocketAddr>>,
+        /// The server's address validation: a `CookieEcho` is taken only
+        /// from the address with a pending cookie, and pings are answered
+        /// and bundles sent only to the confirmed address.
+        strict: AtomicBool,
+        /// The cookie goes out this much after the probe (strict mode).
+        cookie_delay_ms: AtomicU64,
+        /// What the WebSocket `Ping` body `[0x05]` clears ([`Fake::unbind`]):
+        /// the old server also dropped a pending cookie, the fixed one only
+        /// the confirmed address.
+        unbind_clears_pending: AtomicBool,
+        pending: Mutex<Option<SocketAddr>>,
+        confirmed: Mutex<Option<SocketAddr>>,
+    }
+
+    impl Fake {
+        /// The server got `[0x05]` over the WebSocket.
+        fn unbind(&self) {
+            *self.confirmed.lock().unwrap() = None;
+            if self.unbind_clears_pending.load(Ordering::SeqCst) {
+                *self.pending.lock().unwrap() = None;
+            }
+        }
     }
 
     /// A joined standalone driver whose UDP target is a fake server.
@@ -921,6 +981,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let mut ctr = 0u64;
+            let strict = fake.strict.load(Ordering::SeqCst);
             let mut client: Option<SocketAddr> = None;
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
@@ -938,10 +999,29 @@ mod tests {
                             fake.lose_pings.store(n.saturating_sub(1), Ordering::SeqCst);
                             n > 0
                         };
+                        let confirmed = !strict || *fake.confirmed.lock().unwrap() == Some(from);
                         let reply = match parsed {
+                            Some(Body::Probe) if strict && fake.answer_probes.load(Ordering::SeqCst) => {
+                                *fake.pending.lock().unwrap() = Some(from);
+                                ctr += 1;
+                                let (s, c, delay) = (sock.clone(), ctr, fake.cookie_delay_ms.load(Ordering::SeqCst));
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                                    let _ = s.send_to(&seal_datagram(&S2C, &sid, c, &body_of(&Body::Cookie([9; 16]))), from).await;
+                                });
+                                None
+                            }
                             Some(Body::Probe) if fake.answer_probes.load(Ordering::SeqCst) => Some(Body::Cookie([9; 16])),
+                            Some(Body::CookieEcho(_)) if strict => {
+                                let mut pending = fake.pending.lock().unwrap();
+                                (*pending == Some(from)).then(|| {
+                                    *pending = None;
+                                    *fake.confirmed.lock().unwrap() = Some(from);
+                                    Body::Ready
+                                })
+                            }
                             Some(Body::CookieEcho(_)) => Some(Body::Ready),
-                            Some(Body::Ping) if !lost && fake.answer_pings.load(Ordering::SeqCst) => Some(Body::Pong),
+                            Some(Body::Ping) if !lost && confirmed && fake.answer_pings.load(Ordering::SeqCst) => Some(Body::Pong),
                             _ => None,
                         };
                         if let Some(b) = reply {
@@ -950,7 +1030,8 @@ mod tests {
                         }
                     }
                     _ = tick.tick() => {
-                        if let (Some(c), true) = (client, fake.bundles.load(Ordering::SeqCst)) {
+                        let to = if strict { *fake.confirmed.lock().unwrap() } else { client };
+                        if let (Some(c), true) = (to, fake.bundles.load(Ordering::SeqCst)) {
                             ctr += 1;
                             let _ = sock.send_to(&seal_datagram(&S2C, &sid, ctr, &body_of(&Body::Bundle(&[]))), c).await;
                         }
@@ -1044,17 +1125,100 @@ mod tests {
         assert!(retried >= 2, "only {retried} ping(s) within the deadline after the lost one: {pings:?}");
     }
 
+    /// Like [`outputs_until`], and every WebSocket `Ping` body reaches the
+    /// fake server at once.
+    async fn outputs_until_unbinding(d: &mut VoiceDriver, f: &Fake, secs: u64, pred: impl Fn(&DriverOut) -> bool) -> Vec<DriverOut> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        let mut all = Vec::new();
+        loop {
+            let o = tokio::time::timeout_at(deadline, d.next()).await.unwrap_or_else(|_| panic!("not within {secs} s; saw {all:?}"));
+            if o == DriverOut::SendBody(vec![0x05]) {
+                f.unbind();
+            }
+            let hit = pred(&o);
+            all.push(o);
+            if hit {
+                return all;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_websocket_ping_does_not_undo_a_reprobe() {
+        // The re-probe falls on every third WebSocket ping, as in production;
+        // the cookie takes a moment, so a `[0x05]` sent with the probe lands
+        // between probe and echo. Against both server behaviours of the
+        // unbind, the client gets back onto UDP and stays there.
+        let ws = Duration::from_millis(500);
+        let timing = Timing {
+            probe_every: Duration::from_millis(100),
+            decide_after: Duration::from_millis(300),
+            reprobe_every: 3 * ws,
+            ws_ping_every: ws,
+            probe_round: Duration::from_millis(400),
+            ..Timing::PRODUCTION
+        };
+        for clears_pending in [true, false] {
+            let f = fake(false, true, true);
+            f.strict.store(true, Ordering::SeqCst);
+            f.cookie_delay_ms.store(150, Ordering::SeqCst);
+            f.unbind_clears_pending.store(clears_pending, Ordering::SeqCst);
+            let (mut d, _task) = standalone(timing, f.clone()).await;
+            outputs_until_unbinding(&mut d, &f, 5, is_transport(false)).await;
+            f.answer_probes.store(true, Ordering::SeqCst);
+            // Two re-probe rounds at most.
+            let outs = outputs_until_unbinding(&mut d, &f, 4, is_transport(true)).await;
+            let pings = outs.iter().filter(|o| **o == DriverOut::SendBody(vec![0x05])).count();
+            assert!(pings > 0, "the fallback pinged the server: {outs:?}");
+            // Back on UDP: no `[0x05]` any more, and the path holds.
+            let held = tokio::time::timeout(Duration::from_secs(3), outputs_until_unbinding(&mut d, &f, 60, |o| {
+                *o == DriverOut::SendBody(vec![0x05]) || *o == DriverOut::Event(VoiceEvent::Transport { udp: false })
+            }))
+            .await;
+            assert!(held.is_err(), "left UDP again (unbind clears pending: {clears_pending}): {held:?}");
+            assert!(f.confirmed.lock().unwrap().is_some());
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_socket_is_bound_anew_at_the_next_probe() {
         let f = fake(true, true, true);
         let (mut d, _task) = standalone(fast(), f.clone()).await;
         outputs_until(&mut d, 5, is_transport(true)).await;
         let first = *f.seen.lock().unwrap().last().unwrap();
-        d.on_recv(Err(io::Error::other("broken socket")));
+        for _ in 0..3 {
+            d.on_recv(Err(io::Error::other("broken socket")));
+        }
         outputs_until(&mut d, 5, is_transport(false)).await;
         outputs_until(&mut d, 5, is_transport(true)).await;
         let last = *f.seen.lock().unwrap().last().unwrap();
         assert_ne!(first.port(), last.port(), "a fresh socket");
+    }
+
+    #[tokio::test]
+    async fn only_repeated_receive_errors_drop_the_socket() {
+        let f = fake(true, true, true);
+        let (mut d, _task) = standalone(fast(), f.clone()).await;
+        outputs_until(&mut d, 5, is_transport(true)).await;
+        let intact = |d: &VoiceDriver| d.on_udp() && d.link.as_ref().is_some_and(|l| l.socket.is_some());
+        // An oversized datagram (Windows reports WSAEMSGSIZE) is no socket error.
+        for _ in 0..5 {
+            d.on_recv(Err(io::Error::from_raw_os_error(10040)));
+        }
+        assert!(intact(&d));
+        // Two errors, then a datagram: the count starts over.
+        for _ in 0..2 {
+            d.on_recv(Err(io::Error::other("transient")));
+        }
+        assert!(intact(&d));
+        d.on_recv(Ok((0, "127.0.0.1:9".parse().unwrap())));
+        for _ in 0..2 {
+            d.on_recv(Err(io::Error::other("transient")));
+        }
+        assert!(intact(&d));
+        d.on_recv(Err(io::Error::other("the third in a row")));
+        assert!(!d.on_udp());
+        assert!(d.link.as_ref().is_some_and(|l| l.socket.is_none()), "dropped, bound anew at the next probe");
     }
 
     #[tokio::test]

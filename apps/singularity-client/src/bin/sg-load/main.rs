@@ -161,7 +161,15 @@ pub async fn run(a: &Args) -> Report {
             break;
         };
         ids[i] = member.user_id().to_string();
-        let plan = Plan { number: i as u32, count: a.count, sends: i <= a.senders, no_udp: a.no_udp, url: a.url.clone(), channel };
+        let plan = Plan {
+            number: i as u32,
+            count: a.count,
+            sends: i <= a.senders,
+            no_udp: a.no_udp,
+            url: a.url.clone(),
+            channel,
+            leave: !a.keep_members,
+        };
         tasks.spawn(participant::run(member, plan, shared.clone(), notes_tx.clone(), start_rx.clone()));
         registered += 1;
     }
@@ -414,6 +422,7 @@ mod tests {
                 require_udp: !no_udp,
                 settle_secs: 3,
                 report_every: 0,
+                keep_members: false,
             };
             let r = super::run(&a).await;
             eprintln!("{}", serde_json::to_string(&r).unwrap());
@@ -428,7 +437,50 @@ mod tests {
             assert_eq!((r.duplicates, r.misattributed), (0, 0), "{r:?}");
             assert_eq!(r.exit_code(&a), 0, "{r:?}");
         }
+        // Every participant left the server again.
+        assert_eq!(load_members(&run).await, 0);
+        // With --keep-members they stay.
+        let a = Args {
+            url: run.local_url(),
+            fp: None,
+            invite: run.mint_invite().await.unwrap(),
+            channel: "Brücke".into(),
+            count: 2,
+            secs: 2,
+            senders: 2,
+            no_udp: false,
+            min_delivery: 0.0,
+            max_p99_ms: 1000.0,
+            min_send_rate: 0.0,
+            require_udp: false,
+            settle_secs: 0,
+            report_every: 0,
+            keep_members: true,
+        };
+        let r = super::run(&a).await;
+        assert_eq!(r.finished, 2, "{r:?}");
+        assert_eq!(load_members(&run).await, 2);
         run.shutdown().await;
+    }
+
+    /// The `load-…` members the server has, as a new member sees them.
+    async fn load_members(run: &Running) -> usize {
+        let id = Identity::generate();
+        let (mut sock, ch) = conn::open(&run.local_url(), None).await.unwrap();
+        let (sp, kp) = (id.sign_pub(), id.kem_pub());
+        let sig = id.sign(&register_payload(&ch.nonce, &ch.server_id, &sp, &kp));
+        let reg = ClientMsg::Register {
+            invite: run.mint_invite().await.unwrap(),
+            password: None,
+            name: "Observer".into(),
+            sign_pub: B64.encode(sp),
+            kem_pub: B64.encode(&kp),
+            sig: B64.encode(sig),
+        };
+        sock.send(&ClientFrame { req: 0, msg: reg }).await.unwrap();
+        let ServerMsg::Welcome { snapshot, .. } = sock.recv_timeout().await.unwrap() else { panic!("no Welcome") };
+        sock.close().await;
+        snapshot.members.iter().filter(|m| m.name.starts_with("load-")).count()
     }
 
     fn args(extra: &[&str]) -> Args {
