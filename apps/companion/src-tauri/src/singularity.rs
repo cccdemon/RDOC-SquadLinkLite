@@ -504,9 +504,11 @@ pub async fn sg_reconnect(app: AppHandle, server_id: String) -> Result<(), Strin
 /// only in memory cannot be written first. Takes the KDF single-flight: an
 /// unlock still running would otherwise finish after the lock and reconnect
 /// every server with the mode off, so that case is refused as `"busy"`.
-/// Voice ends first (`end_voice`): with server mode off the microphone
-/// closes, and the Manager leaves the channel too, even if the lock itself is
-/// refused.
+/// Once past the single-flight, voice ends first (`end_voice`): with server
+/// mode off the microphone closes, and the Manager leaves the channel too,
+/// even if the lock itself is then refused. A `"busy"` refusal returns before
+/// that and changes nothing, voice included; the UI keeps the switch on and
+/// says why.
 #[tauri::command]
 pub async fn sg_lock(app: AppHandle) -> Result<(), String> {
     let m = mgr(&app).await?;
@@ -663,12 +665,14 @@ pub async fn sg_voice_set_state(app: AppHandle, muted: bool, deafened: bool) -> 
     mgr(&app).await?.voice_set_state(&server, muted, deafened).await.map_err(|e| err_string(&e))
 }
 
-/// `[serverId, channelId]` of the running Funk session (the shell's truth,
-/// not the manager's).
+/// The running Funk session (the shell's truth, not the manager's):
+/// `{ server_id, channel_id, e2e, udp }`, where `e2e` / `udp` are the mode
+/// and path its events last reported (`null` = not yet, or interrupted).
+/// `null` without a session.
 #[tauri::command]
-pub async fn sg_voice_current(app: AppHandle) -> Result<Option<(String, String)>, String> {
+pub async fn sg_voice_current(app: AppHandle) -> Result<Option<crate::funk::VoiceCurrent>, String> {
     state(&app)?;
-    Ok(crate::funk::current(&*app_state(&app)?))
+    Ok(crate::funk::current_voice(&*app_state(&app)?))
 }
 
 /// Pool + single-flight. Opens a native save dialog, then writes the export

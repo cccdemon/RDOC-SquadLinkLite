@@ -34,6 +34,7 @@ import {
   trackSince,
   unlistedNotice,
   unlistedPeers,
+  voiceCurrentGone,
   parseServerLink,
   permsOf,
   reduce,
@@ -831,5 +832,49 @@ describe("key recipients (final review B-C1)", () => {
     expect(unlistedNotice(3, true)).toBe("Dein Client sendet Schlüssel an 3 Teilnehmer, die der Server nicht im Kanal anzeigt.");
     expect(unlistedNotice(1, false)).toBe("Dein Client führt einen Teilnehmer im Kanal, den der Server nicht anzeigt.");
     expect(unlistedNotice(2, null)).toBe("Dein Client führt 2 Teilnehmer im Kanal, die der Server nicht anzeigt.");
+  });
+});
+
+describe("final review (C items)", () => {
+  const ev = (e: VoiceEvent) => ({ t: "voice", serverId: "S", ev: e }) as const;
+  const inH1 = (): Funk =>
+    funkReducer(funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf), { t: "commit", serverId: "S", channelId: "h1" }, nameOf)!;
+
+  it("C-I1: a mode change across a reconnect gives one name-less notice", () => {
+    let f: Funk | null = funkReducer(inH1(), ev({ t: "joined", channel_id: "h1", e2e: true }), nameOf);
+    f = funkReducer(f, ev({ t: "interrupted" }), nameOf);
+    f = funkReducer(f, ev({ t: "joined", channel_id: "h1", e2e: false }), nameOf);
+    f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h1", e2e: false, by: "" }), nameOf);
+    expect(f?.notices).toEqual([modeNotice(false, "")]);
+    expect(f?.e2e).toBe(false);
+    expect(f?.state).toBe("in");
+  });
+  it("C-M2: interrupted forgets the transport and the loss warning", () => {
+    let f: Funk | null = funkReducer(inH1(), ev({ t: "transport", udp: true }), nameOf);
+    f = funkReducer(f, ev({ t: "loss", bad: true }), nameOf);
+    f = funkReducer(f, ev({ t: "interrupted" }), nameOf);
+    expect(f).toMatchObject({ udp: null, lossBad: false });
+  });
+  it("C-M1: restore takes mode and transport from the shell", () => {
+    const f = funkReducer(null, { t: "restore", serverId: "S", channelId: "h1", e2e: true, udp: false }, nameOf);
+    expect(f).toEqual({
+      serverId: "S", channelId: "h1", state: "in", udp: false, speaking: {}, keyMissing: {}, lossBad: false, e2e: true, notices: [], peers: {},
+    });
+    const g = funkReducer(null, { t: "restore", serverId: "S", channelId: "h1", e2e: null, udp: null }, nameOf);
+    expect(g).toMatchObject({ e2e: null, udp: null });
+  });
+  it("C-M5: a session the shell no longer has is over", () => {
+    expect(voiceCurrentGone(null, "S", "h1")).toBe(true);
+    expect(voiceCurrentGone({ server_id: "S", channel_id: "h2", e2e: null, udp: null }, "S", "h1")).toBe(true);
+    expect(voiceCurrentGone({ server_id: "T", channel_id: "h1", e2e: null, udp: null }, "S", "h1")).toBe(true);
+    expect(voiceCurrentGone({ server_id: "S", channel_id: "h1", e2e: true, udp: true }, "S", "h1")).toBe(false);
+  });
+  it("C-M7: voice texts", () => {
+    expect(errorText("voice-busy")).toBe("Funk ist gerade beschäftigt. Versuche es gleich noch einmal.");
+    expect(errorText("bad-identity")).toBe("Die Identität für diesen Server konnte nicht geladen werden.");
+    expect(errorText("invalid-device")).toBe("Das gewählte Audiogerät ist ungültig.");
+    expect(errorText("invalid-channel-id")).toBe("Ungültiger Kanal.");
+    expect(voiceLeftText("mode-changed")).toBe("Der Modus des Kanals hat sich geändert. Bitte erneut betreten.");
+    expect(voiceLeftText("reset")).toBe("Der Kanal wurde neu gestartet. Bitte erneut betreten.");
   });
 });

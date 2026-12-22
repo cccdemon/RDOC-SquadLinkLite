@@ -500,7 +500,10 @@ const ERROR_TEXTS: Record<string, string> = {
   "mesh-active": "Du bist noch in einem Mesh-Raum.",
   "funk-active": "Du bist noch in einem Funk-Kanal auf einem Server.",
   audio: "Mikrofon oder Lautsprecher konnten nicht geöffnet werden.",
-  "voice-busy": "Auf einem anderen Server läuft noch Funk.",
+  "voice-busy": "Funk ist gerade beschäftigt. Versuche es gleich noch einmal.",
+  "bad-identity": "Die Identität für diesen Server konnte nicht geladen werden.",
+  "invalid-device": "Das gewählte Audiogerät ist ungültig.",
+  "invalid-channel-id": "Ungültiger Kanal.",
   "bad-kem-signature": "Der Server hat den Funk-Schlüssel dieses Geräts abgelehnt.",
   // prefixed forms: matched by the part before the first ":"
   "cert-untrusted": "Das Zertifikat des Servers ist nicht vertrauenswürdig. Du kannst den Fingerabdruck prüfen und ihm vertrauen.",
@@ -667,6 +670,8 @@ export function voiceLeftText(reason: string): string | null {
       return "Du hast dich an einem anderen Gerät angemeldet.";
     case "reset":
       return "Der Kanal wurde neu gestartet. Bitte erneut betreten.";
+    case "mode-changed":
+      return "Der Modus des Kanals hat sich geändert. Bitte erneut betreten.";
     default:
       return errorText(reason);
   }
@@ -696,6 +701,9 @@ export type FunkAction =
   /** `sg_voice_join` for this channel resolved: I am in, whatever the state
    *  was meanwhile. */
   | { t: "commit"; serverId: string; channelId: string }
+  /** A reloaded webview found the shell still in this session
+   *  (`sg_voice_current`). */
+  | { t: "restore"; serverId: string; channelId: string; e2e: boolean | null; udp: boolean | null }
   | { t: "voice"; serverId: string; ev: VoiceEvent }
   | { t: "removed"; serverId: string }
   /** The user closed the notice at `index` of `notices`. */
@@ -729,6 +737,11 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
         peers: kept ? kept.peers : {},
       };
     }
+    case "restore":
+      return {
+        serverId: a.serverId, channelId: a.channelId, state: "in", udp: a.udp,
+        speaking: {}, keyMissing: {}, lossBad: false, e2e: a.e2e, notices: [], peers: {},
+      };
     case "removed":
       return f && f.serverId === a.serverId ? null : f;
     case "dismiss_notice":
@@ -764,7 +777,7 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
         case "left":
           return null;
         case "interrupted":
-          return { ...f, state: "interrupted", speaking: {}, e2e: null, peers: {} };
+          return { ...f, state: "interrupted", speaking: {}, e2e: null, udp: null, lossBad: false, peers: {} };
         case "transport":
           return { ...f, udp: ev.udp };
         case "speaking":
@@ -907,6 +920,19 @@ export function unlistedNotice(n: number, e2e: boolean | null): string | null {
   return n === 1
     ? "Dein Client führt einen Teilnehmer im Kanal, den der Server nicht anzeigt."
     : `Dein Client führt ${n} Teilnehmer im Kanal, die der Server nicht anzeigt.`;
+}
+
+/** What `sg_voice_current` returns: the shell's running Funk session. */
+export interface VoiceCurrent {
+  server_id: string;
+  channel_id: string;
+  e2e: boolean | null;
+  udp: boolean | null;
+}
+
+/** The shell does not (or no longer) run the session `serverId`/`channelId`. */
+export function voiceCurrentGone(cur: VoiceCurrent | null, serverId: string, channelId: string): boolean {
+  return cur === null || cur.server_id !== serverId || cur.channel_id !== channelId;
 }
 
 /** Log line for a failed mesh connect: the shell's `funk-active` refusal is

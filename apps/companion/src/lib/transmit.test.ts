@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { TX_IDLE, isTransmitting, transmitIntent, type TxState } from "./transmit";
+import { TX_IDLE, controlTransmitting, isTransmitting, transmitIntent, type TxState } from "./transmit";
 
 const run = (...acts: Parameters<typeof transmitIntent>[1][]): TxState => acts.reduce(transmitIntent, TX_IDLE);
 
@@ -29,5 +29,17 @@ describe("transmitIntent", () => {
   it("returns the same object when nothing changes", () => {
     expect(transmitIntent(TX_IDLE, { t: "up" })).toBe(TX_IDLE);
     expect(transmitIntent(TX_IDLE, { t: "stop" })).toBe(TX_IDLE);
+  });
+});
+
+describe("controlTransmitting", () => {
+  it("in Funk the control API reports the transmit intent, unless muted", () => {
+    expect(controlTransmitting(true, true, false, false)).toBe(true);
+    expect(controlTransmitting(true, true, true, false)).toBe(false);
+    expect(controlTransmitting(true, false, false, true)).toBe(false);
+  });
+  it("outside Funk it reports the mesh engine's status", () => {
+    expect(controlTransmitting(false, true, false, false)).toBe(false);
+    expect(controlTransmitting(false, false, false, true)).toBe(true);
   });
 });

@@ -41,7 +41,8 @@ type Dialog =
   | { k: "rename-category"; category: Category }
   | { k: "rename-channel"; channel: Channel }
   | { k: "delete"; item: DragItem; name: string }
-  | { k: "volume"; serverId: string; userId: string; name: string };
+  | { k: "volume"; serverId: string; userId: string; name: string }
+  | { k: "encryption-off"; channel: Channel };
 
 /** Drop indicator: which row and which edge. */
 interface Hover {
@@ -157,7 +158,13 @@ export function ChannelTree(props: {
     const items: MenuItem[] = [];
     const enc = encryptionItem(perms, ch);
     if (enc) {
-      items.push({ label: enc.label, checked: enc.checked, onSelect: () => send({ t: "set_voice_encryption", channel_id: ch.id, on: enc.on }) });
+      // Switching off lets the server listen in: asked first. On is not.
+      items.push({
+        label: enc.label,
+        checked: enc.checked,
+        onSelect: () =>
+          enc.on ? send({ t: "set_voice_encryption", channel_id: ch.id, on: true }) : setDialog({ k: "encryption-off", channel: ch }),
+      });
     }
     if (canManage) items.push(...channelItems(ci, ch, j));
     return items;
@@ -301,6 +308,33 @@ export function ChannelTree(props: {
           <VolumeDialog serverId={dialog.serverId} userId={dialog.userId} name={dialog.name} onChange={props.onPeerVolume} onClose={close} />
         );
         break;
+      case "encryption-off": {
+        const ch = dialog.channel;
+        dialogEl = (
+          <Modal label="Verschlüsselten Modus ausschalten" onClose={close}>
+            <h4>Verschlüsselten Modus ausschalten</h4>
+            <div className="sg-s sg-s0">
+              Verschlüsselten Modus für „<bdi>{ch.name}</bdi>“ ausschalten? Der Server kann den Kanal dann mithören.
+            </div>
+            <div className="sg-btnrow sg-gap">
+              <button
+                type="button"
+                className="btn sm sg-danger"
+                onClick={() => {
+                  close();
+                  send({ t: "set_voice_encryption", channel_id: ch.id, on: false });
+                }}
+              >
+                Ausschalten
+              </button>
+              <button type="button" className="sg-link" autoFocus onClick={close}>
+                Abbrechen
+              </button>
+            </div>
+          </Modal>
+        );
+        break;
+      }
     }
   }
 

@@ -70,7 +70,7 @@ import {
   type Slot,
 } from "./lib/talkkeys";
 import { meshConnectErrorText } from "./lib/singularity";
-import { TX_IDLE, isTransmitting, transmitIntent, type TxAction, type TxState } from "./lib/transmit";
+import { TX_IDLE, controlTransmitting, isTransmitting, transmitIntent, type TxAction, type TxState } from "./lib/transmit";
 import { ServerShell } from "./singularity/ServerShell";
 import { Modal } from "./singularity/common";
 import { useServerMode } from "./singularity/useServerMode";
@@ -1039,7 +1039,8 @@ export default function App() {
     snapshotRef.current = {
       // Funk counts as connected for controllers; its channel is shown.
       connected: connected || funkChannel !== null,
-      transmitting,
+      // In Funk the mesh engine never sends; the transmit intent does.
+      transmitting: controlTransmitting(funkChannel !== null, isTransmitting(tx), micMuted, transmitting),
       mic_muted: micMuted,
       deafened: deaf,
       channel: funkChannel ?? myChannel,
@@ -1049,7 +1050,7 @@ export default function App() {
     };
     invoke("control_state", { snapshot: snapshotRef.current }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, transmitting, micMuted, deaf, myChannel, sessionChannels, participants, masterVol, rotating, funkChannel]);
+  }, [connected, transmitting, tx, micMuted, deaf, myChannel, sessionChannels, participants, masterVol, rotating, funkChannel]);
   useEffect(() => {
     const off = listen("ctl-refresh", () => {
       invoke("control_state", { snapshot: snapshotRef.current }).catch(() => {});

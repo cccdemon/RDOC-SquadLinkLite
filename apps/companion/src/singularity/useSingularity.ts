@@ -11,12 +11,14 @@ import { listen } from "@tauri-apps/api/event";
 import {
   funkReducer,
   reduce,
+  voiceCurrentGone,
   voiceLeftText,
   type ClientEvent,
   type Funk,
   type FunkAction,
   type ServerView,
   type VaultStatus,
+  type VoiceCurrent,
   type Views,
 } from "../lib/singularity";
 import { asCode, type Call } from "./common";
@@ -65,7 +67,11 @@ function storedDevices(): { inputDevice: string | null; outputDevice: string | n
   }
 }
 
-export function useSingularity(enabled: boolean): Singularity {
+/** `onRestored`: a reloaded webview took over a Funk session the shell still
+ *  runs; the caller re-sends its audio settings and transmit state. */
+export function useSingularity(enabled: boolean, onRestored?: () => void): Singularity {
+  const onRestoredRef = useRef(onRestored);
+  onRestoredRef.current = onRestored;
   const [vault, setVault] = useState<VaultStatus | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [views, setViews] = useState<Views>({});
@@ -136,6 +142,19 @@ export function useSingularity(enabled: boolean): Singularity {
   );
   const [funkEnded, setFunkEnded] = useState<string | null>(null);
 
+  /** The session ended without my doing: fold a `left` and say why. */
+  const endFunk = useCallback(
+    (serverId: string, reason: string) => {
+      const before = funkRef.current;
+      dispatchFunk({ t: "voice", serverId, ev: { t: "left", reason } });
+      if (before && !funkRef.current) {
+        const why = voiceLeftText(reason);
+        if (why) setFunkEnded(why);
+      }
+    },
+    [dispatchFunk],
+  );
+
   // One join at a time. `joinSeq` moves on with every join and every leave,
   // so a join that resolves after the user already left is undone. Voice
   // events carry no session identity; the reducer drops them while the join
@@ -167,6 +186,15 @@ export function useSingularity(enabled: boolean): Singularity {
           return;
         }
         dispatchFunk({ t: "commit", serverId, channelId });
+        // Ask the shell once whether the session is still there: a `Left`
+        // lost on the way must not leave a bar for a session nobody runs.
+        call<VoiceCurrent | null>("sg_voice_current")
+          .then((cur) => {
+            const f = funkRef.current;
+            if (joinSeq.current !== seq || !f || f.serverId !== serverId || f.channelId !== channelId) return;
+            if (voiceCurrentGone(cur, serverId, channelId)) endFunk(serverId, "offline");
+          })
+          .catch(() => {});
       } catch (e) {
         if (joinSeq.current === seq) dispatchFunk({ t: "join_failed" });
         throw e;
@@ -174,7 +202,7 @@ export function useSingularity(enabled: boolean): Singularity {
         joinInFlight.current = false;
       }
     },
-    [call, dispatchFunk],
+    [call, dispatchFunk, endFunk],
   );
 
   const leaveFunk = useCallback(async (): Promise<void> => {
@@ -200,12 +228,8 @@ export function useSingularity(enabled: boolean): Singularity {
       seeding.current?.push(ev);
       setViews((v) => reduce(v, ev));
       if (ev.t === "voice") {
-        const before = funkRef.current;
-        dispatchFunk({ t: "voice", serverId: ev.server_id, ev: ev.ev });
-        if (ev.ev.t === "left" && before && !funkRef.current) {
-          const why = voiceLeftText(ev.ev.reason);
-          if (why) setFunkEnded(why);
-        }
+        if (ev.ev.t === "left") endFunk(ev.server_id, ev.ev.reason);
+        else dispatchFunk({ t: "voice", serverId: ev.server_id, ev: ev.ev });
       } else if (ev.t === "removed") {
         dispatchFunk({ t: "removed", serverId: ev.server_id });
       }
@@ -216,11 +240,12 @@ export function useSingularity(enabled: boolean): Singularity {
       refreshVault();
       seed();
       // A reloaded webview: the shell may still be in a voice channel.
-      call<[string, string] | null>("sg_voice_current")
+      // Its mode and path come along; the caller re-sends the audio state.
+      call<VoiceCurrent | null>("sg_voice_current")
         .then((cur) => {
           if (!alive || !cur || funkRef.current || joinInFlight.current) return;
-          const [serverId, channelId] = cur;
-          dispatchFunk({ t: "commit", serverId, channelId });
+          dispatchFunk({ t: "restore", serverId: cur.server_id, channelId: cur.channel_id, e2e: cur.e2e, udp: cur.udp });
+          onRestoredRef.current?.();
         })
         .catch(() => {});
     });
@@ -228,7 +253,7 @@ export function useSingularity(enabled: boolean): Singularity {
       alive = false;
       off.then((f) => f());
     };
-  }, [enabled, refreshVault, seed, call, dispatchFunk]);
+  }, [enabled, refreshVault, seed, call, dispatchFunk, endFunk]);
 
   // Re-seed when the vault flips to unlocked (the servers start then).
   const unlocked = vault?.unlocked === true;

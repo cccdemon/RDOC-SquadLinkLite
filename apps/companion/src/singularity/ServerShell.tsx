@@ -103,9 +103,17 @@ export function ServerShell(props: {
   notice?: string | null;
   onNoticeDismissed?(): void;
 }) {
-  const sg = useSingularity(true);
-  const { vault, vaultError, views, call, failure, funk } = sg;
   const { audio } = props;
+  const audioRef = useRef(audio);
+  audioRef.current = audio;
+  // A reloaded webview took over a running session: nothing is sent until
+  // pressed again, and the shell gets this webview's audio settings (deafen
+  // is the master volume). The server's mute/deafen follows on "in" below.
+  const sg = useSingularity(true, () => {
+    audioRef.current.stopTransmit();
+    audioRef.current.pushSettings();
+  });
+  const { vault, vaultError, views, call, failure, funk } = sg;
   const alive = useAlive();
 
   const [tab, setTabState] = useState<string>(storedTab);
@@ -174,8 +182,6 @@ export function ServerShell(props: {
   const [voiceAsk, setVoiceAsk] = useState<{ serverId: string; channelId: string } | null>(null);
   const [voiceErr, setVoiceErr] = useState<string | null>(null);
   const joining = useRef(false);
-  const audioRef = useRef(audio);
-  audioRef.current = audio;
 
   const join = async (serverId: string, channelId: string, leaveMesh: boolean) => {
     if (joining.current) return;
@@ -258,7 +264,14 @@ export function ServerShell(props: {
   useEffect(() => {
     audioRef.current.onFunkChange(funkChannelName === null ? null : { channel: funkChannelName, leave: sg.leaveFunk });
   }, [funkChannelName, sg.leaveFunk]);
-  useEffect(() => () => audioRef.current.onFunkChange(null), []);
+  // Unmounted (server mode off): no Funk, and nothing keeps sending.
+  useEffect(
+    () => () => {
+      audioRef.current.onFunkChange(null);
+      audioRef.current.stopTransmit();
+    },
+    [],
+  );
 
   const tabButton = (id: string, label: ReactNode, mark?: string) => (
     <button

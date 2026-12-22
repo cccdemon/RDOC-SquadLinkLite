@@ -266,6 +266,26 @@ pub(crate) fn current(state: &crate::AppState) -> Option<(String, String)> {
     state.funk.lock().unwrap().as_ref().map(|f| (f.server_id.clone(), f.channel_id.clone()))
 }
 
+/// What `sg_voice_current` returns: the stored Funk session with the mode and
+/// path its events last reported (`None` = not reported, or interrupted).
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct VoiceCurrent {
+    pub server_id: String,
+    pub channel_id: String,
+    pub e2e: Option<bool>,
+    pub udp: Option<bool>,
+}
+
+/// `current` plus the mode and path from the `VoiceMark`. Locks the mark,
+/// then the Funk (the one nested order).
+pub(crate) fn current_voice(state: &crate::AppState) -> Option<VoiceCurrent> {
+    let mark = state.voice_mark.lock().unwrap();
+    let (server_id, channel_id) = current(state)?;
+    let of = |v: &Option<(String, bool)>| v.as_ref().filter(|(s, _)| *s == server_id).map(|(_, b)| *b);
+    let (e2e, udp) = (of(&mark.e2e), of(&mark.transport));
+    Some(VoiceCurrent { server_id, channel_id, e2e, udp })
+}
+
 // ---------------------------------------------------------------------------
 // Session lifecycle: which voice events end the audio
 // ---------------------------------------------------------------------------
@@ -309,8 +329,12 @@ pub(crate) struct VoiceMark {
     joins: u64,
     /// A `sg_voice_join` runs between its start and storing its Funk.
     joining: bool,
-    /// The last `Transport` seen since the old session was left.
+    /// The last `Transport` seen since the old session was left (cleared by
+    /// `Interrupted`).
     transport: Option<(String, bool)>,
+    /// The mode of the last `Joined` / `ModeChanged` seen since the old
+    /// session was left (cleared by `Interrupted`).
+    e2e: Option<(String, bool)>,
     /// The last `Left` (server, reason) seen since the old session was left.
     left: Option<(String, String)>,
 }
@@ -318,6 +342,7 @@ pub(crate) struct VoiceMark {
 impl VoiceMark {
     fn forget_old_session(&mut self) {
         self.transport = None;
+        self.e2e = None;
         self.left = None;
     }
 
@@ -373,14 +398,22 @@ pub(crate) fn voice_action(
     }
 }
 
-/// Sink side: stamp one voice event and remember its transport / `Left`
-/// reason. One short shell lock, never a call into the Manager.
+/// Sink side: stamp one voice event and remember its transport, mode and
+/// `Left` reason. One short shell lock, never a call into the Manager.
 #[cfg_attr(mobile, allow(dead_code))]
 pub(crate) fn note_voice(state: &crate::AppState, server_id: &str, ev: &VoiceEvent) -> VoiceNote {
     let mut mark = state.voice_mark.lock().unwrap();
     match ev {
         VoiceEvent::Transport { udp } => mark.transport = Some((server_id.to_string(), *udp)),
         VoiceEvent::Left { reason } => mark.left = Some((server_id.to_string(), reason.clone())),
+        VoiceEvent::Joined { e2e, .. } | VoiceEvent::ModeChanged { e2e, .. } => {
+            mark.e2e = Some((server_id.to_string(), *e2e))
+        }
+        VoiceEvent::Interrupted => {
+            mark.transport = None;
+            mark.e2e = None;
+        }
+        // Every other event (also ones added later) changes nothing here.
         _ => {}
     }
     let stamp = Stamp { session: mark.session, joining: mark.joining };
@@ -1029,5 +1062,32 @@ mod tests {
         f.ptt_latch_cue(false);
         f.set_transmit(true);
         assert_eq!(earcon_len(&mix), 0, "volume 0 mutes click and cue");
+    }
+
+    #[test]
+    fn current_voice_reports_mode_and_path_of_the_stored_session() {
+        let state = app_state(None);
+        assert!(current_voice(&state).is_none(), "no Funk, nothing to report");
+        store_funk(&state, "s");
+        let cur = current_voice(&state).unwrap();
+        assert_eq!((cur.server_id.as_str(), cur.channel_id.as_str(), cur.e2e, cur.udp), ("s", "c", None, None));
+        note_voice(&state, "s", &VoiceEvent::Joined { channel_id: "c".into(), e2e: true });
+        note_voice(&state, "s", &VoiceEvent::Transport { udp: false });
+        let cur = current_voice(&state).unwrap();
+        assert_eq!((cur.e2e, cur.udp), (Some(true), Some(false)));
+        note_voice(&state, "s", &VoiceEvent::ModeChanged { channel_id: "c".into(), e2e: false, by: "u".into() });
+        assert_eq!(current_voice(&state).unwrap().e2e, Some(false));
+        // Another server's events say nothing about this session.
+        note_voice(&state, "other", &VoiceEvent::Transport { udp: true });
+        assert_eq!(current_voice(&state).unwrap().udp, None);
+        // An interruption makes both unknown until the rejoin reports them.
+        note_voice(&state, "s", &VoiceEvent::Transport { udp: true });
+        note_voice(&state, "s", &VoiceEvent::Interrupted);
+        let cur = current_voice(&state).unwrap();
+        assert_eq!((cur.e2e, cur.udp), (None, None));
+        // The wire shape the webview reads.
+        note_voice(&state, "s", &VoiceEvent::Joined { channel_id: "c".into(), e2e: false });
+        let json = serde_json::to_value(current_voice(&state).unwrap()).unwrap();
+        assert_eq!(json, serde_json::json!({ "server_id": "s", "channel_id": "c", "e2e": false, "udp": null }));
     }
 }

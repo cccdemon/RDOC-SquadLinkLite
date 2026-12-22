@@ -63,7 +63,7 @@ export function FunkBar(props: {
             className={`btn sm sg-talk${live ? " live" : ""}${latched ? " latched" : ""}`}
             aria-pressed={live}
             title={latched ? "Klicken oder Taste drücken zum Beenden" : "Halten zum Sprechen · lang drücken = Dauersenden"}
-            disabled={audio.micMuted}
+            disabled={audio.micMuted || funk.state !== "in"}
             onPointerDown={audio.pttDown}
             onPointerUp={audio.pttUp}
             onPointerCancel={audio.pttUp}
