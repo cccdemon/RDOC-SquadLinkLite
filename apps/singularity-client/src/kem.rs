@@ -200,10 +200,37 @@ pub fn pair_key(shared: &[u8; 32], from_sid: &[u8; 8], to_sid: &[u8; 8]) -> Zero
     out
 }
 
+/// The key that wraps sender keys of one `slot` under a pair key:
+/// HKDF-SHA256(ikm = pair, info = "subraum-singularity-voice-wrap-v1" ‖ slot).
+/// A wrapped key is sealed with its epoch as the nonce, and every slot has
+/// its own epoch chain: under one shared wrap key two slots would use the
+/// same (key, nonce) for different plaintexts. Slot 0 goes through it too.
+pub fn wrap_key(pair: &[u8; 32], slot: u8) -> Zeroizing<[u8; 32]> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, pair)
+        .expand(&singularity_protocol::voice::wrap_info(slot), out.as_mut_slice())
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rand_core::RngCore;
+
+    #[test]
+    fn wrap_keys_differ_per_slot_and_from_the_pair() {
+        let pair = [7u8; 32];
+        let keys: Vec<[u8; 32]> = (0..=9).map(|slot| *wrap_key(&pair, slot)).collect();
+        for (i, a) in keys.iter().enumerate() {
+            assert_ne!(*a, pair, "slot {i}: never the pair key itself");
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(*wrap_key(&pair, 3), keys[3], "deterministic");
+        assert_ne!(*wrap_key(&[8u8; 32], 3), keys[3], "bound to the pair");
+    }
 
     #[test]
     fn both_sides_derive_the_same_secret() {

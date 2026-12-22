@@ -761,7 +761,7 @@ impl KeyRing {
         };
         let pair = fresh_pair.as_ref().or(ps.recv_pair.as_ref()).ok_or(())?;
         let aad = wrap_aad(&self.channel_id, &from_sid, &self.my_sid, epoch, kem).ok_or(())?;
-        let key = open_wrapped(pair, epoch, &aad, wrapped).ok_or(())?;
+        let key = open_wrapped(&kem::wrap_key(pair, TARGET_CHANNEL), epoch, &aad, wrapped).ok_or(())?;
         if stale {
             let held = ps.keys.iter().find(|k| k.epoch == epoch).ok_or(())?;
             if !bool::from(held.key.as_slice().ct_eq(key.as_slice())) {
@@ -900,7 +900,7 @@ fn wrap_key(channel_id: &str, my_sid: &[u8; 8], identity: &Identity, send: &Send
     };
     let pair = fresh_pair.as_ref().or(ps.send_pair.as_ref())?;
     let aad = wrap_aad(channel_id, my_sid, &ps.peer.sid, send.epoch, kem_ct.as_deref())?;
-    let wrapped = seal_with(pair, send.epoch, &aad, send.key.as_slice())?;
+    let wrapped = seal_with(&kem::wrap_key(pair, TARGET_CHANNEL), send.epoch, &aad, send.key.as_slice())?;
     let payload = key_sig_payload(channel_id, my_sid, &ps.peer.sid, send.epoch, kem_ct.as_deref(), &wrapped)?;
     let sig = identity.sign(&payload);
     if fresh_pair.is_some() {
