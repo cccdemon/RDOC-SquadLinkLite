@@ -248,10 +248,16 @@ impl VoiceCore {
         }
         self.phase = Phase::Joined;
         self.loss_since = now;
-        let mut out = vec![Out::Event(VoiceEvent::Joined { channel_id: self.channel_id.clone(), e2e: self.ring.mode() })];
+        let mut admitted = Vec::new();
         for p in peers {
-            self.admit(p, sign_pub_of, now, &mut out);
+            self.admit(p, sign_pub_of, now, &mut admitted);
         }
+        // `Joined`, then every initial peer once, then the rest.
+        let mut out = vec![Out::Event(VoiceEvent::Joined { channel_id: self.channel_id.clone(), e2e: self.ring.mode() })];
+        let mut ids: Vec<&Id> = self.peers.keys().collect();
+        ids.sort();
+        out.extend(ids.into_iter().map(|u| Out::Event(VoiceEvent::Peer { user_id: u.clone(), on: true })));
+        out.extend(admitted.into_iter().filter(|o| !matches!(o, Out::Event(VoiceEvent::Peer { .. }))));
         if self.ring.mode() {
             let keys = self.ring.rotate_fresh(identity, now);
             out.extend(self.chunk(keys));
@@ -263,7 +269,8 @@ impl VoiceCore {
 
     /// Any voice-related server message after `VoiceJoin`: peer joined or
     /// left, secret, key, key requested, mode changed, ended, and
-    /// `ChannelUpserted` of our channel. Anything else is ignored.
+    /// `ChannelUpserted` of our channel and `VoiceState`. Anything else is
+    /// ignored.
     pub fn on_server(
         &mut self,
         identity: &Identity,
@@ -296,16 +303,13 @@ impl VoiceCore {
                     out.extend(self.chunk(keys));
                 }
             }
-            ServerMsg::VoicePeerLeft { user_id } => {
-                if let Some(reported) = self.unusable.remove(user_id) {
-                    if reported {
-                        out.push(Out::Event(VoiceEvent::KeyMissing { user_id: user_id.clone(), missing: false }));
-                    }
-                }
-                if let Some(p) = self.peers.remove(user_id) {
-                    self.forget(user_id, p, &mut out);
-                    self.departed(now);
-                }
+            ServerMsg::VoicePeerLeft { user_id } => self.peer_left(user_id, now, &mut out),
+            // The broadcast everyone (and the UI) sees: whoever it shows
+            // outside our channel is no longer a peer, whether or not the
+            // server also said `VoicePeerLeft` (so it cannot keep a key
+            // recipient nobody sees). No state yet is no contradiction.
+            ServerMsg::VoiceState { user_id, state } if state.as_ref().is_none_or(|s| s.channel_id != self.channel_id) => {
+                self.peer_left(user_id, now, &mut out);
             }
             ServerMsg::VoiceSecret { secret } => self.install_secret(secret, now),
             ServerMsg::VoiceKey { from, epoch, kem, wrapped, sig } => self.take_key(from, *epoch, kem.as_deref(), wrapped, sig, now),
@@ -518,7 +522,22 @@ impl VoiceCore {
         }
         self.by_index.insert(info.index, info.user_id.clone());
         self.peers.insert(info.user_id.clone(), state);
+        out.push(Out::Event(VoiceEvent::Peer { user_id: info.user_id.clone(), on: true }));
         e2e_ok
+    }
+
+    /// A user left the channel (or is shown outside it): exactly what
+    /// `VoicePeerLeft` means. A no-op for someone who is no peer (any more).
+    fn peer_left(&mut self, user_id: &Id, now: Instant, out: &mut Vec<Out>) {
+        if let Some(reported) = self.unusable.remove(user_id) {
+            if reported {
+                out.push(Out::Event(VoiceEvent::KeyMissing { user_id: user_id.clone(), missing: false }));
+            }
+        }
+        if let Some(p) = self.peers.remove(user_id) {
+            self.forget(user_id, p, out);
+            self.departed(now);
+        }
     }
 
     /// Drops a peer session (already taken out of `peers`) everywhere and
@@ -528,6 +547,7 @@ impl VoiceCore {
             self.by_index.remove(&p.index);
         }
         self.ring.remove_peer(user_id);
+        out.push(Out::Event(VoiceEvent::Peer { user_id: user_id.into(), on: false }));
         if p.speaking {
             out.push(Out::Event(VoiceEvent::Speaking { user_id: user_id.into(), on: false }));
         }
@@ -697,7 +717,7 @@ fn play(user: &Id, pops: Vec<Popped>, lost: &mut u64, played: &mut u64, out: &mu
 mod tests {
     use super::*;
     use singularity_protocol::voice::{encode_inner, epoch, pack_bundles, MAX_DATAGRAM_BYTES, OUTER_OVERHEAD};
-    use singularity_protocol::ChannelKind;
+    use singularity_protocol::{ChannelKind, VoiceStateInfo};
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::rc::Rc;
@@ -1048,6 +1068,47 @@ mod tests {
         inner.epoch
     }
 
+    fn peer_on(u: &str) -> VoiceEvent {
+        VoiceEvent::Peer { user_id: u.into(), on: true }
+    }
+
+    fn voice_state(user: &str, channel: Option<&str>) -> ServerMsg {
+        let state = channel.map(|c| VoiceStateInfo { user_id: user.into(), channel_id: c.into(), muted: false, deafened: false });
+        ServerMsg::VoiceState { user_id: user.into(), state }
+    }
+
+    impl Net {
+        /// `name`'s peer events, in order, as (user, on).
+        fn peer_events(&self, name: &str) -> Vec<(Id, bool)> {
+            self.nodes[self.i(name)]
+                .events
+                .iter()
+                .filter_map(|e| if let VoiceEvent::Peer { user_id, on } = e { Some((user_id.clone(), *on)) } else { None })
+                .collect()
+        }
+
+        /// The users `name` currently treats as peers, from its events.
+        fn shown_peers(&self, name: &str) -> Vec<Id> {
+            let mut on: Vec<Id> = Vec::new();
+            for (u, o) in self.peer_events(name) {
+                on.retain(|x| *x != u);
+                if o {
+                    on.push(u);
+                }
+            }
+            on.sort();
+            on
+        }
+
+        /// A server message to some nodes, delivered together.
+        fn deliver_to(&mut self, names: &[&str], msg: ServerMsg) {
+            for n in names {
+                self.node(n).inbox.push_back(msg.clone());
+            }
+            self.pump();
+        }
+    }
+
     fn secret_msg(gen: u16) -> ServerMsg {
         ServerMsg::VoiceSecret { secret: VoiceSecretInfo { epoch: epoch(gen, 0), secret: B64.encode([gen as u8; 32]) } }
     }
@@ -1062,7 +1123,7 @@ mod tests {
     #[test]
     fn two_cores_talk_in_standard_mode() {
         let mut net = Net::with(false, &["a", "b"]);
-        assert_eq!(net.node("a").events, [VoiceEvent::Joined { channel_id: CH.into(), e2e: false }]);
+        assert_eq!(net.node("a").events, [VoiceEvent::Joined { channel_id: CH.into(), e2e: false }, peer_on("b")]);
         net.all_hear_all();
         assert!(!frame_is_e2e(&net.speak("a")[0]));
         assert!(net.key_log.is_empty());
@@ -1507,7 +1568,7 @@ mod tests {
             assert!(net.node("b").core.on_body(g, t).is_empty(), "{g:?}");
         }
         net.run(ms(4000), &[]);
-        assert!(net.node("b").events.iter().all(|e| matches!(e, VoiceEvent::Joined { .. } | VoiceEvent::Speaking { .. })));
+        assert!(net.node("b").events.iter().all(|e| matches!(e, VoiceEvent::Joined { .. } | VoiceEvent::Speaking { .. } | VoiceEvent::Peer { .. })));
         // Malformed or foreign messages, in E2E mode. a's key to b is held
         // back so that b's state shows whether anything was taken.
         let mut net = Net::with(true, &["a"]);
@@ -1540,6 +1601,107 @@ mod tests {
         assert!(!net.node("b").plays.iter().any(|(u, _)| u == "a"));
         // The genuine message is.
         net.deliver("b", ServerMsg::VoiceKey { from: "a".into(), epoch: good.epoch, kem: good.kem, wrapped: good.wrapped, sig: good.sig });
+        net.all_hear_all();
+    }
+
+    // --- peers ---
+
+    #[test]
+    fn peer_events_follow_join_leave_and_eviction() {
+        for e2e in [false, true] {
+            let mut net = Net::with(e2e, &["a", "b", "c"]);
+            // Initial peers right after `Joined`, once each.
+            let c = &net.nodes[net.i("c")].events;
+            assert_eq!(c[..3], [VoiceEvent::Joined { channel_id: CH.into(), e2e }, peer_on("a"), peer_on("b")], "{e2e}");
+            assert_eq!(net.peer_events("a"), [("b".into(), true), ("c".into(), true)]);
+            net.leave("b");
+            assert_eq!(net.peer_events("a"), [("b".into(), true), ("c".into(), true), ("b".into(), false)]);
+            // A new session of c replaces the old one.
+            let mut again = net.node("c").info.clone();
+            again.sid = "0102030405060708".into();
+            net.deliver("a", ServerMsg::VoicePeerJoined { peer: again.clone() });
+            assert_eq!(net.peer_events("a")[3..], [("c".into(), false), ("c".into(), true)]);
+            // Another user takes c's index over: c is gone.
+            let x = VoicePeerInfo { user_id: "x".into(), index: again.index, ..again };
+            net.deliver("a", ServerMsg::VoicePeerJoined { peer: x });
+            assert_eq!(net.peer_events("a")[5..], [("c".into(), false), ("x".into(), true)]);
+            assert_eq!(net.shown_peers("a"), ["x"]);
+        }
+    }
+
+    #[test]
+    fn peers_without_keys_are_peers_but_malformed_sessions_are_not() {
+        let mut net = Net::with(true, &["a"]);
+        net.tamper.push("c".into());
+        net.join("c");
+        assert_eq!(net.shown_peers("a"), ["c"], "a bad KEM signature is still in the ring");
+        let malformed = VoicePeerInfo { user_id: "m".into(), index: 77, sid: "not-hex".into(), kem_pub: String::new(), kem_sig: String::new() };
+        net.deliver("a", ServerMsg::VoicePeerJoined { peer: malformed });
+        assert_eq!(net.shown_peers("a"), ["c"]);
+        assert_eq!(net.key_missing("a", "m"), [true]);
+    }
+
+    #[test]
+    fn a_voice_state_outside_the_channel_removes_the_peer() {
+        // The server shows c as out of voice but never says `VoicePeerLeft`.
+        let mut net = Net::with(true, &["a", "b", "c"]);
+        net.all_hear_all();
+        net.key_log.clear();
+        net.deliver_to(&["a", "b"], voice_state("c", None));
+        for n in ["a", "b"] {
+            assert_eq!(net.peer_events(n).last(), Some(&("c".into(), false)), "{n}");
+            assert!(!net.shown_peers(n).contains(&"c".to_string()));
+        }
+        // The fresh rotation follows the debounce and leaves c out.
+        net.run(ms(2600), &[]);
+        let to: Vec<Id> = net.keys_from("a").into_iter().flatten().map(|k| k.to.clone()).collect();
+        assert_eq!(to, ["b"]);
+        // c still gets every frame the server routes, but opens none of a's.
+        net.node("c").plays.clear();
+        for _ in 0..5 {
+            let f = net.speak("a").remove(0);
+            assert_eq!(gen_of(frame_epoch(&f)), 2);
+        }
+        let said = payload("a", net.node("a").said);
+        assert!(net.heard("b", "a", &said));
+        assert!(!net.node("c").plays.iter().any(|(u, o)| u == "a" && o.is_some()), "the removed session opened a frame");
+        // Moving to another channel counts the same.
+        let mut net = Net::with(false, &["a", "b"]);
+        net.deliver("a", voice_state("b", Some(CH)));
+        assert_eq!(net.shown_peers("a"), ["b"], "the own channel changes nothing");
+        net.deliver("a", voice_state("b", Some("other")));
+        assert!(net.shown_peers("a").is_empty());
+    }
+
+    #[test]
+    fn a_leave_and_its_voice_state_rotate_once() {
+        let mut net = Net::with(true, &["a", "b", "c"]);
+        net.all_hear_all();
+        net.key_log.clear();
+        // The server's order at a real leave: `VoicePeerLeft`, then the state.
+        net.leave("c");
+        net.deliver_all(voice_state("c", None));
+        net.run(ms(2600), &[]);
+        // And a state that comes late changes nothing either.
+        net.deliver_all(voice_state("c", None));
+        net.run(ms(3000), &[]);
+        assert_eq!(net.keys_from("a").len(), 1, "one rotation");
+        assert_eq!(net.peer_events("a").iter().filter(|(u, on)| u == "c" && !on).count(), 1);
+        net.all_hear_all();
+    }
+
+    #[test]
+    fn a_joining_peer_without_a_voice_state_yet_stays() {
+        // At a join the server sends `VoicePeerJoined` before the state.
+        let mut net = Net::with(true, &["a", "b"]);
+        net.join("c");
+        assert_eq!(net.shown_peers("a"), ["b", "c"]);
+        net.deliver_all(voice_state("c", Some(CH)));
+        // A state of our own (or of someone who is no peer) is nothing.
+        net.deliver("a", voice_state("a", None));
+        net.deliver("a", voice_state("zz", None));
+        assert_eq!(net.shown_peers("a"), ["b", "c"]);
+        assert_eq!(net.shown_peers("b"), ["a", "c"]);
         net.all_hear_all();
     }
 
