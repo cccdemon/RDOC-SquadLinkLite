@@ -1974,6 +1974,10 @@ PIN: ${sessionInfo.pin}`);
                 <button className="btn sm" onClick={() => copy(`${sessionInfo.link}\nPIN: ${sessionInfo.pin}`)}>
                   LINK + PIN KOPIEREN
                 </button>
+                <div className="sub2" style={{ marginTop: "0.5rem", opacity: 0.7 }}>
+                  Link und PIN gelten, solange jemand im Raum ist, höchstens 24 Stunden. Der Raum selbst läuft nicht ab:
+                  Wer seine Zugangsdaten schon hat, kann auch danach wieder beitreten.
+                </div>
               </div>
             )}
             <div className="sub2" style={{ marginTop: "1rem", opacity: 0.7 }}>— oder beitreten —</div>

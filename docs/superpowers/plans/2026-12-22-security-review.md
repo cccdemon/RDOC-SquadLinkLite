@@ -40,7 +40,7 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 - [x] `server/init`: `TRUSTED_PROXIES` (IPs/CIDRs, invalid entry is a start error); `X-Forwarded-For` honoured from loopback and listed peers only; the forwarded value must parse as an IP, else the socket peer is used.
 - [x] Tests: two clients behind a trusted proxy get separate keys; a direct client cannot change its key with the header; a non-IP value is ignored.
 - [x] `deploy/docker-compose.proxy.yml`, `deploy/.env.example`, `README.md` env table.
-- [ ] **Production:** measure the peer the container sees, set the value, redeploy — only after announcing it to the user.
+- [ ] **Production:** measured 2026-12-22: the container is on `deploy_default`, gateway `172.21.0.1`. Production runs commit `7971897` with mesh protocol **2** (as released in 0.4.0) while `main` is protocol 3: it must **not** be rebuilt from `main` or this branch before a protocol-3 release is out. The fix is prepared as local branch `hotfix/init-trusted-proxies` on `7971897` (142 tests, clippy clean). Rollout = push that branch, check it out on the host, add `TRUSTED_PROXIES=172.21.0.1` to `deploy/.env`, rebuild `init`.
 
 ### R4: SUB-01 — no operating secrets in the build
 - [x] `deploy/turnserver.conf` carries no secret; compose passes `--static-auth-secret=${TURN_SECRET:?…}` so a missing value refuses to start and setup changes no tracked file.
@@ -79,8 +79,11 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 - [ ] Task 9/12: with a whisper key held and an invalid, unknown or empty target the client sends nothing and never falls back to slot 0 (server side done in Task 6).
 - [ ] Task 11: `cargo test --locked -p singularity-protocol -p subraum-singularity -p singularity-client`; the two-channel test over UDP and over WebSocket; standard, E2E, direct, announcement and commander accepted separately.
 
-### Open decision: SUB-05 — room access after the invite expired
-The room token is `HMAC(secret, room)` and stays valid; only the PIN lookup expires. Recommendation: keep it (the token is the room's capability; integration rooms rely on it) and say so in the UI ("Die PIN läuft ab, der Raum-Link bleibt gültig"). Time-limited room access would need server-side state per room and breaks pinned links.
+### Decided 2026-12-22: SUB-05 — room access after the invite expired
+The user decided: the room token (`HMAC(secret, room)`) stays valid; only resolving link and PIN expires (while the room has members, 5 minutes after, 24 hours at most). The link code expires **with** the PIN — "the link stays valid" would be wrong; what stays is the access of whoever already holds room and token.
+- [x] UI text next to the PIN (`App.tsx`), decision recorded at `auth::check`, test `a_room_token_does_not_expire_and_is_bound_to_room_and_secret`.
+- [ ] A socket test: rejoin with a held token after the session was reaped, and after a restart.
+- [ ] `pnpm build` (not run on the notebook).
 
 ### Planned, needs a release run: SUB-07 — workflow permissions
 Build jobs with `contents: read` that upload artifacts; one `release` job (tags only, `contents: write`) that creates the Release and attaches everything; `notify-pull` depends on it. Actions pinned to commit ids. Verified by a main run, a manual run and a test tag.

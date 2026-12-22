@@ -106,8 +106,10 @@ Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regr
 
 `server/init/src/sessions.rs:131` entfernt abgelaufene Einladungen. Der WebSocket-Beitritt in `server/init/src/main.rs:1138` prüft das Raumtoken über `server/init/src/auth.rs:54` unabhängig vom Einladungsspeicher. Ein bereits ausgegebenes Token bleibt bei unverändertem Servergeheimnis für denselben Raum gültig. Das betrifft zukünftige Beitritte, nicht den Zugriff auf frühere Nachrichten.
 
-- [ ] Festlegen, ob der Ablauf nur die Auflösung per PIN oder auch den erneuten Beitritt beschränken soll. Beide Zeiträume in der UI erklären. Bei zeitlich begrenztem Raumzugang die Berechtigung serverseitig beim Join prüfen. Dauerhafte Integrationsräume separat berücksichtigen.
+- [x] Festlegen, ob der Ablauf nur die Auflösung per PIN oder auch den erneuten Beitritt beschränken soll. Beide Zeiträume in der UI erklären. Bei zeitlich begrenztem Raumzugang die Berechtigung serverseitig beim Join prüfen. Dauerhafte Integrationsräume separat berücksichtigen.
 - [ ] Mit kontrollierter Uhr die PIN-Auflösung und den erneuten WebSocket-Beitritt vor und nach Ablauf sowie nach Neustart getrennt testen.
+
+**Stand 22.12.2026:** Entschieden: Der Ablauf beschränkt nur die Auflösung von Link und PIN (solange jemand im Raum ist, 5 Minuten danach, höchstens 24 Stunden). Das Raumtoken läuft nicht ab; wer Raum und Token schon hat, kann wieder beitreten. Integrationsräume und angepinnte Direktlinks hängen daran. Der Zugang endet für alle, wenn `ROOM_AUTH_SECRET` wechselt. Die Oberfläche sagt das jetzt neben der PIN; im Code steht die Entscheidung an `auth::check`, Test `a_room_token_does_not_expire_and_is_bound_to_room_and_secret`. Die bestehenden Tests in `sessions.rs` decken den Ablauf der PIN-Auflösung ab. Ein Test des erneuten WebSocket-Beitritts nach Ablauf und nach Neustart fehlt noch; der Frontend-Build ist auf dem Notebook nicht gelaufen.
 
 ### SUB-06 | Mittel, Topologie prüfen | Gemeinsames IP-Limit im Proxybetrieb
 

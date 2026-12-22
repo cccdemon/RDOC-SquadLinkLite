@@ -60,6 +60,13 @@ Set ROOM_AUTH_SECRET=<secret> for production, or ALLOW_OPEN_AUTH=1 for local dev
     }
 
     /// Validate a presented token for a room (constant-time).
+    ///
+    /// Decided 2026-12-22 (security review, SUB-05): the token is the
+    /// room's capability and does not expire. What expires is the session
+    /// in `sessions.rs`, i.e. resolving a link code with its PIN. A member
+    /// who already holds room and token can join again later; integration
+    /// rooms and pinned deep links rely on that. Access ends for everyone
+    /// when `ROOM_AUTH_SECRET` changes. The app says so next to the PIN.
     pub fn check(&self, room: &str, token: Option<&str>) -> bool {
         match self {
             Self::Open => true,
@@ -91,6 +98,22 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_room_token_does_not_expire_and_is_bound_to_room_and_secret() {
+        let auth = AuthConfig::from_values(Some("5f2c9a0e1b7d4c3a8e6f".into()), None).unwrap();
+        let token = auth.token_for("raum-1").unwrap();
+        // No clock and no session store is involved: the same token is good
+        // again and again, long after the invite that carried it is gone.
+        for _ in 0..3 {
+            assert!(auth.check("raum-1", Some(&token)));
+        }
+        assert!(!auth.check("raum-2", Some(&token)), "another room");
+        assert!(!auth.check("raum-1", None));
+        // Rotating the secret is what ends access.
+        let rotated = AuthConfig::from_values(Some("0a1b2c3d4e5f60718293".into()), None).unwrap();
+        assert!(!rotated.check("raum-1", Some(&token)));
+    }
 
     #[test]
     fn a_placeholder_secret_refuses_to_start() {
