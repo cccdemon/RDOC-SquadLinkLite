@@ -898,8 +898,8 @@ mod tests {
         // B (m[0]) is on the fallback; ten speakers on UDP.
         session(&mut w.m[0].0, &v1).await;
         let mut speakers = Vec::new();
-        for i in 1..11 {
-            let s = session(&mut w.m[i].0, &v1).await;
+        for m in w.m.iter_mut().skip(1) {
+            let s = session(&mut m.0, &v1).await;
             let mut c = VoiceClient::for_run(&run, &s).await;
             c.probe_until_ready().await;
             speakers.push(c);
