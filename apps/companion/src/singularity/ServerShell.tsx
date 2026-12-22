@@ -336,7 +336,7 @@ export function ServerShell(props: {
         <FunkBar
           funk={funk}
           channelName={funkChannelName ?? "…"}
-          e2e={funkChannel?.e2e === true}
+          channelE2e={funkChannel?.e2e}
           serverName={funkView?.server_name ?? "…"}
           audio={audio}
           onLeave={() => void sg.leaveFunk()}
