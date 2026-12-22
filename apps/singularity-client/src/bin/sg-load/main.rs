@@ -10,7 +10,6 @@ mod args;
 mod participant;
 mod stats;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,6 +47,8 @@ pub struct Report {
     pub delivery_avg: f64,
     pub latency_p50_ms: f64,
     pub latency_p99_ms: f64,
+    /// The exact maximum (p50/p99 are histogram bucket edges).
+    pub latency_max_ms: f64,
     /// Frames the senders should have sent inside the window at 50/s.
     pub expected_sent: u64,
     pub sent: u64,
@@ -75,6 +76,7 @@ impl Report {
             delivery_avg: 0.0,
             latency_p50_ms: 0.0,
             latency_p99_ms: 0.0,
+            latency_max_ms: 0.0,
             expected_sent: 0,
             sent: 0,
             send_rate_pct: 0.0,
@@ -133,11 +135,11 @@ fn say(msg: impl std::fmt::Display) {
 /// Registers, joins and measures; never panics on a server problem (that is
 /// a failed report).
 pub async fn run(a: &Args) -> Report {
-    let shared = Arc::new(Shared { epoch: Instant::now(), live: Live::default() });
+    let shared = Arc::new(Shared { epoch: Instant::now(), live: Live::default(), progress: a.report_every > 0 });
     let (notes_tx, mut notes) = mpsc::unbounded_channel();
     let (start_tx, start_rx) = watch::channel(None::<Schedule>);
     let mut tasks: JoinSet<(Part, Option<String>)> = JoinSet::new();
-    let mut ids: HashMap<u32, String> = HashMap::new();
+    let mut ids: Vec<String> = vec![String::new(); a.count + 1];
 
     // Register in small parallel batches; each participant joins voice as
     // soon as it is registered.
@@ -158,8 +160,8 @@ pub async fn run(a: &Args) -> Report {
             say(format!("no voice channel named {:?}", a.channel));
             break;
         };
-        ids.insert(i as u32, member.user_id().to_string());
-        let plan = Plan { number: i as u32, sends: i <= a.senders, no_udp: a.no_udp, url: a.url.clone(), channel };
+        ids[i] = member.user_id().to_string();
+        let plan = Plan { number: i as u32, count: a.count, sends: i <= a.senders, no_udp: a.no_udp, url: a.url.clone(), channel };
         tasks.spawn(participant::run(member, plan, shared.clone(), notes_tx.clone(), start_rx.clone()));
         registered += 1;
     }
@@ -263,6 +265,7 @@ pub async fn run(a: &Args) -> Report {
         delivery_avg: round3(s.delivery_avg),
         latency_p50_ms: round3(s.latency_p50_ms),
         latency_p99_ms: round3(s.latency_p99_ms),
+        latency_max_ms: round3(s.latency_max_ms),
         expected_sent,
         sent: s.sent,
         send_rate_pct: if expected_sent == 0 { 0.0 } else { (1000.0 * s.sent as f64 / expected_sent as f64).round() / 10.0 },

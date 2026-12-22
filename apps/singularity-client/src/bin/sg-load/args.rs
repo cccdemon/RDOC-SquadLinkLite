@@ -29,7 +29,9 @@ frame every 20 ms.
                      latency runs from creating a frame to the receiving
                      participant taking it from the driver's play channel, so
                      it includes the server's 10 ms bundling tick and the
-                     client's jitter buffer
+                     client's jitter buffer. p50/p99 come from a histogram
+                     (0.1 ms buckets up to 100 ms, 1 ms buckets up to 2 s)
+                     and are the bucket's upper edge; latency_max_ms is exact
   --min-send-rate P  pass threshold for the frames actually sent inside the
                      window, percent of 50 per second per sender (default 98);
                      a host too slow to keep the 20 ms pace fails instead of
@@ -38,10 +40,11 @@ frame every 20 ms.
 
 Prints one JSON line on stdout:
   {count,senders,secs,joined,finished,e2e,udp,fallbacks,delivery_min,
-   delivery_avg,latency_p50_ms,latency_p99_ms,expected_sent,sent,
+   delivery_avg,latency_p50_ms,latency_p99_ms,latency_max_ms,expected_sent,sent,
    send_rate_pct,received,duplicates,misattributed,lost_markers}
 e2e is true/false when every participant ended in that mode, else \"mixed\";
-received counts distinct frames; a frame the driver attributes to the wrong
+received counts distinct frames (dedupe per sender over the last 256
+sequences; older repeats count as duplicates); a frame the driver attributes to the wrong
 speaker is misattributed and never counted as delivered.
 Exit codes: 0 if every participant joined and finished with a live voice
 session, the mode is not mixed, and every threshold (and --require-udp) holds;
