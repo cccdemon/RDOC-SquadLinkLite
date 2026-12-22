@@ -301,15 +301,47 @@ alle 10 ms so wenige Datagramme wie möglich.
 | Lage | Pro Hörer (Download) | Am Server (ausgehend) |
 | --- | --- | --- |
 | Normalbetrieb, 1 bis 5 sprechen | 50–200 kbit/s | wenige Mbit/s |
-| Schlimmster Fall, 100 von 100 senden | 2,5–4 Mbit/s | 250–400 Mbit/s |
+| Schlimmster Fall, 100 von 100 senden | 2,5–4,6 Mbit/s | 250–460 Mbit/s |
 
-Die Werte sind Größenordnungen aus dem Entwurf, keine Zusagen. Wer einen
+Die Werte sind Größenordnungen, keine Zusagen; die obere Grenze des
+schlimmsten Falls ist gemessen (siehe unten). Wer einen
 großen Kanal betreibt, braucht eine entsprechend dimensionierte Leitung am
 Server.
 
 ### Gemessene Last
 
-Messung steht noch aus.
+Gemessen am 2026-12-22 mit `sg-load` (Release-Build): 100 simulierte
+Teilnehmer in einem Kanal, **alle 100 senden gleichzeitig** 300 Sekunden lang
+(80-Byte-Frames alle 20 ms, echte Verschlüsselung, alle über UDP). Server:
+LXC-Container mit 2 Kernen und 2 GB RAM, Docker; Lastgenerator in einem
+zweiten Container auf demselben Rechner.
+
+| | Standard | Ende-zu-Ende |
+| --- | --- | --- |
+| Zustellung (schlechtestes Paar Hörer/Sprecher) | 100 % | 100 % |
+| Verzögerung p50 / p99 / Maximum | 9,7 / 21,5 / 41,5 ms | 10,1 / 20,7 / 43,7 ms |
+| Rückfälle auf WebSocket, Duplikate, falsch zugeordnet | 0 / 0 / 0 | 0 / 0 / 0 |
+| CPU des Servers (100 % = ein Kern), Median / Spitze | 59 % / 78 % | 58 % / 78 % |
+| Arbeitsspeicher des Servers | 22 MiB | 27 MiB |
+| Ausgehend am Server | 463 Mbit/s, 53 800 Pakete/s | 462 Mbit/s, 53 700 Pakete/s |
+| Eingehend am Server | 7,3 Mbit/s, 5 050 Pakete/s | 7,7 Mbit/s, 5 070 Pakete/s |
+
+Was das heißt und was nicht:
+
+- Ein Kern und wenige MiB RAM reichen für einen vollen Kanal, in dem alle
+  durcheinanderreden. Die Grenze ist die **Leitung**: rund 4,6 Mbit/s je Hörer,
+  rund 460 Mbit/s ausgehend am Server, wenn wirklich alle 100 gleichzeitig
+  senden. Wer das tragen will, braucht eine Anbindung mit mindestens
+  500 Mbit/s Upload; mit 100 Mbit/s gehen etwa 20 gleichzeitige Sprecher bei
+  100 Hörern.
+- Der Lastgenerator sendet 80-Byte-Frames; echte Clients senden bei mehr als
+  16 Sprechern mit 16 kbit/s etwa halb so große Frames. Die Tabelle ist also
+  die obere Grenze.
+- Die Messung lief im internen Netz eines Rechners: keine Paketverluste, keine
+  Laufzeit einer echten Leitung. Eine kleine Gegenprobe über das Internet
+  (4 Teilnehmer, 30 Sekunden): 100 % Zustellung, p99 56 ms über UDP und 53 ms
+  über den WebSocket-Rückfall. 100 Teilnehmer über das Internet wurden nicht
+  gemessen.
 
 ## Wartung
 

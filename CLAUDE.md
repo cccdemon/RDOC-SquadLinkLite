@@ -70,16 +70,17 @@ untracked local dirs, not stray files to clean up.
 Rust tests live in `#[cfg(test)]` modules inside the source files — there is
 no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
-it is out of the workspace). Counts as of the channel-talk-key work plus
-Singularity part 1 (2026-12): companion-core 211, init 138, protocol 18,
-singularity-protocol 12, subraum-singularity 137, singularity-client 82,
-src-tauri 76. Where a function's env/IO access got in
+it is out of the workspace). Counts as of Singularity part 2
+(2026-12): companion-core 214, init 138, protocol 18,
+singularity-protocol 35, subraum-singularity 202 + 4 (with `test-hooks`, as
+`test-all.sh` runs it), singularity-client 225 + 24 (sg-load),
+src-tauri 105. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 160). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 208). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
