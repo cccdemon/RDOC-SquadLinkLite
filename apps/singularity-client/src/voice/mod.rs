@@ -1,10 +1,28 @@
 //! Server voice ("Funk") on the client side.
 pub mod core;
+pub mod driver;
 pub mod jitter;
 pub mod keys;
 
+use std::sync::atomic::AtomicU32;
+use std::sync::Arc;
+
+use bytes::Bytes;
 use serde::Serialize;
 use singularity_protocol::Id;
+use tokio::sync::mpsc;
+
+/// The audio side, supplied by the application. The client crate never
+/// touches audio devices.
+pub struct VoiceIo {
+    /// Captured Opus frames, only while transmitting (PTT held).
+    pub opus_rx: mpsc::UnboundedReceiver<Bytes>,
+    /// `(speaker user id, Opus)` to decode and mix; an EMPTY `Bytes` is a
+    /// lost frame (run Opus loss concealment).
+    pub play_tx: mpsc::UnboundedSender<(String, Bytes)>,
+    /// The driver stores the Opus bitrate to encode with here.
+    pub bitrate: Arc<AtomicU32>,
+}
 
 /// What the voice session reports to the UI.
 #[derive(Debug, Clone, PartialEq, Serialize)]

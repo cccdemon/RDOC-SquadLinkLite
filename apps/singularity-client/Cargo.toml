@@ -29,6 +29,7 @@ futures = "0.3"
 hex = "0.4"
 hkdf = "0.12"
 subtle = "2"
+bytes = "1"
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
 keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
