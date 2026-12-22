@@ -70,16 +70,17 @@ untracked local dirs, not stray files to clean up.
 Rust tests live in `#[cfg(test)]` modules inside the source files — there is
 no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
-it is out of the workspace). Counts as of the channel-talk-key work plus
-Singularity part 1 (2026-12): companion-core 211, init 138, protocol 18,
-singularity-protocol 12, subraum-singularity 137, singularity-client 82,
-src-tauri 76. Where a function's env/IO access got in
+it is out of the workspace). Counts as of Singularity part 2
+(2026-12): companion-core 214, init 138, protocol 18,
+singularity-protocol 35, subraum-singularity 202 + 4 (with `test-hooks`, as
+`test-all.sh` runs it), singularity-client 225 + 24 (sg-load),
+src-tauri 105. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 160). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 208). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -98,7 +99,9 @@ bash e2e/desktop.sh   # REAL Linux desktop app (webkit2gtk) under Xvfb; probes
                       # proves boot + webview
 bash e2e/singularity.sh   # Singularity server + sg-smoke client in containers:
                           # pinned-cert join, owner claim, structure, restart
-                          # survives, wrong DATA_KEY refuses to start
+                          # survives, wrong DATA_KEY refuses to start; voice
+                          # (Funk) with sg-load in both modes (standard, E2E),
+                          # each over UDP and over the WS fallback
 ```
 
 `docker build` re-copies the tree, so every edit means a cold build. For an
@@ -333,15 +336,20 @@ selection and mic gain versus a webview-based client).
 
 - **`crates/singularity-protocol`** — wire types and pure rules shared by the
   Singularity server and client (`ClientMsg`/`ServerMsg`, `Snapshot::apply`,
-  `clean_name`, `member_fingerprint`, the `perm` bits). It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (currently 1), matched exactly via
+  `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
+  voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
+  client and `sg-load` share one implementation. It has its **own**
+  `SINGULARITY_PROTOCOL_VERSION` (currently 2), matched exactly via
   `Hello { proto }` and independent of the mesh `PROTOCOL_VERSION` in
   `crates/protocol` — bumping one never implies the other. Same no-shims rule:
   no `#[serde(default)]` on wire types.
 - **`server/singularity`** — `subraum-singularity`, the persistent self-hosted
-  server (EXPERIMENTAL, "Singularity" part 1: members, roles, channel tree,
-  invites, owner code; no voice/text yet). axum WS, SQLCipher DB (`db.rs`, `store.rs`),
-  own self-signed TLS (`tls.rs`), per-IP throttling (`throttle.rs`). Subcommands
+  server (EXPERIMENTAL, "Singularity" parts 1-2: members, roles, channel tree,
+  invites, owner code, voice "Funk"; no text yet). axum WS, SQLCipher DB
+  (`db.rs`, `store.rs`), own self-signed TLS (`tls.rs`), per-IP throttling
+  (`throttle.rs`). `voice.rs` is the voice control plane (occupancy, modes,
+  key relay, WS-fallback frames), `voice_udp.rs` the UDP router (session
+  table, per-listener bundling every 10 ms, rate and size limits). Subcommands
   `owner-code` and `invite`. Deploy: `deploy/singularity/` (env table in its
   README).
 - **`apps/singularity-client`** — client core used by src-tauri
@@ -349,10 +357,25 @@ selection and mic gain versus a webview-based client).
   the passphrase vault (`vault.rs`) plus OS keystore for "remember"
   (`keystore.rs`), the connection (`conn.rs`) with pinned TLS (`tls.rs`), and the
   `Manager` that owns all servers and emits `ClientEvent`s. `bin/sg-smoke.rs` is
-  the headless client `e2e/singularity.sh` drives. The UI lives in
-  `apps/companion/src/singularity/` (pure logic in `src/lib/singularity.ts`),
-  behind the off-by-default `sa.servermode` switch — with it off, App renders
-  exactly as before.
+  the headless client `e2e/singularity.sh` drives. `kem.rs` is the per-session
+  X25519 + ML-KEM-768 key exchange and `src/voice/` the voice engine without
+  audio devices (`keys`, `jitter`, `core`, `driver`: UDP session, WS fallback,
+  sender keys, reorder buffer); its interface is Opus frames. `bin/sg-load/`
+  (`main.rs`, `args.rs`, `participant.rs`, `stats.rs`) is the headless load
+  tool (N simulated members in one process, real sealing and packet sizes).
+  In src-tauri, `funk.rs` joins the voice engine to the shared audio path
+  (mesh OR server voice owns it, never both) and the `sg_voice_*` commands
+  (`sg_voice_join`, `sg_voice_leave`, `sg_voice_set_state`,
+  `sg_voice_current`) in `singularity.rs` drive it. Every session start
+  (mesh `connect`, the serverless offers, `sg_voice_join`) holds
+  `AppState.audio_owner` from its busy check until the session is stored;
+  stop, transmit and setter commands never take it. The audio pipeline is
+  `companion_core::AudioRig`: dropping it does NOT stop its threads, its
+  owner must set `stop` (the mesh engine's and `funk::Funk`'s `Drop` do).
+  The UI lives in `apps/companion/src/singularity/` (pure logic in
+  `src/lib/singularity.ts`; the transmit intent shared by mesh and Funk in
+  `src/lib/transmit.ts`), behind the off-by-default `sa.servermode` switch —
+  with it off, App renders exactly as before.
 
 - **`streamdeck-plugin`** — the Stream Deck plugin, plain Node/JS (no Rust, no
   build step): `org.raumdock.subraum.sdPlugin` is the shipped folder —
@@ -417,6 +440,38 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   reverse proxy set `TRUSTED_PROXIES` (IPs/CIDRs) — otherwise every client
   shares the proxy's IP for the per-IP limits; `X-Forwarded-For` is honoured
   only from loopback and listed proxies, and an invalid entry is a start error.
+- **Singularity voice (Funk) rules — do not relax:**
+  - UDP never passes a reverse proxy: the voice port is published straight
+    from the container (`VOICE_PORT`, `VOICE_PUBLIC_PORT` when the outside
+    port differs; `VOICE_CHANNEL_MAX` 2–1000, default 100, anything else is a
+    start error). When UDP is blocked, audio falls back to binary WebSocket
+    frames.
+  - Command limit per authenticated connection: 20 commands/s, burst
+    `max(100, 2 × VOICE_CHANNEL_MAX + 50)` (250 at the default) — sized for a
+    mass rejoin (server restart) into a full E2E channel, where a present
+    member sends up to two `VoiceKeys` per newcomer. Don't shrink it.
+  - Address validation: the server never sends voice to a UDP address that has
+    not echoed its cookie (reply to a new address is a cookie no larger than
+    the probe; same on every address change, audio keeps going to the old
+    address meanwhile). Otherwise the server is an amplifier.
+  - A channel in E2E mode (`Channel.e2e`) is undecryptable by the server, and
+    a client in E2E mode **never accepts a server secret**. A sender key is
+    never used twice with the same counter (one key = one voice session of
+    the sender + one epoch). No speaker cap anywhere ("loudest N" etc.).
+  - Server voice is **push-to-talk only** — no open mic, no voice activation —
+    so "who is silent sends nothing". Mesh behaviour is unchanged.
+  - The client shows every user its voice core treats as in my channel (its
+    key recipients in E2E mode, `peer` voice events) and flags anyone the
+    server's channel list does not show ("nicht in der Kanalliste"). A
+    member's keys never change within a connection.
+  - Server-to-client voice peer lists (`VoiceJoined.peers`) are not chunked:
+    about 170 KB at 100 occupants. Accepted.
+  - Do not export `MSYS_NO_PATHCONV` in the Git Bash session that runs
+    `bash e2e/*.sh`: `bash e2e/test-all.sh` from a session with
+    `MSYS_NO_PATHCONV=1` exported failed at `docker build` with
+    `path "/d/Projekte/…/e2e" not found`; without the export it passes. The
+    scripts set the variable themselves where they need it. Only the bare
+    `docker run` examples above need it set.
 - **Pinned TLS: Singularity verifies, the mesh does not (known open issue).** The
   Singularity client's pinned-cert verifier (`apps/singularity-client/src/tls.rs`)
   checks the fingerprint **and** the handshake signature against the pinned

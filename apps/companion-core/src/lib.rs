@@ -580,7 +580,7 @@ impl Drop for Engine {
     }
 }
 
-/// Stops the audio rig if its owner never comes to exist. `setup_audio` runs
+/// Stops the audio rig if its owner never comes to exist. `AudioRig::open` runs
 /// before signaling connects, so an early `?` in `start()` (bad URL, server
 /// down, PIN mismatch) would otherwise leave capture/encode/mixer threads and
 /// an open microphone behind on every failed attempt. Disarm once the rig has
@@ -698,83 +698,112 @@ pub(crate) fn build_api() -> Result<API> {
     Ok(APIBuilder::new().with_media_engine(m).with_interceptor_registry(registry).build())
 }
 
-/// Everything `setup_audio` hands back, in order: transmit flag, encoded-frame
-/// receiver, decoded-frame sender, gains, DSP config, radio effect
-/// ("Funk-Effekt"), mic self-check toggle, shutdown flag for the audio threads,
-/// encoder bitrate (0 = auto; low-bw mode), app-level DTX toggle, live device
-/// switch, local "Funk-Klick" earcon.
-pub(crate) type AudioHandles = (
-    audio::TxPrefix,
-    mpsc::UnboundedReceiver<Bytes>,
-    mpsc::UnboundedSender<(String, Bytes)>,
-    Arc<audio::Gains>,
-    Arc<Mutex<audio::DspConfig>>,
-    Arc<Mutex<audio::RadioCfg>>,
-    Arc<AtomicBool>,
-    Arc<AtomicBool>,
-    Arc<AtomicU32>,
-    Arc<AtomicBool>,
-    std::sync::mpsc::Sender<audio::DevCmd>,
-    Arc<audio::Earcon>,
-);
+/// The running audio pipeline: devices, encoder, decoder, mixer. Transport-
+/// agnostic: the mesh, the serverless 1:1 mode and server voice all drive it.
+///
+/// Teardown contract: `AudioRig` has no `Drop`. Dropping it does **not**
+/// stop the audio threads or close the devices; whoever owns the rig must set
+/// `stop` when the session ends (the mesh engine's
+/// `Drop`, `StopGuard` for a failed start, the shell's `Funk` `Drop`).
+pub struct AudioRig {
+    /// Transmit flag: `Some(prefix)` = transmitting; frames are prefix ‖ opus.
+    pub tx: audio::TxPrefix,
+    /// Encoded outgoing frames.
+    pub opus_rx: mpsc::UnboundedReceiver<Bytes>,
+    /// Incoming `(peer, opus)` to decode; an empty payload is a lost frame
+    /// (concealment).
+    pub decode_tx: mpsc::UnboundedSender<(String, Bytes)>,
+    pub gains: Arc<audio::Gains>,
+    pub dsp: Arc<Mutex<audio::DspConfig>>,
+    /// Receive-bus radio effect ("Funk-Effekt").
+    pub radio: Arc<Mutex<audio::RadioCfg>>,
+    /// Mic self-check toggle.
+    pub monitor: Arc<AtomicBool>,
+    /// Shutdown flag for the audio threads.
+    pub stop: Arc<AtomicBool>,
+    /// Encoder bitrate (0 = auto; low-bw mode).
+    pub bitrate: Arc<AtomicU32>,
+    /// App-level DTX toggle.
+    pub dtx: Arc<AtomicBool>,
+    /// Live device switch.
+    pub dev_tx: std::sync::mpsc::Sender<audio::DevCmd>,
+    /// Local "Funk-Klick" earcon.
+    pub earcon: Arc<audio::Earcon>,
+}
 
-/// Spin up the audio rig (device + encode/decode/mix threads) shared by both
-/// the server-signaled mesh and the serverless 1:1 mode. Blocks until the
-/// devices are open or the device thread reports why they could not be.
-pub(crate) fn setup_audio(in_name: Option<String>, out_name: Option<String>) -> Result<AudioHandles> {
-    let cap: Buf = Arc::new(Mutex::new(VecDeque::new()));
-    let play: Buf = Arc::new(Mutex::new(VecDeque::new()));
-    let mix: MixMap = Arc::new(Mutex::new(HashMap::new()));
-    let transmit: audio::TxPrefix = Arc::new(Mutex::new(None));
-    let gains = Arc::new(audio::Gains::new());
-    let dsp_cfg = Arc::new(Mutex::new(audio::DspConfig::default()));
-    let radio_cfg = Arc::new(Mutex::new(audio::RadioCfg::default()));
-    let monitor = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(AtomicBool::new(false));
-    let bitrate = Arc::new(AtomicU32::new(0)); // 0 = Opus auto
-    let dtx = Arc::new(AtomicBool::new(false));
-    // Local earcon (default on): fires through the mixer, so it plays out the same
-    // output device as voice. The frontend pushes the saved on/off after connect.
-    let earcon = Arc::new(audio::Earcon::new(mix.clone(), Arc::new(AtomicBool::new(true))));
-    // Live device rates: the device thread publishes the active rate here and the
-    // encode/mixer resamplers retune when it changes (live device switch).
-    let in_rate = Arc::new(AtomicU32::new(audio::OPUS_SR));
-    let out_rate = Arc::new(AtomicU32::new(audio::OPUS_SR));
-    let (dev_tx, dev_rx) = std::sync::mpsc::channel::<audio::DevCmd>();
+impl AudioRig {
+    /// Spin up the audio rig (device + encode/decode/mix threads). Blocks until
+    /// the devices are open or the device thread reports why they could not be.
+    /// The threads run until `stop` is set; dropping the returned rig does not
+    /// stop them (see the type's teardown contract).
+    pub fn open(in_name: Option<String>, out_name: Option<String>) -> Result<AudioRig> {
+        let cap: Buf = Arc::new(Mutex::new(VecDeque::new()));
+        let play: Buf = Arc::new(Mutex::new(VecDeque::new()));
+        let mix: MixMap = Arc::new(Mutex::new(HashMap::new()));
+        let transmit: audio::TxPrefix = Arc::new(Mutex::new(None));
+        let gains = Arc::new(audio::Gains::new());
+        let dsp_cfg = Arc::new(Mutex::new(audio::DspConfig::default()));
+        let radio_cfg = Arc::new(Mutex::new(audio::RadioCfg::default()));
+        let monitor = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let bitrate = Arc::new(AtomicU32::new(0)); // 0 = Opus auto
+        let dtx = Arc::new(AtomicBool::new(false));
+        // Local earcon (default on): fires through the mixer, so it plays out the same
+        // output device as voice. The frontend pushes the saved on/off after connect.
+        let earcon = Arc::new(audio::Earcon::new(mix.clone(), Arc::new(AtomicBool::new(true))));
+        // Live device rates: the device thread publishes the active rate here and the
+        // encode/mixer resamplers retune when it changes (live device switch).
+        let in_rate = Arc::new(AtomicU32::new(audio::OPUS_SR));
+        let out_rate = Arc::new(AtomicU32::new(audio::OPUS_SR));
+        let (dev_tx, dev_rx) = std::sync::mpsc::channel::<audio::DevCmd>();
 
-    let (rate_tx, rate_rx) = std::sync::mpsc::channel::<Result<(u32, u32), String>>();
-    {
-        let (cap, play, stop, in_rate, out_rate) =
-            (cap.clone(), play.clone(), stop.clone(), in_rate.clone(), out_rate.clone());
-        std::thread::spawn(move || {
-            audio::run_devices(cap, play, rate_tx, in_name, out_name, stop, in_rate, out_rate, dev_rx)
-        });
-    }
-    // Block until the devices are open (rates live in the atomics) — or the
-    // device thread reports why it could not open them.
-    rate_rx.recv()?.map_err(|e| anyhow::anyhow!(e))?;
+        let (rate_tx, rate_rx) = std::sync::mpsc::channel::<Result<(u32, u32), String>>();
+        {
+            let (cap, play, stop, in_rate, out_rate) =
+                (cap.clone(), play.clone(), stop.clone(), in_rate.clone(), out_rate.clone());
+            std::thread::spawn(move || {
+                audio::run_devices(cap, play, rate_tx, in_name, out_name, stop, in_rate, out_rate, dev_rx)
+            });
+        }
+        // Block until the devices are open (rates live in the atomics) — or the
+        // device thread reports why it could not open them.
+        rate_rx.recv()?.map_err(|e| anyhow::anyhow!(e))?;
 
-    let (opus_tx, opus_rx) = mpsc::unbounded_channel::<Bytes>();
-    let (decode_tx, decode_rx) = mpsc::unbounded_channel::<(String, Bytes)>();
-    {
-        let (cap, transmit, dsp_cfg, mix, monitor, stop, bitrate, dtx, in_rate) = (
-            cap.clone(), transmit.clone(), dsp_cfg.clone(), mix.clone(),
-            monitor.clone(), stop.clone(), bitrate.clone(), dtx.clone(), in_rate.clone(),
-        );
-        std::thread::spawn(move || {
-            audio::encode_loop(cap, in_rate, transmit, opus_tx, dsp_cfg, mix, monitor, stop, bitrate, dtx)
-        });
-    }
-    {
-        let mix = mix.clone();
-        std::thread::spawn(move || audio::decode_loop(decode_rx, mix));
-    }
-    {
-        let (gains, radio_cfg, stop) = (gains.clone(), radio_cfg.clone(), stop.clone());
-        std::thread::spawn(move || audio::mixer_loop(mix, play, out_rate, gains, radio_cfg, stop));
-    }
+        let (opus_tx, opus_rx) = mpsc::unbounded_channel::<Bytes>();
+        let (decode_tx, decode_rx) = mpsc::unbounded_channel::<(String, Bytes)>();
+        {
+            let (cap, transmit, dsp_cfg, mix, monitor, stop, bitrate, dtx, in_rate) = (
+                cap.clone(), transmit.clone(), dsp_cfg.clone(), mix.clone(),
+                monitor.clone(), stop.clone(), bitrate.clone(), dtx.clone(), in_rate.clone(),
+            );
+            std::thread::spawn(move || {
+                audio::encode_loop(cap, in_rate, transmit, opus_tx, dsp_cfg, mix, monitor, stop, bitrate, dtx)
+            });
+        }
+        {
+            let mix = mix.clone();
+            std::thread::spawn(move || audio::decode_loop(decode_rx, mix));
+        }
+        {
+            let (gains, radio_cfg, stop) = (gains.clone(), radio_cfg.clone(), stop.clone());
+            std::thread::spawn(move || audio::mixer_loop(mix, play, out_rate, gains, radio_cfg, stop));
+        }
 
-    Ok((transmit, opus_rx, decode_tx, gains, dsp_cfg, radio_cfg, monitor, stop, bitrate, dtx, dev_tx, earcon))
+        Ok(AudioRig {
+            tx: transmit,
+            opus_rx,
+            decode_tx,
+            gains,
+            dsp: dsp_cfg,
+            radio: radio_cfg,
+            monitor,
+            stop,
+            bitrate,
+            dtx,
+            dev_tx,
+            earcon,
+        })
+    }
 }
 
 fn is_transmitting(tx: &audio::TxPrefix) -> bool {
@@ -973,8 +1002,20 @@ fn emit_roster(
 pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let (transmit, mut opus_rx, decode_tx, gains, dsp_cfg, radio_cfg, monitor, stop, bitrate, dtx, dev_tx, earcon) =
-        setup_audio(cfg.input_device.clone(), cfg.output_device.clone())?;
+    let AudioRig {
+        tx: transmit,
+        mut opus_rx,
+        decode_tx,
+        gains,
+        dsp: dsp_cfg,
+        radio: radio_cfg,
+        monitor,
+        stop,
+        bitrate,
+        dtx,
+        dev_tx,
+        earcon,
+    } = AudioRig::open(cfg.input_device.clone(), cfg.output_device.clone())?;
     // From here until `Engine` owns `stop`, any `?` must take the rig down.
     let rig = StopGuard::new(stop.clone());
     // Cloned into the mesh loop (fires the click); the original stays in Engine

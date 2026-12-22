@@ -8,7 +8,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { reduce, type ClientEvent, type ServerView, type VaultStatus, type Views } from "../lib/singularity";
+import {
+  funkReducer,
+  reduce,
+  voiceCurrentGone,
+  voiceLeftText,
+  type ClientEvent,
+  type Funk,
+  type FunkAction,
+  type ServerView,
+  type VaultStatus,
+  type VoiceCurrent,
+  type Views,
+} from "../lib/singularity";
 import { asCode, type Call } from "./common";
 
 export interface Singularity {
@@ -24,6 +36,16 @@ export interface Singularity {
   failure: string | null;
   /** Re-reads `sg_vault_status` (the shell also pushes "vault" events). */
   refreshVault(): void;
+  /** My own voice session, on whichever server; null when not in Funk. */
+  funk: Funk | null;
+  /** Enters a voice channel (leaving the current one first). Rejects with the
+   *  shell's error code; `busy` while another join is still on its way. */
+  joinFunk(serverId: string, channelId: string): Promise<void>;
+  leaveFunk(): Promise<void>;
+  dismissFunkNotice(index: number): void;
+  /** Why the last voice session ended without my doing (`voiceLeftText`). */
+  funkEnded: string | null;
+  clearFunkEnded(): void;
 }
 
 function toViews(list: ServerView[]): Views {
@@ -32,7 +54,24 @@ function toViews(list: ServerView[]): Views {
   return out;
 }
 
-export function useSingularity(enabled: boolean): Singularity {
+/** Device names the mesh `connect` uses (the gear settings, "sa.audio"). */
+function storedDevices(): { inputDevice: string | null; outputDevice: string | null } {
+  try {
+    const s = JSON.parse(localStorage.getItem("sa.audio") || "{}") as { input?: unknown; output?: unknown };
+    return {
+      inputDevice: typeof s.input === "string" && s.input ? s.input : null,
+      outputDevice: typeof s.output === "string" && s.output ? s.output : null,
+    };
+  } catch {
+    return { inputDevice: null, outputDevice: null };
+  }
+}
+
+/** `onRestored`: a reloaded webview took over a Funk session the shell still
+ *  runs; the caller re-sends its audio settings and transmit state. */
+export function useSingularity(enabled: boolean, onRestored?: () => void): Singularity {
+  const onRestoredRef = useRef(onRestored);
+  onRestoredRef.current = onRestored;
   const [vault, setVault] = useState<VaultStatus | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [views, setViews] = useState<Views>({});
@@ -81,6 +120,100 @@ export function useSingularity(enabled: boolean): Singularity {
       });
   }, [call]);
 
+  // ---------------------------------------------------------------- funk
+  // Kept in a ref as well, so the event listener and the join flow always
+  // fold onto the newest state (the reducer is applied outside setState).
+  const [funk, setFunkState] = useState<Funk | null>(null);
+  const funkRef = useRef<Funk | null>(null);
+  const viewsRef = useRef(views);
+  viewsRef.current = views;
+  const commitFunk = useCallback((next: Funk | null) => {
+    funkRef.current = next;
+    setFunkState(next);
+  }, []);
+  const dispatchFunk = useCallback(
+    (a: FunkAction) => {
+      const sid = a.t === "voice" || a.t === "removed" || a.t === "join" ? a.serverId : funkRef.current?.serverId ?? "";
+      const names = (userId: string) =>
+        viewsRef.current[sid]?.snapshot?.members.find((m) => m.user_id === userId)?.name ?? "";
+      commitFunk(funkReducer(funkRef.current, a, names));
+    },
+    [commitFunk],
+  );
+  const [funkEnded, setFunkEnded] = useState<string | null>(null);
+
+  /** The session ended without my doing: fold a `left` and say why. */
+  const endFunk = useCallback(
+    (serverId: string, reason: string) => {
+      const before = funkRef.current;
+      dispatchFunk({ t: "voice", serverId, ev: { t: "left", reason } });
+      if (before && !funkRef.current) {
+        const why = voiceLeftText(reason);
+        if (why) setFunkEnded(why);
+      }
+    },
+    [dispatchFunk],
+  );
+
+  // One join at a time. `joinSeq` moves on with every join and every leave,
+  // so a join that resolves after the user already left is undone. Voice
+  // events carry no session identity; the reducer drops them while the join
+  // is on its way (they may belong to the session being left) and "commit"
+  // starts the new session clean. This relies on the shell resolving
+  // `sg_voice_join` only after the previous session's events were emitted,
+  // and on it emitting `transport` after each join.
+  const joinSeq = useRef(0);
+  const joinInFlight = useRef(false);
+
+  const joinFunk = useCallback(
+    async (serverId: string, channelId: string): Promise<void> => {
+      if (joinInFlight.current) throw "busy";
+      joinInFlight.current = true;
+      const seq = ++joinSeq.current;
+      const prev = funkRef.current;
+      setFunkEnded(null);
+      dispatchFunk({ t: "join", serverId, channelId });
+      try {
+        // Switching channels (or servers) leaves first; the shell opens the
+        // audio devices once per session.
+        if (prev) await call("sg_voice_leave").catch(() => {});
+        if (joinSeq.current !== seq) return;
+        await call("sg_voice_join", { serverId, channelId, ...storedDevices() });
+        if (joinSeq.current !== seq) {
+          // Left while the join was on its way: undo it, and only then let
+          // the next join start.
+          await call("sg_voice_leave").catch(() => {});
+          return;
+        }
+        dispatchFunk({ t: "commit", serverId, channelId });
+        // Ask the shell once whether the session is still there: a `Left`
+        // lost on the way must not leave a bar for a session nobody runs.
+        call<VoiceCurrent | null>("sg_voice_current")
+          .then((cur) => {
+            const f = funkRef.current;
+            if (joinSeq.current !== seq || !f || f.serverId !== serverId || f.channelId !== channelId) return;
+            if (voiceCurrentGone(cur, serverId, channelId)) endFunk(serverId, "offline");
+          })
+          .catch(() => {});
+      } catch (e) {
+        if (joinSeq.current === seq) dispatchFunk({ t: "join_failed" });
+        throw e;
+      } finally {
+        joinInFlight.current = false;
+      }
+    },
+    [call, dispatchFunk, endFunk],
+  );
+
+  const leaveFunk = useCallback(async (): Promise<void> => {
+    joinSeq.current++;
+    commitFunk(null);
+    await call("sg_voice_leave").catch(() => {});
+  }, [call, commitFunk]);
+
+  const dismissFunkNotice = useCallback((index: number) => dispatchFunk({ t: "dismiss_notice", index }), [dispatchFunk]);
+  const clearFunkEnded = useCallback(() => setFunkEnded(null), []);
+
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
@@ -94,18 +227,33 @@ export function useSingularity(enabled: boolean): Singularity {
       }
       seeding.current?.push(ev);
       setViews((v) => reduce(v, ev));
+      if (ev.t === "voice") {
+        if (ev.ev.t === "left") endFunk(ev.server_id, ev.ev.reason);
+        else dispatchFunk({ t: "voice", serverId: ev.server_id, ev: ev.ev });
+      } else if (ev.t === "removed") {
+        dispatchFunk({ t: "removed", serverId: ev.server_id });
+      }
     });
     // Seed only once the listener is in place, so nothing falls in between.
     off.then(() => {
       if (!alive) return;
       refreshVault();
       seed();
+      // A reloaded webview: the shell may still be in a voice channel.
+      // Its mode and path come along; the caller re-sends the audio state.
+      call<VoiceCurrent | null>("sg_voice_current")
+        .then((cur) => {
+          if (!alive || !cur || funkRef.current || joinInFlight.current) return;
+          dispatchFunk({ t: "restore", serverId: cur.server_id, channelId: cur.channel_id, e2e: cur.e2e, udp: cur.udp });
+          onRestoredRef.current?.();
+        })
+        .catch(() => {});
     });
     return () => {
       alive = false;
       off.then((f) => f());
     };
-  }, [enabled, refreshVault, seed]);
+  }, [enabled, refreshVault, seed, call, dispatchFunk, endFunk]);
 
   // Re-seed when the vault flips to unlocked (the servers start then).
   const unlocked = vault?.unlocked === true;
@@ -115,5 +263,18 @@ export function useSingularity(enabled: boolean): Singularity {
     wasUnlocked.current = unlocked;
   }, [enabled, unlocked, seed]);
 
-  return { vault, vaultError, views, call, failure, refreshVault };
+  return {
+    vault,
+    vaultError,
+    views,
+    call,
+    failure,
+    refreshVault,
+    funk,
+    joinFunk,
+    leaveFunk,
+    dismissFunkNotice,
+    funkEnded,
+    clearFunkEnded,
+  };
 }

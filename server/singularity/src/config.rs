@@ -18,6 +18,10 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub port: u16,
     pub voice_port: u16,
+    /// The UDP port clients are told to send voice to (behind NAT/port mapping).
+    pub voice_public_port: u16,
+    /// Hard cap on simultaneous participants in one voice channel.
+    pub voice_channel_max: usize,
     pub tls: TlsMode,
     pub server_password: Option<String>,
     pub data_key: Option<String>,
@@ -31,6 +35,8 @@ pub struct RawEnv<'a> {
     pub data_dir: Option<&'a str>,
     pub port: Option<&'a str>,
     pub voice_port: Option<&'a str>,
+    pub voice_public_port: Option<&'a str>,
+    pub voice_channel_max: Option<&'a str>,
     pub tls_cert: Option<&'a str>,
     pub tls_key: Option<&'a str>,
     pub tls_san: Option<&'a str>,
@@ -65,10 +71,23 @@ pub fn parse_trusted_proxies(v: Option<&str>) -> Result<Vec<IpNet>> {
         .collect()
 }
 
-fn port(name: &str, v: Option<&str>) -> Result<u16> {
+fn port(name: &str, v: Option<&str>, default: u16) -> Result<u16> {
     match set(v) {
-        None => Ok(8443),
+        None => Ok(default),
         Some(s) => s.parse().map_err(|_| anyhow!("{name} is not a valid port: {s:?}")),
+    }
+}
+
+const DEFAULT_VOICE_CHANNEL_MAX: usize = 100;
+
+fn voice_channel_max(v: Option<&str>) -> Result<usize> {
+    match set(v) {
+        None => Ok(DEFAULT_VOICE_CHANNEL_MAX),
+        Some(s) => s
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (2..=1000).contains(n))
+            .ok_or_else(|| anyhow!("VOICE_CHANNEL_MAX must be a number from 2 to 1000: {s:?}")),
     }
 }
 
@@ -76,6 +95,7 @@ impl Config {
     pub fn from_env() -> Result<Config> {
         let get = |k: &str| std::env::var(k).ok();
         let (data_dir, port, voice_port) = (get("DATA_DIR"), get("PORT"), get("VOICE_PORT"));
+        let (voice_public_port, voice_channel_max) = (get("VOICE_PUBLIC_PORT"), get("VOICE_CHANNEL_MAX"));
         let (tls_cert, tls_key, tls_san) = (get("TLS_CERT"), get("TLS_KEY"), get("TLS_SAN"));
         let (plain_http, server_password) = (get("PLAIN_HTTP"), get("SERVER_PASSWORD"));
         let (data_key, allow_plaintext_data) = (get("DATA_KEY"), get("ALLOW_PLAINTEXT_DATA"));
@@ -84,6 +104,8 @@ impl Config {
             data_dir: data_dir.as_deref(),
             port: port.as_deref(),
             voice_port: voice_port.as_deref(),
+            voice_public_port: voice_public_port.as_deref(),
+            voice_channel_max: voice_channel_max.as_deref(),
             tls_cert: tls_cert.as_deref(),
             tls_key: tls_key.as_deref(),
             tls_san: tls_san.as_deref(),
@@ -128,10 +150,23 @@ Set DATA_KEY=<at least 16 characters>, or ALLOW_PLAINTEXT_DATA=1 for local dev o
             },
         };
 
+        let main_port = port("PORT", raw.port, 8443)?;
+        let voice_port = port("VOICE_PORT", raw.voice_port, main_port)?;
+        // 0 would bind a random port that no client is told about (direct
+        // construction in tests keeps 0 = "announce the bound port").
+        if voice_port == 0 {
+            bail!("VOICE_PORT must not be 0 (it defaults to PORT): clients could not reach voice");
+        }
+        let voice_public_port = port("VOICE_PUBLIC_PORT", raw.voice_public_port, voice_port)?;
+        if voice_public_port == 0 {
+            bail!("VOICE_PUBLIC_PORT must not be 0");
+        }
         Ok(Config {
             data_dir: set(raw.data_dir).unwrap_or("/data").into(),
-            port: port("PORT", raw.port)?,
-            voice_port: port("VOICE_PORT", raw.voice_port)?,
+            port: main_port,
+            voice_port,
+            voice_public_port,
+            voice_channel_max: voice_channel_max(raw.voice_channel_max)?,
             tls,
             server_password: set(raw.server_password).map(String::from),
             data_key,
@@ -149,6 +184,8 @@ mod tests {
             data_dir: None,
             port: None,
             voice_port: None,
+            voice_public_port: None,
+            voice_channel_max: None,
             tls_cert: None,
             tls_key: None,
             tls_san: None,
@@ -168,6 +205,37 @@ mod tests {
         assert_eq!(c.voice_port, 8443);
         assert!(matches!(c.tls, TlsMode::SelfSigned { .. }));
         assert!(c.server_password.is_none());
+    }
+
+    #[test]
+    fn voice_settings() {
+        let c = Config::from_values(RawEnv { port: Some("9000"), ..raw() }).unwrap();
+        assert_eq!((c.voice_port, c.voice_public_port, c.voice_channel_max), (9000, 9000, 100));
+        let c = Config::from_values(RawEnv {
+            voice_port: Some("9001"),
+            voice_public_port: Some("40000"),
+            voice_channel_max: Some("250"),
+            ..raw()
+        })
+        .unwrap();
+        assert_eq!((c.voice_port, c.voice_public_port, c.voice_channel_max), (9001, 40000, 250));
+        for bad in ["1", "1001", "x"] {
+            let e = Config::from_values(RawEnv { voice_channel_max: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("VOICE_CHANNEL_MAX"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn zero_voice_ports_from_the_environment_are_errors() {
+        let e = Config::from_values(RawEnv { voice_port: Some("0"), ..raw() }).err().expect("VOICE_PORT=0").to_string();
+        assert!(e.contains("VOICE_PORT"), "{e}");
+        let e = Config::from_values(RawEnv { voice_public_port: Some("0"), ..raw() }).err().expect("VOICE_PUBLIC_PORT=0").to_string();
+        assert!(e.contains("VOICE_PUBLIC_PORT"), "{e}");
+        // VOICE_PORT defaults to PORT: PORT=0 without VOICE_PORT would bind a random voice port.
+        let e = Config::from_values(RawEnv { port: Some("0"), ..raw() }).err().expect("PORT=0 as the voice port").to_string();
+        assert!(e.contains("VOICE_PORT"), "{e}");
+        // An explicit voice port is fine with any PORT.
+        assert!(Config::from_values(RawEnv { port: Some("0"), voice_port: Some("9001"), ..raw() }).is_ok());
     }
 
     #[test]

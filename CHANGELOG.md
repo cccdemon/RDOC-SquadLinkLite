@@ -6,6 +6,10 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
+- **Singularity-Protokoll 2: Server und Client gemeinsam aktualisieren.**
+  Ein Singularity-Server und ein Client mit unterschiedlicher Version
+  verstehen sich nicht mehr; der ältere Teil wird beim Verbinden abgewiesen.
+  Das Mesh-Protokoll (Generation 3, unten) ist davon unberührt.
 - **Neues Protokoll (Generation 3): alle Teilnehmer müssen aktualisieren,
   der Server wird gemeinsam mit dem Client-Release ausgerollt.** Jedes
   Audiopaket trägt jetzt einen kleinen Zieleintrag; ein Client oder Server
@@ -45,10 +49,54 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   gewohnte Mesh-Betrieb bleibt unverändert, daneben gibt es pro Server einen
   Reiter mit Kanalstruktur, Mitgliederliste, Einladungen und Besitzer-Verwaltung.
   Die Identitäten für die Server liegen in einem mit Passphrase geschützten
-  Schlüsselbund und lassen sich exportieren und importieren. **Funk und Text
-  gibt es dort noch nicht** — sie folgen in späteren Ausbauschritten. Funk
-  wird Ende-zu-Ende verschlüsselt; Text wird für den Serverbetreiber lesbar
-  sein. Ohne eingeschalteten Server-Modus ändert sich nichts.
+  Schlüsselbund und lassen sich exportieren und importieren. Funk gibt es
+  dort inzwischen (siehe unten); **Text gibt es noch nicht** und wird für den
+  Serverbetreiber lesbar sein. Ohne eingeschalteten Server-Modus ändert sich
+  nichts.
+- **Funk auf Singularity-Servern (experimentell).** Ein Klick auf einen
+  Funk-Kanal betritt ihn; unter dem Kanal steht, wer darin ist, und die
+  Leiste „Im Funk“ zeigt Kanal, Transportweg, Mikro stumm, Ton aus und
+  Verlassen. Es gibt kein Sprecher-Limit: Jeder hört jede Stimme, ein Kanal
+  fasst bis zu 100 Personen (`VOICE_CHANNEL_MAX`). Im Server-Funk wird nur
+  gesendet, solange PTT gehalten oder eingerastet ist; ein offenes Mikro oder
+  eine Sprach-Erkennung gibt es dort nicht. Mikro-Einstellungen, Funkeffekt
+  und Lautstärke pro Person gelten wie im Mesh.
+  Zwei Modi pro Kanal: Im **Standard** gibt der Server den Schlüssel aus und
+  könnte mithören, wie bei TeamSpeak oder Mumble; das Betreten geht sofort. Wer
+  das Recht „Verschlüsselten Modus schalten“ hat (bis zu den Rollen: nur der
+  Besitzer), kann pro Kanal den **verschlüsselten Modus** einschalten: Dann
+  erzeugt jeder Sprecher seinen Schlüssel selbst, es gibt keinen „Chef“, und
+  der Server kann nicht mithören. Das Schild `E2E` am Kanal zeigt den Modus,
+  und jeder Wechsel erscheint für alle im Kanal als Zeile mit dem Namen dessen,
+  der umgeschaltet hat.
+  Der Server sieht in beiden Modi, wer wann und wie viel sendet. Ein
+  böswilliger Betreiber kann den Modus ausschalten; das ist sichtbar, aber
+  nicht verhinderbar. Die Verschlüsselung gilt nur für Funk, nicht für Text.
+  Der Ton läuft über UDP (`VOICE_PORT`, `VOICE_PUBLIC_PORT`) und fällt auf
+  die normale Verbindung zurück, wenn UDP gesperrt ist (mehr Verzögerung).
+  Hinter einem Reverse-Proxy muss der UDP-Port direkt veröffentlicht werden;
+  Clients erreichen ihn unter demselben Hostnamen wie den Server, ein Name
+  hinter einem CDN-Proxy bleibt deshalb immer im Rückfall.
+  Unter dem eigenen Kanal steht jeder, mit dem der eigene Client im Kanal
+  spricht (im verschlüsselten Modus: jeder, der Schlüssel bekommt), auch wenn
+  der Server ihn in der Kanalliste verschweigt; dann steht dort „nicht in der
+  Kanalliste“, und die Leiste warnt dauerhaft. Bricht die Verbindung ab,
+  betritt der Client den Kanal nach dem Wiederverbinden selbst wieder; hat
+  sich der Modus inzwischen geändert, wird das angezeigt. Ausschalten des
+  verschlüsselten Modus fragt vorher nach. Funk und ein Mesh-Raum schließen
+  sich aus: Wer im einen ist, wird vor dem Betreten des anderen gefragt.
+  Overlay und Stream Deck folgen dem Funk-Kanal; „Trennen“ verlässt dort den
+  Funk, und die Sende-Anzeige stimmt auch im Funk.
+  Details: `deploy/singularity/README.md`.
+
+### Geändert
+- **Stummschalten bricht einen laufenden langen Tastendruck ab.** Wer die
+  Sprechtaste gedrückt hält und dabei das Mikro stumm schaltet, rastet nicht
+  mehr nachträglich ins Dauersenden ein.
+- **Ein eingerastetes Dauersenden endet mit der Mesh-Sitzung**, statt in die
+  nächste Sitzung mitgenommen zu werden.
+- **Ein zweiter Verbindungsaufbau zum Mesh wartet**, bis der erste fertig
+  ist, statt gleichzeitig ein zweites Mal Mikrofon und Lautsprecher zu öffnen.
 
 ### Intern
 - **Abhängigkeiten mit Sicherheitshinweisen aktualisiert** (Dependabot-Fund

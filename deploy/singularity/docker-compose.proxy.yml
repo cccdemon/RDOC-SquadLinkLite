@@ -11,6 +11,8 @@
 #         export SINGULARITY_HOST=voice.example.org
 #         docker compose -f docker-compose.proxy.yml up -d --build
 # Der Host muss auf diesen Rechner zeigen; Ports 80 und 443 müssen frei sein.
+# Funk braucht zusätzlich den UDP-Port 8443 (oder VOICE_PUBLIC_PORT) direkt
+# erreichbar: UDP geht nie durch Caddy.
 
 services:
   singularity:
@@ -24,6 +26,16 @@ services:
       - TRUSTED_PROXIES=172.30.0.0/24
     expose:
       - "8443"
+    ports:
+      # Voice (Funk) runs over UDP, and UDP never passes the reverse proxy:
+      # Caddy only carries the TCP/WebSocket side, so the voice port is
+      # published straight from this container. The container side stays on
+      # 8443 (VOICE_PORT default); set VOICE_PUBLIC_PORT in .env when the
+      # port seen from outside differs, and tell the server the same value.
+      # VOICE_PUBLIC_PORT must not be 443: Caddy below publishes 443/udp
+      # (HTTP/3), so the two would collide. It must not be 0 either (a start
+      # error on the server).
+      - "${VOICE_PUBLIC_PORT:-8443}:8443/udp"
     volumes:
       - singularity-data:/data
     networks:

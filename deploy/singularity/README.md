@@ -1,9 +1,20 @@
 # Singularity (Server)
 
 Dauerhafter Server für Mitgliederliste, Rollen und Kanalstruktur einer
-subraum-Gruppe. Sprache (ab Teil 2) wird Ende-zu-Ende verschlüsselt über den
-Server geleitet: Der Betreiber kann nicht mithören, sieht aber, wer wann an wen
-sendet. Text (ab Teil 4) ist für den Betreiber lesbar.
+subraum-Gruppe, mit Funk (Sprache) in den Funk-Kanälen. Funk läuft über den
+Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
+mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
+Teil 4) ist für den Betreiber lesbar.
+
+**Update:** Das Singularity-Protokoll ist jetzt Version 2. Server und Clients
+müssen gemeinsam aktualisiert werden; eine ältere Gegenstelle wird beim
+Verbinden abgewiesen.
+
+**Das Update stellt die Datenbank auf Schema 2 um, und zwar nur in eine
+Richtung.** Vorher das Volume sichern (siehe [Sicherung](#sicherung)). Ein
+älterer Server startet mit der umgestellten Datenbank nicht mehr; zurück geht
+es nur, indem man diese Sicherung zurückspielt (Änderungen seit dem Update
+sind dann weg).
 
 ## Starten
 
@@ -17,9 +28,10 @@ Der Build-Kontext ist das Repo-Root. Die Daten liegen im Volume
 `singularity-data` (`/data`), der Container läuft als Benutzer `singularity`
 (uid 10001), nicht als root.
 
-`docker-compose.yml` veröffentlicht fest Port **8443** (TCP und UDP), unabhängig
-von `PORT` in der `.env`. Wer `PORT` ändert, muss die `ports:`-Zeilen in
-`docker-compose.yml` mit ändern, sonst ist der Server von außen nicht erreichbar.
+`docker-compose.yml` veröffentlicht fest Port **8443** (TCP für die Verbindung,
+UDP für Funk), unabhängig von `PORT` in der `.env`. Wer `PORT` oder
+`VOICE_PORT` ändert, muss die `ports:`-Zeilen in `docker-compose.yml` mit
+ändern, sonst ist der Server von außen nicht erreichbar.
 
 Der Server bringt sein eigenes TLS-Zertifikat mit (selbstsigniert, beim ersten
 Start erzeugt und im Volume gespeichert). Dessen Fingerabdruck steht im Log und
@@ -101,6 +113,12 @@ Die Datei setzt das Docker-Netz von Caddy (`172.30.0.0/24`). Von Adressen, die n
 Loopback sind und nicht in der Liste stehen, wird der Header ignoriert, ein
 Client kann sich seine IP also nicht selbst aussuchen.
 
+**Funk braucht einen eigenen Weg:** UDP geht nie durch einen Reverse-Proxy.
+`docker-compose.proxy.yml` veröffentlicht deshalb den UDP-Port des Containers
+direkt (`VOICE_PUBLIC_PORT`, Standard 8443). Er muss von außen erreichbar sein
+(Firewall, Portweiterleitung). Ohne ihn läuft Funk nur über den Rückfall, siehe
+[Funk](#netzwerk-der-udp-port).
+
 ## Einstellungen (Umgebung / `.env`)
 
 | Variable | Standard | Bedeutung |
@@ -108,7 +126,9 @@ Client kann sich seine IP also nicht selbst aussuchen.
 | `DATA_KEY` | – (Pflicht) | Schlüssel der Datenbank, mindestens 16 Zeichen |
 | `DATA_DIR` | `/data` | Ordner der Datenbank und des Zertifikats |
 | `PORT` | `8443` | Port des Servers |
-| `VOICE_PORT` | `8443` | Port der Sprachverbindungen (Teil 2) |
+| `VOICE_PORT` | wie `PORT` | UDP-Port für Funk; `0` ist ein Startfehler |
+| `VOICE_PUBLIC_PORT` | wie `VOICE_PORT` | UDP-Port, wie Clients ihn von außen sehen; nur setzen, wenn er außen anders heißt; `0` ist ein Startfehler |
+| `VOICE_CHANNEL_MAX` | `100` | Höchstzahl Personen pro Funk-Kanal, 2 bis 1000; alles andere ist ein Startfehler |
 | `TLS_CERT`, `TLS_KEY` | leer | eigenes Zertifikat, nur zusammen; die Dateien müssen für uid 10001 lesbar sein |
 | `TLS_SAN` | leer | zusätzliche Namen/IPs im selbstsignierten Zertifikat |
 | `PLAIN_HTTP` | aus | `1` = Klartext, TLS macht ein Proxy |
@@ -117,7 +137,8 @@ Client kann sich seine IP also nicht selbst aussuchen.
 | `ALLOW_PLAINTEXT_DATA` | aus | `1` = unverschlüsselte Datenbank, nur Entwicklung |
 
 Ohne `DATA_KEY` startet der Server nicht. Ein ungültiger Eintrag in
-`TRUSTED_PROXIES` ist ein Startfehler.
+`TRUSTED_PROXIES`, ein `VOICE_CHANNEL_MAX` außerhalb von 2 bis 1000 und
+`VOICE_PORT=0` oder `VOICE_PUBLIC_PORT=0` sind Startfehler.
 
 Ein eigenes Zertifikat (`TLS_CERT`/`TLS_KEY`) wird als Datei in den Container
 eingebunden. Der Server läuft als uid 10001: Beide Dateien müssen für diesen
@@ -141,13 +162,202 @@ Die Datenbank ist mit `DATA_KEY` verschlüsselt (SQLCipher).
   startet nicht und fasst die Datei nicht an.
 
 Was der Betreiber lesen kann: Text (Teil 4) liegt auf dem Server und ist für
-den Betreiber lesbar. Sprache (Teil 2) wird über den Server geleitet, ist aber
-Ende-zu-Ende verschlüsselt: Der Server leitet versiegelte Pakete weiter und
-kann nicht mithören. Er sieht dabei die Metadaten, also wer wann an wen
-sendet.
+den Betreiber lesbar. Funk wird über den Server geleitet; ob der Betreiber
+mithören kann, hängt vom Modus des Kanals ab, siehe nächster Abschnitt.
+
+## Funk
+
+Funk-Kanäle: Ein Klick betritt den Kanal, man hört und spricht mit allen
+darin. Ein Kanal pro Server und Nutzer. Funk und ein Mesh-Raum schließen sich
+aus: Wer im einen ist und das andere betritt, wird gefragt, ob er das erste
+verlassen will. Es gibt **kein Sprecher-Limit**: Jeder
+Hörer bekommt jede Stimme, auch wenn alle gleichzeitig sprechen. Ein Kanal
+fasst höchstens `VOICE_CHANNEL_MAX` Personen (Standard 100); ist er voll, wird
+das Betreten abgelehnt. Gesendet wird nur, solange PTT gehalten oder
+eingerastet ist; ein offenes Mikro und eine Sprach-Erkennung gibt es im
+Server-Funk nicht. Funk gibt es nur auf dem Desktop.
+
+### Netzwerk: der UDP-Port
+
+Der Ton läuft über UDP auf `VOICE_PORT` (Standard wie `PORT`, also 8443).
+
+- Der UDP-Port muss **direkt** erreichbar sein: in der Firewall des Hosts
+  freigeben, bei NAT oder hinter einem Router weiterleiten. UDP geht nie durch
+  einen Reverse-Proxy (nginx-SNI, Caddy und ähnliche reichen nur TCP durch).
+  Hinter `docker-compose.proxy.yml` wird er deshalb direkt veröffentlicht.
+- Heißt der Port von außen anders als im Container, setzt `VOICE_PUBLIC_PORT`
+  den Wert, den Clients sehen.
+- **Clients schicken UDP an denselben Hostnamen wie die WebSocket-Verbindung**
+  (die Serveradresse im Einladungslink), an `VOICE_PUBLIC_PORT`, und nur über
+  IPv4. Ein Hostname hinter einem CDN-Proxy (etwa Cloudflare mit orangener
+  Wolke) kann deshalb nie UDP tragen, ebenso wenig ein Name mit nur einem
+  AAAA-Eintrag oder eine UDP-Weiterleitung auf einer anderen IP als der des
+  WebSockets: Funk bleibt dann dauerhaft im Rückfall.
+- Der Server schickt Ton erst an eine Adresse, die ihre Herkunft bewiesen hat:
+  Er antwortet einer neuen Adresse nur mit einem kleinen Prüfwert und sendet
+  Ton erst, wenn der Client ihn von dieser Adresse zurückgeschickt hat. So
+  kann niemand den Server als Verstärker gegen eine fremde Adresse benutzen.
+- **Rückfall:** Kommt binnen 2 Sekunden keine Antwort auf die UDP-Proben, läuft
+  der Ton über die bestehende WebSocket-Verbindung. Das geht durch jeden
+  Proxy und jede Firewall, die die Verbindung zulässt, hat aber mehr
+  Verzögerung. Der Client probiert UDP alle 15 Sekunden erneut und wechselt
+  zurück, sobald es geht. Ein laufender UDP-Weg fällt nach etwa 3 Sekunden
+  ohne Antwort ebenfalls in den Rückfall. Der Server vergisst eine bestätigte
+  Adresse nach 12 Sekunden Stille; danach muss sie sich neu beweisen.
+
+### Was die Leiste „Im Funk“ zeigt
+
+- `UDP` oder `Rückfall`: der Transportweg.
+- `Verbinde…`: Der Kanal wird gerade betreten, der Weg steht noch nicht fest.
+- `Unterbrochen`: Die Verbindung zum Server ist weg. Während man im Funk ist,
+  merkt der Client eine tote Verbindung nach etwa 15 Sekunden. Er verbindet
+  sich selbst neu und betritt denselben Kanal wieder, auch nach einem
+  Neustart des Servers; gesendet wird bis dahin nicht. Hat sich der Modus des
+  Kanals in der Zwischenzeit geändert, erscheint danach dieselbe Zeile wie bei
+  einem Wechsel, nur ohne Namen.
+- „Anzeige und tatsächlicher Modus weichen ab“: Das Schild am Kanal (was der
+  Server über den Kanal sagt) und der Modus, in dem der eigene Client wirklich
+  sendet, passen nicht zusammen. Maßgeblich ist der Modus des Clients, den die
+  Zeile nennt; das gibt sich meist von selbst nach einem Wechsel. Bleibt es,
+  den Kanal verlassen und neu betreten.
+- „Dein Client sendet Schlüssel an … Teilnehmer, die der Server nicht im Kanal
+  anzeigt“ (im Standard: „Dein Client führt … Teilnehmer im Kanal, …“):
+  Der Client zeigt unter dem eigenen Kanal jeden, den er selbst im Kanal führt
+  und dem er im verschlüsselten Modus Schlüssel gibt, auch wenn die Kanalliste
+  des Servers ihn nicht nennt. Wer länger als zwei Sekunden nur beim Client
+  steht, trägt den Hinweis „nicht in der Kanalliste“, und die Leiste warnt
+  dauerhaft. Bei einem ehrlich arbeitenden Server sollte das nicht vorkommen. Für Nutzer: im
+  verschlüsselten Modus nichts Vertrauliches sagen, solange die Warnung steht.
+  Für Betreiber: Der Server hat diese Person im Kanal angemeldet, aber nicht
+  in der Kanalliste veröffentlicht; das deutet auf einen Fehler oder einen
+  Eingriff am Server.
+
+### Die zwei Modi
+
+Jeder Kanal ist in einem von zwei Modi. Das Schild `E2E` am Kanal zeigt den
+verschlüsselten Modus an.
+
+- **Standard:** Der Server gibt den Schlüssel des Kanals aus. Betreten geht
+  sofort. **Der Betreiber (und jeder, der den Server übernimmt) kann
+  mithören**, wie bei TeamSpeak und Mumble. Der Server erneuert den Schlüssel,
+  wenn jemand den Kanal verlässt, damit ein Ausgetretener mitgeschnittenen
+  Verkehr nicht weiter öffnet.
+- **Verschlüsselter Modus (pro Kanal schaltbar, standardmäßig aus):** Jeder
+  Sprecher erzeugt seinen Sende-Schlüssel selbst und gibt ihn an die anderen im
+  Kanal weiter; der Server reicht die Schlüsselnachrichten nur durch und kann
+  den Ton **nicht** öffnen. Es gibt keinen „Chef“: Fällt jemand aus, fehlt
+  nur seine eigene Stimme. Wer neu dazukommt, kann nichts von vorher öffnen;
+  wer geht, kann nach dem Schlüsselwechsel (wenige Sekunden) spätere Frames
+  nicht mehr öffnen. Jede Schlüsselnachricht ist mit der Identität des
+  Senders signiert, der Server kann keinen eigenen Schlüssel „im Namen“ eines
+  Mitglieds einschleusen. Die Schlüssel eines Mitglieds ändern sich während
+  einer Verbindung nie; meldet der Server neue, behält der Client die alten.
+  Fehlt jemandem ein Schlüssel und fragt er danach, wechselt der Sprecher
+  seinen Schlüssel neu.
+
+Umschalten darf, wer das Recht „Verschlüsselten Modus schalten“ hat. Bis die
+Rollen kommen (Teil 6), ist das nur der Besitzer. Jeder Wechsel erscheint für
+alle im Kanal als Zeile mit dem Namen dessen, der umgeschaltet hat. Beim
+Einschalten ist es kurz still (erwartet unter einer Sekunde), bis die
+Schlüssel verteilt sind.
+
+Beide Modi schützen das Datagramm zusätzlich auf dem Weg (eigener Schlüssel je
+Richtung, Wiederholungsschutz); der Server verändert den versiegelten Ton nicht.
+
+### Bekannte Grenzen
+
+Ehrlich gesagt, was der verschlüsselte Modus **nicht** leistet:
+
+- **Der Betreiber kann den Modus ausschalten.** Das ist für alle im Kanal
+  sichtbar (Zeile mit Namen, Schild verschwindet), aber nicht verhinderbar. Wer
+  auf den verschlüsselten Modus angewiesen ist, muss darauf achten.
+- **Ein Geistmitglied.** Ein böswilliger Betreiber kann weiterhin ein Konto
+  in einen Kanal setzen, das dann Schlüssel bekommt. Verstecken kann er es
+  nicht: Jeder Client zeigt unter dem eigenen Kanal jeden, dem er Schlüssel
+  gibt, und warnt („nicht in der Kanalliste“), wenn die Kanalliste des
+  Servers dieses Konto verschweigt. Die Fingerabdrücke der Mitglieder lassen
+  sich vergleichen.
+- **Metadaten sind sichtbar.** Der Server sieht in beiden Modi, wer wann in
+  welchem Kanal ist, wer wann sendet und wie viel.
+- **Gefälschter Sprecher.** Jeder Hörer kennt den Sende-Schlüssel jedes
+  Sprechers. Ein Mitglied des Kanals kann deshalb **zusammen mit dem Server**
+  Frames im Namen eines anderen Sprechers erzeugen. Jeden Frame einzeln zu
+  signieren wäre für Sprache zu teuer und wird bewusst nicht gemacht.
+  Mithören bleibt davon unberührt unmöglich.
+- **Schlüssel zurückhalten.** Der Server kann Schlüsselnachrichten
+  zurückhalten. Das macht Stimmen stumm (am Mitglied steht „Schlüssel
+  fehlt“), öffnet aber nichts.
+
+Die Verschlüsselung gilt nur für Funk. Text gibt es noch nicht und wird für den
+Betreiber lesbar sein.
+
+### Bandbreite
+
+Der Client wählt die Opus-Bitrate danach, wie viele Sprecher er gleichzeitig
+hört: bis 4 Sprecher 32 kbit/s, bis 16 Sprecher 24 kbit/s, darüber 16 kbit/s.
+Wer schweigt, sendet nichts. Der Server bündelt die Frames je Hörer und schickt
+alle 10 ms so wenige Datagramme wie möglich.
+
+| Lage | Pro Hörer (Download) | Am Server (ausgehend) |
+| --- | --- | --- |
+| Normalbetrieb, 1 bis 5 sprechen | 50–200 kbit/s | wenige Mbit/s |
+| Schlimmster Fall, 100 von 100 senden | 2,5–4,6 Mbit/s | 250–460 Mbit/s |
+
+Die Werte sind Größenordnungen, keine Zusagen; die obere Grenze des
+schlimmsten Falls ist gemessen (siehe unten). Wer einen
+großen Kanal betreibt, braucht eine entsprechend dimensionierte Leitung am
+Server.
+
+### Gemessene Last
+
+Gemessen am 2026-12-22 mit `sg-load` (Release-Build): 100 simulierte
+Teilnehmer in einem Kanal, **alle 100 senden gleichzeitig** 300 Sekunden lang
+(80-Byte-Frames alle 20 ms, echte Verschlüsselung, alle über UDP). Server:
+LXC-Container mit 2 Kernen und 2 GB RAM, Docker; Lastgenerator in einem
+zweiten Container auf demselben Rechner.
+
+| | Standard | Ende-zu-Ende |
+| --- | --- | --- |
+| Zustellung (schlechtestes Paar Hörer/Sprecher) | 100 % | 100 % |
+| Verzögerung p50 / p99 / Maximum | 9,7 / 21,5 / 41,5 ms | 10,1 / 20,7 / 43,7 ms |
+| Rückfälle auf WebSocket, Duplikate, falsch zugeordnet | 0 / 0 / 0 | 0 / 0 / 0 |
+| CPU des Servers (100 % = ein Kern), Median / Spitze | 59 % / 78 % | 58 % / 78 % |
+| Arbeitsspeicher des Servers | 22 MiB | 27 MiB |
+| Ausgehend am Server | 463 Mbit/s, 53 800 Pakete/s | 462 Mbit/s, 53 700 Pakete/s |
+| Eingehend am Server | 7,3 Mbit/s, 5 050 Pakete/s | 7,7 Mbit/s, 5 070 Pakete/s |
+
+Was das heißt und was nicht:
+
+- Ein Kern und wenige MiB RAM reichen für einen vollen Kanal, in dem alle
+  durcheinanderreden. Die Grenze ist die **Leitung**: rund 4,6 Mbit/s je Hörer,
+  rund 460 Mbit/s ausgehend am Server, wenn wirklich alle 100 gleichzeitig
+  senden. Wer das tragen will, braucht eine Anbindung mit mindestens
+  500 Mbit/s Upload; mit 100 Mbit/s gehen etwa 20 gleichzeitige Sprecher bei
+  100 Hörern.
+- Der Lastgenerator sendet 80-Byte-Frames; echte Clients senden bei mehr als
+  16 Sprechern mit 16 kbit/s etwa halb so große Frames. Die Tabelle ist also
+  die obere Grenze.
+- Die Messung lief im internen Netz eines Rechners: keine Paketverluste, keine
+  Laufzeit einer echten Leitung. Eine kleine Gegenprobe über das Internet
+  (4 Teilnehmer, 30 Sekunden): 100 % Zustellung, p99 56 ms über UDP und 53 ms
+  über den WebSocket-Rückfall. 100 Teilnehmer über das Internet wurden nicht
+  gemessen.
 
 ## Wartung
 
+- Beim Start schreibt der Server `voice on udp <Adresse>, clients are told port
+  <Port>` ins Log: die Adresse, auf der er UDP empfängt, und den Port, den er
+  Clients nennt. Mit `RUST_LOG=subraum_singularity=debug` kommen Zeilen für Funk-Beitritt,
+  bestätigte UDP-Adresse und Wechsel in den Rückfall dazu (nur Nutzer- und
+  Kanal-ID, keine Schlüssel).
+- Endet ein Funk-Teil des Servers unerwartet, beendet sich der ganze Server
+  mit einem Fehler, statt ohne Funk weiterzulaufen; `restart: unless-stopped`
+  startet ihn neu.
+- Jede Verbindung darf höchstens 20 Befehle pro Sekunde schicken, kurzzeitig
+  bis zu 2 × `VOICE_CHANNEL_MAX` + 50, mindestens 100 (also 250 bei 100 Plätzen
+  pro Kanal), damit Schlüssel auch dann ankommen, wenn nach einem Neustart
+  alle gleichzeitig zurückkommen; darüber antwortet der Server mit `limit`,
+  ohne die Verbindung zu trennen.
 - Gesundheitsprüfung: `GET /healthz` antwortet `ok`. Das Image enthält kein
   `curl`; eine Prüfung in Compose braucht ein eigenes Werkzeug.
 - Stoppen: `docker compose stop` (SIGTERM, der Server schließt sauber).

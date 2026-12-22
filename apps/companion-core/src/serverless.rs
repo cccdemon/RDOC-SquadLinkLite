@@ -27,7 +27,7 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_remote::TrackRemote;
 
-use crate::{build_api, setup_audio, Participant, Sink, StopGuard, UiEvent};
+use crate::{build_api, AudioRig, Participant, Sink, StopGuard, UiEvent};
 
 type ChatSlot = Arc<Mutex<Option<Arc<RTCDataChannel>>>>;
 
@@ -86,8 +86,7 @@ async fn build_pc(
     sink: Sink,
     me: String,
 ) -> Result<(Arc<RTCPeerConnection>, audio::TxPrefix, Arc<AtomicBool>, ChatSlot)> {
-    let (transmit, mut opus_rx, decode_tx, _gains, _dsp, _radio, _monitor, stop, _br, _dtx, _dev_tx, _earcon) =
-        setup_audio(None, None)?;
+    let AudioRig { tx: transmit, mut opus_rx, decode_tx, stop, .. } = AudioRig::open(None, None)?;
     // Until `Serverless` owns `stop`, a failing `?` below must take the rig down.
     let rig = StopGuard::new(stop.clone());
     let api = build_api()?;

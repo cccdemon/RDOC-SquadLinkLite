@@ -1,19 +1,22 @@
 // Body of one server tab, after the approved mockup: status line, the channel
 // tree on the left (250 px), the right pane, the encryption footer.
 //
-// Part 1 has no voice and no text yet: selecting a channel shows what it is
-// and the member list; no channel can be joined. While the server is not
-// online the right pane is replaced by the connection notice; the tree keeps
-// the last known structure.
+// A click on a voice channel enters it (the shell runs that flow); text and
+// forum do not exist yet, so selecting one shows what it is and the member
+// list. While the server is not online the right pane is replaced by the
+// connection notice; the tree keeps the last known structure.
 
 import { useMemo, useState } from "react";
 import {
   buildTree,
+  encFooterText,
+  funkInE2e,
   kindLabel,
   permsOf,
   PERM,
   type ChannelKind,
   type ClientMsg,
+  type Funk,
   type ServerMsg,
   type ServerView as View,
   type VaultStatus,
@@ -24,8 +27,7 @@ import { MemberList } from "./MemberList";
 import { ExportDialog, ServerMenu } from "./ServerMenu";
 import { ErrorLine, type Call } from "./common";
 
-const COMING: Record<ChannelKind, string> = {
-  voice: "Funk folgt mit dem nächsten Ausbauschritt.",
+const COMING: Record<Exclude<ChannelKind, "voice">, string> = {
   text: "Text folgt in einem späteren Ausbauschritt.",
   forum: "Forum folgt in einem späteren Ausbauschritt.",
 };
@@ -35,7 +37,25 @@ function hostOf(url: string): string {
   return url.replace(/^wss?:\/\//, "").replace(/\/ws$/, "");
 }
 
-export function ServerView({ view, vault, call }: { view: View; vault: VaultStatus | null; call: Call }) {
+export function ServerView({
+  view,
+  vault,
+  call,
+  funk,
+  unlisted,
+  onVoice,
+  onPeerVolume,
+}: {
+  view: View;
+  vault: VaultStatus | null;
+  call: Call;
+  /** My voice session if it is on this server. */
+  funk: Funk | null;
+  /** Peers of that session the server does not list in its channel (no grace). */
+  unlisted: string[];
+  onVoice(channelId: string): void;
+  onPeerVolume(userId: string, percent: number): void;
+}) {
   const [selected, setSelected] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [menuErr, setMenuErr] = useState<string | null>(null);
@@ -43,8 +63,15 @@ export function ServerView({ view, vault, call }: { view: View; vault: VaultStat
   const snap = view.snapshot;
   const me = snap?.members.find((m) => m.user_id === view.user_id);
   const perms = snap ? permsOf(snap, view.user_id) : 0;
-  // Stable per snapshot: ChannelTree closes an open menu when `tree` changes.
-  const tree = useMemo(() => (snap ? buildTree(snap) : []), [snap]);
+  // Stable per structure: ChannelTree closes an open menu when `tree`
+  // changes, and voice-state deltas (someone joins, mutes) keep the
+  // categories and channels arrays, so they must not close it.
+  const categories = snap?.categories;
+  const channels = snap?.channels;
+  const tree = useMemo(
+    () => (categories && channels ? buildTree({ categories, channels }) : []),
+    [categories, channels],
+  );
   const online = view.conn.state === "online";
   const request = (msg: ClientMsg) => call<ServerMsg>("sg_request", { serverId: view.server_id, msg });
 
@@ -68,7 +95,7 @@ export function ServerView({ view, vault, call }: { view: View; vault: VaultStat
             {kindLabel(channel.kind)} · <bdi>{category?.name ?? ""}</bdi>
           </span>
         </div>
-        <div className="sg-notice">{COMING[channel.kind]}</div>
+        {channel.kind !== "voice" && <div className="sg-notice">{COMING[channel.kind]}</div>}
         <MemberList snapshot={snap} me={view.user_id} />
       </>
     );
@@ -115,18 +142,26 @@ export function ServerView({ view, vault, call }: { view: View; vault: VaultStat
           tree={tree}
           loaded={snap !== null}
           canManage={online && (perms & PERM.MANAGE_CHANNELS) !== 0}
+          perms={online ? perms : 0}
           selected={channel?.id ?? null}
           onSelect={(id) => {
             setMenuErr(null);
             setSelected((s) => (s === id ? null : id));
           }}
+          snapshot={snap}
+          funk={funk}
+          unlisted={unlisted}
+          onVoice={(id) => {
+            setMenuErr(null);
+            onVoice(id);
+          }}
+          me={view.user_id}
+          onPeerVolume={onPeerVolume}
           request={request}
         />
         <div className="sg-right">{right}</div>
       </div>
-      <div className="encfoot">
-        Funk <b>Ende-zu-Ende verschlüsselt</b> · Text <b>für Serverbetreiber lesbar</b>
-      </div>
+      <div className="encfoot">{encFooterText(funkInE2e(funk, view.server_id))}</div>
       {exporting && <ExportDialog view={view} call={call} onClose={() => setExporting(false)} />}
     </div>
   );

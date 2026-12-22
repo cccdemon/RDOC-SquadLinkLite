@@ -181,12 +181,19 @@ Fail-Closed-Abbruch). Der Server serviert auch die mehrsprachige Website (EN/DE/
 Neben dem Mesh-Betrieb kann subraum sich mit einem selbst gehosteten
 **Singularity-Server** verbinden: ein dauerhafter Server für Mitgliederliste,
 Rollen, Kanalstruktur und Einladungen einer Gruppe. In der App ist das der
-**Server-Modus** (Einstellungen → Experte, standardmäßig aus). Funk und Text
-gibt es dort noch nicht. Funk wird Ende-zu-Ende verschlüsselt; Text wird für
-den Serverbetreiber lesbar sein.
+**Server-Modus** (Einstellungen → Experte, standardmäßig aus). Funk gibt es
+dort: Kanäle betreten, mit PTT sprechen, kein Sprecher-Limit. Im Standard
+kann der Serverbetreiber mithören (wie bei TeamSpeak oder Mumble); pro Kanal
+lässt sich ein verschlüsselter Modus einschalten, in dem der Server nicht
+mithören kann. Text gibt es noch nicht und wird für den Serverbetreiber
+lesbar sein. Funk braucht einen direkt erreichbaren UDP-Port unter demselben
+Hostnamen wie die Serveradresse (ein Name hinter einem CDN-Proxy trägt kein
+UDP), mit Rückfall über die normale Verbindung, wenn UDP gesperrt ist. Unter
+dem eigenen Kanal zeigt die App jeden, mit dem ihr Client im Kanal spricht,
+und warnt, wenn die Kanalliste des Servers jemanden davon verschweigt.
 
 Betrieb, Einstellungen (`DATA_KEY` ist Pflicht, `TRUSTED_PROXIES` hinter einem
-Proxy), Besitzer-Code und erste Einladung:
+Proxy, UDP-Port für Funk), Besitzer-Code und erste Einladung:
 [`deploy/singularity/README.md`](deploy/singularity/README.md).
 
 ## License

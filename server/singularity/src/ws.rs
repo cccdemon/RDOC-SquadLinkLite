@@ -3,7 +3,11 @@
 //! One task per socket. Before `Welcome` it reads and writes the socket
 //! directly; after `Welcome` everything the socket sends (replies and events
 //! pushed by the [`Hub`]) goes through its one outbound channel, so the order
-//! a client sees is the order the messages were queued in.
+//! a client sees is the order the messages were queued in. Voice for the
+//! WebSocket fallback goes through a second, bounded queue
+//! ([`VoiceQueue`]) as binary messages; it may drop the oldest voice, never
+//! a control message. A binary message from the client is a voice `Frame`
+//! body; before `Welcome` it is invalid like any non-JSON frame.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -22,10 +26,12 @@ use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use ipnet::IpNet;
 use rand::RngCore;
+use singularity_protocol::voice::{kem_sig_payload, parse_body, parse_sid, Body, KEM_CT_LEN, WRAPPED_KEY_LEN};
 use singularity_protocol::{
-    is_terminal, login_payload, perm, register_payload, Category, Channel, ClientFrame, ClientMsg, Member, ServerMsg, ERR_BAD_INVITE,
-    ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER,
-    KEM_PUB_LEN, NONCE_LEN, SIGN_PUB_LEN, SINGULARITY_PROTOCOL_VERSION,
+    is_terminal, login_payload, perm, register_payload, Category, Channel, ChannelKind, ClientFrame, ClientMsg, Member, ServerMsg,
+    VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
+    ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER, KEM_PUB_LEN, NONCE_LEN, SIGN_PUB_LEN,
+    SINGULARITY_PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -34,6 +40,8 @@ use crate::db::Db;
 use crate::hub::{ConnId, Hub};
 use crate::store::{self, ServerMeta, StoreError};
 use crate::throttle::{Throttle, CONN_MAX_FAILURES};
+use crate::voice::{LeaveOutcome, Renewal, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
+use crate::voice_udp::{VoiceQueue, WS_SEND_BATCH};
 use crate::{unix_now, Limits};
 
 /// Set as BOTH max_message_size and max_frame_size on the upgrade, so an
@@ -52,6 +60,45 @@ pub const MAX_UNAUTH_CONNS_PER_IP: usize = 8;
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a refused socket waits for the client's close reply.
 const CLOSE_LINGER: Duration = Duration::from_secs(1);
+/// Commands per second an authenticated connection may send. Every command
+/// after `Welcome` counts (voice bodies over the WebSocket have their own
+/// limit).
+pub const COMMANDS_PER_SEC: f64 = 20.0;
+
+/// The burst a connection may save up, for a server whose voice channels
+/// hold `voice_channel_max`. The largest legitimate burst is a mass rejoin
+/// into a full end-to-end channel (a server restart, everyone reconnecting
+/// at once): a present member sends one `VoiceKeys` per newcomer, two while
+/// a rotation is pending, plus a few other commands.
+pub fn command_burst(voice_channel_max: usize) -> f64 {
+    (2 * voice_channel_max + 50).max(100) as f64
+}
+
+/// Token bucket for [`COMMANDS_PER_SEC`] and a [`command_burst`].
+pub(crate) struct CommandBucket {
+    tokens: f64,
+    burst: f64,
+    at: Instant,
+}
+
+impl CommandBucket {
+    pub(crate) fn new(burst: f64, now: Instant) -> Self {
+        CommandBucket { tokens: burst, burst, at: now }
+    }
+
+    /// One command's worth; false when the bucket is empty.
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * COMMANDS_PER_SEC).min(self.burst);
+        self.at = self.at.max(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 // ------------------------------------------------------------------ gate
 
@@ -122,6 +169,9 @@ impl Drop for GateGuard {
 pub(crate) struct AppState {
     pub db: Db,
     pub hub: Hub,
+    /// Who is in voice. Membership, mode and secret changes and their events
+    /// happen under `mutate` (see the lock order in `voice.rs`).
+    pub voice: VoiceHub,
     pub throttle: Throttle,
     pub gate: Gate,
     pub password: Option<String>,
@@ -131,6 +181,8 @@ pub(crate) struct AppState {
     /// command, so events reach everyone in the order they were committed.
     pub mutate: tokio::sync::Mutex<()>,
     pub limits: Limits,
+    /// Every authenticated connection's [`command_burst`], from the config.
+    pub command_burst: f64,
     /// Flips to true on shutdown; every socket task watches it.
     pub shutdown: watch::Receiver<bool>,
     /// Dropped with the state; `Running::shutdown` waits for that.
@@ -152,6 +204,8 @@ pub(crate) struct Hooks {
     pub before_attach: Pause,
     /// In `leave`, before the departure is written.
     pub before_leave: Pause,
+    /// In the authenticated loop, before a batch of voice bodies is written.
+    pub before_voice_send: Pause,
 }
 
 #[cfg(test)]
@@ -226,16 +280,31 @@ async fn send(sink: &mut Sink, msg: &ServerMsg) -> bool {
     matches!(tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Text(text))).await, Ok(Ok(())))
 }
 
-/// The next text frame; a binary frame comes back as "" (which never parses).
-/// None once the socket is closed, broken or a frame was too large.
-async fn recv_text(stream: &mut Stream) -> Option<String> {
+/// A data frame from the client.
+enum Incoming {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// The next data frame. None once the socket is closed, broken or a frame
+/// was too large.
+async fn recv(stream: &mut Stream) -> Option<Incoming> {
     loop {
         match stream.next().await? {
-            Ok(Message::Text(t)) => return Some(t),
-            Ok(Message::Binary(_)) => return Some(String::new()),
+            Ok(Message::Text(t)) => return Some(Incoming::Text(t)),
+            Ok(Message::Binary(b)) => return Some(Incoming::Binary(b)),
             Ok(Message::Ping(_) | Message::Pong(_)) => continue,
             Ok(Message::Close(_)) | Err(_) => return None,
         }
+    }
+}
+
+/// The next text frame; a binary frame comes back as "" (which never
+/// parses): before login nothing binary is valid.
+async fn recv_text(stream: &mut Stream) -> Option<String> {
+    match recv(stream).await? {
+        Incoming::Text(t) => Some(t),
+        Incoming::Binary(_) => Some(String::new()),
     }
 }
 
@@ -513,6 +582,11 @@ pub(crate) struct Session {
     /// This socket's outbound channel: replies go here so they keep their
     /// order relative to events the hub pushes.
     pub tx: mpsc::UnboundedSender<ServerMsg>,
+    /// This socket's voice bodies (WebSocket fallback): bounded, separate
+    /// from `tx`, so voice can be dropped and control messages cannot.
+    pub voice_out: Arc<VoiceQueue>,
+    /// The per-connection command rate limit.
+    pub commands: CommandBucket,
 }
 
 impl Session {
@@ -571,6 +645,17 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (conn_id, old) = st.hub.attach(&user_id, tx.clone());
     if let Some(old) = old {
+        // Always under `mutate`: the old connection may be inside a
+        // `VoiceJoin` right now. That join either finished (and is ended
+        // here) or will find itself superseded and refuse.
+        {
+            let _order = st.mutate.lock().await;
+            if let Some(out) = st.voice.leave(&user_id) {
+                tracing::debug!(user = %user_id, channel = %out.channel_id, "voice end: {ENDED_SUPERSEDED}");
+                let _ = old.send(ServerMsg::VoiceEnded { reason: ENDED_SUPERSEDED.into() });
+                voice_left(st, &user_id, &out);
+            }
+        }
         let _ = old.send(error(None, ERR_SUPERSEDED, "signed in from another connection"));
     }
 
@@ -601,7 +686,11 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
         })
         .await;
     let welcomed = match snap {
-        Ok(Some(snapshot)) => conn.send(&ServerMsg::Welcome { user_id: user_id.clone(), snapshot }).await,
+        Ok(Some(mut snapshot)) => {
+            // Read after `attach`, like the presence: a later change reaches us as an event.
+            snapshot.voice = st.voice.states();
+            conn.send(&ServerMsg::Welcome { user_id: user_id.clone(), snapshot }).await
+        }
         Ok(None) => {
             // Refused and gone without a trace: the departure is reported
             // once, by the leaving socket's `member_left`.
@@ -620,8 +709,17 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     if welcomed {
         guard.promote();
         announce(&st.hub, &user_id, conn_id, joined);
-        let mut s = Session { user_id: user_id.clone(), conn_id, ip: ip.to_string(), failures: 0, tx };
+        let mut s = Session {
+            user_id: user_id.clone(),
+            conn_id,
+            ip: ip.to_string(),
+            failures: 0,
+            tx,
+            voice_out: Arc::default(),
+            commands: CommandBucket::new(st.command_burst, Instant::now()),
+        };
         run(st, &mut s, &mut sink, &mut stream, &mut rx).await;
+        end_voice_on_close(st, &user_id, conn_id).await;
         close(&mut sink, &mut stream).await;
     } else {
         drop(guard);
@@ -668,11 +766,43 @@ fn is_terminal_error(msg: &ServerMsg) -> bool {
     matches!(msg, ServerMsg::Error { code, .. } if is_terminal(code))
 }
 
+/// Writes the next batch of voice bodies waiting in `q` (the rest after
+/// the next turn of the loop, so control messages interleave); false if
+/// the socket failed.
+async fn send_voice(sink: &mut Sink, q: &VoiceQueue) -> bool {
+    for body in q.take(WS_SEND_BATCH) {
+        if !matches!(tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Binary(body))).await, Ok(Ok(()))) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A binary message from an authenticated client: a voice `Frame` body
+/// (the WebSocket fallback), routed like one that came over UDP, or a bare
+/// `Ping` body, which means "my UDP path is gone, send voice here" (no
+/// reply; ignored without a voice session). Anything else is a protocol
+/// violation.
+fn voice_in(st: &AppState, s: &Session, body: Vec<u8>) -> Flow {
+    match parse_body(&body) {
+        Some(Body::Frame { .. }) => {
+            st.voice.ws_frame(&s.user_id, &s.voice_out, body, Instant::now());
+        }
+        Some(Body::Ping) => st.voice.ws_unbind(&s.user_id, &s.voice_out),
+        _ => {
+            s.reply(error(None, ERR_INVALID, "unexpected binary frame"));
+            return Flow::Close;
+        }
+    }
+    Flow::Continue
+}
+
 /// The authenticated loop. Returns when the socket should be closed.
 async fn run(st: &AppState, s: &mut Session, sink: &mut Sink, stream: &mut Stream, rx: &mut mpsc::UnboundedReceiver<ServerMsg>) {
     let mut stop = st.shutdown.clone();
     let idle = tokio::time::sleep(st.limits.idle_timeout);
     tokio::pin!(idle);
+    let voice_out = s.voice_out.clone();
     let flush = loop {
         tokio::select! {
             _ = stopped(&mut stop) => break false,
@@ -683,15 +813,33 @@ async fn run(st: &AppState, s: &mut Session, sink: &mut Sink, stream: &mut Strea
                     break false;
                 }
             }
+            _ = voice_out.ready() => {
+                #[cfg(test)]
+                Hooks::pass(&st.hooks.before_voice_send).await;
+                if !send_voice(sink, &voice_out).await {
+                    break false;
+                }
+            }
             _ = &mut idle => break false,
-            text = recv_text(stream) => {
-                let Some(text) = text else { break false };
+            got = recv(stream) => {
+                let Some(got) = got else { break false };
                 idle.as_mut().reset(tokio::time::Instant::now() + st.limits.idle_timeout);
-                let Ok(frame) = serde_json::from_str::<ClientFrame>(&text) else {
-                    s.reply(error(None, ERR_INVALID, "malformed frame"));
-                    break true;
+                let flow = match got {
+                    Incoming::Text(text) => match serde_json::from_str::<ClientFrame>(&text) {
+                        // Refused, not processed; the connection stays.
+                        Ok(frame) if !s.commands.take(Instant::now()) => {
+                            s.reply(error(Some(frame.req), ERR_LIMIT, "too many commands, slow down"));
+                            Flow::Continue
+                        }
+                        Ok(frame) => dispatch(st, s, frame).await,
+                        Err(_) => {
+                            s.reply(error(None, ERR_INVALID, "malformed frame"));
+                            Flow::Close
+                        }
+                    },
+                    Incoming::Binary(body) => voice_in(st, s, body),
                 };
-                if dispatch(st, s, frame).await == Flow::Close {
+                if flow == Flow::Close {
                     break true;
                 }
             }
@@ -724,6 +872,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
             let uid = s.user_id.clone();
             match store_call(st, move |c| store::set_user_name(c, &uid, &name)).await {
                 Ok(m) => {
+                    refresh_can_speak(st, &s.user_id).await;
                     s.reply(ServerMsg::Ok { req });
                     st.hub.broadcast_member(m);
                 }
@@ -738,6 +887,39 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
                 }
             }
         }
+        ClientMsg::VoiceJoin { channel_id, sid, kem_pub, kem_sig } => voice_join(st, s, req, channel_id, &sid, kem_pub, kem_sig).await,
+        ClientMsg::VoiceLeave => {
+            let _order = st.mutate.lock().await;
+            match st.voice.leave(&s.user_id) {
+                Some(out) => {
+                    tracing::debug!(user = %s.user_id, channel = %out.channel_id, "voice leave");
+                    s.reply(ServerMsg::Ok { req });
+                    voice_left(st, &s.user_id, &out);
+                }
+                None => s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
+            }
+        }
+        ClientMsg::VoiceSetState { muted, deafened } => {
+            // Under `mutate` so it cannot overtake a voice end's `VoiceState{None}`.
+            let _order = st.mutate.lock().await;
+            match st.voice.set_state(&s.user_id, muted, deafened) {
+                Some(state) => {
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast(&ServerMsg::VoiceState { user_id: s.user_id.clone(), state: Some(state) });
+                }
+                None => s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
+            }
+        }
+        ClientMsg::VoiceKeys { keys } => voice_keys(st, s, req, keys),
+        ClientMsg::VoiceKeyRequest { from } => match st.voice.peers_among(&s.user_id, &[from.as_str()]) {
+            None => s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
+            Some((_, here)) => {
+                s.reply(ServerMsg::Ok { req });
+                if here[0] {
+                    st.hub.send_to(&from, ServerMsg::VoiceKeyRequested { by: s.user_id.clone() });
+                }
+            }
+        },
         msg => mutate(st, s, req, msg).await,
     }
     Flow::Continue
@@ -778,14 +960,36 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             }
             store_call(st, move |c| store::revoke_invite(c, &id)).await.map(|()| Vec::new())
         }
+        ClientMsg::SetVoiceEncryption { channel_id, on } => {
+            if s.allowed(st, req, perm::MANAGE_VOICE_ENCRYPTION).await {
+                set_voice_encryption(st, s, req, channel_id, on).await;
+            }
+            return;
+        }
+        ClientMsg::DeleteChannel { id } => {
+            if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
+                return;
+            }
+            let gone = id.clone();
+            match structure(st, ClientMsg::DeleteChannel { id }).await {
+                Ok(events) => {
+                    s.reply(ServerMsg::Ok { req });
+                    voice_ended(st, &gone, st.voice.drop_channel(&gone), ENDED_CHANNEL_DELETED);
+                    for e in &events {
+                        st.hub.broadcast(e);
+                    }
+                }
+                Err(e) => s.fail(req, e),
+            }
+            return;
+        }
         msg @ (ClientMsg::CreateCategory { .. }
         | ClientMsg::RenameCategory { .. }
         | ClientMsg::MoveCategory { .. }
         | ClientMsg::DeleteCategory { .. }
         | ClientMsg::CreateChannel { .. }
         | ClientMsg::RenameChannel { .. }
-        | ClientMsg::MoveChannel { .. }
-        | ClientMsg::DeleteChannel { .. }) => {
+        | ClientMsg::MoveChannel { .. }) => {
             if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
                 return;
             }
@@ -800,6 +1004,11 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::ClaimOwner { .. }
         | ClientMsg::SetName { .. }
         | ClientMsg::ListInvites
+        | ClientMsg::VoiceJoin { .. }
+        | ClientMsg::VoiceLeave
+        | ClientMsg::VoiceSetState { .. }
+        | ClientMsg::VoiceKeys { .. }
+        | ClientMsg::VoiceKeyRequest { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     };
@@ -853,6 +1062,12 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::CreateInvite { .. }
         | ClientMsg::ListInvites
         | ClientMsg::RevokeInvite { .. }
+        | ClientMsg::VoiceJoin { .. }
+        | ClientMsg::VoiceLeave
+        | ClientMsg::VoiceSetState { .. }
+        | ClientMsg::SetVoiceEncryption { .. }
+        | ClientMsg::VoiceKeys { .. }
+        | ClientMsg::VoiceKeyRequest { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => return Err(StoreError::Invalid),
     })
@@ -871,6 +1086,7 @@ async fn claim_owner(st: &AppState, s: &mut Session, req: u32, code: String) -> 
     let uid = s.user_id.clone();
     match store_call(st, move |c| store::claim_owner(c, &uid, &code)).await {
         Ok(member) => {
+            refresh_can_speak(st, &s.user_id).await;
             s.reply(ServerMsg::Ok { req });
             st.hub.broadcast_member(member);
             Flow::Continue
@@ -906,6 +1122,9 @@ async fn leave(st: &AppState, s: &mut Session, req: u32) -> Flow {
     match store_call(st, move |c| store::leave(c, &uid, unix_now())).await {
         Ok(()) => {
             s.reply(ServerMsg::Ok { req });
+            if let Some(out) = st.voice.leave(&s.user_id) {
+                voice_left(st, &s.user_id, &out);
+            }
             st.hub.member_left(&s.user_id, s.conn_id);
             Flow::Close
         }
@@ -913,6 +1132,217 @@ async fn leave(st: &AppState, s: &mut Session, req: u32) -> Flow {
             s.fail(req, e);
             Flow::Continue
         }
+    }
+}
+
+// ----------------------------------------------------------------- voice
+//
+// Every change of voice membership, mode or secret and the events it causes
+// happen under `st.mutate`, so each client sees them in the order they took
+// effect (a `VoicePeerLeft` never overtakes the `VoiceJoined` that listed
+// the peer, a rotated secret never overtakes the join that carried the
+// previous one). `VoiceKeys` and `VoiceKeyRequest` only relay and take no
+// global lock.
+
+/// Tells the others that `user_id` left voice: `VoicePeerLeft` to the
+/// channel, `VoiceState{None}` to everyone. Caller holds `st.mutate`.
+fn voice_left(st: &AppState, user_id: &str, out: &LeaveOutcome) {
+    for u in &out.remaining {
+        st.hub.send_to(u, ServerMsg::VoicePeerLeft { user_id: user_id.to_string() });
+    }
+    st.hub.broadcast(&ServerMsg::VoiceState { user_id: user_id.to_string(), state: None });
+}
+
+/// The server took `users` out of voice together (their room is gone, so
+/// there is nobody left to send `VoicePeerLeft` to): `VoiceEnded` to each,
+/// `VoiceState{None}` to everyone. Caller holds `st.mutate`.
+fn voice_ended(st: &AppState, channel_id: &str, users: Vec<String>, reason: &str) {
+    for user_id in users {
+        tracing::debug!(user = %user_id, channel = %channel_id, "voice end: {reason}");
+        st.hub.send_to(&user_id, ServerMsg::VoiceEnded { reason: reason.into() });
+        st.hub.broadcast(&ServerMsg::VoiceState { user_id, state: None });
+    }
+}
+
+/// Sends what a secret renewal produced. Caller holds `st.mutate`.
+fn send_renewal(st: &AppState, channel_id: &str, renewal: Renewal) {
+    match renewal {
+        Renewal::Secret { secret, occupants } => {
+            for u in &occupants {
+                st.hub.send_to(u, ServerMsg::VoiceSecret { secret: secret.clone() });
+            }
+        }
+        Renewal::Reset { removed } => voice_ended(st, channel_id, removed, ENDED_RESET),
+    }
+}
+
+/// The socket ended: its voice session ends too, unless the connection was
+/// superseded or the user left the server (those paths ended it already, and
+/// the user's voice may belong to a successor by now).
+async fn end_voice_on_close(st: &AppState, user_id: &str, conn_id: ConnId) {
+    // Only this connection's task can put it into voice, and it is done.
+    if st.voice.channel_of(user_id).is_none() {
+        return;
+    }
+    let _order = st.mutate.lock().await;
+    if st.hub.is_current(user_id, conn_id) {
+        if let Some(out) = st.voice.leave(user_id) {
+            tracing::debug!(user = %user_id, channel = %out.channel_id, "voice end: connection closed");
+            voice_left(st, user_id, &out);
+        }
+    }
+}
+
+/// `SPEAK` is read at join; afterwards whenever the user's `MemberUpserted`
+/// is broadcast (the user's roles may have changed). Caller holds `st.mutate`.
+async fn refresh_can_speak(st: &AppState, user_id: &str) {
+    if st.voice.channel_of(user_id).is_none() {
+        return;
+    }
+    let uid = user_id.to_string();
+    if let Ok(perms) = store_call(st, move |c| store::perms_of(c, &uid)).await {
+        st.voice.set_can_speak(user_id, perms & perm::SPEAK != 0);
+    }
+}
+
+async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, sid: &str, kem_pub: String, kem_sig: String) {
+    let kem = B64.decode(&kem_pub).ok().filter(|k| k.len() == KEM_PUB_LEN);
+    let (Some(sid), Some(kem)) = (parse_sid(sid), kem) else {
+        s.reply(error(Some(req), ERR_INVALID, "malformed voice session"));
+        return;
+    };
+    let _order = st.mutate.lock().await;
+    let uid = s.user_id.clone();
+    let got = store_call(st, move |c| {
+        let perms = store::perms_of(c, &uid)?;
+        let sign_pub = store::user_for_login(c, &uid)?.sign_pub;
+        Ok((perms, sign_pub, store::channel(c, &channel_id)))
+    })
+    .await;
+    let (perms, sign_pub, channel) = match got {
+        Ok(v) => v,
+        Err(StoreError::NotFound) => return s.reply(error(Some(req), ERR_FORBIDDEN, "not allowed")),
+        Err(e) => return s.fail(req, e),
+    };
+    if perms & perm::JOIN == 0 {
+        return s.reply(error(Some(req), ERR_FORBIDDEN, "not allowed"));
+    }
+    let channel = match channel {
+        Ok(c) => c,
+        Err(e) => return s.fail(req, e),
+    };
+    if channel.kind != ChannelKind::Voice {
+        return s.reply(error(Some(req), ERR_INVALID, "not a voice channel"));
+    }
+    if !verify(&sign_pub, &kem_sig_payload(&channel.id, &sid, &kem), &kem_sig) {
+        return s.reply(error(Some(req), ERR_BAD_KEM_SIGNATURE, "session key signature does not verify"));
+    }
+    // A superseded connection must not (re)enter voice: its successor's
+    // cleanup may have run already.
+    if !st.hub.is_current(&s.user_id, s.conn_id) {
+        return s.reply(error(Some(req), ERR_INVALID, "connection superseded"));
+    }
+    let out = match st.voice.join(&s.user_id, &channel, perms & perm::SPEAK != 0, sid, kem_pub, kem_sig, s.voice_out.clone()) {
+        Ok(out) => out,
+        Err(code) => return s.reply(error(Some(req), code, code)),
+    };
+    if let Some(left) = &out.left {
+        tracing::debug!(user = %s.user_id, channel = %left.channel_id, "voice end: switched channels");
+        for u in &left.remaining {
+            st.hub.send_to(u, ServerMsg::VoicePeerLeft { user_id: s.user_id.clone() });
+        }
+    }
+    tracing::debug!(user = %s.user_id, channel = %channel.id, "voice join");
+    let others: Vec<String> = out.peers.iter().map(|p| p.user_id.clone()).collect();
+    s.reply(ServerMsg::VoiceJoined { req, channel_id: channel.id.clone(), session: out.session, peers: out.peers, secret: out.secret });
+    for u in &others {
+        st.hub.send_to(u, ServerMsg::VoicePeerJoined { peer: out.me.clone() });
+    }
+    let state = VoiceStateInfo { user_id: s.user_id.clone(), channel_id: channel.id, muted: false, deafened: false };
+    st.hub.broadcast(&ServerMsg::VoiceState { user_id: s.user_id.clone(), state: Some(state) });
+}
+
+/// At most this many entries per `VoiceKeys` message.
+pub const MAX_VOICE_KEYS: usize = 24;
+const SIG_LEN: usize = 64;
+
+/// Standard base64 of exactly `len` bytes (length checked before decoding).
+fn plausible_b64(s: &str, len: usize) -> bool {
+    s.len() == len.div_ceil(3) * 4 && B64.decode(s).is_ok_and(|v| v.len() == len)
+}
+
+/// Relays sender keys inside an E2E channel. The entries are checked for
+/// shape only, and each recipient may appear once (bounding what a member
+/// can push through the server); their content is the clients' business.
+/// No DB, no global lock.
+fn voice_keys(st: &AppState, s: &Session, req: u32, keys: Vec<VoiceKeyOut>) {
+    let mut seen = std::collections::HashSet::new();
+    let shaped = keys.len() <= MAX_VOICE_KEYS
+        && keys.iter().all(|k| seen.insert(k.to.as_str()))
+        && keys.iter().all(|k| {
+            plausible_b64(&k.wrapped, WRAPPED_KEY_LEN)
+                && plausible_b64(&k.sig, SIG_LEN)
+                && k.kem.as_deref().is_none_or(|kem| plausible_b64(kem, KEM_CT_LEN))
+        });
+    if !shaped {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed voice keys"));
+    }
+    let targets: Vec<&str> = keys.iter().map(|k| k.to.as_str()).collect();
+    let here = match st.voice.peers_among(&s.user_id, &targets) {
+        Some((true, here)) => here,
+        _ => return s.reply(error(Some(req), ERR_INVALID, "not in an end-to-end voice channel")),
+    };
+    s.reply(ServerMsg::Ok { req });
+    for (k, ok) in keys.into_iter().zip(here) {
+        if ok {
+            let VoiceKeyOut { to, epoch, kem, wrapped, sig } = k;
+            st.hub.send_to(&to, ServerMsg::VoiceKey { from: s.user_id.clone(), epoch, kem, wrapped, sig });
+        }
+    }
+}
+
+/// Permission already checked; under `mutate`. Switching to the mode the
+/// channel already has is a no-op (`Ok`, no events).
+async fn set_voice_encryption(st: &AppState, s: &Session, req: u32, channel_id: String, on: bool) {
+    let id = channel_id.clone();
+    let switched = store_call(st, move |c| {
+        let was = store::channel(c, &id)?.e2e;
+        Ok((was, store::set_channel_e2e(c, &id, on)?))
+    })
+    .await;
+    let channel = match switched {
+        Ok((was, _)) if was == on => return s.reply(ServerMsg::Ok { req }),
+        Ok((_, channel)) => channel,
+        Err(e) => return s.fail(req, e),
+    };
+    s.reply(ServerMsg::Ok { req });
+    // Read before the renewal: a reset empties the room.
+    let occupants = st.voice.occupant_ids(&channel_id);
+    let renewal = st.voice.mode_changed(&channel_id, on);
+    // Occupants hear who switched first: `ChannelUpserted` carries no name, and
+    // the client applies the mode at whichever of the two arrives first.
+    let changed = ServerMsg::VoiceModeChanged { channel_id: channel_id.clone(), e2e: on, by: s.user_id.clone() };
+    for u in &occupants {
+        st.hub.send_to(u, changed.clone());
+    }
+    st.hub.broadcast(&ServerMsg::ChannelUpserted { channel });
+    if let Some(renewal) = renewal {
+        send_renewal(st, &channel_id, renewal);
+    }
+}
+
+/// Sends every standard-mode secret rotation that is due to the channel's
+/// occupants. Under `mutate`, so a rotation cannot overtake a `VoiceJoined`
+/// that carried the previous secret.
+pub(crate) async fn rotate_secrets(st: &AppState) {
+    // Cheap check first, so the global lock is only taken when needed. A
+    // rotation that becomes due right after is caught on the next tick.
+    if !st.voice.any_rotation_due(Instant::now()) {
+        return;
+    }
+    let _order = st.mutate.lock().await;
+    for (channel_id, renewal) in st.voice.rotate_due(Instant::now()) {
+        send_renewal(st, &channel_id, renewal);
     }
 }
 
@@ -933,7 +1363,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -941,7 +1371,10 @@ mod tests {
     use singularity_protocol::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{client_ip, Gate, GateGuard, CLOSE_LINGER, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS, MAX_UNAUTH_CONNS_PER_IP};
+    use super::{
+        client_ip, command_burst, Gate, GateGuard, CLOSE_LINGER, COMMANDS_PER_SEC, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS,
+        MAX_UNAUTH_CONNS_PER_IP,
+    };
     use crate::test_util::*;
     use crate::{start, Limits, Running};
 
@@ -960,7 +1393,7 @@ mod tests {
     async fn wrong_protocol_version_is_refused() {
         let (run, _d) = spawn(None).await;
         let mut c = connect(&run).await;
-        c.send(ClientMsg::Hello { proto: 2 }).await;
+        c.send(ClientMsg::Hello { proto: 3 }).await;
         assert_eq!(code(&c.next().await), ERR_PROTOCOL_MISMATCH);
         c.expect_closed().await;
     }
@@ -2223,5 +2656,696 @@ mod tests {
         let second = run.owner_code.clone().expect("still no owner");
         assert_ne!(first, second, "a restart replaces the unused code");
         run.shutdown().await;
+    }
+
+    // ------------------------------------------------------------------ voice
+
+    fn new_sid() -> [u8; 8] {
+        let mut s = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut s);
+        s
+    }
+
+    /// A `VoiceJoin` for `sid` with a random session KEM key of the right
+    /// length, signed by `signer`.
+    fn join_msg(channel_id: &str, sid: [u8; 8], signer: &SigningKey) -> ClientMsg {
+        let mut kem = vec![0u8; KEM_PUB_LEN];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut kem);
+        let sig = signer.sign(&voice::kem_sig_payload(channel_id, &sid, &kem));
+        ClientMsg::VoiceJoin { channel_id: channel_id.into(), sid: hex::encode(sid), kem_pub: B64.encode(&kem), kem_sig: B64.encode(sig.to_bytes()) }
+    }
+
+    /// Next message that is not member noise (`MemberUpserted`, `Presence`).
+    pub(crate) async fn next_voice(c: &mut TestClient) -> ServerMsg {
+        loop {
+            let m = c.next().await;
+            if !matches!(m, ServerMsg::MemberUpserted { .. } | ServerMsg::Presence { .. }) {
+                return m;
+            }
+        }
+    }
+
+    /// Joins with a fresh sid and a correctly signed dummy KEM key; returns the
+    /// reply (`VoiceJoined` or `Error`), checked against the request.
+    pub(crate) async fn voice_join(c: &mut TestClient, channel_id: &str) -> ServerMsg {
+        let sign = c.sign.clone();
+        voice_join_as(c, channel_id, new_sid(), &sign).await
+    }
+
+    async fn voice_join_as(c: &mut TestClient, channel_id: &str, sid: [u8; 8], signer: &SigningKey) -> ServerMsg {
+        let req = c.send(join_msg(channel_id, sid, signer)).await;
+        // Events queued before the reply (others' voice states) are skipped.
+        loop {
+            let m = c.next().await;
+            match &m {
+                ServerMsg::VoiceJoined { req: r, .. } => assert_eq!(*r, req),
+                ServerMsg::Error { req: r, .. } => assert_eq!(*r, Some(req)),
+                _ => continue,
+            }
+            return m;
+        }
+    }
+
+    /// Reads until nothing arrives for 150 ms.
+    pub(crate) async fn settle(c: &mut TestClient) {
+        while !c.quiet(150).await {}
+    }
+
+    pub(crate) fn joined(m: ServerMsg) -> (VoiceSession, Vec<VoicePeerInfo>, Option<VoiceSecretInfo>) {
+        match m {
+            ServerMsg::VoiceJoined { session, peers, secret, .. } => (session, peers, secret),
+            other => panic!("expected VoiceJoined, got {other:?}"),
+        }
+    }
+
+    fn state(user: &str, ch: &str) -> ServerMsg {
+        ServerMsg::VoiceState {
+            user_id: user.into(),
+            state: Some(VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false }),
+        }
+    }
+
+    fn gone(user: &str) -> ServerMsg {
+        ServerMsg::VoiceState { user_id: user.into(), state: None }
+    }
+
+    pub(crate) struct World {
+        pub(crate) o: TestClient,
+        pub(crate) oid: String,
+        /// (client, id) in the order of `names`.
+        pub(crate) m: Vec<(TestClient, String)>,
+        /// Two voice channels and a text channel.
+        pub(crate) v1: Channel,
+        pub(crate) v2: Channel,
+        pub(crate) text: Channel,
+    }
+
+    /// An owner, three channels and one member per name; every socket idle.
+    pub(crate) async fn world(run: &Running, names: &[&str]) -> World {
+        let (mut o, oid, mut first, first_id) = owner_and_member(run).await;
+        let cat = make_category(&mut o, &mut first, "Einsatz").await;
+        let v1 = make_channel(&mut o, &mut first, &cat.id, ChannelKind::Voice, "Brücke").await;
+        let v2 = make_channel(&mut o, &mut first, &cat.id, ChannelKind::Voice, "Hangar").await;
+        let text = make_channel(&mut o, &mut first, &cat.id, ChannelKind::Text, "Log").await;
+        let mut m = vec![(first, first_id)];
+        for n in names.iter().skip(1) {
+            m.push(member(run, n).await);
+        }
+        settle(&mut o).await;
+        for (c, _) in &mut m {
+            settle(c).await;
+        }
+        World { o, oid, m, v1, v2, text }
+    }
+
+    /// A newcomer's `Welcome` snapshot voice list, sorted by user.
+    async fn newcomer_voice(run: &Running) -> Vec<VoiceStateInfo> {
+        let code = invite(run).await;
+        let (mut n, ch) = hello(run).await;
+        match n.register(&ch, &code, None, "Neu").await {
+            ServerMsg::Welcome { mut snapshot, .. } => {
+                snapshot.voice.sort_by(|a, b| a.user_id.cmp(&b.user_id));
+                snapshot.voice
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn key_out(to: &str, kem: bool) -> VoiceKeyOut {
+        VoiceKeyOut {
+            to: to.into(),
+            epoch: voice::epoch(1, 0),
+            kem: kem.then(|| B64.encode([7u8; voice::KEM_CT_LEN])),
+            wrapped: B64.encode([8u8; voice::WRAPPED_KEY_LEN]),
+            sig: B64.encode([9u8; 64]),
+        }
+    }
+
+    pub(crate) async fn set_e2e(o: &mut TestClient, ch: &str, on: bool) {
+        let req = o.send(ClientMsg::SetVoiceEncryption { channel_id: ch.into(), on }).await;
+        assert_eq!(next_non_event(o).await, ServerMsg::Ok { req });
+    }
+
+    #[tokio::test]
+    async fn join_announces_to_channel_and_to_everyone() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "W"]).await;
+        let ch = w.v1.id.clone();
+        let (a_id, b_id) = (w.m[0].1.clone(), w.m[1].1.clone());
+
+        let (a_session, peers, a_secret) = joined(voice_join(&mut w.m[0].0, &ch).await);
+        assert!(peers.is_empty());
+        let a_secret = a_secret.expect("standard mode hands out the channel secret");
+        assert_eq!(a_secret.epoch, voice::epoch(1, 0));
+        assert_eq!(B64.decode(&a_secret.secret).unwrap().len(), 32);
+        assert_eq!(B64.decode(&a_session.key_c2s).unwrap().len(), 32);
+        assert_ne!(a_session.key_c2s, a_session.key_s2c);
+        assert_eq!(next_voice(&mut w.m[0].0).await, state(&a_id, &ch), "the joiner sees its own state too");
+        assert_eq!(next_voice(&mut w.m[2].0).await, state(&a_id, &ch), "a watcher outside voice");
+        assert_eq!(next_voice(&mut w.o).await, state(&a_id, &ch));
+
+        let (_, peers, b_secret) = joined(voice_join(&mut w.m[1].0, &ch).await);
+        assert_eq!(peers.len(), 1);
+        assert_eq!((peers[0].user_id.as_str(), peers[0].index, peers[0].sid.as_str()), (a_id.as_str(), 0, a_session.sid.as_str()));
+        assert_eq!(b_secret, Some(a_secret), "same epoch, same secret");
+        match next_voice(&mut w.m[0].0).await {
+            ServerMsg::VoicePeerJoined { peer } => assert_eq!((peer.user_id.as_str(), peer.index), (b_id.as_str(), 1)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(next_voice(&mut w.m[0].0).await, state(&b_id, &ch));
+        assert_eq!(next_voice(&mut w.m[2].0).await, state(&b_id, &ch));
+
+        let voice = newcomer_voice(&run).await;
+        let mut want = vec![(a_id, ch.clone()), (b_id, ch)];
+        want.sort();
+        assert_eq!(voice.into_iter().map(|v| (v.user_id, v.channel_id)).collect::<Vec<_>>(), want);
+    }
+
+    #[tokio::test]
+    async fn switching_channels_leaves_the_old_one() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "W"]).await;
+        let (ch1, ch2) = (w.v1.id.clone(), w.v2.id.clone());
+        let a_id = w.m[0].1.clone();
+        joined(voice_join(&mut w.m[0].0, &ch1).await);
+        joined(voice_join(&mut w.m[1].0, &ch1).await);
+        for (c, _) in &mut w.m {
+            settle(c).await;
+        }
+        let (_, peers, _) = joined(voice_join(&mut w.m[0].0, &ch2).await);
+        assert!(peers.is_empty());
+        let b = &mut w.m[1].0;
+        assert_eq!(next_voice(b).await, ServerMsg::VoicePeerLeft { user_id: a_id.clone() });
+        assert_eq!(next_voice(b).await, state(&a_id, &ch2));
+        assert!(b.quiet(300).await);
+        let watcher = &mut w.m[2].0;
+        assert_eq!(next_voice(watcher).await, state(&a_id, &ch2), "no None in between");
+        assert!(watcher.quiet(300).await);
+    }
+
+    #[tokio::test]
+    async fn full_channel_is_refused() {
+        let (run, _d) = spawn_cfg(|cfg| cfg.voice_channel_max = 2).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let ch = w.v1.id.clone();
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        joined(voice_join(&mut w.m[1].0, &ch).await);
+        let refused = voice_join(&mut w.m[2].0, &ch).await;
+        assert_eq!(code(&refused), ERR_CHANNEL_FULL);
+        let c_id = w.m[2].1.clone();
+        let voice = newcomer_voice(&run).await;
+        assert_eq!(voice.len(), 2);
+        assert!(voice.iter().all(|v| v.user_id != c_id));
+        // Another channel still works.
+        joined(voice_join(&mut w.m[2].0, &w.v2.id).await);
+    }
+
+    #[tokio::test]
+    async fn join_needs_a_valid_kem_signature() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "W"]).await;
+        let ch = w.v1.id.clone();
+        let a = &mut w.m[0].0;
+        let other = SigningKey::from_bytes(&[5u8; 32]);
+        assert_eq!(code(&voice_join_as(a, &ch, new_sid(), &other).await), ERR_BAD_KEM_SIGNATURE);
+        let req = a.send(ClientMsg::Ping).await;
+        assert_eq!(a.next().await, ServerMsg::Pong { req }, "the connection stays usable");
+        // A signature over another channel does not count either.
+        let sign = a.sign.clone();
+        let sid = new_sid();
+        let mut msg = join_msg(&w.v2.id, sid, &sign);
+        if let ClientMsg::VoiceJoin { channel_id, .. } = &mut msg {
+            *channel_id = ch.clone();
+        }
+        let req = a.send(msg).await;
+        assert_eq!(err_code(&a.next().await, req), ERR_BAD_KEM_SIGNATURE);
+        let req = a.send(ClientMsg::Ping).await;
+        assert_eq!(a.next().await, ServerMsg::Pong { req }, "still usable");
+        // Malformed sid or KEM key: invalid.
+        for (sid, kem) in [("XYZ".to_string(), B64.encode([0u8; KEM_PUB_LEN])), (hex::encode(new_sid()).to_uppercase(), B64.encode([0u8; KEM_PUB_LEN])), (hex::encode(new_sid()), B64.encode([0u8; 32]))] {
+            let req = a.send(ClientMsg::VoiceJoin { channel_id: ch.clone(), sid, kem_pub: kem, kem_sig: B64.encode([0u8; 64]) }).await;
+            assert_eq!(err_code(&a.next().await, req), ERR_INVALID);
+        }
+        assert!(w.m[1].0.quiet(300).await, "nothing was announced");
+        assert!(newcomer_voice(&run).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn text_channels_cannot_be_joined() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let text = w.text.id.clone();
+        assert_eq!(code(&voice_join(&mut w.m[0].0, &text).await), ERR_INVALID);
+        assert_eq!(code(&voice_join(&mut w.m[0].0, "nope").await), ERR_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn joining_needs_the_join_right() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        run.db()
+            .call(|c| Ok(c.execute("UPDATE roles SET perms = ?1 WHERE id = 'member'", [(perm::SEE_CHANNEL | perm::SPEAK) as i64])?))
+            .await
+            .unwrap();
+        assert_eq!(code(&voice_join(&mut w.m[0].0, &w.v1.id).await), ERR_FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn closing_the_socket_leaves_voice() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "W"]).await;
+        let ch = w.v1.id.clone();
+        let a_id = w.m[0].1.clone();
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        joined(voice_join(&mut w.m[1].0, &ch).await);
+        for (c, _) in w.m.iter_mut().skip(1) {
+            settle(c).await;
+        }
+        drop(w.m.remove(0));
+        assert_eq!(next_voice(&mut w.m[0].0).await, ServerMsg::VoicePeerLeft { user_id: a_id.clone() });
+        assert_eq!(next_voice(&mut w.m[0].0).await, gone(&a_id));
+        assert_eq!(next_voice(&mut w.m[1].0).await, gone(&a_id));
+        assert!(newcomer_voice(&run).await.iter().all(|v| v.user_id != a_id));
+    }
+
+    #[tokio::test]
+    async fn superseding_login_ends_voice_on_the_old_connection() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let ch = w.v1.id.clone();
+        let a_id = w.m[0].1.clone();
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        joined(voice_join(&mut w.m[1].0, &ch).await);
+        settle(&mut w.m[0].0).await;
+        settle(&mut w.m[1].0).await;
+        let sign = w.m[0].0.sign.clone();
+        let (_a2, reply) = login(&run, &sign, &a_id).await;
+        match reply {
+            ServerMsg::Welcome { snapshot, .. } => assert!(snapshot.voice.iter().all(|v| v.user_id != a_id), "{:?}", snapshot.voice),
+            other => panic!("{other:?}"),
+        }
+        let old = &mut w.m[0].0;
+        assert_eq!(next_voice(old).await, ServerMsg::VoiceEnded { reason: "superseded".into() });
+        assert_eq!(code(&old.next().await), ERR_SUPERSEDED, "then the existing superseded error");
+        let b = &mut w.m[1].0;
+        assert_eq!(next_voice(b).await, ServerMsg::VoicePeerLeft { user_id: a_id.clone() });
+        assert_eq!(next_voice(b).await, gone(&a_id));
+        assert!(b.quiet(CLOSE_LINGER.as_millis() as u64 + 500).await, "the old socket's close reports nothing more");
+    }
+
+    #[tokio::test]
+    async fn leaving_the_server_ends_voice() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let ch = w.v1.id.clone();
+        let a_id = w.m[0].1.clone();
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        joined(voice_join(&mut w.m[1].0, &ch).await);
+        settle(&mut w.m[1].0).await;
+        settle(&mut w.m[0].0).await;
+        let req = w.m[0].0.send(ClientMsg::Leave).await;
+        assert_eq!(next_voice(&mut w.m[0].0).await, ServerMsg::Ok { req });
+        let b = &mut w.m[1].0;
+        assert_eq!(next_voice(b).await, ServerMsg::VoicePeerLeft { user_id: a_id.clone() });
+        assert_eq!(next_voice(b).await, gone(&a_id));
+        assert_eq!(next_voice(b).await, ServerMsg::MemberLeft { user_id: a_id });
+    }
+
+    #[tokio::test]
+    async fn deleting_the_channel_ends_voice_for_its_occupants() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "W"]).await;
+        let ch = w.v1.id.clone();
+        let a_id = w.m[0].1.clone();
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        settle(&mut w.m[0].0).await;
+        settle(&mut w.m[1].0).await;
+        settle(&mut w.o).await;
+        let req = w.o.send(ClientMsg::DeleteChannel { id: ch.clone() }).await;
+        assert_eq!(next_voice(&mut w.o).await, ServerMsg::Ok { req });
+        let a = &mut w.m[0].0;
+        assert_eq!(next_voice(a).await, ServerMsg::VoiceEnded { reason: "channel-deleted".into() });
+        assert_eq!(next_voice(a).await, gone(&a_id));
+        assert_eq!(next_voice(a).await, ServerMsg::ChannelDeleted { id: ch.clone() });
+        assert_eq!(next_voice(&mut w.m[1].0).await, gone(&a_id));
+        assert!(newcomer_voice(&run).await.is_empty());
+        // Voice works again in another channel.
+        joined(voice_join(&mut w.m[0].0, &w.v2.id).await);
+    }
+
+    #[tokio::test]
+    async fn standard_secret_rotates_after_a_leave() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let ch = w.v1.id.clone();
+        let b_id = w.m[1].1.clone();
+        let (_, _, s1) = joined(voice_join(&mut w.m[0].0, &ch).await);
+        let (_, _, s2) = joined(voice_join(&mut w.m[1].0, &ch).await);
+        let old = s1.unwrap();
+        assert_eq!(s2.as_ref(), Some(&old));
+        settle(&mut w.m[0].0).await;
+        settle(&mut w.m[1].0).await;
+        let req = w.m[1].0.send(ClientMsg::VoiceLeave).await;
+        assert_eq!(next_voice(&mut w.m[1].0).await, ServerMsg::Ok { req });
+        assert_eq!(next_voice(&mut w.m[1].0).await, gone(&b_id));
+        let a = &mut w.m[0].0;
+        assert_eq!(next_voice(a).await, ServerMsg::VoicePeerLeft { user_id: b_id.clone() });
+        assert_eq!(next_voice(a).await, gone(&b_id));
+        match next_voice(a).await {
+            ServerMsg::VoiceSecret { secret } => {
+                assert!(secret.epoch > old.epoch);
+                assert_ne!(secret.secret, old.secret);
+            }
+            other => panic!("expected VoiceSecret, got {other:?}"),
+        }
+        assert!(a.quiet(4000).await, "one rotation per leave burst");
+        assert!(w.m[1].0.quiet(100).await, "the leaver gets no secret");
+    }
+
+    #[tokio::test]
+    async fn only_the_right_holder_switches_the_mode() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "W"]).await;
+        let ch = w.v1.id.clone();
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        for (c, _) in &mut w.m {
+            settle(c).await;
+        }
+        settle(&mut w.o).await;
+        let a = &mut w.m[0].0;
+        let req = a.send(ClientMsg::SetVoiceEncryption { channel_id: ch.clone(), on: true }).await;
+        assert_eq!(err_code(&a.next().await, req), ERR_FORBIDDEN);
+        assert!(w.m[1].0.quiet(200).await);
+
+        set_e2e(&mut w.o, &ch, true).await;
+        for c in [&mut w.o, &mut w.m[1].0] {
+            match next_voice(c).await {
+                ServerMsg::ChannelUpserted { channel } => assert!(channel.e2e && channel.id == ch),
+                other => panic!("{other:?}"),
+            }
+        }
+        // An occupant learns who switched before the (nameless) channel update.
+        let a = &mut w.m[0].0;
+        assert_eq!(a.next().await, ServerMsg::VoiceModeChanged { channel_id: ch.clone(), e2e: true, by: w.oid.clone() });
+        match a.next().await {
+            ServerMsg::ChannelUpserted { channel } => assert!(channel.e2e),
+            other => panic!("{other:?}"),
+        }
+        assert!(a.quiet(300).await, "no secret when turning e2e on");
+        assert!(w.m[1].0.quiet(100).await, "VoiceModeChanged goes to the occupants only");
+        // Text channels have no mode.
+        let req = w.o.send(ClientMsg::SetVoiceEncryption { channel_id: w.text.id.clone(), on: true }).await;
+        assert_eq!(err_code(&next_voice(&mut w.o).await, req), ERR_INVALID);
+    }
+
+    #[tokio::test]
+    async fn e2e_channel_never_hands_out_a_secret() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let ch = w.v1.id.clone();
+        set_e2e(&mut w.o, &ch, true).await;
+        for (c, _) in &mut w.m {
+            settle(c).await;
+        }
+        let (_, _, secret) = joined(voice_join(&mut w.m[0].0, &ch).await);
+        assert_eq!(secret, None);
+        let (_, _, secret) = joined(voice_join(&mut w.m[1].0, &ch).await);
+        assert_eq!(secret, None);
+        settle(&mut w.m[0].0).await;
+        settle(&mut w.m[1].0).await;
+        let req = w.m[1].0.send(ClientMsg::VoiceLeave).await;
+        assert_eq!(next_voice(&mut w.m[1].0).await, ServerMsg::Ok { req });
+        let b_id = w.m[1].1.clone();
+        let a = &mut w.m[0].0;
+        assert_eq!(next_voice(a).await, ServerMsg::VoicePeerLeft { user_id: b_id.clone() });
+        assert_eq!(next_voice(a).await, gone(&b_id));
+        assert!(a.quiet(5000).await, "no VoiceSecret in e2e mode");
+    }
+
+    #[tokio::test]
+    async fn turning_e2e_off_issues_a_secret() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let ch = w.v1.id.clone();
+        let (_, _, first) = joined(voice_join(&mut w.m[0].0, &ch).await);
+        let first = first.unwrap();
+        set_e2e(&mut w.o, &ch, true).await;
+        settle(&mut w.m[0].0).await;
+        set_e2e(&mut w.o, &ch, false).await;
+        let a = &mut w.m[0].0;
+        assert_eq!(a.next().await, ServerMsg::VoiceModeChanged { channel_id: ch.clone(), e2e: false, by: w.oid.clone() });
+        assert!(matches!(a.next().await, ServerMsg::ChannelUpserted { channel } if !channel.e2e));
+        match a.next().await {
+            ServerMsg::VoiceSecret { secret } => {
+                assert!(secret.epoch > first.epoch, "a fresh generation");
+                assert_ne!(secret.secret, first.secret);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Switching to the mode it already has changes nothing.
+        set_e2e(&mut w.o, &ch, false).await;
+        assert!(w.m[0].0.quiet(300).await);
+    }
+
+    #[tokio::test]
+    async fn keys_are_relayed_only_inside_the_channel() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (ch1, ch2) = (w.v1.id.clone(), w.v2.id.clone());
+        set_e2e(&mut w.o, &ch1, true).await;
+        set_e2e(&mut w.o, &ch2, true).await;
+        let (a_id, b_id, c_id) = (w.m[0].1.clone(), w.m[1].1.clone(), w.m[2].1.clone());
+        joined(voice_join(&mut w.m[0].0, &ch1).await);
+        joined(voice_join(&mut w.m[1].0, &ch1).await);
+        joined(voice_join(&mut w.m[2].0, &ch2).await);
+        for (c, _) in &mut w.m {
+            settle(c).await;
+        }
+        let (kb, kc) = (key_out(&b_id, true), key_out(&c_id, false));
+        let req = w.m[0].0.send(ClientMsg::VoiceKeys { keys: vec![kb.clone(), kc] }).await;
+        assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
+        assert_eq!(
+            w.m[1].0.next().await,
+            ServerMsg::VoiceKey { from: a_id, epoch: kb.epoch, kem: kb.kem.clone(), wrapped: kb.wrapped.clone(), sig: kb.sig.clone() }
+        );
+        assert!(w.m[2].0.quiet(300).await, "another channel gets nothing");
+
+        let a = &mut w.m[0].0;
+        let too_many: Vec<VoiceKeyOut> = (0..25).map(|_| key_out(&b_id, false)).collect();
+        let req = a.send(ClientMsg::VoiceKeys { keys: too_many }).await;
+        assert_eq!(err_code(&a.next().await, req), ERR_INVALID);
+        let mut short = key_out(&b_id, false);
+        short.wrapped = B64.encode([1u8; 47]);
+        let mut bad_kem = key_out(&b_id, true);
+        bad_kem.kem = Some(B64.encode([1u8; 1088]));
+        let mut bad_sig = key_out(&b_id, false);
+        bad_sig.sig = "not base64!".into();
+        for k in [short, bad_kem, bad_sig, key_out(&b_id, false)] {
+            let req = a.send(ClientMsg::VoiceKeys { keys: vec![key_out(&b_id, false), k] }).await;
+            assert_eq!(err_code(&a.next().await, req), ERR_INVALID);
+        }
+        assert!(w.m[1].0.quiet(200).await, "a refused message relays nothing, not even its valid entries (also: one entry per recipient)");
+
+        // Standard mode: no key messages.
+        set_e2e(&mut w.o, &ch2, false).await;
+        let c = &mut w.m[2].0;
+        settle(c).await;
+        let req = c.send(ClientMsg::VoiceKeys { keys: vec![key_out(&c_id, false)] }).await;
+        assert_eq!(err_code(&c.next().await, req), ERR_INVALID);
+        // Not in voice: no key messages either.
+        let req = w.o.send(ClientMsg::VoiceKeys { keys: vec![] }).await;
+        assert_eq!(err_code(&next_non_event(&mut w.o).await, req), ERR_INVALID);
+    }
+
+    /// The test servers' `VOICE_CHANNEL_MAX` for the command-limit tests:
+    /// small, so the burst is the floor of 100 and the tests stay fast.
+    const SMALL_MAX: usize = 10;
+
+    /// The most commands that may pass the bucket in `elapsed`: the burst,
+    /// the refill, and a token of slack for rounding.
+    fn command_allowance(elapsed: Duration) -> usize {
+        command_burst(SMALL_MAX) as usize + (elapsed.as_secs_f64() * COMMANDS_PER_SEC).ceil() as usize + 1
+    }
+
+    #[test]
+    fn the_command_burst_covers_two_keys_per_occupant() {
+        assert_eq!(command_burst(100), 250.0, "the default VOICE_CHANNEL_MAX");
+        assert_eq!(command_burst(SMALL_MAX), 100.0, "the floor");
+        assert_eq!(command_burst(1000), 2050.0);
+        for max in [1, 10, 100, 1000] {
+            assert!(command_burst(max) >= (2 * max) as f64);
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_beyond_the_burst_get_limit_and_the_connection_stays() {
+        let (run, _d) = spawn_cfg(|cfg| cfg.voice_channel_max = SMALL_MAX).await;
+        let (mut a, _) = member(&run, "A").await;
+        settle(&mut a).await;
+        let burst = command_burst(SMALL_MAX) as usize;
+        let start = std::time::Instant::now();
+        let mut reqs = Vec::new();
+        for _ in 0..burst + 40 {
+            reqs.push(a.send(ClientMsg::Ping).await);
+        }
+        let (mut accepted, mut limited) = (0, 0);
+        for (i, req) in reqs.into_iter().enumerate() {
+            match a.next().await {
+                ServerMsg::Pong { req: r } => {
+                    assert_eq!(r, req);
+                    accepted += 1;
+                }
+                ServerMsg::Error { req: r, code, .. } => {
+                    assert!(i >= burst, "command {i} refused within the burst");
+                    assert_eq!((r, code.as_str()), (Some(req), ERR_LIMIT));
+                    limited += 1;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let allowed = command_allowance(start.elapsed());
+        assert!(limited >= 1, "nothing beyond the burst was refused ({accepted} accepted)");
+        assert!(accepted <= allowed, "{accepted} accepted, at most {allowed} allowed");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let req = a.send(ClientMsg::Ping).await;
+        assert_eq!(a.next().await, ServerMsg::Pong { req }, "not closed, and usable again");
+    }
+
+    #[tokio::test]
+    async fn a_voice_keys_flood_is_bounded_by_the_command_limit() {
+        let (run, _d) = spawn_cfg(|cfg| cfg.voice_channel_max = SMALL_MAX).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let ch = w.v1.id.clone();
+        set_e2e(&mut w.o, &ch, true).await;
+        let b_id = w.m[1].1.clone();
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        joined(voice_join(&mut w.m[1].0, &ch).await);
+        for (c, _) in &mut w.m {
+            settle(c).await;
+        }
+        let burst = command_burst(SMALL_MAX) as usize;
+        let sent = 3 * burst;
+        let start = std::time::Instant::now();
+        let a = &mut w.m[0].0;
+        for _ in 0..sent {
+            a.send(ClientMsg::VoiceKeys { keys: vec![key_out(&b_id, false)] }).await;
+        }
+        let mut relayed = 0;
+        while !w.m[1].0.quiet(300).await {
+            relayed += 1;
+        }
+        let allowed = command_allowance(start.elapsed());
+        assert!(relayed >= burst, "{relayed} key messages reached B, the burst is {burst}");
+        assert!(relayed < sent, "nothing of {sent} was refused");
+        assert!(relayed <= allowed, "{relayed} key messages reached B, at most {allowed} allowed");
+    }
+
+    #[tokio::test]
+    async fn keys_for_every_occupant_twice_pass_in_one_burst() {
+        // A present member answers a mass rejoin (a server restart): one
+        // `VoiceKeys` per newcomer, two while a rotation is pending.
+        let (run, _d) = spawn_cfg(|cfg| cfg.voice_channel_max = SMALL_MAX).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let ch = w.v1.id.clone();
+        set_e2e(&mut w.o, &ch, true).await;
+        let b_id = w.m[1].1.clone();
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        joined(voice_join(&mut w.m[1].0, &ch).await);
+        for (c, _) in &mut w.m {
+            settle(c).await;
+        }
+        // Two key messages for every possible occupant, plus room for the
+        // rest of a rejoin, all at once.
+        let n = 2 * SMALL_MAX + 50;
+        let a = &mut w.m[0].0;
+        let mut reqs = Vec::new();
+        for _ in 0..n {
+            reqs.push(a.send(ClientMsg::VoiceKeys { keys: vec![key_out(&b_id, false)] }).await);
+        }
+        for req in reqs {
+            assert_eq!(next_non_event(a).await, ServerMsg::Ok { req }, "refused within the burst");
+        }
+        let mut relayed = 0;
+        while !w.m[1].0.quiet(300).await {
+            relayed += 1;
+        }
+        assert_eq!(relayed, n, "every key message reached B");
+    }
+
+    #[tokio::test]
+    async fn key_request_is_relayed() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let ch = w.v1.id.clone();
+        let (a_id, b_id) = (w.m[0].1.clone(), w.m[1].1.clone());
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        joined(voice_join(&mut w.m[1].0, &ch).await);
+        joined(voice_join(&mut w.m[2].0, &w.v2.id).await);
+        for (c, _) in &mut w.m {
+            settle(c).await;
+        }
+        let req = w.m[1].0.send(ClientMsg::VoiceKeyRequest { from: a_id.clone() }).await;
+        assert_eq!(w.m[1].0.next().await, ServerMsg::Ok { req });
+        assert_eq!(w.m[0].0.next().await, ServerMsg::VoiceKeyRequested { by: b_id });
+        // From another channel: not relayed.
+        let req = w.m[2].0.send(ClientMsg::VoiceKeyRequest { from: a_id }).await;
+        assert_eq!(w.m[2].0.next().await, ServerMsg::Ok { req });
+        assert!(w.m[0].0.quiet(300).await);
+    }
+
+    #[tokio::test]
+    async fn leave_without_voice_is_reported() {
+        let (run, _d) = spawn(None).await;
+        let (mut a, _) = member(&run, "A").await;
+        let req = a.send(ClientMsg::VoiceLeave).await;
+        assert_eq!(err_code(&a.next().await, req), ERR_NOT_IN_VOICE);
+        let req = a.send(ClientMsg::VoiceSetState { muted: true, deafened: false }).await;
+        assert_eq!(err_code(&a.next().await, req), ERR_NOT_IN_VOICE);
+        let req = a.send(ClientMsg::VoiceKeyRequest { from: "x".into() }).await;
+        assert_eq!(err_code(&a.next().await, req), ERR_NOT_IN_VOICE);
+    }
+
+    #[tokio::test]
+    async fn voice_state_is_broadcast() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "W"]).await;
+        let ch = w.v1.id.clone();
+        let a_id = w.m[0].1.clone();
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        settle(&mut w.m[0].0).await;
+        settle(&mut w.m[1].0).await;
+        let req = w.m[0].0.send(ClientMsg::VoiceSetState { muted: true, deafened: true }).await;
+        assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
+        let want = ServerMsg::VoiceState {
+            user_id: a_id.clone(),
+            state: Some(VoiceStateInfo { user_id: a_id, channel_id: ch, muted: true, deafened: true }),
+        };
+        assert_eq!(w.m[0].0.next().await, want);
+        assert_eq!(w.m[1].0.next().await, want);
+    }
+
+    #[tokio::test]
+    async fn can_speak_follows_the_owner_claim() {
+        let (run, _d) = spawn(None).await;
+        // No owner yet: build the channel in the store, and take SPEAK from members.
+        let ch = run
+            .db()
+            .call(|c| {
+                c.execute("UPDATE roles SET perms = ?1 WHERE id = 'member'", [(perm::SEE_CHANNEL | perm::JOIN) as i64])?;
+                let cat = crate::store::create_category(c, "Einsatz")?;
+                Ok(crate::store::create_channel(c, &cat.id, ChannelKind::Voice, "Brücke")?)
+            })
+            .await
+            .unwrap();
+        let (mut a, _) = member(&run, "A").await;
+        let sid = new_sid();
+        let sign = a.sign.clone();
+        joined(voice_join_as(&mut a, &ch.id, sid, &sign).await);
+        settle(&mut a).await;
+        assert!(!run.voice.session(&sid).unwrap().can_speak);
+        let req = a.send(ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await;
+        assert_eq!(a.next().await, ServerMsg::Ok { req });
+        assert!(run.voice.session(&sid).unwrap().can_speak, "re-evaluated with the MemberUpserted");
+        assert!(matches!(a.next().await, ServerMsg::MemberUpserted { .. }));
     }
 }

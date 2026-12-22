@@ -69,7 +69,10 @@ import {
   type Bindings,
   type Slot,
 } from "./lib/talkkeys";
+import { meshConnectErrorText } from "./lib/singularity";
+import { TX_IDLE, controlTransmitting, isTransmitting, transmitIntent, type TxAction, type TxState } from "./lib/transmit";
 import { ServerShell } from "./singularity/ServerShell";
+import { Modal } from "./singularity/common";
 import { useServerMode } from "./singularity/useServerMode";
 
 // Fixed binding slots, their storage keys and how the shell is told about them.
@@ -285,6 +288,11 @@ export default function App() {
   const [micMuted, setMicMuted] = useState(false);
   const micMutedRef = useRef(false);
   const [deaf, setDeaf] = useState(false);
+  // The server voice channel I am in (server mode only); null = no Funk.
+  const [funkInfo, setFunkInfo] = useState<{ channel: string; leave(): Promise<void> } | null>(null);
+  const funkChannel = funkInfo?.channel ?? null;
+  // "Leave Funk and join the mesh room?" before the mesh join.
+  const [funkAsk, setFunkAsk] = useState(false);
   const [dsp, setDsp] = useState<DspConfig>(() => {
     try {
       return mergeStoredConfig(DSP_DEFAULT, localStorage.getItem("sa.dsp"));
@@ -363,12 +371,40 @@ export default function App() {
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<number | null>(null);
   // Ref + state in one, plus the local latch cue (rising tone on, falling off).
+  // Transmit intent (held / latched) as the webview asked for it: updated at
+  // every set_transmit call site. Funk shows it; the mesh UI keeps showing the
+  // engine's own status.
+  const [tx, setTx] = useState<TxState>(TX_IDLE);
+  const txRef = useRef<TxState>(TX_IDLE);
+  const applyTx = (a: TxAction) => {
+    const next = transmitIntent(txRef.current, a);
+    if (next === txRef.current) return;
+    txRef.current = next;
+    setTx(next);
+  };
   const setLatched = (on: boolean) => {
+    applyTx({ t: on ? "latch" : "unlatch" });
     if (pttLatchedRef.current === on) return;
     pttLatchedRef.current = on;
     setPttLatched(on);
     invoke("ptt_latch_cue", { on }).catch(() => {});
   };
+  // Everything off: long-press timer, hold, latch (with its cue), intent, and
+  // the shell's transmit. Mute, every end of Funk and the end of a mesh
+  // session go through here.
+  const stopTransmit = () => {
+    if (pttHoldTimer.current) {
+      window.clearTimeout(pttHoldTimer.current);
+      pttHoldTimer.current = null;
+    }
+    pttHeldRef.current = false;
+    setLatched(false);
+    applyTx({ t: "stop" });
+    invoke("set_transmit", { on: false }).catch(() => {});
+  };
+  // For listeners registered once at mount.
+  const stopTransmitRef = useRef(stopTransmit);
+  stopTransmitRef.current = stopTransmit;
   const [lowBw, setLowBw] = useState<boolean>(() => {
     try {
       return localStorage.getItem("sa.lowbw") === "1";
@@ -586,8 +622,7 @@ export default function App() {
       const nv = !m;
       micMutedRef.current = nv;
       if (nv) {
-        setLatched(false);
-        invoke("set_transmit", { on: false }).catch(() => {});
+        stopTransmit();
         // Mute locks every talk key too; a key still down after unmute stays
         // silent until it is pressed again.
         dispatchHold({ t: "mute" });
@@ -677,13 +712,14 @@ export default function App() {
     });
   };
   const onDisconnect = () => {
-    invoke("disconnect").catch(() => {});
+    const done = invoke("disconnect").catch(() => {});
     setMonitoring(false);
     setMicMuted(false);
     micMutedRef.current = false;
     setDeaf(false);
     setShowSettings(false);
     // The engine emits Status{connected:false}, which returns us to the start screen.
+    return done;
   };
   const updateDsp = (patch: Partial<DspConfig>) => {
     setDsp((d) => {
@@ -729,7 +765,9 @@ export default function App() {
           // Teardown: the engine sends no final roster, so clear per-session
           // state here. An empty roster also drops duckActive, which releases
           // the other apps' volume; roomAudio must not keep advertising PQC
-          // on the start screen after the session is gone.
+          // on the start screen after the session is gone. A latch must not
+          // outlive the session either.
+          stopTransmitRef.current();
           setParticipants([]);
           setRoomAudio({ gen: null, authority: false });
         }
@@ -767,6 +805,7 @@ export default function App() {
       const down = e.payload;
       if (!down) {
         // Key released: a latched session keeps transmitting.
+        applyTx({ t: "up" });
         if (pttLatchedRef.current) return;
         invoke("set_transmit", { on: false }).catch(() => {});
         return;
@@ -787,6 +826,7 @@ export default function App() {
         return;
       }
       lastDown = now;
+      applyTx({ t: "down" });
       invoke("set_transmit", { on: true }).catch(() => {});
     });
     // The shell has already stored the new code; assignKey checks collisions
@@ -867,6 +907,15 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connected]);
 
+  // Server Funk: the same saved settings, sent when a voice channel was entered.
+  const pushFunkSettings = () => {
+    invoke("set_dsp", { cfg: dsp }).catch(() => {});
+    invoke("set_radio_fx", { cfg: radioFx }).catch(() => {});
+    invoke("set_earcon", { on: earcon }).catch(() => {});
+    invoke("set_earcon_volume", { volume: earconVol / 100 }).catch(() => {});
+    invoke("set_master_volume", { volume: deaf ? 0 : masterVol / 100 }).catch(() => {});
+  };
+
   // Persist the channel whenever it changes (switch or engine confirmation).
   useEffect(() => {
     try { localStorage.setItem("sa.channel", myChannel); } catch { /* ignore */ }
@@ -907,8 +956,10 @@ export default function App() {
 
   // Latest overlay state for the handshake below (a freshly-created overlay
   // window asks for the current channel/size once its listener is ready).
-  const overlayStateRef = useRef<{ channel: string; size: OverlaySize }>({ channel: myChannel, size: overlaySize });
-  overlayStateRef.current = { channel: myChannel, size: overlaySize };
+  // While in Funk the overlay shows the Funk channel instead.
+  const overlayChannel = funkChannel ?? myChannel;
+  const overlayStateRef = useRef<{ channel: string; size: OverlaySize }>({ channel: overlayChannel, size: overlaySize });
+  overlayStateRef.current = { channel: overlayChannel, size: overlaySize };
 
   // Apply the overlay window (show/size/position or hide) + persist the choice.
   useEffect(() => {
@@ -918,14 +969,14 @@ export default function App() {
       localStorage.setItem("sa.ovlpos", overlayPos);
       localStorage.setItem("sa.ovlsize", overlaySize);
     } catch { /* ignore */ }
-    if (overlayOn) emitTo("overlay", "overlay-update", { channel: myChannel, size: overlaySize }).catch(() => {});
+    if (overlayOn) emitTo("overlay", "overlay-update", { channel: overlayChannel, size: overlaySize }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [overlayOn, overlayPos, overlaySize]);
   // Push the current channel to the overlay whenever it changes.
   useEffect(() => {
-    if (overlayOn) emitTo("overlay", "overlay-update", { channel: myChannel, size: overlaySize }).catch(() => {});
+    if (overlayOn) emitTo("overlay", "overlay-update", { channel: overlayChannel, size: overlaySize }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [myChannel]);
+  }, [overlayChannel]);
 
   // Channel-cycle hotkeys: push saved bindings + listen for global press edges.
   useEffect(() => {
@@ -957,7 +1008,10 @@ export default function App() {
       case "deafen-toggle": toggleDeaf(); break;
       case "channel": if (typeof cmd.name === "string") switchChannel(cmd.name); break;
       case "rekey": if (connected && !rotating) rotateKey(); break;
-      case "disconnect": if (connected) onDisconnect(); break;
+      case "disconnect":
+        if (connected) onDisconnect();
+        else if (funkInfo) void funkInfo.leave();
+        break;
       case "volume": {
         const v = Number(cmd.value);
         if (Number.isFinite(v)) onMaster(Math.round(Math.max(0, Math.min(200, v))));
@@ -983,18 +1037,20 @@ export default function App() {
   const snapshotRef = useRef<Record<string, unknown>>({});
   useEffect(() => {
     snapshotRef.current = {
-      connected,
-      transmitting,
+      // Funk counts as connected for controllers; its channel is shown.
+      connected: connected || funkChannel !== null,
+      // In Funk the mesh engine never sends; the transmit intent does.
+      transmitting: controlTransmitting(funkChannel !== null, isTransmitting(tx), micMuted, transmitting),
       mic_muted: micMuted,
       deafened: deaf,
-      channel: myChannel,
+      channel: funkChannel ?? myChannel,
       channels: orderedChannels().slice(0, 32),
       volume: masterVol,
       rekeying: rotating,
     };
     invoke("control_state", { snapshot: snapshotRef.current }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, transmitting, micMuted, deaf, myChannel, sessionChannels, participants, masterVol, rotating]);
+  }, [connected, transmitting, tx, micMuted, deaf, myChannel, sessionChannels, participants, masterVol, rotating, funkChannel]);
   useEffect(() => {
     const off = listen("ctl-refresh", () => {
       invoke("control_state", { snapshot: snapshotRef.current }).catch(() => {});
@@ -1279,7 +1335,7 @@ PIN: ${sessionInfo.pin}`);
       setSessionInfo({ link: j.link, pin: j.pin, code: j.code });
       await connectWith(j.ws, j.room, j.token);
     } catch (e) {
-      setLog(String(e));
+      setLog(meshConnectErrorText(e));
       setConnecting(false);
     }
   };
@@ -1304,7 +1360,7 @@ PIN: ${sessionInfo.pin}`);
       setSessionInfo({ link: `${base}/j/${code}`, pin: joinPin.trim(), code });
       await connectWith(j.ws, j.room, j.token);
     } catch (e) {
-      setLog(String(e));
+      setLog(meshConnectErrorText(e));
       setConnecting(false);
     }
   };
@@ -1353,7 +1409,7 @@ PIN: ${sessionInfo.pin}`);
     try {
       await connectWith(cfg.ws, cfg.room, cfg.token, cfg.name, cfg.uid);
     } catch (e) {
-      setLog(String(e));
+      setLog(meshConnectErrorText(e));
       setConnecting(false);
     }
   };
@@ -1403,6 +1459,7 @@ PIN: ${sessionInfo.pin}`);
       return;
     }
     pttHeldRef.current = true;
+    applyTx({ t: "down" });
     invoke("set_transmit", { on: true }).catch(() => {});
     if (pttHoldTimer.current) window.clearTimeout(pttHoldTimer.current);
     pttHoldTimer.current = window.setTimeout(() => {
@@ -1416,6 +1473,7 @@ PIN: ${sessionInfo.pin}`);
     }
     if (!pttHeldRef.current) return; // release without a matching press
     pttHeldRef.current = false;
+    applyTx({ t: "up" });
     if (pttLatchedRef.current) return; // latched: keep transmitting
     invoke("set_transmit", { on: false }).catch(() => {});
   };
@@ -1812,6 +1870,23 @@ PIN: ${sessionInfo.pin}`);
     sgMode.active ? (
       <ServerShell
         mesh={mesh}
+        audio={{
+          meshConnected: connected,
+          leaveMesh: async () => {
+            await onDisconnect();
+          },
+          micMuted,
+          deafened: deaf,
+          toggleMic,
+          toggleDeaf,
+          transmitting: isTransmitting(tx),
+          latched: tx.latched,
+          pttDown,
+          pttUp,
+          stopTransmit,
+          pushSettings: pushFunkSettings,
+          onFunkChange: setFunkInfo,
+        }}
         pendingLink={sgMode.link}
         onLinkConsumed={sgMode.consumeLink}
         notice={sgMode.notice}
@@ -1906,7 +1981,11 @@ PIN: ${sessionInfo.pin}`);
             <input value={joinInput} onChange={(e) => setJoinInput(e.target.value)} placeholder="https://…/j/abc oder abc" className="mono" spellCheck={false} />
             <label>PIN (6-stellig)</label>
             <input value={joinPin} onChange={(e) => setJoinPin(e.target.value)} inputMode="numeric" maxLength={6} placeholder="123456" />
-            <button className="btn alt" onClick={joinSession} disabled={connecting || !joinInput.trim() || joinPin.trim().length < 6}>
+            <button
+              className="btn alt"
+              onClick={funkChannel !== null ? () => setFunkAsk(true) : joinSession}
+              disabled={connecting || !joinInput.trim() || joinPin.trim().length < 6}
+            >
               {connecting ? "VERBINDE…" : "BEITRETEN"}
             </button>
           </div>
@@ -1951,6 +2030,27 @@ PIN: ${sessionInfo.pin}`);
             </div>
           )}
           {log && <div className="err">{log}</div>}
+          {funkAsk && (
+            <Modal label="Mesh-Raum betreten" onClose={() => setFunkAsk(false)}>
+              <h4>Mesh-Raum betreten</h4>
+              <div className="sg-s sg-s0">Du bist in einem Funk-Kanal. Funk verlassen und Raum betreten?</div>
+              <button
+                type="button"
+                className="btn primary sg-wide"
+                onClick={() => {
+                  setFunkAsk(false);
+                  (funkInfo ? funkInfo.leave() : Promise.resolve()).then(joinSession);
+                }}
+              >
+                Verlassen und betreten
+              </button>
+              <div className="sg-row">
+                <button type="button" className="sg-link" autoFocus onClick={() => setFunkAsk(false)}>
+                  Abbrechen
+                </button>
+              </div>
+            </Modal>
+          )}
           {encFooter}
         </div>
         <button
