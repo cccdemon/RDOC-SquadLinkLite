@@ -16,10 +16,24 @@
 //!   and an older key never outlives a newer one by more than `GRACE`: a
 //!   generation superseded by a newer key message retires as a whole
 //!   `GRACE` later, including keys the ratchet derives in the meantime.
+//!
+//! Whisper targets (slots 1..=9) are always end-to-end and never touch the
+//! channel's keys:
+//! - One send chain per own slot and one receive chain per (sender session,
+//!   slot); a key of one slot opens nothing of another, and the channel key
+//!   opens no whisper (separate keys, separate AAD, separate wrap keys).
+//! - The key exchange happens once per pair of sessions. Its ciphertext is
+//!   cached and rides in the first key message of every slot for that
+//!   recipient, so no slot depends on a message of another one.
+//! - A whisper key message is signed over the slot and the kind (direct,
+//!   announcement, command circle) the server announced; the receiver
+//!   verifies with the kind it was told and takes keys only from an
+//!   announced source.
 
 #![allow(clippy::result_unit_err)] // `Result<(), ()>` is the interface the callers were specified against.
+#![cfg_attr(not(test), allow(dead_code))] // The whisper side is driven by `VoiceCore` from Task 9 on; remove then.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -30,9 +44,10 @@ use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use singularity_protocol::voice::{
-    encode_inner, epoch, epoch_parts, frame_aad, key_sig_payload, Inner, MAX_OPUS_BYTES, TARGET_CHANNEL, WRAPPED_KEY_LEN,
+    encode_inner, epoch, epoch_parts, frame_aad, is_whisper_slot, key_sig_payload, whisper_frame_aad, whisper_key_sig_payload, Inner,
+    MAX_OPUS_BYTES, TARGET_CHANNEL, TARGET_COMMAND, WRAPPED_KEY_LEN,
 };
-use singularity_protocol::{Id, VoiceKeyOut};
+use singularity_protocol::{Id, VoiceKeyOut, WhisperKind};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -139,6 +154,26 @@ fn seal_with(key: &[u8; 32], n: u32, aad: &[u8], msg: &[u8]) -> Option<Vec<u8>> 
 
 fn open_with(key: &[u8; 32], n: u32, aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
     ChaCha20Poly1305::new(Key::from_slice(key)).decrypt(Nonce::from_slice(&nonce(n)), Payload { msg: sealed, aad }).ok()
+}
+
+/// The same for a whisper slot: the payload names slot and kind too.
+fn whisper_wrap_aad(slot: u8, kind: WhisperKind, from_sid: &[u8; 8], to_sid: &[u8; 8], epoch: u32, kem: Option<&[u8]>) -> Option<Vec<u8>> {
+    let mut v = whisper_key_sig_payload(slot, kind, from_sid, to_sid, epoch, kem, &[0u8; WRAPPED_KEY_LEN])?;
+    v.truncate(v.len() - WRAPPED_KEY_LEN);
+    Some(v)
+}
+
+/// Index of a whisper slot (1..=9) in the per-slot tables.
+fn slot_ix(slot: u8) -> Option<usize> {
+    is_whisper_slot(slot).then(|| usize::from(slot) - 1)
+}
+
+const WHISPER_SLOTS: usize = TARGET_COMMAND as usize;
+
+#[cfg(test)]
+thread_local! {
+    /// Counts KEM encapsulations of this thread's rings.
+    static ENCAPSULATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// AAD of a wrapped sender key: everything the key message's signature
@@ -281,6 +316,39 @@ struct RecvChain {
 }
 
 impl RecvChain {
+    /// Ends the chain: every key is erased and nothing at or below the
+    /// highest epoch it ever knew is taken again, so neither an old key
+    /// message nor an old frame can come back through it. A later key
+    /// message of a higher epoch starts it anew.
+    fn close(&mut self) {
+        let top = self.keys.iter().map(|k| k.epoch).chain(self.max_msg_epoch).chain(self.max_used).max();
+        if let Some(top) = top {
+            self.erase_through(top);
+        }
+        self.retire.clear();
+    }
+
+    /// Erases what ran out by `now` and reports the next expiry.
+    fn prune(&mut self, now: Instant, wake: &mut Option<Instant>) {
+        // A retired generation goes entirely below the floor, so its
+        // chain cannot be extended from any key that is left.
+        let retired = self.retire.iter().filter(|(_, at)| now >= *at).map(|(g, _)| epoch(*g, u16::MAX)).max();
+        if let Some(top) = retired {
+            self.erase_through(top);
+        }
+        self.retire.retain(|(_, at)| now < *at);
+        let expired = self.keys.iter().filter(|k| k.expires.is_some_and(|e| now >= e)).map(|k| k.epoch).max();
+        if let Some(top) = expired {
+            self.erase_through(top);
+        }
+        for k in &self.keys {
+            earliest(wake, k.expires);
+        }
+        for (_, at) in &self.retire {
+            earliest(wake, Some(*at));
+        }
+    }
+
     fn below_floor(&self, e: u32) -> bool {
         self.floor.is_some_and(|f| e <= f)
     }
@@ -368,25 +436,116 @@ impl RecvChain {
     }
 }
 
+/// A sender that has me in one of its whisper targets.
+struct Source {
+    /// The kind the server announced; key messages are verified with it.
+    kind: WhisperKind,
+    /// False once the server said the source is gone; the chain stays
+    /// closed so nothing old is accepted if it comes back.
+    active: bool,
+    chain: RecvChain,
+}
+
 /// Everything held for one peer session. Replaced wholesale when the user
 /// shows up with a new session.
 struct PeerState {
     peer: Peer,
+    /// In my channel: its slot-0 frames are opened and it gets my channel
+    /// keys. False for a session known only through a whisper target or
+    /// source.
+    in_channel: bool,
     /// Us → peer, from our encapsulation to the peer's session KEM key.
     send_pair: Option<Secret>,
+    /// The ciphertext `send_pair` came from, kept so every slot's first
+    /// message can carry it without another encapsulation.
+    send_ct: Option<Vec<u8>>,
+    /// Counts the pair keys made for this peer: names the pair a slot has
+    /// sent the ciphertext of.
+    pair_serial: u64,
+    /// The pair whose ciphertext went out in a slot-0 message.
+    chan_ct_serial: Option<u64>,
     /// Peer → us, from the peer's encapsulation to our session KEM key.
     recv_pair: Option<Secret>,
+    /// The ciphertext `recv_pair` came from: the same one again needs no
+    /// decapsulation.
+    recv_ct: Option<Vec<u8>>,
     /// The lowest epoch of ours this peer may be given (`None`: any).
     entry_epoch: Option<u32>,
     /// The peer's channel keys (slot 0).
     chain: RecvChain,
     /// Standard-mode replay windows per server epoch.
     std_windows: Vec<(u32, Window)>,
+    /// The whisper targets of this session I am in, by slot.
+    sources: HashMap<u8, Source>,
 }
 
 impl PeerState {
-    fn new(peer: Peer, entry_epoch: Option<u32>) -> PeerState {
-        PeerState { peer, send_pair: None, recv_pair: None, entry_epoch, chain: RecvChain::default(), std_windows: Vec::new() }
+    fn new(peer: Peer, in_channel: bool, entry_epoch: Option<u32>) -> PeerState {
+        PeerState {
+            peer,
+            in_channel,
+            send_pair: None,
+            send_ct: None,
+            pair_serial: 0,
+            chan_ct_serial: None,
+            recv_pair: None,
+            recv_ct: None,
+            entry_epoch,
+            chain: RecvChain::default(),
+            std_windows: Vec::new(),
+            sources: HashMap::new(),
+        }
+    }
+
+    fn same_session(&self, p: &Peer) -> bool {
+        self.peer.sid == p.sid && self.peer.sign_pub == p.sign_pub && self.peer.kem_pub == p.kem_pub
+    }
+
+    /// The pair key for messages to this peer, made by one encapsulation
+    /// per session pair (or again after it was dropped on purpose).
+    fn ensure_pair(&mut self, my_sid: &[u8; 8]) -> Option<()> {
+        if self.send_pair.is_some() && self.send_ct.is_some() {
+            return Some(());
+        }
+        let (ct, shared) = kem::encapsulate(&self.peer.kem_pub)?;
+        #[cfg(test)]
+        ENCAPSULATIONS.with(|c| c.set(c.get() + 1));
+        self.send_pair = Some(kem::pair_key(&shared, my_sid, &self.peer.sid));
+        self.send_ct = Some(ct);
+        self.pair_serial += 1;
+        Some(())
+    }
+}
+
+/// One recipient of one of my whisper targets.
+struct Recipient {
+    kind: WhisperKind,
+    sid: [u8; 8],
+    /// The lowest epoch of this slot the recipient may be given.
+    entry_epoch: u32,
+    /// The pair whose ciphertext went out in a message of this slot.
+    ct_serial: Option<u64>,
+}
+
+/// The send side of one whisper target.
+#[derive(Default)]
+struct SendChain {
+    send: Option<SendKey>,
+    pending: Option<Pending>,
+    recipients: HashMap<Id, Recipient>,
+}
+
+impl SendChain {
+    /// Makes a pending key the sending key once it is due, or at once if
+    /// the current one is gone or used up.
+    fn advance(&mut self, now: Instant) {
+        let Some(p) = &self.pending else {
+            return;
+        };
+        let usable = self.send.as_ref().is_some_and(|s| !s.exhausted());
+        if !usable || now >= p.since + ROTATE_SEND_DELAY {
+            self.send = self.pending.take().map(|p| p.key);
+        }
     }
 }
 
@@ -416,6 +575,14 @@ pub struct KeyRing {
     wake: Option<Instant>,
     /// The generation or step space ran out: no send key can be made again.
     exhausted: bool,
+    /// My whisper targets, slot 1..=9 at index slot - 1.
+    targets: [Option<SendChain>; WHISPER_SLOTS],
+    /// Last generation used per whisper slot. Never restarts within the
+    /// session, also when a target is cleared and set again: an epoch of a
+    /// slot is used with one key only.
+    target_gens: [u16; WHISPER_SLOTS],
+    /// Members whose direct whisper I do not want.
+    blocked: HashSet<Id>,
 }
 
 impl KeyRing {
@@ -436,6 +603,9 @@ impl KeyRing {
             last_request_rotation: None,
             wake: None,
             exhausted: false,
+            targets: Default::default(),
+            target_gens: [0; WHISPER_SLOTS],
+            blocked: HashSet::new(),
         }
     }
 
@@ -492,17 +662,75 @@ impl KeyRing {
             }
         }
         self.by_index.insert(p.index, p.user_id.clone());
-        let same_session = self.peers.get(&p.user_id).is_some_and(|ps| {
-            ps.peer.sid == p.sid && ps.peer.sign_pub == p.sign_pub && ps.peer.kem_pub == p.kem_pub
-        });
-        if same_session {
+        match self.peers.get(&p.user_id).map(|ps| (ps.same_session(&p), ps.in_channel)) {
+            Some((true, true)) => {
+                if let Some(ps) = self.peers.get_mut(&p.user_id) {
+                    ps.peer.index = p.index;
+                }
+            }
+            // Known as a whisper remote, now also a channel peer: its
+            // session and pair keys stay, the channel key gets its entry.
+            Some((true, false)) => {
+                let entry = self.admit_newcomer();
+                if let Some(ps) = self.peers.get_mut(&p.user_id) {
+                    ps.peer.index = p.index;
+                    ps.in_channel = true;
+                    ps.entry_epoch = entry;
+                }
+            }
+            _ => {
+                let entry = self.admit_newcomer();
+                self.forget_recipient(&p.user_id);
+                self.peers.insert(p.user_id.clone(), PeerState::new(p, true, entry));
+            }
+        }
+    }
+
+    /// Registers a session outside my channel that the server named as a
+    /// recipient of one of my targets or as a source: it can be given
+    /// whisper keys and its whisper frames can be opened, nothing else.
+    /// The same session again only updates the index; a new session of the
+    /// user drops everything held for the old one.
+    pub fn add_remote(&mut self, p: Peer) {
+        if p.user_id == self.me {
+            return;
+        }
+        if let Some(old) = self.peers.get(&p.user_id) {
+            if self.by_index.get(&old.peer.index) == Some(&p.user_id) {
+                self.by_index.remove(&old.peer.index);
+            }
+        }
+        self.by_index.insert(p.index, p.user_id.clone());
+        if self.peers.get(&p.user_id).is_some_and(|ps| ps.same_session(&p)) {
             if let Some(ps) = self.peers.get_mut(&p.user_id) {
                 ps.peer.index = p.index;
             }
             return;
         }
-        let entry = self.admit_newcomer();
-        self.peers.insert(p.user_id.clone(), PeerState::new(p, entry));
+        self.forget_recipient(&p.user_id);
+        self.peers.insert(p.user_id.clone(), PeerState::new(p, false, None));
+    }
+
+    /// Drops a remote session nothing refers to any more. A channel peer
+    /// stays (it leaves through `remove_peer`).
+    pub fn remove_remote(&mut self, sid: &[u8; 8]) {
+        let Some(user) = self.peers.iter().find(|(_, ps)| !ps.in_channel && &ps.peer.sid == sid).map(|(u, _)| u.clone()) else {
+            return;
+        };
+        self.remove_peer(&user);
+    }
+
+    /// Whether a session of this user is known (channel peer or remote).
+    pub fn knows(&self, user_id: &str) -> bool {
+        self.peers.contains_key(user_id)
+    }
+
+    /// The user is gone or has a new session: it is no recipient of any
+    /// target until the server names it again.
+    fn forget_recipient(&mut self, user_id: &str) {
+        for chain in self.targets.iter_mut().flatten() {
+            chain.recipients.remove(user_id);
+        }
     }
 
     /// The entry epoch for a new peer session, stepping our key if it was used.
@@ -528,6 +756,7 @@ impl KeyRing {
     }
 
     pub fn remove_peer(&mut self, user_id: &str) {
+        self.forget_recipient(user_id);
         if let Some(ps) = self.peers.remove(user_id) {
             if self.by_index.get(&ps.peer.index).is_some_and(|u| u == user_id) {
                 self.by_index.remove(&ps.peer.index);
@@ -568,7 +797,7 @@ impl KeyRing {
         };
         self.gen = g;
         let key = SendKey { e2e: true, epoch: epoch(g, 0), key: random_key(), next: 0 };
-        let mut ids: Vec<Id> = self.peers.keys().cloned().collect();
+        let mut ids: Vec<Id> = self.peers.iter().filter(|(_, ps)| ps.in_channel).map(|(id, _)| id.clone()).collect();
         ids.sort();
         let out = ids
             .iter()
@@ -615,7 +844,7 @@ impl KeyRing {
     /// then only be healed by a higher one. The requester gets current and
     /// pending key (ascending), everybody else the pending key.
     pub fn answer_request(&mut self, identity: &Identity, peer: &str, now: Instant) -> Vec<VoiceKeyOut> {
-        if !self.e2e || !self.peers.contains_key(peer) {
+        if !self.e2e || !self.peers.get(peer).is_some_and(|ps| ps.in_channel) {
             return Vec::new();
         }
         self.advance(now);
@@ -637,7 +866,7 @@ impl KeyRing {
     /// epoch below its floor), and whichever it accepts must bring its own
     /// pair key — the last one, which later messages use, is the newest.
     fn keys_for(&mut self, identity: &Identity, peer: &str, fresh: bool) -> Vec<VoiceKeyOut> {
-        let Some(ps) = self.peers.get_mut(peer) else {
+        let Some(ps) = self.peers.get_mut(peer).filter(|ps| ps.in_channel) else {
             return Vec::new();
         };
         [self.send.as_ref(), self.pending.as_ref().map(|p| &p.key)]
@@ -712,7 +941,8 @@ impl KeyRing {
     pub fn open(&mut self, speaker_index: u16, inner: &Inner, now: Instant) -> Result<(Id, Vec<u8>), OpenError> {
         self.prune(now);
         let user = self.by_index.get(&speaker_index).ok_or(OpenError::Bad)?;
-        let ps = self.peers.get_mut(user).ok_or(OpenError::Bad)?;
+        // A session outside the channel has no say in it.
+        let ps = self.peers.get_mut(user).filter(|ps| ps.in_channel).ok_or(OpenError::Bad)?;
         let aad = frame_aad(&self.channel_id, &ps.peer.user_id, &ps.peer.sid, inner.e2e, inner.epoch);
         let opus = if inner.e2e {
             open_e2e(&mut ps.chain, inner, &aad, now, &mut self.wake)?
@@ -736,53 +966,334 @@ impl KeyRing {
     /// the sender's later messages (which use it) still decrypt.
     pub fn on_key(&mut self, from: &str, epoch: u32, kem: Option<&[u8]>, wrapped: &[u8], sig: &[u8], now: Instant) -> Result<(), ()> {
         self.prune(now);
-        let ps = self.peers.get_mut(from).ok_or(())?;
+        let ps = self.peers.get_mut(from).filter(|ps| ps.in_channel).ok_or(())?;
         let from_sid = ps.peer.sid;
         // `None` also for a kem or wrapped of the wrong length.
         let payload = key_sig_payload(&self.channel_id, &from_sid, &self.my_sid, epoch, kem, wrapped).ok_or(())?;
         if !identity::verify(&ps.peer.sign_pub, &payload, sig) {
             return Err(());
         }
-        if ps.chain.below_floor(epoch) {
-            return Err(());
-        }
-        let stale = ps.chain.max_msg_epoch.is_some_and(|m| epoch <= m);
-        // A stale message only ever carries a pair key over, and only for
-        // the newest epoch: an older one's late answer would set back the
-        // pair key the sender's later messages use.
-        if stale && (kem.is_none() || ps.chain.max_msg_epoch != Some(epoch)) {
-            return Err(());
-        }
-        let fresh_pair = match kem {
-            Some(ct) => {
-                let shared = self.kem.decapsulate(ct).ok_or(())?;
-                Some(kem::pair_key(&shared, &from_sid, &self.my_sid))
-            }
-            None => None,
-        };
-        let pair = fresh_pair.as_ref().or(ps.recv_pair.as_ref()).ok_or(())?;
         let aad = wrap_aad(&self.channel_id, &from_sid, &self.my_sid, epoch, kem).ok_or(())?;
-        let key = open_wrapped(&kem::wrap_key(pair, TARGET_CHANNEL), epoch, &aad, wrapped).ok_or(())?;
-        if stale {
-            let held = ps.chain.keys.iter().find(|k| k.epoch == epoch).ok_or(())?;
-            if !bool::from(held.key.as_slice().ct_eq(key.as_slice())) {
-                return Err(());
+        accept_key(&self.kem, &self.my_sid, ps, TARGET_CHANNEL, epoch, kem, wrapped, &aad, now, &mut self.wake)
+    }
+
+    /// A relayed key message of any slot. Slot 0 is [`KeyRing::on_key`].
+    /// A whisper key is taken only from an announced, active source of
+    /// that slot, verified with the kind the server announced for it (a
+    /// key signed for another kind or another slot fails the signature),
+    /// and never as a direct whisper from a blocked member. Epoch rules,
+    /// replay window and grace are those of the channel, per (sender,
+    /// slot). Nothing is stored unless every check passes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_key_from(&mut self, from: &str, slot: u8, epoch: u32, kem: Option<&[u8]>, wrapped: &[u8], sig: &[u8], now: Instant) -> Result<(), ()> {
+        if slot == TARGET_CHANNEL {
+            return self.on_key(from, epoch, kem, wrapped, sig, now);
+        }
+        if !is_whisper_slot(slot) {
+            return Err(());
+        }
+        self.prune(now);
+        let ps = self.peers.get_mut(from).ok_or(())?;
+        let kind = ps.sources.get(&slot).filter(|s| s.active).map(|s| s.kind).ok_or(())?;
+        if kind == WhisperKind::Direct && self.blocked.contains(from) {
+            return Err(());
+        }
+        let from_sid = ps.peer.sid;
+        let payload = whisper_key_sig_payload(slot, kind, &from_sid, &self.my_sid, epoch, kem, wrapped).ok_or(())?;
+        if !identity::verify(&ps.peer.sign_pub, &payload, sig) {
+            return Err(());
+        }
+        let aad = whisper_wrap_aad(slot, kind, &from_sid, &self.my_sid, epoch, kem).ok_or(())?;
+        accept_key(&self.kem, &self.my_sid, ps, slot, epoch, kem, wrapped, &aad, now, &mut self.wake)
+    }
+
+    // --- whisper targets: send side ---
+
+    /// Sets or replaces the recipients of my target `slot` and starts a
+    /// fresh random key in a new generation for all of them; whatever the
+    /// slot held before is gone. Members without a known session are left
+    /// out (register them with `add_remote` first). Returns the key
+    /// messages, sorted by recipient.
+    pub fn target_set(&mut self, identity: &Identity, slot: u8, members: &[(Id, WhisperKind)], _now: Instant) -> Vec<VoiceKeyOut> {
+        let Some(ix) = slot_ix(slot) else {
+            return Vec::new();
+        };
+        let mut chain = SendChain::default();
+        let Some(g) = self.target_gens[ix].checked_add(1) else {
+            // The slot's generations are used up: it stays silent.
+            self.targets[ix] = Some(chain);
+            return Vec::new();
+        };
+        self.target_gens[ix] = g;
+        let key = SendKey { e2e: true, epoch: epoch(g, 0), key: random_key(), next: 0 };
+        let mut members: Vec<&(Id, WhisperKind)> = members.iter().filter(|(u, _)| *u != self.me).collect();
+        members.sort_by(|a, b| a.0.cmp(&b.0));
+        members.dedup_by(|a, b| a.0 == b.0);
+        let mut out = Vec::new();
+        for (user, kind) in members {
+            let Some(ps) = self.peers.get_mut(user) else {
+                continue;
+            };
+            let mut r = Recipient { kind: *kind, sid: ps.peer.sid, entry_epoch: key.epoch, ct_serial: None };
+            out.extend(whisper_message(&self.my_sid, identity, slot, &key, ps, &mut r, false));
+            chain.recipients.insert(user.clone(), r);
+        }
+        chain.send = Some(key);
+        self.targets[ix] = Some(chain);
+        out
+    }
+
+    /// Deletes my target `slot`. Its generation counter stays.
+    pub fn target_clear(&mut self, slot: u8) {
+        if let Some(ix) = slot_ix(slot) {
+            self.targets[ix] = None;
+        }
+    }
+
+    /// The server named `user` as a recipient of `slot` (new, again, or
+    /// with another kind). A new recipient never gets a key that sealed
+    /// frames before it came, nor one it may have seen and closed: the
+    /// slot's key is ratcheted one step first and that key alone is sent
+    /// (the others follow by ratchet). A recipient whose kind changed needs
+    /// keys signed for the new kind: a fresh generation for everyone.
+    pub fn target_peer(&mut self, identity: &Identity, slot: u8, user: &str, kind: WhisperKind, now: Instant) -> Vec<VoiceKeyOut> {
+        let Some(ix) = slot_ix(slot) else {
+            return Vec::new();
+        };
+        if user == self.me {
+            return Vec::new();
+        }
+        let (Some(chain), Some(ps)) = (self.targets[ix].as_mut(), self.peers.get(user)) else {
+            return Vec::new();
+        };
+        chain.advance(now);
+        let sid = ps.peer.sid;
+        match chain.recipients.get_mut(user) {
+            Some(r) if r.sid == sid && r.kind == kind => return self.target_keys(identity, slot, user, false),
+            Some(r) if r.sid == sid => {
+                r.kind = kind;
+                return self.target_rotate(identity, slot, now);
             }
-            ps.recv_pair = fresh_pair;
-            return Ok(());
+            _ => {}
         }
-        if fresh_pair.is_some() {
-            ps.recv_pair = fresh_pair;
+        // Step the key for the newcomer.
+        let entry = match chain.send.as_ref() {
+            None => None,
+            Some(cur) => {
+                let (g, s) = epoch_parts(cur.epoch);
+                match s.checked_add(1) {
+                    Some(next) => {
+                        let stepped = SendKey { e2e: true, epoch: epoch(g, next), key: ratchet(&cur.key), next: 0 };
+                        let e = stepped.epoch;
+                        chain.send = Some(stepped);
+                        Some(e)
+                    }
+                    None => None,
+                }
+            }
+        };
+        match entry {
+            Some(entry_epoch) => {
+                chain.recipients.insert(user.to_string(), Recipient { kind, sid, entry_epoch, ct_serial: None });
+                self.target_keys(identity, slot, user, false)
+            }
+            // No key to step (none yet, or its steps are used up): a fresh
+            // generation, which the newcomer may have like everyone else.
+            None => {
+                chain.recipients.insert(user.to_string(), Recipient { kind, sid, entry_epoch: 0, ct_serial: None });
+                self.target_rotate(identity, slot, now)
+            }
         }
-        ps.chain.max_msg_epoch = Some(epoch);
-        // A newer generation retires the older ones as a whole, whether or
-        // not the sender has spoken with it yet.
-        ps.chain.retire_below(gen_of(epoch), now, &mut self.wake);
-        match ps.chain.keys.iter_mut().find(|k| k.epoch == epoch) {
-            Some(k) => k.key = key,
-            None => ps.chain.store(RecvKey { epoch, key, window: Window::default(), expires: None }, now, &mut self.wake),
+    }
+
+    /// `user` is no recipient of `slot` any more. The caller rotates the
+    /// slot's key (`target_rotate`) after its debounce.
+    pub fn target_peer_gone(&mut self, slot: u8, user: &str) {
+        if let Some(chain) = slot_ix(slot).and_then(|ix| self.targets[ix].as_mut()) {
+            chain.recipients.remove(user);
         }
-        Ok(())
+    }
+
+    /// A fresh random key in the slot's next generation for every current
+    /// recipient: what a recipient that left cannot open. It becomes the
+    /// sending key at once if there is no usable one, else
+    /// `ROTATE_SEND_DELAY` later. Without a generation left the slot stops
+    /// sending.
+    pub fn target_rotate(&mut self, identity: &Identity, slot: u8, now: Instant) -> Vec<VoiceKeyOut> {
+        let Some(ix) = slot_ix(slot) else {
+            return Vec::new();
+        };
+        let Some(chain) = self.targets[ix].as_mut() else {
+            return Vec::new();
+        };
+        chain.advance(now);
+        let Some(g) = self.target_gens[ix].checked_add(1) else {
+            chain.send = None;
+            chain.pending = None;
+            return Vec::new();
+        };
+        self.target_gens[ix] = g;
+        let key = SendKey { e2e: true, epoch: epoch(g, 0), key: random_key(), next: 0 };
+        let mut ids: Vec<Id> = chain.recipients.keys().cloned().collect();
+        ids.sort();
+        let mut out = Vec::new();
+        for id in ids {
+            let (Some(ps), Some(r)) = (self.peers.get_mut(&id), chain.recipients.get_mut(&id)) else {
+                continue;
+            };
+            out.extend(whisper_message(&self.my_sid, identity, slot, &key, ps, r, false));
+        }
+        if chain.send.as_ref().is_none_or(SendKey::exhausted) {
+            chain.send = Some(key);
+            chain.pending = None;
+        } else {
+            let since = chain.pending.as_ref().map_or(now, |p| p.since);
+            chain.pending = Some(Pending { key, since });
+        }
+        out
+    }
+
+    /// Answer to a key request of a recipient of `slot`: the current key
+    /// (and a pending one), each carrying the pair's ciphertext again, so a
+    /// first message the recipient never got cannot leave it deaf. No new
+    /// encapsulation. Nothing for anyone who is not a recipient.
+    pub fn target_key_for(&mut self, identity: &Identity, slot: u8, user: &str, now: Instant) -> Vec<VoiceKeyOut> {
+        if let Some(chain) = slot_ix(slot).and_then(|ix| self.targets[ix].as_mut()) {
+            chain.advance(now);
+        }
+        self.target_keys(identity, slot, user, true)
+    }
+
+    /// Current and pending key of `slot` for one recipient.
+    fn target_keys(&mut self, identity: &Identity, slot: u8, user: &str, with_ct: bool) -> Vec<VoiceKeyOut> {
+        let Some(chain) = slot_ix(slot).and_then(|ix| self.targets[ix].as_mut()) else {
+            return Vec::new();
+        };
+        let (Some(ps), Some(r)) = (self.peers.get_mut(user), chain.recipients.get_mut(user)) else {
+            return Vec::new();
+        };
+        if ps.peer.sid != r.sid {
+            return Vec::new();
+        }
+        [chain.send.as_ref(), chain.pending.as_ref().map(|p| &p.key)]
+            .into_iter()
+            .flatten()
+            .filter_map(|k| whisper_message(&self.my_sid, identity, slot, k, ps, r, with_ct))
+            .collect()
+    }
+
+    /// Who my target `slot` reaches as far as this ring knows, sorted.
+    /// Empty without such a target.
+    pub fn target_recipients(&self, slot: u8) -> Vec<(Id, WhisperKind)> {
+        let Some(chain) = slot_ix(slot).and_then(|ix| self.targets[ix].as_ref()) else {
+            return Vec::new();
+        };
+        let mut v: Vec<(Id, WhisperKind)> = chain.recipients.iter().map(|(u, r)| (u.clone(), r.kind)).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// Seals one Opus frame for `slot` and appends the inner frame. Slot 0
+    /// is [`KeyRing::seal`]. A whisper frame is always end-to-end, under
+    /// the slot's own key and AAD. `None` (nothing appended) without such
+    /// a target, without a recipient, or without a usable key: the caller
+    /// then sends nothing, and never the channel instead.
+    pub fn seal_to(&mut self, slot: u8, opus: &[u8], out: &mut Vec<u8>, now: Instant) -> Option<()> {
+        if slot == TARGET_CHANNEL {
+            return self.seal(opus, out, now);
+        }
+        if opus.len() > MAX_OPUS_BYTES {
+            return None;
+        }
+        let chain = self.targets[slot_ix(slot)?].as_mut()?;
+        if chain.recipients.is_empty() {
+            return None;
+        }
+        chain.advance(now);
+        let s = chain.send.as_mut()?;
+        let counter = u32::try_from(s.next).ok()?;
+        // Consumed before sealing: no path can hand out this counter again.
+        s.next += 1;
+        let aad = whisper_frame_aad(&self.me, &self.my_sid, slot, s.epoch);
+        let sealed = seal_with(&s.key, counter, &aad, opus)?;
+        encode_inner(&Inner { e2e: true, epoch: s.epoch, counter, sealed: &sealed }, out);
+        Some(())
+    }
+
+    // --- whisper targets: receive side ---
+
+    /// The server announced `user` as a source: I am in its target `slot`
+    /// with `kind`. Needs a known session of the user (`add_peer` or
+    /// `add_remote`); ignored otherwise. A source that changes its kind
+    /// starts over: nothing signed for the old kind opens anything.
+    pub fn source_set(&mut self, user: &str, slot: u8, kind: WhisperKind) {
+        if !is_whisper_slot(slot) {
+            return;
+        }
+        let Some(ps) = self.peers.get_mut(user) else {
+            return;
+        };
+        match ps.sources.get_mut(&slot) {
+            Some(s) => {
+                if s.kind != kind {
+                    s.chain.close();
+                    s.kind = kind;
+                }
+                s.active = true;
+            }
+            None => {
+                ps.sources.insert(slot, Source { kind, active: true, chain: RecvChain::default() });
+            }
+        }
+    }
+
+    /// The source is gone: its keys are erased at once and its frames no
+    /// longer open.
+    pub fn source_gone(&mut self, user: &str, slot: u8, _now: Instant) {
+        if let Some(s) = self.peers.get_mut(user).and_then(|ps| ps.sources.get_mut(&slot)) {
+            s.active = false;
+            s.chain.close();
+        }
+    }
+
+    /// Blocks or allows the direct whisper of `user`. Blocking erases the
+    /// keys of its direct sources at once; announcements and the command
+    /// circle are not affected.
+    pub fn set_blocked(&mut self, user: &str, on: bool) {
+        if !on {
+            self.blocked.remove(user);
+            return;
+        }
+        self.blocked.insert(user.to_string());
+        if let Some(ps) = self.peers.get_mut(user) {
+            for s in ps.sources.values_mut().filter(|s| s.kind == WhisperKind::Direct) {
+                s.chain.close();
+            }
+        }
+    }
+
+    /// Opens a frame of any slot. Slot 0 is [`KeyRing::open`]. A whisper
+    /// frame must carry the end-to-end flag and come from an announced,
+    /// active source of that slot (not a blocked direct one); it is opened
+    /// with that source's keys only, never with a channel key or a server
+    /// secret.
+    pub fn open_from(&mut self, speaker_index: u16, slot: u8, inner: &Inner, now: Instant) -> Result<(Id, Vec<u8>), OpenError> {
+        if slot == TARGET_CHANNEL {
+            return self.open(speaker_index, inner, now);
+        }
+        if !is_whisper_slot(slot) || !inner.e2e {
+            return Err(OpenError::Bad);
+        }
+        self.prune(now);
+        let user = self.by_index.get(&speaker_index).ok_or(OpenError::Bad)?;
+        let ps = self.peers.get_mut(user).ok_or(OpenError::Bad)?;
+        let src = ps.sources.get_mut(&slot).filter(|s| s.active).ok_or(OpenError::Bad)?;
+        if src.kind == WhisperKind::Direct && self.blocked.contains(user) {
+            return Err(OpenError::Bad);
+        }
+        let aad = whisper_frame_aad(&ps.peer.user_id, &ps.peer.sid, slot, inner.epoch);
+        let opus = open_e2e(&mut src.chain, inner, &aad, now, &mut self.wake)?;
+        Ok((ps.peer.user_id.clone(), opus))
     }
 
     /// A member left the channel. Every remaining sender must rotate; every
@@ -835,24 +1346,11 @@ impl KeyRing {
             earliest(&mut wake, s.expires);
         }
         for ps in self.peers.values_mut() {
-            // A retired generation goes entirely below the floor, so its
-            // chain cannot be extended from any key that is left.
-            let retired = ps.chain.retire.iter().filter(|(_, at)| now >= *at).map(|(g, _)| epoch(*g, u16::MAX)).max();
-            if let Some(top) = retired {
-                ps.chain.erase_through(top);
-            }
-            ps.chain.retire.retain(|(_, at)| now < *at);
-            let expired = ps.chain.keys.iter().filter(|k| k.expires.is_some_and(|e| now >= e)).map(|k| k.epoch).max();
-            if let Some(top) = expired {
-                ps.chain.erase_through(top);
+            ps.chain.prune(now, &mut wake);
+            for s in ps.sources.values_mut() {
+                s.chain.prune(now, &mut wake);
             }
             ps.std_windows.retain(|(e, _)| live.contains(e));
-            for k in &ps.chain.keys {
-                earliest(&mut wake, k.expires);
-            }
-            for (_, at) in &ps.chain.retire {
-                earliest(&mut wake, Some(*at));
-            }
         }
         self.wake = wake;
     }
@@ -892,21 +1390,16 @@ fn wrap_key(channel_id: &str, my_sid: &[u8; 8], identity: &Identity, send: &Send
     if ps.entry_epoch.is_some_and(|e| send.epoch < e) {
         return None;
     }
-    let (kem_ct, fresh_pair) = match ps.send_pair {
-        Some(_) => (None, None),
-        None => {
-            let (ct, shared) = kem::encapsulate(&ps.peer.kem_pub)?;
-            (Some(ct), Some(kem::pair_key(&shared, my_sid, &ps.peer.sid)))
-        }
-    };
-    let pair = fresh_pair.as_ref().or(ps.send_pair.as_ref())?;
+    ps.ensure_pair(my_sid)?;
+    // The ciphertext goes along until a message of this slot has carried
+    // the pair in use (also when a whisper slot made the pair first).
+    let kem_ct = if ps.chan_ct_serial == Some(ps.pair_serial) { None } else { ps.send_ct.clone() };
+    let pair = ps.send_pair.as_ref()?;
     let aad = wrap_aad(channel_id, my_sid, &ps.peer.sid, send.epoch, kem_ct.as_deref())?;
     let wrapped = seal_with(&kem::wrap_key(pair, TARGET_CHANNEL), send.epoch, &aad, send.key.as_slice())?;
     let payload = key_sig_payload(channel_id, my_sid, &ps.peer.sid, send.epoch, kem_ct.as_deref(), &wrapped)?;
     let sig = identity.sign(&payload);
-    if fresh_pair.is_some() {
-        ps.send_pair = fresh_pair;
-    }
+    ps.chan_ct_serial = Some(ps.pair_serial);
     Some(VoiceKeyOut {
         to: ps.peer.user_id.clone(),
         slot: TARGET_CHANNEL,
@@ -915,6 +1408,110 @@ fn wrap_key(channel_id: &str, my_sid: &[u8; 8], identity: &Identity, send: &Send
         wrapped: B64.encode(&wrapped),
         sig: B64.encode(sig),
     })
+}
+
+/// The key message carrying a whisper slot's `send` to one recipient, or
+/// `None` if that key is older than the recipient's entry. The wrap key is
+/// the slot's own (`kem::wrap_key`), so the epoch nonce of one slot never
+/// meets that of another under one key. `with_ct` forces the pair's
+/// ciphertext into the message; otherwise it rides in the slot's first
+/// message for the pair in use.
+fn whisper_message(
+    my_sid: &[u8; 8],
+    identity: &Identity,
+    slot: u8,
+    send: &SendKey,
+    ps: &mut PeerState,
+    r: &mut Recipient,
+    with_ct: bool,
+) -> Option<VoiceKeyOut> {
+    if send.epoch < r.entry_epoch || ps.peer.sid != r.sid {
+        return None;
+    }
+    ps.ensure_pair(my_sid)?;
+    let kem_ct = if with_ct || r.ct_serial != Some(ps.pair_serial) { ps.send_ct.clone() } else { None };
+    let pair = ps.send_pair.as_ref()?;
+    let aad = whisper_wrap_aad(slot, r.kind, my_sid, &ps.peer.sid, send.epoch, kem_ct.as_deref())?;
+    let wrapped = seal_with(&kem::wrap_key(pair, slot), send.epoch, &aad, send.key.as_slice())?;
+    let payload = whisper_key_sig_payload(slot, r.kind, my_sid, &ps.peer.sid, send.epoch, kem_ct.as_deref(), &wrapped)?;
+    let sig = identity.sign(&payload);
+    r.ct_serial = Some(ps.pair_serial);
+    Some(VoiceKeyOut {
+        to: ps.peer.user_id.clone(),
+        slot,
+        epoch: send.epoch,
+        kem: kem_ct.map(|c| B64.encode(c)),
+        wrapped: B64.encode(&wrapped),
+        sig: B64.encode(sig),
+    })
+}
+
+/// The part of taking a key message that is the same for every slot, after
+/// its signature has been verified: not at or below an erased epoch, epoch
+/// strictly above every epoch this sender session sent by message for this
+/// slot, then the wrapped key. Nothing is stored unless every check passes.
+///
+/// One exception to the epoch rule: a message for the newest epoch of the
+/// chain, with a `kem` and exactly the key held, is a key-request answer
+/// that crossed the original. Only its pair key is taken over.
+///
+/// A ciphertext equal to the one the held pair key came from is not
+/// decapsulated again.
+#[allow(clippy::too_many_arguments)]
+fn accept_key(
+    session_kem: &SessionKem,
+    my_sid: &[u8; 8],
+    ps: &mut PeerState,
+    slot: u8,
+    epoch: u32,
+    kem: Option<&[u8]>,
+    wrapped: &[u8],
+    aad: &[u8],
+    now: Instant,
+    wake: &mut Option<Instant>,
+) -> Result<(), ()> {
+    let from_sid = ps.peer.sid;
+    let chain = if slot == TARGET_CHANNEL { &mut ps.chain } else { &mut ps.sources.get_mut(&slot).ok_or(())?.chain };
+    if chain.below_floor(epoch) {
+        return Err(());
+    }
+    let stale = chain.max_msg_epoch.is_some_and(|m| epoch <= m);
+    // A stale message only ever carries a pair key over, and only for
+    // the newest epoch: an older one's late answer would set back the
+    // pair key the sender's later messages use.
+    if stale && (kem.is_none() || chain.max_msg_epoch != Some(epoch)) {
+        return Err(());
+    }
+    let fresh_pair = match kem {
+        Some(ct) if ps.recv_ct.as_deref() == Some(ct) && ps.recv_pair.is_some() => None,
+        Some(ct) => {
+            let shared = session_kem.decapsulate(ct).ok_or(())?;
+            Some((kem::pair_key(&shared, &from_sid, my_sid), ct.to_vec()))
+        }
+        None => None,
+    };
+    let pair = fresh_pair.as_ref().map(|(p, _)| p).or(ps.recv_pair.as_ref()).ok_or(())?;
+    let key = open_wrapped(&kem::wrap_key(pair, slot), epoch, aad, wrapped).ok_or(())?;
+    if stale {
+        let held = chain.keys.iter().find(|k| k.epoch == epoch).ok_or(())?;
+        if !bool::from(held.key.as_slice().ct_eq(key.as_slice())) {
+            return Err(());
+        }
+    } else {
+        chain.max_msg_epoch = Some(epoch);
+        // A newer generation retires the older ones as a whole, whether or
+        // not the sender has spoken with it yet.
+        chain.retire_below(gen_of(epoch), now, wake);
+        match chain.keys.iter_mut().find(|k| k.epoch == epoch) {
+            Some(k) => k.key = key,
+            None => chain.store(RecvKey { epoch, key, window: Window::default(), expires: None }, now, wake),
+        }
+    }
+    if let Some((pair, ct)) = fresh_pair {
+        ps.recv_pair = Some(pair);
+        ps.recv_ct = Some(ct);
+    }
+    Ok(())
 }
 
 fn open_wrapped(pair: &[u8; 32], epoch: u32, aad: &[u8], wrapped: &[u8]) -> Option<Secret> {
@@ -2116,7 +2713,7 @@ mod tests {
     }
 
     fn lone_peer() -> PeerState {
-        PeerState::new(Peer { user_id: "p".into(), index: 1, sid: [1; 8], sign_pub: [0; 32], kem_pub: Vec::new() }, None)
+        PeerState::new(Peer { user_id: "p".into(), index: 1, sid: [1; 8], sign_pub: [0; 32], kem_pub: Vec::new() }, true, None)
     }
 
     fn recv_key(ep: u32) -> RecvKey {
@@ -2260,5 +2857,631 @@ mod tests {
         assert!(a.ring.answer_request(&a.id, "b", t).is_empty());
         let mut e = ring("e", true);
         assert!(e.ring.answer_request(&e.id, "b", t).is_empty(), "no send key, unknown peer");
+    }
+
+    // ------------------------------------------------------------ whispers
+
+    use WhisperKind::{Announce, Command, Direct};
+
+    fn link_remote(a: &mut M, b: &mut M) {
+        a.ring.add_remote(peer(b));
+        b.ring.add_remote(peer(a));
+    }
+
+    fn to_slot(to: &mut M, from: &M, slot: u8, m: &Msg, now: Instant) -> Result<(), ()> {
+        to.ring.on_key_from(from.name, slot, m.epoch, m.kem.as_deref(), &m.wrapped, &m.sig, now)
+    }
+
+    /// Feeds the whisper key messages addressed to `to`, each into the slot
+    /// it names; every one must be accepted. Returns how many there were.
+    fn wdeliver(msgs: &[VoiceKeyOut], from: &M, to: &mut M, now: Instant) -> usize {
+        let mine: Vec<&VoiceKeyOut> = msgs.iter().filter(|m| m.to == to.name).collect();
+        assert!(!mine.is_empty(), "no message for {}", to.name);
+        for m in &mine {
+            assert_eq!(to_slot(to, from, m.slot, &decode(m), now), Ok(()), "slot {} {} -> {} rejected", m.slot, from.name, to.name);
+        }
+        mine.len()
+    }
+
+    fn wseal(m: &mut M, slot: u8, opus: &[u8], now: Instant) -> Vec<u8> {
+        let mut out = Vec::new();
+        m.ring.seal_to(slot, opus, &mut out, now).expect("a key for the slot");
+        out
+    }
+
+    fn wopen(to: &mut M, from: &M, slot: u8, frame: &[u8], now: Instant) -> Result<(Id, Vec<u8>), OpenError> {
+        to.ring.open_from(from.index, slot, &inner(frame), now)
+    }
+
+    fn silent(m: &mut M, slot: u8, now: Instant) -> bool {
+        let mut out = Vec::new();
+        m.ring.seal_to(slot, b"x", &mut out, now).is_none() && out.is_empty()
+    }
+
+    fn to(user: &str, kind: WhisperKind) -> (Id, WhisperKind) {
+        (user.to_string(), kind)
+    }
+
+    /// `a` whispers to `b` on `slot`: both know each other as remotes, the
+    /// source is announced and the keys delivered.
+    fn whisper_pair(a: &mut M, b: &mut M, slot: u8, kind: WhisperKind, now: Instant) {
+        link_remote(a, b);
+        b.ring.source_set(a.name, slot, kind);
+        let msgs = a.ring.target_set(&a.id, slot, &[to(b.name, kind)], now);
+        wdeliver(&msgs, a, b, now);
+    }
+
+    #[test]
+    fn whisper_round_trip_between_two_rings() {
+        let t = Instant::now();
+        // Both sit in standard channels: a whisper does not care.
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        link_remote(&mut a, &mut b);
+        b.ring.source_set("a", 1, Direct);
+        let msgs = a.ring.target_set(&a.id, 1, &[to("b", Direct), to("a", Direct), to("ghost", Direct)], t);
+        assert_eq!(msgs.len(), 1, "not to myself, not to an unknown session");
+        assert_eq!((msgs[0].to.as_str(), msgs[0].slot), ("b", 1));
+        assert!(msgs[0].kem.is_some(), "the first message brings the key exchange");
+        assert_eq!(a.ring.target_recipients(1), vec![to("b", Direct)]);
+        wdeliver(&msgs, &a, &mut b, t);
+        let frame = wseal(&mut a, 1, b"hallo", t);
+        assert!(inner(&frame).e2e, "a whisper frame is always end-to-end");
+        assert_eq!(wopen(&mut b, &a, 1, &frame, t), heard(&a, b"hallo"));
+        assert_eq!(wopen(&mut b, &a, 1, &frame, t), Err(OpenError::Replay));
+        // One direction only: the listener has no target of its own.
+        assert!(silent(&mut b, 1, t));
+        // Nothing of this is a channel key.
+        assert!(cannot_seal(&mut a, t));
+        assert_eq!(open(&mut b, &a, &frame, t), Err(OpenError::Bad), "a remote has no say in my channel");
+        // No target, no recipient, a slot that does not exist: silent, never the channel.
+        assert!(silent(&mut a, 2, t) && silent(&mut a, 10, t));
+        a.ring.target_peer_gone(1, "b");
+        assert!(silent(&mut a, 1, t), "a target without recipients sends nothing");
+        a.ring.target_clear(1);
+        assert!(silent(&mut a, 1, t) && a.ring.target_recipients(1).is_empty());
+    }
+
+    #[test]
+    fn a_key_for_slot_a_does_not_open_slot_b() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        whisper_pair(&mut a, &mut b, 1, Direct, t);
+        b.ring.source_set("a", 2, Direct);
+        let two = a.ring.target_set(&a.id, 2, &[to("b", Direct)], t);
+        // Slot 2's key message presented as slot 1, and slot 1's frame as slot 2.
+        let one = wseal(&mut a, 1, b"eins", t);
+        assert_eq!(wopen(&mut b, &a, 2, &one, t), Err(OpenError::NoKey), "slot 2 has no key yet");
+        assert_eq!(to_slot(&mut b, &a, 1, &decode(&two[0]), t), Err(()), "signed for slot 2");
+        wdeliver(&two, &a, &mut b, t);
+        // Both slots are at the same epoch now, each with its own key.
+        let two_frame = wseal(&mut a, 2, b"zwei", t);
+        assert_eq!(inner(&one).epoch, inner(&two_frame).epoch);
+        assert_eq!(wopen(&mut b, &a, 2, &one, t), Err(OpenError::Bad));
+        assert_eq!(wopen(&mut b, &a, 1, &two_frame, t), Err(OpenError::Bad));
+        assert_eq!(wopen(&mut b, &a, 1, &one, t), heard(&a, b"eins"));
+        assert_eq!(wopen(&mut b, &a, 2, &two_frame, t), heard(&a, b"zwei"));
+    }
+
+    #[test]
+    fn the_channel_key_never_opens_a_whisper_and_back() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        let chan = a.ring.rotate_fresh(&a.id, t);
+        deliver(&chan, &a, &mut b, t);
+        b.ring.source_set("a", 1, Announce);
+        let whisper = a.ring.target_set(&a.id, 1, &[to("b", Announce)], t);
+        // Key messages do not cross between the channel and a slot.
+        assert_eq!(on(&mut b, &a, &decode(&whisper[0]), t), Err(()), "a whisper key is no channel key");
+        assert_eq!(to_slot(&mut b, &a, 1, &decode(&chan[0]), t), Err(()), "a channel key is no whisper key");
+        wdeliver(&whisper, &a, &mut b, t);
+        // Frames neither.
+        let chan_frame = seal(&mut a, b"kanal", t);
+        let whisper_frame = wseal(&mut a, 1, b"leise", t);
+        assert_eq!(wopen(&mut b, &a, 1, &chan_frame, t), Err(OpenError::Bad));
+        assert_eq!(open(&mut b, &a, &whisper_frame, t), Err(OpenError::Bad));
+        // A whisper-shaped frame sealed with the channel key does not open.
+        let chan_key = Zeroizing::new(*a.ring.send.as_ref().unwrap().key);
+        let ep = inner(&whisper_frame).epoch;
+        let aad = whisper_frame_aad("a", &a.sid, 1, ep);
+        let sealed = seal_with(&chan_key, 7, &aad, b"faelschung").unwrap();
+        let mut forged = Vec::new();
+        encode_inner(&Inner { e2e: true, epoch: ep, counter: 7, sealed: &sealed }, &mut forged);
+        assert_eq!(wopen(&mut b, &a, 1, &forged, t), Err(OpenError::Bad));
+        // And a channel-shaped frame sealed with the whisper key does not either.
+        let whisper_key = Zeroizing::new(*a.ring.targets[0].as_ref().unwrap().send.as_ref().unwrap().key);
+        let forged = forge(&whisper_key, &a, inner(&chan_frame).epoch, 9, b"faelschung");
+        assert_eq!(open(&mut b, &a, &forged, t), Err(OpenError::Bad));
+        // The genuine ones still open.
+        assert_eq!(open(&mut b, &a, &chan_frame, t), heard(&a, b"kanal"));
+        assert_eq!(wopen(&mut b, &a, 1, &whisper_frame, t), heard(&a, b"leise"));
+    }
+
+    #[test]
+    fn whisper_frame_without_the_e2e_flag_is_refused() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        whisper_pair(&mut a, &mut b, 3, Direct, t);
+        let frame = wseal(&mut a, 3, b"hallo", t);
+        let i = inner(&frame);
+        let mut cleared = Vec::new();
+        encode_inner(&Inner { e2e: false, epoch: i.epoch, counter: i.counter, sealed: i.sealed }, &mut cleared);
+        assert_eq!(wopen(&mut b, &a, 3, &cleared, t), Err(OpenError::Bad));
+        // Refused before any key was tried: the genuine frame is not a replay.
+        assert_eq!(wopen(&mut b, &a, 3, &frame, t), heard(&a, b"hallo"));
+    }
+
+    #[test]
+    fn a_forged_key_message_is_rejected() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        let mallory = Identity::generate();
+        link_remote(&mut a, &mut b);
+        b.ring.source_set("a", 1, Direct);
+        b.ring.source_set("a", 2, Direct);
+        let good = decode(&a.ring.target_set(&a.id, 1, &[to("b", Direct)], t)[0]);
+        // The same fields, signed by somebody else.
+        let payload = whisper_key_sig_payload(1, Direct, &a.sid, &b.sid, good.epoch, good.kem.as_deref(), &good.wrapped).unwrap();
+        let resigned = Msg { sig: mallory.sign(&payload).to_vec(), ..good.clone() };
+        assert_eq!(to_slot(&mut b, &a, 1, &resigned, t), Err(()));
+        // The genuine message replayed onto another slot of the same sender.
+        assert_eq!(to_slot(&mut b, &a, 2, &good, t), Err(()));
+        // A changed wrapped key, epoch or ciphertext breaks the signature.
+        let mut bent = good.clone();
+        bent.wrapped[0] ^= 1;
+        assert_eq!(to_slot(&mut b, &a, 1, &bent, t), Err(()));
+        assert_eq!(to_slot(&mut b, &a, 1, &Msg { epoch: good.epoch + 1, ..good.clone() }, t), Err(()));
+        assert_eq!(to_slot(&mut b, &a, 1, &Msg { kem: None, ..good.clone() }, t), Err(()));
+        // Somebody else's name on it.
+        let mut c = ring("c", false);
+        link_remote(&mut c, &mut b);
+        b.ring.source_set("c", 1, Direct);
+        assert_eq!(to_slot(&mut b, &c, 1, &good, t), Err(()));
+        // Nothing of all that left a key behind; the genuine one is taken.
+        let frame = wseal(&mut a, 1, b"echt", t);
+        assert_eq!(wopen(&mut b, &a, 1, &frame, t), Err(OpenError::NoKey));
+        assert_eq!(to_slot(&mut b, &a, 1, &good, t), Ok(()));
+        assert_eq!(wopen(&mut b, &a, 1, &frame, t), heard(&a, b"echt"));
+    }
+
+    #[test]
+    fn left_recipient_cannot_open_the_next_epoch() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", false), ring("b", false), ring("c", false));
+        link_remote(&mut a, &mut b);
+        link_remote(&mut a, &mut c);
+        b.ring.source_set("a", 1, Announce);
+        c.ring.source_set("a", 1, Announce);
+        let msgs = a.ring.target_set(&a.id, 1, &[to("b", Announce), to("c", Announce)], t);
+        wdeliver(&msgs, &a, &mut b, t);
+        wdeliver(&msgs, &a, &mut c, t);
+        let before = wseal(&mut a, 1, b"alle", t);
+        assert_eq!(wopen(&mut b, &a, 1, &before, t), heard(&a, b"alle"));
+        assert_eq!(wopen(&mut c, &a, 1, &before, t), heard(&a, b"alle"));
+        // C leaves the target; A rotates.
+        a.ring.target_peer_gone(1, "c");
+        let rotated = a.ring.target_rotate(&a.id, 1, t);
+        assert!(rotated.iter().all(|m| m.to == "b"), "nothing for the one who left");
+        assert!(rotated[0].kem.is_none(), "the pair is known in this slot");
+        wdeliver(&rotated, &a, &mut b, t);
+        // Until the receivers have the message, A keeps the old key.
+        let during = wseal(&mut a, 1, b"noch alt", t);
+        assert_eq!(inner(&during).epoch, inner(&before).epoch);
+        let later = t + ROTATE_SEND_DELAY + ms(1);
+        let after = wseal(&mut a, 1, b"ohne c", later);
+        assert!(gen_of(inner(&after).epoch) > gen_of(inner(&before).epoch));
+        assert_eq!(wopen(&mut b, &a, 1, &after, later), heard(&a, b"ohne c"));
+        assert_eq!(wopen(&mut c, &a, 1, &after, later), Err(OpenError::NoKey), "a new generation cannot be ratcheted to");
+        // Not even with the key message B got: it is wrapped for B's pair.
+        assert_eq!(to_slot(&mut c, &a, 1, &decode(&rotated[0]), later), Err(()));
+        // Several leaves, one rotation each time it is asked for: epochs only go up.
+        let again = a.ring.target_rotate(&a.id, 1, later);
+        assert!(again[0].epoch > rotated[0].epoch);
+    }
+
+    #[test]
+    fn a_whisper_newcomer_cannot_open_earlier_frames() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", false), ring("b", false), ring("c", false));
+        whisper_pair(&mut a, &mut b, 1, Announce, t);
+        let early = wseal(&mut a, 1, b"vorher", t);
+        assert_eq!(wopen(&mut b, &a, 1, &early, t), heard(&a, b"vorher"));
+        // C becomes a recipient of the used chain.
+        link_remote(&mut a, &mut c);
+        c.ring.source_set("a", 1, Announce);
+        let msgs = a.ring.target_peer(&a.id, 1, "c", Announce, t);
+        assert!(msgs.iter().all(|m| m.to == "c"), "the new key goes to the newcomer alone");
+        assert!(msgs[0].epoch > inner(&early).epoch, "one step on");
+        wdeliver(&msgs, &a, &mut c, t);
+        assert_eq!(wopen(&mut c, &a, 1, &early, t), Err(OpenError::NoKey), "its key is one step past that frame");
+        let late = wseal(&mut a, 1, b"nachher", t);
+        assert_eq!(inner(&late).epoch, msgs[0].epoch);
+        assert_eq!(wopen(&mut c, &a, 1, &late, t), heard(&a, b"nachher"));
+        assert_eq!(wopen(&mut b, &a, 1, &late, t), heard(&a, b"nachher"), "the others follow by ratchet");
+        assert_eq!(a.ring.target_recipients(1), vec![to("b", Announce), to("c", Announce)]);
+        // A recipient that comes back with the same session gets a step too:
+        // it closed its chain when it was told the source was gone.
+        c.ring.source_gone("a", 1, t);
+        a.ring.target_peer_gone(1, "c");
+        assert_eq!({ let f = wseal(&mut a, 1, b"weg", t); wopen(&mut c, &a, 1, &f, t) }, Err(OpenError::Bad));
+        c.ring.source_set("a", 1, Announce);
+        let back = a.ring.target_peer(&a.id, 1, "c", Announce, t);
+        wdeliver(&back, &a, &mut c, t);
+        let frame = wseal(&mut a, 1, b"wieder da", t);
+        assert_eq!(wopen(&mut c, &a, 1, &frame, t), heard(&a, b"wieder da"));
+        assert_eq!(wopen(&mut c, &a, 1, &late, t), Err(OpenError::NoKey), "what it held before stays closed");
+        // A new session of the user replaces the old recipient entry.
+        let mut c2 = ring("c", false);
+        a.ring.add_remote(peer(&c2));
+        assert_eq!(a.ring.target_recipients(1), vec![to("b", Announce)], "the old session is no recipient");
+        c2.ring.add_remote(peer(&a));
+        c2.ring.source_set("a", 1, Announce);
+        let msgs = a.ring.target_peer(&a.id, 1, "c", Announce, t);
+        assert!(msgs[0].kem.is_some(), "a new session pair, a new key exchange");
+        wdeliver(&msgs, &a, &mut c2, t);
+        assert_eq!(wopen(&mut c2, &a, 1, &frame, t), Err(OpenError::NoKey));
+    }
+
+    #[test]
+    fn blocked_direct_key_is_dropped_but_an_announcement_is_not() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        link_remote(&mut a, &mut b);
+        b.ring.set_blocked("a", true);
+        b.ring.source_set("a", 1, Direct);
+        b.ring.source_set("a", 2, Announce);
+        b.ring.source_set("a", 9, Command);
+        let direct = a.ring.target_set(&a.id, 1, &[to("b", Direct)], t);
+        let announce = a.ring.target_set(&a.id, 2, &[to("b", Announce)], t);
+        let command = a.ring.target_set(&a.id, 9, &[to("b", Command)], t);
+        assert_eq!(to_slot(&mut b, &a, 1, &decode(&direct[0]), t), Err(()), "a blocked member's direct key");
+        wdeliver(&announce, &a, &mut b, t);
+        wdeliver(&command, &a, &mut b, t);
+        assert_eq!({ let f = wseal(&mut a, 1, b"direkt", t); wopen(&mut b, &a, 1, &f, t) }, Err(OpenError::Bad));
+        assert_eq!({ let f = wseal(&mut a, 2, b"durchsage", t); wopen(&mut b, &a, 2, &f, t) }, heard(&a, b"durchsage"));
+        assert_eq!({ let f = wseal(&mut a, 9, b"kreis", t); wopen(&mut b, &a, 9, &f, t) }, heard(&a, b"kreis"));
+        // Allowed again: the key was never stored, an answer to a request brings it.
+        b.ring.set_blocked("a", false);
+        let frame = wseal(&mut a, 1, b"wieder", t);
+        assert_eq!(wopen(&mut b, &a, 1, &frame, t), Err(OpenError::NoKey));
+        wdeliver(&a.ring.target_key_for(&a.id, 1, "b", t), &a, &mut b, t);
+        assert_eq!(wopen(&mut b, &a, 1, &frame, t), heard(&a, b"wieder"));
+        // Blocking while a key is held erases it at once.
+        b.ring.set_blocked("a", true);
+        assert_eq!({ let f = wseal(&mut a, 1, b"nein", t); wopen(&mut b, &a, 1, &f, t) }, Err(OpenError::Bad));
+        b.ring.set_blocked("a", false);
+        assert_eq!({ let f = wseal(&mut a, 1, b"nein", t); wopen(&mut b, &a, 1, &f, t) }, Err(OpenError::NoKey), "the key is gone, not parked");
+        assert_eq!({ let f = wseal(&mut a, 2, b"weiter", t); wopen(&mut b, &a, 2, &f, t) }, heard(&a, b"weiter"));
+    }
+
+    #[test]
+    fn kind_mismatch_fails_the_signature() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        link_remote(&mut a, &mut b);
+        // The server told B "announcement", A signs "direct".
+        b.ring.source_set("a", 1, Announce);
+        let msg = decode(&a.ring.target_set(&a.id, 1, &[to("b", Direct)], t)[0]);
+        assert_eq!(to_slot(&mut b, &a, 1, &msg, t), Err(()));
+        // Once both agree, the message is good.
+        b.ring.source_set("a", 1, Direct);
+        assert_eq!(to_slot(&mut b, &a, 1, &msg, t), Ok(()));
+        let direct = wseal(&mut a, 1, b"direkt", t);
+        assert_eq!(wopen(&mut b, &a, 1, &direct, t), heard(&a, b"direkt"));
+        // The kind flips while keys are held: nothing signed for the old
+        // kind opens anything, and its key message is not taken again.
+        b.ring.source_set("a", 1, Announce);
+        assert_eq!({ let f = wseal(&mut a, 1, b"alt", t); wopen(&mut b, &a, 1, &f, t) }, Err(OpenError::NoKey));
+        assert_eq!(to_slot(&mut b, &a, 1, &msg, t), Err(()));
+        // The sender hears of the new kind and re-keys the slot for it.
+        let rekeyed = a.ring.target_peer(&a.id, 1, "b", Announce, t);
+        assert!(gen_of(rekeyed[0].epoch) > gen_of(msg.epoch), "a fresh generation, signed for the new kind");
+        wdeliver(&rekeyed, &a, &mut b, t);
+        let later = t + ROTATE_SEND_DELAY + ms(1);
+        assert_eq!({ let f = wseal(&mut a, 1, b"neu", later); wopen(&mut b, &a, 1, &f, later) }, heard(&a, b"neu"));
+        assert_eq!(a.ring.target_recipients(1), vec![to("b", Announce)]);
+        // Flipping back does not revive the first key message.
+        b.ring.source_set("a", 1, Direct);
+        assert_eq!(to_slot(&mut b, &a, 1, &msg, later), Err(()), "below the floor of the closed chain");
+    }
+
+    #[test]
+    fn key_from_an_unannounced_source_is_dropped() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        link_remote(&mut a, &mut b);
+        let msg = decode(&a.ring.target_set(&a.id, 1, &[to("b", Direct)], t)[0]);
+        let frame = wseal(&mut a, 1, b"hallo", t);
+        // The server never announced A as a source of slot 1.
+        assert_eq!(to_slot(&mut b, &a, 1, &msg, t), Err(()));
+        assert_eq!(wopen(&mut b, &a, 1, &frame, t), Err(OpenError::Bad));
+        // Announced for another slot only.
+        b.ring.source_set("a", 2, Direct);
+        assert_eq!(to_slot(&mut b, &a, 1, &msg, t), Err(()));
+        // A source nobody has a session of is ignored.
+        b.ring.source_set("ghost", 1, Direct);
+        assert_eq!(b.ring.on_key_from("ghost", 1, msg.epoch, msg.kem.as_deref(), &msg.wrapped, &msg.sig, t), Err(()));
+        assert_eq!(b.ring.open_from(4242, 1, &inner(&frame), t), Err(OpenError::Bad));
+        // Announced, taken, then gone: closed at once.
+        b.ring.source_set("a", 1, Direct);
+        assert_eq!(to_slot(&mut b, &a, 1, &msg, t), Ok(()));
+        assert_eq!(wopen(&mut b, &a, 1, &frame, t), heard(&a, b"hallo"));
+        b.ring.source_gone("a", 1, t);
+        assert_eq!({ let f = wseal(&mut a, 1, b"zu", t); wopen(&mut b, &a, 1, &f, t) }, Err(OpenError::Bad));
+        assert_eq!(to_slot(&mut b, &a, 1, &msg, t), Err(()));
+        // Slots outside 1..=9 do not exist.
+        assert_eq!(to_slot(&mut b, &a, 10, &msg, t), Err(()));
+        b.ring.source_set("a", 10, Direct);
+        assert_eq!(b.ring.open_from(a.index, 10, &inner(&frame), t), Err(OpenError::Bad));
+        // The remote session ends: everything of it goes.
+        b.ring.remove_remote(&a.sid);
+        assert!(!b.ring.knows("a"));
+        assert_eq!(wopen(&mut b, &a, 2, &frame, t), Err(OpenError::Bad));
+    }
+
+    #[test]
+    fn wrap_keys_differ_per_slot_under_one_pair() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        link_remote(&mut a, &mut b);
+        b.ring.source_set("a", 1, Direct);
+        b.ring.source_set("a", 2, Direct);
+        let one = decode(&a.ring.target_set(&a.id, 1, &[to("b", Direct)], t)[0]);
+        let two = decode(&a.ring.target_set(&a.id, 2, &[to("b", Direct)], t)[0]);
+        // One pair key, the same epoch (= the same nonce) in both slots.
+        assert_eq!(one.epoch, two.epoch);
+        assert_eq!(one.kem, two.kem);
+        // Each wrapped key opens under its own slot's wrap key only.
+        let pair = Zeroizing::new(**a.ring.peers["b"].send_pair.as_ref().unwrap());
+        let aad = |slot: u8, m: &Msg| whisper_wrap_aad(slot, Direct, &a.sid, &b.sid, m.epoch, m.kem.as_deref()).unwrap();
+        assert!(open_wrapped(&kem::wrap_key(&pair, 1), one.epoch, &aad(1, &one), &one.wrapped).is_some());
+        assert!(open_wrapped(&kem::wrap_key(&pair, 2), two.epoch, &aad(2, &two), &two.wrapped).is_some());
+        assert!(open_wrapped(&kem::wrap_key(&pair, 2), one.epoch, &aad(1, &one), &one.wrapped).is_none());
+        assert!(open_wrapped(&kem::wrap_key(&pair, 0), one.epoch, &aad(1, &one), &one.wrapped).is_none());
+        assert!(open_wrapped(&pair, one.epoch, &aad(1, &one), &one.wrapped).is_none(), "never the pair key itself");
+        assert_eq!(to_slot(&mut b, &a, 1, &one, t), Ok(()));
+        assert_eq!(to_slot(&mut b, &a, 2, &two, t), Ok(()));
+    }
+
+    #[test]
+    fn kem_ciphertext_rides_in_each_slots_first_message() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        for slot in [1, 2, 9] {
+            b.ring.source_set("a", slot, Direct);
+        }
+        let first = a.ring.target_set(&a.id, 1, &[to("b", Direct)], t);
+        let ct = first[0].kem.clone().expect("the slot's first message");
+        assert!(a.ring.target_rotate(&a.id, 1, t)[0].kem.is_none(), "later messages of the slot do not repeat it");
+        // Another slot, and the channel: each brings the same ciphertext once.
+        let second = a.ring.target_set(&a.id, 2, &[to("b", Direct)], t);
+        assert_eq!(second[0].kem.as_ref(), Some(&ct));
+        let chan = a.ring.rotate_fresh(&a.id, t);
+        assert_eq!(chan[0].kem.as_ref(), Some(&ct));
+        assert!(a.ring.rotate_fresh(&a.id, t)[0].kem.is_none());
+        // So no slot depends on a message of another one: B never got slot
+        // 1's or the channel's first message and still takes slot 2's.
+        wdeliver(&second, &a, &mut b, t);
+        assert_eq!({ let f = wseal(&mut a, 2, b"zwei", t); wopen(&mut b, &a, 2, &f, t) }, heard(&a, b"zwei"));
+        // A slot whose first message was lost heals through a request.
+        let lost = a.ring.target_set(&a.id, 9, &[to("b", Direct)], t);
+        assert_eq!(lost[0].kem.as_ref(), Some(&ct));
+        let rotated = a.ring.target_rotate(&a.id, 9, t);
+        assert!(rotated[0].kem.is_none());
+        let answer = a.ring.target_key_for(&a.id, 9, "b", t);
+        assert!(answer.iter().all(|m| m.kem.as_ref() == Some(&ct)), "an answer always carries it");
+        assert_eq!(answer.len(), 2, "current and pending key");
+        wdeliver(&answer, &a, &mut b, t);
+        assert_eq!({ let f = wseal(&mut a, 9, b"neun", t); wopen(&mut b, &a, 9, &f, t) }, heard(&a, b"neun"));
+        // Nobody else gets an answer.
+        assert!(a.ring.target_key_for(&a.id, 9, "c", t).is_empty());
+        assert!(a.ring.target_key_for(&a.id, 3, "b", t).is_empty());
+    }
+
+    #[test]
+    fn one_kem_step_per_session_pair() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", false));
+        link(&mut a, &mut b);
+        link_remote(&mut a, &mut c);
+        ENCAPSULATIONS.with(|n| n.set(0));
+        for slot in [1, 2, 9] {
+            a.ring.target_set(&a.id, slot, &[to("b", Direct)], t);
+            a.ring.target_rotate(&a.id, slot, t);
+            a.ring.target_key_for(&a.id, slot, "b", t);
+        }
+        a.ring.rotate_fresh(&a.id, t);
+        assert_eq!(ENCAPSULATIONS.with(|n| n.get()), 1, "one pair of sessions, one encapsulation");
+        a.ring.target_set(&a.id, 3, &[to("b", Direct), to("c", Direct)], t);
+        a.ring.target_peer(&a.id, 3, "c", Direct, t);
+        assert_eq!(ENCAPSULATIONS.with(|n| n.get()), 2);
+        // The receiver decapsulates once per ciphertext, too: a second
+        // slot's first message with the same ciphertext is taken from the
+        // pair it holds (shown by handing it a broken KEM half... the pair
+        // is simply the same).
+        b.ring.source_set("a", 4, Direct);
+        b.ring.source_set("a", 5, Direct);
+        let four = a.ring.target_set(&a.id, 4, &[to("b", Direct)], t);
+        let five = a.ring.target_set(&a.id, 5, &[to("b", Direct)], t);
+        wdeliver(&four, &a, &mut b, t);
+        let held = Zeroizing::new(**b.ring.peers["a"].recv_pair.as_ref().unwrap());
+        wdeliver(&five, &a, &mut b, t);
+        assert_eq!(**b.ring.peers["a"].recv_pair.as_ref().unwrap(), *held);
+        // A channel key answer still makes its own pair (part 2's rule),
+        // and the whisper slots then carry that new ciphertext.
+        let before = ENCAPSULATIONS.with(|n| n.get());
+        let answer = a.ring.key_for(&a.id, "b", t);
+        assert!(ENCAPSULATIONS.with(|n| n.get()) > before);
+        let next = a.ring.target_rotate(&a.id, 4, t);
+        assert_eq!(next[0].kem, answer.last().unwrap().kem, "the pair in use, once in this slot");
+        wdeliver(&next, &a, &mut b, t);
+    }
+
+    #[test]
+    fn re_setting_a_slot_starts_a_fresh_key() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        whisper_pair(&mut a, &mut b, 1, Direct, t);
+        let old = wseal(&mut a, 1, b"alt", t);
+        let old_key = Zeroizing::new(*a.ring.targets[0].as_ref().unwrap().send.as_ref().unwrap().key);
+        let again = a.ring.target_set(&a.id, 1, &[to("b", Direct)], t);
+        assert_eq!(epoch_parts(again[0].epoch), (2, 0), "the next generation");
+        let new_key = Zeroizing::new(*a.ring.targets[0].as_ref().unwrap().send.as_ref().unwrap().key);
+        assert_ne!(*old_key, *new_key);
+        // The new key is used at once; the old one is gone on the sender.
+        let new = wseal(&mut a, 1, b"neu", t);
+        assert_eq!(inner(&new).epoch, again[0].epoch);
+        assert_eq!(inner(&new).counter, 0);
+        wdeliver(&again, &a, &mut b, t);
+        assert_eq!(wopen(&mut b, &a, 1, &new, t), heard(&a, b"neu"));
+        // The receiver lets the old generation go after its grace.
+        assert_eq!(wopen(&mut b, &a, 1, &old, t), heard(&a, b"alt"));
+        let late = t + GRACE + ms(1);
+        let old_late = {
+            let aad = whisper_frame_aad("a", &a.sid, 1, inner(&old).epoch);
+            let sealed = seal_with(&old_key, 5, &aad, b"zu spaet").unwrap();
+            let mut f = Vec::new();
+            encode_inner(&Inner { e2e: true, epoch: inner(&old).epoch, counter: 5, sealed: &sealed }, &mut f);
+            f
+        };
+        assert_eq!(wopen(&mut b, &a, 1, &old_late, late), Err(OpenError::NoKey));
+        // Clearing and setting again never goes back to a used epoch.
+        a.ring.target_clear(1);
+        let third = a.ring.target_set(&a.id, 1, &[to("b", Direct)], late);
+        assert_eq!(epoch_parts(third[0].epoch), (3, 0));
+        // Without a generation left the slot stays silent.
+        a.ring.target_gens[0] = u16::MAX;
+        assert!(a.ring.target_set(&a.id, 1, &[to("b", Direct)], late).is_empty());
+        assert!(silent(&mut a, 1, late));
+        assert!(a.ring.target_rotate(&a.id, 1, late).is_empty());
+        // Other slots are not affected.
+        b.ring.source_set("a", 2, Direct);
+        wdeliver(&a.ring.target_set(&a.id, 2, &[to("b", Direct)], late), &a, &mut b, late);
+        assert_eq!({ let f = wseal(&mut a, 2, b"zwei", late); wopen(&mut b, &a, 2, &f, late) }, heard(&a, b"zwei"));
+    }
+
+    #[test]
+    fn counters_never_repeat_per_slot() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", false), ring("b", false), ring("c", false));
+        whisper_pair(&mut a, &mut b, 1, Direct, t);
+        b.ring.source_set("a", 2, Direct);
+        wdeliver(&a.ring.target_set(&a.id, 2, &[to("b", Direct)], t), &a, &mut b, t);
+        let mut seen = std::collections::HashSet::new();
+        let mut frame = |a: &mut M, slot: u8, now: Instant| {
+            let f = wseal(a, slot, b"x", now);
+            let i = inner(&f);
+            assert!(seen.insert((slot, i.epoch, i.counter)), "slot {slot}: epoch {} counter {} twice", i.epoch, i.counter);
+            (i.epoch, i.counter)
+        };
+        assert_eq!(frame(&mut a, 1, t).1, 0);
+        assert_eq!(frame(&mut a, 1, t).1, 1);
+        // Each slot counts for itself, under its own key.
+        assert_eq!(frame(&mut a, 2, t).1, 0);
+        assert_eq!(frame(&mut a, 1, t).1, 2);
+        // A step for a newcomer and a rotation each start a new epoch at 0.
+        link_remote(&mut a, &mut c);
+        let first = frame(&mut a, 1, t).0;
+        a.ring.target_peer(&a.id, 1, "c", Direct, t);
+        let (stepped, n) = frame(&mut a, 1, t);
+        assert!(stepped > first && n == 0);
+        a.ring.target_rotate(&a.id, 1, t);
+        let later = t + ROTATE_SEND_DELAY + ms(1);
+        let (rotated, n) = frame(&mut a, 1, later);
+        assert!(rotated > stepped && n == 0);
+        // The counter space of an epoch is never wrapped.
+        a.ring.targets[0].as_mut().unwrap().send.as_mut().unwrap().next = u64::from(u32::MAX);
+        assert_eq!(frame(&mut a, 1, later).1, u32::MAX);
+        assert!(silent(&mut a, 1, later), "used up: silent rather than a repeated counter");
+        assert_eq!(frame(&mut a, 2, later).1, 1, "the other slot goes on");
+        // The step space of a generation is not wrapped either: a newcomer
+        // then gets a fresh generation with everyone.
+        let mut d = ring("d", false);
+        link_remote(&mut a, &mut d);
+        {
+            let s = a.ring.targets[1].as_mut().unwrap().send.as_mut().unwrap();
+            s.epoch = epoch(epoch_parts(s.epoch).0, u16::MAX);
+        }
+        let msgs = a.ring.target_peer(&a.id, 2, "d", Direct, later);
+        assert_eq!(epoch_parts(msgs[0].epoch).1, 0);
+        assert!(msgs.iter().any(|m| m.to == "b") && msgs.iter().any(|m| m.to == "d"));
+    }
+
+    #[test]
+    fn standard_secret_is_never_used_for_a_whisper() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", false), ring("b", false));
+        link(&mut a, &mut b);
+        let secret = [5u8; 32];
+        a.ring.set_secret(epoch(1, 0), secret, t).unwrap();
+        b.ring.set_secret(epoch(1, 0), secret, t).unwrap();
+        // The channel works with the server's secret.
+        let chan = seal(&mut a, b"kanal", t);
+        assert!(!inner(&chan).e2e);
+        assert_eq!(open(&mut b, &a, &chan, t), heard(&a, b"kanal"));
+        // With only the secret there is no whisper at all.
+        assert!(silent(&mut a, 1, t));
+        b.ring.source_set("a", 1, Direct);
+        // A frame the server could make from its secret does not open as a
+        // whisper, flagged either way, at the secret's epoch or the slot's.
+        let server_key = std_key(&secret, epoch(1, 0), "a", &a.sid);
+        for flag in [true, false] {
+            for aad in [whisper_frame_aad("a", &a.sid, 1, epoch(1, 0)), frame_aad(CH, "a", &a.sid, flag, epoch(1, 0))] {
+                let sealed = seal_with(&server_key, 3, &aad, b"vom server").unwrap();
+                let mut f = Vec::new();
+                encode_inner(&Inner { e2e: flag, epoch: epoch(1, 0), counter: 3, sealed: &sealed }, &mut f);
+                assert!(wopen(&mut b, &a, 1, &f, t).is_err());
+            }
+        }
+        // The real whisper uses a key the server never had.
+        wdeliver(&a.ring.target_set(&a.id, 1, &[to("b", Direct)], t), &a, &mut b, t);
+        let whisper = wseal(&mut a, 1, b"leise", t);
+        assert!(inner(&whisper).e2e);
+        assert!(open_with(&server_key, inner(&whisper).counter, &whisper_frame_aad("a", &a.sid, 1, inner(&whisper).epoch), inner(&whisper).sealed).is_none());
+        assert_eq!(open(&mut b, &a, &whisper, t), Err(OpenError::NoKey), "not through the standard path");
+        assert_eq!(wopen(&mut b, &a, 1, &whisper, t), heard(&a, b"leise"));
+        // And the channel still sends with the secret, untouched.
+        let chan = seal(&mut a, b"weiter", t);
+        assert!(!inner(&chan).e2e);
+        assert_eq!(open(&mut b, &a, &chan, t), heard(&a, b"weiter"));
+    }
+
+    #[test]
+    fn a_remote_gets_no_channel_key_and_becomes_a_peer_with_its_pair() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
+        link(&mut a, &mut b);
+        link_remote(&mut a, &mut c);
+        // The channel key goes to the channel peer only.
+        let chan = a.ring.rotate_fresh(&a.id, t);
+        assert!(chan.iter().all(|m| m.to == "b"));
+        assert!(a.ring.key_for(&a.id, "c", t).is_empty() && a.ring.answer_request(&a.id, "c", t).is_empty());
+        assert!(a.ring.on_peer_joined(&a.id, "c", t).is_empty());
+        // And a remote's channel key or frame is not taken.
+        let theirs = c.ring.rotate_fresh(&c.id, t);
+        assert!(theirs.is_empty(), "A is a remote for C as well");
+        c.ring.add_peer(peer(&a));
+        let theirs = c.ring.rotate_fresh(&c.id, t);
+        assert_eq!(on(&mut a, &c, &decode(&theirs[0]), t), Err(()));
+        // A whisper works between them.
+        c.ring.source_set("a", 1, Direct);
+        wdeliver(&a.ring.target_set(&a.id, 1, &[to("c", Direct)], t), &a, &mut c, t);
+        let frame = wseal(&mut a, 1, b"x", t);
+        let entry = inner(&frame).epoch;
+        // The same session becomes a channel peer (seen from A): it keeps
+        // the pair and gets the channel key from its entry on.
+        seal(&mut a, b"vor c", t);
+        ENCAPSULATIONS.with(|n| n.set(0));
+        a.ring.add_peer(peer(&c));
+        let joined = a.ring.on_peer_joined(&a.id, "c", t);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(ENCAPSULATIONS.with(|n| n.get()), 0, "the pair of the whisper is reused");
+        assert!(joined[0].kem.is_some(), "its ciphertext rides in the channel's first message");
+        assert!(epoch_parts(joined[0].epoch).1 > 0, "stepped past the frames sealed before it came");
+        assert_eq!(on(&mut c, &a, &decode(&joined[0]), t), Ok(()));
+        assert_eq!(wopen(&mut c, &a, 1, &frame, t), heard(&a, b"x"));
+        assert_eq!(a.ring.target_recipients(1), vec![to("c", Direct)], "still a recipient");
+        let _ = entry;
     }
 }
