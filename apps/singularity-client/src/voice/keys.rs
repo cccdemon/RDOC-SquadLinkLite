@@ -13,7 +13,9 @@
 //!   joined (`entry_epoch`): a key that already sealed frames is ratcheted
 //!   one step when a new session is added.
 //! - Per sender session, an epoch once erased never comes back (`floor`),
-//!   and an older key never outlives a newer one by more than `GRACE`.
+//!   and an older key never outlives a newer one by more than `GRACE`: a
+//!   generation superseded by a newer key message retires as a whole
+//!   `GRACE` later, including keys the ratchet derives in the meantime.
 
 #![allow(clippy::result_unit_err)] // `Result<(), ()>` is the interface the callers were specified against.
 
@@ -31,6 +33,7 @@ use singularity_protocol::voice::{
     encode_inner, epoch, epoch_parts, frame_aad, key_sig_payload, Inner, MAX_OPUS_BYTES, WRAPPED_KEY_LEN,
 };
 use singularity_protocol::{Id, VoiceKeyOut};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::identity::{self, Identity};
@@ -269,6 +272,9 @@ struct PeerState {
     max_used: Option<u32>,
     /// Highest epoch ever erased; nothing at or below it is used again.
     floor: Option<u32>,
+    /// Generations superseded by a newer key message, each with the moment
+    /// it is retired as a whole (every key, held or derivable, at once).
+    retire: Vec<(u16, Instant)>,
     keys: Vec<RecvKey>,
     /// Standard-mode replay windows per server epoch.
     std_windows: Vec<(u32, Window)>,
@@ -284,6 +290,7 @@ impl PeerState {
             max_msg_epoch: None,
             max_used: None,
             floor: None,
+            retire: Vec::new(),
             keys: Vec::new(),
             std_windows: Vec::new(),
         }
@@ -300,10 +307,47 @@ impl PeerState {
         self.keys.retain(|k| k.epoch > f);
     }
 
+    fn retire_at(&self, gen: u16) -> Option<Instant> {
+        self.retire.iter().find(|(g, _)| *g == gen).map(|(_, at)| *at)
+    }
+
+    fn retired(&self, gen: u16, now: Instant) -> bool {
+        self.retire_at(gen).is_some_and(|at| now >= at)
+    }
+
+    /// A key message of generation `g` was accepted: every older generation
+    /// held retires as a whole `GRACE` from now (or earlier, if it already
+    /// was due), and each of its keys expires with it.
+    fn retire_below(&mut self, g: u16, now: Instant, wake: &mut Option<Instant>) {
+        let at = now + GRACE;
+        let mut gens: Vec<u16> = self.keys.iter().map(|k| gen_of(k.epoch)).filter(|&h| h < g).collect();
+        gens.sort_unstable();
+        gens.dedup();
+        for h in gens {
+            match self.retire.iter_mut().find(|(x, _)| *x == h) {
+                Some((_, d)) => *d = (*d).min(at),
+                None => self.retire.push((h, at)),
+            }
+        }
+        let retire = &self.retire;
+        for k in &mut self.keys {
+            if let Some((_, d)) = retire.iter().find(|(h, _)| *h == gen_of(k.epoch)) {
+                set_expiry(&mut k.expires, *d, wake);
+            }
+        }
+    }
+
     /// Stores a key learned by message or ratchet. A key below an epoch
-    /// already in use goes on the clock at once; the oldest keys beyond the
-    /// cap are erased.
+    /// already in use goes on the clock at once; a key of a retiring
+    /// generation expires with it (and is not stored once it is retired);
+    /// the oldest keys beyond the cap are erased.
     fn store(&mut self, mut k: RecvKey, now: Instant, wake: &mut Option<Instant>) {
+        if let Some(at) = self.retire_at(gen_of(k.epoch)) {
+            if now >= at {
+                return;
+            }
+            set_expiry(&mut k.expires, at, wake);
+        }
         if self.max_used.is_some_and(|u| u > k.epoch) {
             set_expiry(&mut k.expires, now + GRACE, wake);
         }
@@ -476,7 +520,8 @@ impl KeyRing {
     /// Somebody left or the mode switched to E2E: a fresh random key in the
     /// next generation, for everyone. It becomes the sending key at once if
     /// there is no usable one, else `ROTATE_SEND_DELAY` later (receivers
-    /// first need the message). A rotation still pending is superseded.
+    /// first need the message). A rotation still pending is superseded
+    /// but keeps its start time.
     /// Once the 16-bit generation is used up the ring stops sending rather
     /// than keep a key a departed member holds.
     pub fn rotate_fresh(&mut self, identity: &Identity, now: Instant) -> Vec<VoiceKeyOut> {
@@ -504,7 +549,10 @@ impl KeyRing {
             self.send = Some(key);
             self.pending = None;
         } else {
-            self.pending = Some(Pending { key, since: now });
+            // A superseded pending key keeps its start: a burst of rotations
+            // must not postpone the switch indefinitely.
+            let since = self.pending.as_ref().map_or(now, |p| p.since);
+            self.pending = Some(Pending { key, since });
         }
         out
     }
@@ -649,7 +697,7 @@ impl KeyRing {
         let key = open_wrapped(pair, epoch, &aad, wrapped).ok_or(())?;
         if stale {
             let held = ps.keys.iter().find(|k| k.epoch == epoch).ok_or(())?;
-            if *held.key != *key {
+            if !bool::from(held.key.as_slice().ct_eq(key.as_slice())) {
                 return Err(());
             }
             ps.recv_pair = fresh_pair;
@@ -659,12 +707,9 @@ impl KeyRing {
             ps.recv_pair = fresh_pair;
         }
         ps.max_msg_epoch = Some(epoch);
-        // A newer generation retires the older ones now, whether or not the
-        // sender has spoken with it yet.
-        let g = gen_of(epoch);
-        for k in ps.keys.iter_mut().filter(|k| gen_of(k.epoch) < g) {
-            set_expiry(&mut k.expires, now + GRACE, &mut self.wake);
-        }
+        // A newer generation retires the older ones as a whole, whether or
+        // not the sender has spoken with it yet.
+        ps.retire_below(gen_of(epoch), now, &mut self.wake);
         match ps.keys.iter_mut().find(|k| k.epoch == epoch) {
             Some(k) => k.key = key,
             None => ps.store(RecvKey { epoch, key, window: Window::default(), expires: None }, now, &mut self.wake),
@@ -698,6 +743,13 @@ impl KeyRing {
             earliest(&mut wake, s.expires);
         }
         for ps in self.peers.values_mut() {
+            // A retired generation goes entirely below the floor, so its
+            // chain cannot be extended from any key that is left.
+            let retired = ps.retire.iter().filter(|(_, at)| now >= *at).map(|(g, _)| epoch(*g, u16::MAX)).max();
+            if let Some(top) = retired {
+                ps.erase_through(top);
+            }
+            ps.retire.retain(|(_, at)| now < *at);
             let expired = ps.keys.iter().filter(|k| k.expires.is_some_and(|e| now >= e)).map(|k| k.epoch).max();
             if let Some(top) = expired {
                 ps.erase_through(top);
@@ -705,6 +757,9 @@ impl KeyRing {
             ps.std_windows.retain(|(e, _)| live.contains(e));
             for k in &ps.keys {
                 earliest(&mut wake, k.expires);
+            }
+            for (_, at) in &ps.retire {
+                earliest(&mut wake, Some(*at));
             }
         }
         self.wake = wake;
@@ -771,7 +826,7 @@ fn open_wrapped(pair: &[u8; 32], epoch: u32, aad: &[u8], wrapped: &[u8]) -> Opti
 
 fn open_e2e(ps: &mut PeerState, inner: &Inner, aad: &[u8], now: Instant, wake: &mut Option<Instant>) -> Result<Vec<u8>, OpenError> {
     let c = inner.counter;
-    if ps.below_floor(inner.epoch) {
+    if ps.below_floor(inner.epoch) || ps.retired(gen_of(inner.epoch), now) {
         return Err(OpenError::NoKey);
     }
     if let Some(k) = ps.keys.iter_mut().find(|k| k.epoch == inner.epoch) {
@@ -1725,5 +1780,74 @@ mod tests {
             let held = b.ring.peers["a"].keys.len();
             assert!(held <= 6, "round {i}: {held} keys held");
         }
+    }
+
+    #[test]
+    fn a_stepped_forgery_inside_the_grace_window_does_not_extend_the_old_generation() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
+        link(&mut a, &mut b);
+        link(&mut a, &mut c);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        deliver(&msgs, &a, &mut c, t);
+        a.ring.remove_peer("c");
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        // c, an ex-member, steps a's old key and the server relays it as a's.
+        let old = Zeroizing::new(*c.ring.peers["a"].keys[0].key);
+        let k1 = ratchet(&old);
+        let k2 = ratchet(&k1);
+        let inside = t + secs(4.9);
+        assert_eq!(open(&mut b, &a, &forge(&k1, &a, epoch(1, 1), 0, b"fake"), inside), heard(&a, b"fake"));
+        let after = t + secs(5.1);
+        assert!(open(&mut b, &a, &forge(&k1, &a, epoch(1, 1), 1, b"fake"), after).is_err());
+        assert!(open(&mut b, &a, &forge(&k2, &a, epoch(1, 2), 0, b"fake"), after).is_err());
+        assert!(b.ring.peers["a"].keys.iter().all(|k| gen_of(k.epoch) != 1));
+    }
+
+    #[test]
+    fn a_key_derived_during_a_pending_rotation_expires_with_its_generation() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
+        link(&mut a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        seal(&mut a, b"-", t);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        link(&mut a, &mut c);
+        let j = a.ring.on_peer_joined(&a.id, "c", t);
+        deliver(&j, &a, &mut c, t);
+        let f1 = seal(&mut a, b"(1,1)", t + ms(100));
+        let f1b = seal(&mut a, b"(1,1)", t + ms(200));
+        assert_eq!(inner(&f1).epoch, epoch(1, 1));
+        // Inside the 500 ms window both hear the stepped key.
+        assert_eq!(open(&mut b, &a, &f1, t + ms(100)), heard(&a, b"(1,1)"));
+        assert_eq!(open(&mut c, &a, &f1, t + ms(100)), heard(&a, b"(1,1)"));
+        // a switches to generation 2 and stays silent.
+        assert_eq!(inner(&seal(&mut a, b"-", t + ms(500))).epoch, epoch(2, 0));
+        let later = t + secs(5.1);
+        for m in [&mut b, &mut c] {
+            assert!(open(m, &a, &f1b, later).is_err());
+            assert!(m.ring.peers["a"].keys.iter().all(|k| gen_of(k.epoch) != 1), "{} still holds generation 1", m.name);
+        }
+    }
+
+    #[test]
+    fn superseding_rotations_keep_the_first_switch_time() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        for i in 0..3u32 {
+            let at = t + ms(300) * i;
+            let msgs = a.ring.rotate_fresh(&a.id, at);
+            deliver(&msgs, &a, &mut b, at);
+        }
+        // Pending since t + 300 ms (the first superseded rotation), not t + 600 ms.
+        let at = t + ms(800);
+        let f = seal(&mut a, b"x", at);
+        assert_eq!(inner(&f).epoch, epoch(3, 0));
+        assert_eq!(open(&mut b, &a, &f, at), heard(&a, b"x"));
     }
 }

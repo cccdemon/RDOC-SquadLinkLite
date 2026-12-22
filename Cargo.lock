@@ -3147,6 +3147,7 @@ dependencies = [
  "sha2",
  "singularity-protocol",
  "subraum-singularity",
+ "subtle",
  "tempfile",
  "thiserror",
  "tokio",
