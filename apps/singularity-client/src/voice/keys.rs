@@ -413,6 +413,8 @@ pub struct KeyRing {
     last_request_rotation: Option<Instant>,
     /// Earliest expiry anywhere; `prune` does nothing before it.
     wake: Option<Instant>,
+    /// The generation or step space ran out: no send key can be made again.
+    exhausted: bool,
 }
 
 impl KeyRing {
@@ -432,12 +434,20 @@ impl KeyRing {
             by_index: HashMap::new(),
             last_request_rotation: None,
             wake: None,
+            exhausted: false,
         }
     }
 
     /// True in the end-to-end mode.
     pub fn mode(&self) -> bool {
         self.e2e
+    }
+
+    /// True once the ring stopped sending for good because its key space
+    /// ran out (the 16-bit generation, or the ratchet steps of the current
+    /// generation): the session must end rather than stay silent.
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
     }
 
     /// Installs the server's secret for `epoch` and sends with it from now
@@ -505,8 +515,9 @@ impl KeyRing {
         }
         let (g, s) = epoch_parts(cur.epoch);
         if s == u16::MAX {
-            // No step left: stop sending until the next fresh rotation.
+            // No step left: stop sending; the session is over.
             self.send = None;
+            self.exhausted = true;
             return Some(epoch(g.saturating_add(1), 0));
         }
         let next = SendKey { e2e: true, epoch: epoch(g, s + 1), key: ratchet(&cur.key), next: 0 };
@@ -551,6 +562,7 @@ impl KeyRing {
         let Some(g) = self.gen.checked_add(1) else {
             self.send = None;
             self.pending = None;
+            self.exhausted = true;
             return Vec::new();
         };
         self.gen = g;
@@ -717,8 +729,8 @@ impl KeyRing {
     /// sent us by message, then the wrapped key. Nothing is stored unless
     /// every check passes.
     ///
-    /// One exception to the epoch rule: a message for an epoch we already
-    /// hold, with a fresh `kem` and exactly the key we hold, is a key-request
+    /// One exception to the epoch rule: a message for the newest epoch this
+    /// sender session sent us, with a fresh `kem` and exactly the key we hold, is a key-request
     /// answer that crossed the original. Only its pair key is taken over, so
     /// the sender's later messages (which use it) still decrypt.
     pub fn on_key(&mut self, from: &str, epoch: u32, kem: Option<&[u8]>, wrapped: &[u8], sig: &[u8], now: Instant) -> Result<(), ()> {
@@ -734,7 +746,10 @@ impl KeyRing {
             return Err(());
         }
         let stale = ps.max_msg_epoch.is_some_and(|m| epoch <= m);
-        if stale && kem.is_none() {
+        // A stale message only ever carries a pair key over, and only for
+        // the newest epoch: an older one's late answer would set back the
+        // pair key the sender's later messages use.
+        if stale && (kem.is_none() || ps.max_msg_epoch != Some(epoch)) {
             return Err(());
         }
         let fresh_pair = match kem {
@@ -794,6 +809,7 @@ impl KeyRing {
 
     /// Whether frames of this peer can be opened in the current mode: in
     /// E2E, a key of the sender's newest generation we know of is held.
+    #[cfg(test)]
     pub fn has_key_for(&self, user_id: &str) -> bool {
         let Some(ps) = self.peers.get(user_id) else {
             return false;
@@ -844,6 +860,20 @@ impl KeyRing {
     fn set_send_counter(&mut self, next: u64) {
         if let Some(s) = self.send.as_mut() {
             s.next = next;
+        }
+    }
+
+    /// Test knob: the last generation used.
+    #[cfg(test)]
+    pub(crate) fn set_gen(&mut self, g: u16) {
+        self.gen = g;
+    }
+
+    /// Test knob: moves the current send key to `step` of its generation.
+    #[cfg(test)]
+    pub(crate) fn set_send_step(&mut self, step: u16) {
+        if let Some(s) = self.send.as_mut() {
+            s.epoch = epoch(epoch_parts(s.epoch).0, step);
         }
     }
 }
@@ -1583,6 +1613,56 @@ mod tests {
         let at = t + ROTATE_SEND_DELAY;
         let f = seal(&mut a, b"x", at);
         assert_eq!(open(&mut b, &a, &f, at), heard(&a, b"x"));
+    }
+
+    #[test]
+    fn a_late_answer_for_an_older_epoch_does_not_set_back_the_pair_key() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        deliver(&a.ring.rotate_fresh(&a.id, t), &a, &mut b, t);
+        // A rotation is pending; b already has it.
+        deliver(&a.ring.rotate_fresh(&a.id, t), &a, &mut b, t);
+        // A key-request answer: current and pending key, each under its own KEM.
+        let r = a.ring.key_for(&a.id, "b", t);
+        assert_eq!(r.iter().map(|m| (gen_of(m.epoch), m.kem.is_some())).collect::<Vec<_>>(), [(1, true), (2, true)]);
+        let (old, new) = (decode(&r[0]), decode(&r[1]));
+        // The newer one overtakes the older one.
+        assert_eq!(on(&mut b, &a, &new, t), Ok(()));
+        assert_eq!(on(&mut b, &a, &old, t), Err(()), "an older epoch's answer takes over nothing");
+        // a's next message uses the newest answer's pair key.
+        let m3 = a.ring.rotate_fresh(&a.id, t);
+        assert!(m3[0].kem.is_none());
+        deliver(&m3, &a, &mut b, t);
+    }
+
+    #[test]
+    fn a_used_up_generation_space_is_reported() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        deliver(&a.ring.rotate_fresh(&a.id, t), &a, &mut b, t);
+        assert!(!a.ring.exhausted());
+        a.ring.set_gen(u16::MAX);
+        assert!(a.ring.rotate_fresh(&a.id, t).is_empty());
+        assert!(a.ring.exhausted());
+        assert!(cannot_seal(&mut a, t));
+    }
+
+    #[test]
+    fn a_used_up_step_space_is_reported() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        deliver(&a.ring.rotate_fresh(&a.id, t), &a, &mut b, t);
+        seal(&mut a, b"used", t);
+        a.ring.set_send_step(u16::MAX - 1);
+        a.ring.add_peer(stranger(0, &b));
+        assert!(!a.ring.exhausted(), "one step was left");
+        seal(&mut a, b"used", t);
+        a.ring.add_peer(stranger(1, &b));
+        assert!(a.ring.exhausted());
+        assert!(cannot_seal(&mut a, t));
     }
 
     // --- rotation timing ---

@@ -2,7 +2,7 @@
 //! the server connection and the manager that ties them together.
 pub mod conn;
 pub mod identity;
-pub mod kem;
+pub(crate) mod kem;
 pub mod keystore;
 pub mod manager;
 pub mod tls;

@@ -1,8 +1,8 @@
 //! Server voice ("Funk") on the client side.
-pub mod core;
+pub(crate) mod core;
 pub mod driver;
-pub mod jitter;
-pub mod keys;
+pub(crate) mod jitter;
+pub(crate) mod keys;
 
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
@@ -39,4 +39,9 @@ pub enum VoiceEvent {
     Loss { bad: bool },
     ModeChanged { channel_id: Id, e2e: bool, by: Id },
     Interrupted,
+    /// The peer set of the session changed: `user_id` is (`on`) or is no
+    /// longer (`!on`) treated as in the channel. In the end-to-end mode these
+    /// are the sessions our keys go to. After `Joined` every initial peer is
+    /// reported once; a session that ends needs no `on: false` (`Left`).
+    Peer { user_id: Id, on: bool },
 }
