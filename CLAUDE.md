@@ -67,8 +67,8 @@ Local compilates and CI-downloaded installers go in `test-build/<version>/`
 untracked local dirs, not stray files to clean up. `docs/superpowers/` **is
 tracked**: `specs/` holds the design documents (German), `plans/` the
 implementation plans written from them. A spec there is not proof of code —
-`2026-12-22-singularity-3-fluestern-design.md` (whisper lists, channel
-commander) is design only so far.
+Singularity part 3 (whisper lists, channel commander) has a spec and a plan
+(`plans/2026-12-22-singularity-3-fluestern.md`) but no code yet.
 
 Rust tests live in `#[cfg(test)]` modules inside the source files — there is
 no separate test dir. Every module in companion-core, server/init and

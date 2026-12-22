@@ -1,0 +1,505 @@
+# Singularity Part 3 — Whisper Lists and Channel Commander Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** A member in a `FUNK` channel can hold a key and be heard by exactly the people of a named whisper list (channels and/or persons, at most 8 lists), and channel commanders (at most one per channel) can talk to the other commanders of the same category. Everything whispered is end-to-end encrypted regardless of the channel modes.
+
+**Architecture:** The server keeps, per voice session, up to nine *targets* (slots 1–8 = the sender's lists, slot 9 = the command circle) as ready-made recipient sets and maintains them on every join, leave, switch, commander change, block and permission change. A frame carries its slot; the server looks the set up and copies the frame unopened into those listeners' bundles. The sender owns one key chain per target and distributes each chain's key sealed to the recipients' session KEM keys; the KEM step stays once per pair of voice sessions, a per-slot wrap key is derived from it. The client decides "one target at a time" in `lib/transmit.ts`; the slot is fixed at encode time and travels with the frame.
+
+**Tech Stack:** as part 2 (Rust, tokio UDP, axum WS, chacha20poly1305, hkdf, x25519-dalek, ml-kem, ed25519-dalek, Tauri v2, React/TS, Docker for all cargo runs). No new dependency.
+
+**Spec:** `docs/superpowers/specs/2026-12-22-singularity-3-fluestern-design.md` (binding, German). Umbrella: `docs/superpowers/specs/2026-12-21-singularity-overview-design.md`. Predecessor plan: `docs/superpowers/plans/2026-12-21-singularity-2-funk.md`.
+
+## Global Constraints
+
+- `SINGULARITY_PROTOCOL_VERSION` becomes **3**. Mesh `PROTOCOL_VERSION` stays 3 (same number by coincidence); `crates/protocol`, `server/init` and `apps/companion-core` wire behaviour are not touched. `e2e/run.sh` and `e2e/desktop.sh` stay green unchanged.
+- No `#[serde(default)]` on wire types, no compatibility shims, exact version match. The part-2 client stops working against a part-3 server; that is intended.
+- Permission bits are never renumbered. New: `MANAGE_COMMANDERS = 1 << 16`; `ALL = (1 << 17) - 1`. `MEMBER_DEFAULT` is unchanged: until part 6 only the owner holds `WHISPER_CHANNEL`, `CHANNEL_COMMANDER` and `MANAGE_COMMANDERS`.
+- Every rule of part 2 still holds, explicitly: push-to-talk only; no speaker cap; no voice to a UDP address that has not echoed its cookie; a sender key is never used twice with the same counter; a client in an E2E channel never accepts a server secret; a member's keys never change within a connection; the client shows everyone its voice core treats as a recipient.
+- **A whisper frame is always end-to-end.** The server drops a frame with slot ≠ 0 whose E2E flag is clear; the client drops one too and never opens a whisper frame with anything but a sender key. The channel key (slot 0) is never used for a whisper and vice versa.
+- **One target at a time:** while a whisper or commander key is held the voice goes only to that target, not into the own channel. Whisper and commander keys are hold-only; latching exists for slot 0 only.
+- UI and docs never claim Funk as a whole is end-to-end encrypted. Exact wording for whispering: "Flüstern kann der Server nicht mithören. Er sieht, wer wem flüstert."
+- Code, comments, commit messages English; user-facing strings German. Must not look like Discord (`sg-` CSS prefix, existing rules in `style.css`).
+- No local `cargo` (Windows: broken toolchain; macOS dev machine: none installed). Workspace: `docker run --rm -v "$PWD:/work" -v subraum-target:/target -w /work subraum-test cargo …`; src-tauri: same with `-v subraum-target-tauri:/target -w /work/apps/companion/src-tauri`. Frontend and Stream Deck stages run through `ONLY=frontend bash e2e/test-all.sh` on a machine without pnpm. In Git Bash, **unset** `MSYS_NO_PATHCONV` for `bash e2e/*.sh`.
+- `cargo clippy --all-targets -- -D warnings` clean in both cargo roots. Full gate: `bash e2e/test-all.sh`, then `bash e2e/singularity.sh`.
+- Desktop only: everything Singularity in src-tauri stays behind the existing `cfg(desktop)` install; commands answer `"unavailable"` on mobile.
+- Commits end with `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`.
+- Changes to production (LXC 115) are done only by the controller after announcing them to the user (Task 16).
+
+## Fixed values (used across tasks)
+
+| Name | Value |
+| --- | --- |
+| Slots | `0` own channel, `1..=8` whisper lists, `9` command circle |
+| Lists per session | at most 8 |
+| Entries per list | at most 32 channels and 64 persons |
+| Recipients | at most 250 per target, 500 over all targets of one sender |
+| `VoiceTargetSet` rate | per connection: burst 8, then one per 5 s; excess answers `limit` |
+| Whisper rekey debounce after a recipient left | 5 s (channel: 2 s, unchanged) |
+| Whisper leave-retire on the receiver | 13 s (5 s debounce + 0.5 s send delay + 5 s grace + margin) |
+| Missing-key request | after 3 s, repeat every 5 s, per (sender, slot) |
+| "Is whispering to me" | whisper frame of that sender opened within the last 500 ms |
+| Sender rate limit | 60 frames/s per voice session over all slots together (one bucket, unchanged) |
+| Speaker index | server-wide unique per voice session, `u16`; a released index is not handed out again for 30 s |
+| Bundle entry | `speaker[2] ‖ slot[1] ‖ len[2] ‖ inner` |
+| `VoiceKeys` chunk | at most 24 entries per message, entries of several slots may mix |
+| Domain labels (new) | `subraum-singularity-whisper-key-v1`, `subraum-singularity-whisper-frame-v1`, `subraum-singularity-voice-wrap-v1` |
+| Local settings keys | `sa.sg.whisper.<serverId>` (lists), `sa.sg.cmdkey` (commander key code) |
+| Talk-key ids (shell) | `w:1` … `w:8`, `cmd` (next to the mesh's `all` and `c:<channel>`) |
+
+## Where the plan narrows the spec's wording
+
+- **Message names and shapes** are fixed in Task 1. A recipient or a source is described by `VoiceTargetMember`; its heavy part (`VoiceRemote`: session KEM key and signature, about 1 KB) is present only the first time the server tells this session about that session, later messages carry `remote: None` and are matched by `sid`.
+- **The signed whisper kind is not a wire field.** The sender signs the kind the server told it; the receiver verifies with the kind the server announced in `VoiceSource`. A mismatch is a failed signature and the key is dropped, which is the spec's rule; the sender re-sends once the server's `VoiceTargetPeer` update arrives.
+- **KEM once per session pair, but every slot is self-sufficient:** the sender caches the KEM ciphertext next to the pair secret and puts it into the *first* key message of every slot for that recipient. The server may refuse to relay one slot's message (recipient just fell out of the target); the other slots must not depend on it. The receiver decapsulates only when the ciphertext differs from the one it already holds.
+- **The per-slot wrap key applies to slot 0 as well** (`wrap = HKDF(pair, "subraum-singularity-voice-wrap-v1" ‖ slot)`); there are no old clients.
+- **Limit order:** slot 9 is filled first, then slots 1..=8 in order; within a list, channels in list order, then persons. An entry that would push the target over 250 or the sender over 500 is dropped whole (a channel never partly) and reported in `dropped` (channels only; dropped persons are simply not recipients).
+- **`VoiceTarget` and `VoiceSource` are not chunked.** A first `VoiceTarget` for 250 unknown sessions is about 450 KB, the worst case over all targets about 900 KB, once per voice session. Accepted like part 2's `VoiceJoined.peers`.
+- **Global keys reuse the talk-key list** the shell already has for the mesh channel keys (dynamic list, 16 entries, `talk-key` events with an id). Raw Input is not extended; only the id validation learns `w:<n>` and `cmd`. The plain PTT bindings stay as they are.
+- **The transmit slot rides in the frame prefix** the encoder already prepends (`TxPrefix`): one byte, the slot. `VoiceIo.opus_rx` items therefore start with that byte.
+- **Commander restore after a reconnect** is one `VoiceCommander { me, on: true }` sent by the manager after the rejoin. With an appointed (not self-taken) status and no `CHANNEL_COMMANDER` right this is refused by the server; the bar then says so. That is the spec's "tries once".
+- **The load run's sender needs `WHISPER_CHANNEL`,** which only an owner has: `sg-load --owner-code <code>` lets participant 0 claim ownership with a code minted by `subraum-singularity owner-code`.
+
+## Review Focus
+
+1. **A recipient switches channel while the sender talks:** the kind may flip (direct ↔ announcement) and the recipient gets a new voice session. No frame may open under a key signed for the other kind; the listener shows "Schlüssel fehlt" only after 3 s; audio resumes without user action. Tests in Task 6 (`switch_moves_the_recipient_between_kinds`) and Task 9 (`kind_change_needs_a_matching_key`).
+2. **Churn in a large announcement target:** leaves are bundled (5 s) into one rotation; a recipient that left cannot open the next epoch; nobody stays silent forever. Tests in Task 8 (`left_recipient_cannot_open_the_next_epoch`) and Task 9 (`leaves_are_bundled_into_one_rotation`).
+3. **Commander status and its races:** two self-takes at once give exactly one commander; re-hanging moves the status atomically; a frame to slot 9 after losing the status is dropped; the circle follows a channel moved to another category. Tests in Task 5.
+4. **Whisper key held while leaving, switching, losing the connection or muting:** transmit is cleared, nothing is sealed for a dead target, and after the rejoin the lists are announced again before any key can send. Tests in Task 10 (`rejoin_announces_targets_again`), Task 12 (`leaving_clears_the_transmit_slot`) and Task 13 (`transmitTarget` cases).
+5. **A hostile server:** it cannot open a whisper, cannot inject a key, cannot make a blocked person's direct whisper audible, and a recipient it adds shows up at the sender. Mandatory tests in Task 8, 9 and 7 (`server_cannot_open_a_tapped_whisper`).
+6. **The distributor rebuild must not cost the part-2 benchmark:** 100 in one channel, all sending, both modes, same thresholds, not noticeably above the measured ~60 % of one core. Measured in Task 16; guarded locally by Task 4's unchanged load test.
+
+---
+
+## File Structure
+
+| File | Responsibility |
+| --- | --- |
+| `crates/singularity-protocol/src/lib.rs` | modify: version 3, new messages and fields, `MANAGE_COMMANDERS`, error codes, `Snapshot.whisper_blocks`, limits as constants |
+| `crates/singularity-protocol/src/voice.rs` | modify: slot in the bundle entry, slot constants, whisper AAD and signature payloads, wrap-key info |
+| `server/singularity/src/migrations/0003_whisper.sql` | new: `whisper_blocks`, owner bit 16 |
+| `server/singularity/src/store.rs`, `db.rs` | modify: schema 3, block list read/write, snapshot per member |
+| `server/singularity/src/voice.rs` | modify: server-wide speaker indices, commander per room, category per room, permission flags per seat |
+| `server/singularity/src/voice_targets.rs` | new: targets per session, recipient sets, reverse index, limits, deltas |
+| `server/singularity/src/voice_udp.rs` | modify: per-listener bundling of room and whisper frames |
+| `server/singularity/src/ws.rs` | modify: new commands, relay rules per slot, `VoiceTargetSet` bucket, events after every voice change |
+| `apps/singularity-client/src/voice/keys.rs` | modify: pair keys per peer session, one send chain per own slot, one receive chain per (sender, slot), blocks |
+| `apps/singularity-client/src/voice/core.rs` | modify: targets, sources, remotes, whisper events, per-(sender, slot) jitter |
+| `apps/singularity-client/src/voice/driver.rs`, `mod.rs` | modify: slot byte of `opus_rx`, new `VoiceEvent`s |
+| `apps/singularity-client/src/manager.rs` | modify: lists, commander, block commands; re-announce and commander restore after rejoin |
+| `apps/singularity-client/src/bin/sg-load/*`, `bin/sg-smoke.rs` | modify: whisper runs; `commander`, `whisper-block` commands |
+| `apps/companion/src-tauri/src/funk.rs` | modify: transmit slot instead of transmit flag |
+| `apps/companion/src-tauri/src/singularity.rs`, `lib.rs` | modify: `sg_voice_set_targets`, `sg_voice_transmit_slot`, `sg_voice_commander`, `sg_whisper_block`; talk ids `w:<n>`, `cmd` |
+| `apps/companion/src/lib/transmit.ts` (+ test) | modify: transmit intent with a target |
+| `apps/companion/src/lib/singularity.ts` (+ test) | modify: types, reducers, list storage, recipient and source helpers, texts |
+| `apps/companion/src/singularity/WhisperEditor.tsx` | new: list editor |
+| `apps/companion/src/singularity/FunkBar.tsx`, `ChannelTree.tsx`, `MemberList.tsx`, `ServerView.tsx`, `ServerShell.tsx`, `useSingularity.ts`, `singularity.css`, `src/App.tsx`, `src/Overlay.tsx`, `src/lib/overlay.ts` | modify: buttons, `◆`, receive lines, context menus, key wiring |
+| `e2e/singularity.sh` | modify: announcement, direct whisper, command circle; UDP and fallback |
+| `deploy/singularity/README.md`, `README.md`, `CHANGELOG.md`, `CLAUDE.md` | modify: whispering, commander, what the server sees, limits, test counts |
+
+---
+
+### Task 1: Protocol — messages, types, permissions
+
+**Files:**
+- Modify: `crates/singularity-protocol/src/lib.rs`
+
+**Interfaces:**
+- Produces (exact):
+  ```rust
+  pub const SINGULARITY_PROTOCOL_VERSION: u32 = 3;
+  pub const MAX_WHISPER_LISTS: usize = 8;
+  pub const MAX_LIST_CHANNELS: usize = 32;
+  pub const MAX_LIST_USERS: usize = 64;
+  pub const MAX_TARGET_RECIPIENTS: usize = 250;
+  pub const MAX_SENDER_RECIPIENTS: usize = 500;
+  pub const ERR_COMMANDER_TAKEN: &str = "commander-taken";
+  pub mod perm { pub const MANAGE_COMMANDERS: u64 = 1 << 16; pub const ALL: u64 = (1 << 17) - 1; }
+
+  #[serde(rename_all = "lowercase")]
+  pub enum WhisperKind { Direct, Announce, Command }
+
+  /// The heavy, once-per-session-pair part of a remote voice session.
+  pub struct VoiceRemote { pub index: u16, pub channel_id: Id, pub kem_pub: String, pub kem_sig: String }
+  pub struct VoiceTargetMember { pub user_id: Id, pub sid: String, pub kind: WhisperKind, pub remote: Option<VoiceRemote> }
+
+  // changed
+  pub struct VoiceStateInfo { pub user_id: Id, pub channel_id: Id, pub muted: bool, pub deafened: bool, pub commander: bool }
+  pub struct VoiceKeyOut { pub to: Id, pub slot: u8, pub epoch: u32, pub kem: Option<String>, pub wrapped: String, pub sig: String }
+  // Snapshot gains: pub whisper_blocks: Vec<Id>   (only the receiving member's own list)
+  ```
+  `ClientMsg` adds `VoiceTargetSet { slot: u8, channels: Vec<Id>, users: Vec<Id> }` (both empty = delete the list), `VoiceCommander { user_id: Id, on: bool }`, `SetWhisperBlock { user_id: Id, on: bool }`; `VoiceKeyRequest` becomes `{ from: Id, slot: u8 }`.
+  `ServerMsg` adds `VoiceTarget { req: Option<u32>, slot: u8, members: Vec<VoiceTargetMember>, dropped: Vec<Id> }` (`req: Some` answers a `VoiceTargetSet`; `None` is the server setting or replacing slot 9), `VoiceTargetPeer { slot: u8, member: VoiceTargetMember, on: bool }` (`on: true` is an upsert, also for a changed kind), `VoiceTargetDropped { slot: u8, dropped: Vec<Id> }`, `VoiceSource { slot: u8, from: VoiceTargetMember, on: bool }`, `WhisperBlock { req: u32, user_id: Id, on: bool }`; `VoiceKey` becomes `{ from: Id, slot: u8, epoch, kem, wrapped, sig }`, `VoiceKeyRequested` becomes `{ by: Id, slot: u8 }`.
+- `Snapshot::apply` additionally handles `WhisperBlock` (insert/remove in `whisper_blocks`) and drops a blocked id on `MemberLeft`. `VoiceState` keeps its upsert, now carrying `commander`.
+- `ERR_COMMANDER_TAKEN` is an ordinary request error, not terminal.
+
+- [ ] **Step 1: Write failing tests** in the existing test module: `version_and_perm_bits_part_3` (version 3, `MANAGE_COMMANDERS == 65536`, `ALL == 131071`, `MEMBER_DEFAULT == 7`), a JSON round trip for every new and changed message (exact tag names: `voice_target_set`, `voice_commander`, `set_whisper_block`, `voice_target`, `voice_target_peer`, `voice_target_dropped`, `voice_source`, `whisper_block`; kinds `"direct"`, `"announce"`, `"command"`), `a_part_2_voice_key_without_slot_does_not_parse`, `apply_tracks_whisper_blocks_and_commander`.
+- [ ] **Step 2:** Run `cargo test -p singularity-protocol` (Docker) — expect the new tests to fail to compile.
+- [ ] **Step 3:** Implement. Fix every construction site of the changed types inside this crate only.
+- [ ] **Step 4:** `cargo test -p singularity-protocol` green; the rest of the workspace does not compile yet — that is expected until Task 7 (server) and Task 10 (client). Commit `feat(singularity-protocol): whisper targets and commander messages (protocol 3)`.
+
+### Task 2: Protocol — voice wire format
+
+**Files:**
+- Modify: `crates/singularity-protocol/src/voice.rs`
+
+**Interfaces:**
+- Produces (exact):
+  ```rust
+  pub const TARGET_CHANNEL: u8 = 0;            // unchanged
+  pub const TARGET_LIST_FIRST: u8 = 1;
+  pub const TARGET_LIST_LAST: u8 = 8;
+  pub const TARGET_COMMAND: u8 = 9;
+  pub fn is_whisper_slot(slot: u8) -> bool;     // 1..=9
+  pub fn is_list_slot(slot: u8) -> bool;        // 1..=8
+
+  /// Entries are now `speaker[2] ‖ slot[1] ‖ len[2] ‖ inner`.
+  pub fn bundle_entries(bundle: &[u8]) -> impl Iterator<Item = (u16, u8, Inner<'_>)>;
+  pub fn pack_bundles<'a>(frames: impl Iterator<Item = (u16, u8, &'a [u8])>, max_body: usize) -> Vec<Vec<u8>>;
+
+  /// `b"subraum-singularity-whisper-key-v1" ‖ slot ‖ kind ‖ from_sid ‖ to_sid ‖ epoch ‖ len16(kem) ‖ kem ‖ wrapped`
+  /// kind byte: Direct 1, Announce 2, Command 3.
+  pub fn whisper_key_sig_payload(slot: u8, kind: WhisperKind, from_sid: &[u8; 8], to_sid: &[u8; 8], epoch: u32, kem: Option<&[u8]>, wrapped: &[u8]) -> Option<Vec<u8>>;
+  /// `b"subraum-singularity-whisper-frame-v1" ‖ sender_user_id ‖ 0 ‖ sender_sid ‖ slot ‖ epoch`
+  pub fn whisper_frame_aad(sender: &str, sender_sid: &[u8; 8], slot: u8, epoch: u32) -> Vec<u8>;
+  /// `b"subraum-singularity-voice-wrap-v1" ‖ slot` — HKDF info for the per-slot wrap key.
+  pub fn wrap_info(slot: u8) -> Vec<u8>;
+  ```
+- `parse_body` rejects a `Frame` whose slot is above `TARGET_COMMAND`. `kem_sig_payload`, `key_sig_payload` (slot 0) and `frame_aad` (slot 0) are unchanged.
+- A bundle entry with a slot above 9 ends the iteration like any malformed entry.
+
+- [ ] **Step 1: Write failing tests:** `bundle_round_trip_keeps_the_slot`, `bundle_entry_with_a_bad_slot_stops_the_iteration`, `frame_with_slot_above_9_is_rejected`, `whisper_aad_differs_by_slot_sender_sid_and_epoch`, `whisper_and_channel_aad_never_collide` (label prefix), `whisper_key_payload_binds_slot_and_kind`, `whisper_key_payload_is_total` (bad `kem`/`wrapped` lengths give `None`), `wrap_info_differs_per_slot`.
+- [ ] **Step 2:** Implement; adapt the existing bundle tests to the new tuple.
+- [ ] **Step 3:** `cargo test -p singularity-protocol` green. Commit `feat(singularity-protocol): slot in bundle entries, whisper AAD and key payloads`.
+
+### Task 3: Server — schema 3, block list
+
+**Files:**
+- Create: `server/singularity/src/migrations/0003_whisper.sql`
+- Modify: `server/singularity/src/db.rs`, `store.rs`
+
+**Interfaces:**
+- Migration:
+  ```sql
+  -- Singularity part 3: who blocks whose direct whisper, and the right to
+  -- appoint channel commanders for owners.
+  CREATE TABLE whisper_blocks (
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, blocked_id)
+  );
+  UPDATE roles SET perms = perms | 65536 WHERE id = 'owner';
+  ```
+  Leaving is a soft delete (`users.left_at`), so the cascade never fires for it: `store::leave` must delete both directions of the leaver's blocks itself, next to its `DELETE FROM user_roles`.
+- `db.rs`: `SCHEMA_VERSION = 3`, the migration in the list.
+- `store.rs`: `pub fn set_whisper_block(c, user_id, blocked_id, on: bool) -> R<()>` (refuses self and unknown members with `Invalid`/`NotFound`; at most 500 blocks per member, then `Limit`), `pub fn whisper_blocks_of(c, user_id) -> R<Vec<Id>>`, `pub fn all_whisper_blocks(c) -> R<Vec<(Id, Id)>>` (for loading at start). The snapshot builder fills `whisper_blocks` for the member it is built for.
+
+- [ ] **Step 1: Write failing tests** in `store.rs` and `db.rs`: `migration_3_grants_owner_manage_commanders`, `member_keeps_default_perms_after_migration_3`, `block_round_trip`, `block_refuses_self_and_strangers`, `leaving_removes_blocks_both_ways`, `snapshot_shows_only_my_blocks`, `a_schema_2_database_migrates_in_place` (build one with migrations 1–2, open with the current code).
+- [ ] **Step 2:** Implement. **Step 3:** `cargo test -p subraum-singularity store:: db::` green (the crate compiles only once Task 7 is done if it is run after Task 1; if tasks run in order, keep the protocol call sites compiling with the minimal field additions needed: `commander: false`, `slot: 0`, `whisper_blocks`). Commit `feat(singularity): schema 3, whisper block list, MANAGE_COMMANDERS for owners`.
+
+### Task 4: Server — server-wide speaker indices, per-listener tick
+
+A refactoring with no behaviour change for part-2 traffic. It lands before any whisper logic so the benchmark regression, if any, is attributable.
+
+**Files:**
+- Modify: `server/singularity/src/voice.rs`, `voice_udp.rs`
+
+**Interfaces:**
+- `Room::free_index` goes away. `Inner` allocates indices server-wide:
+  ```rust
+  pub const INDEX_QUARANTINE: Duration = Duration::from_secs(30);
+  struct Indices { next: u16, free: VecDeque<(u16, Instant)> }
+  impl Indices { fn take(&mut self, now: Instant) -> Option<u16>; fn release(&mut self, i: u16, now: Instant); }
+  ```
+  `take` counts `next` up first; once it is exhausted it reuses the oldest released index if it was released at least `INDEX_QUARANTINE` ago, otherwise `None` → the join fails with `ERR_LIMIT`. `Room.seats` stays `BTreeMap<u16, Id>` (join order is no longer index order; `JoinOutcome.peers` is documented as "in index order", keep that true).
+- The tick becomes listener-centred:
+  ```rust
+  /// One whisper frame of this tick, stored once.
+  pub(crate) struct TickWhisper { pub index: u16, pub slot: u8, pub body: Vec<u8> }
+  pub(crate) struct Listener { pub index: u16, pub out: Arc<Outbound>, pub dest: Dest, /// indices into `Tick::whispers`
+                               pub whispers: Vec<u32> }
+  pub(crate) struct TickRoom { pub frames: VecDeque<(u16, Vec<u8>)>, pub listeners: Vec<Listener> }
+  pub(crate) struct Tick { pub rooms: Vec<TickRoom>, pub whispers: Vec<TickWhisper> }
+  pub(crate) fn take_tick(&self) -> Tick;
+  ```
+  A room appears in a tick when it has room frames **or** any of its listeners has whisper frames. `VoiceRouter::tick` packs, per listener, the room frames (slot 0, own index skipped) followed by that listener's whisper frames, into as few bundles as possible. In this task `whispers` is always empty.
+- Room frames stay stored once per room; nothing is copied per listener.
+
+- [ ] **Step 1: Write failing tests:** `indices_are_unique_across_rooms`, `a_released_index_is_quarantined`, `index_space_exhausted_refuses_the_join` (seed `next` near `u16::MAX` through a `#[cfg(test)]` setter), `a_switch_gets_a_new_index`, and in `voice_udp.rs` `tick_packs_room_frames_then_whispers` (inject a `TickWhisper` through a `#[cfg(test)]` helper).
+- [ ] **Step 2:** Implement; adapt the existing tests that assume index 0, 1, 2 per room (compare against `JoinOutcome.session.index` instead of literals).
+- [ ] **Step 3:** `cargo test -p subraum-singularity --features test-hooks` green, and the local load test in `apps/singularity-client` (sg-load) still passes. Commit `refactor(singularity): server-wide speaker indices, listener-centred tick`.
+
+### Task 5: Server — commander status
+
+**Files:**
+- Modify: `server/singularity/src/voice.rs`
+
+**Interfaces:**
+- `Room` gains `category_id: Id` (from `Channel.category_id` at creation) and `commander: Option<Commander>` with `struct Commander { user_id: Id, self_taken: bool }`. `Occupant`/seat gain `can_whisper_channel: bool`, `can_commander: bool`.
+- ```rust
+  pub struct Perms { pub speak: bool, pub whisper_channel: bool, pub commander: bool }
+  pub fn set_perms(&self, user_id: &str, p: Perms) -> PermOutcome;      // replaces set_can_speak
+  pub enum CommanderError { NotInVoice, Taken, Forbidden }
+  /// `by == user_id`: take (needs `can_commander`, seat free) or give up (always allowed for the holder).
+  /// `by != user_id`: caller has checked MANAGE_COMMANDERS; `on` moves the status to `user_id`
+  /// (replacing the room's holder), `!on` removes it.
+  pub fn set_commander(&self, by: &str, user_id: &str, on: bool) -> Result<CommanderChange, CommanderError>;
+  pub struct CommanderChange { pub channel_id: Id, pub gained: Option<Id>, pub lost: Option<Id> }
+  pub fn channel_moved(&self, channel_id: &str, category_id: &str) -> Vec<Id /* commanders whose circle changed */>;
+  pub fn commander_of(&self, channel_id: &str) -> Option<Id>;
+  pub fn commanders_in(&self, category_id: &str) -> Vec<Id>;
+  ```
+- The status ends on leave, switch, dropped room, connection end and (for a self-taken status only) when `can_commander` goes false. `LeaveOutcome` gains `was_commander: bool`; `PermOutcome` reports `lost_commander: bool`.
+- `state_of` fills `VoiceStateInfo.commander`.
+
+- [ ] **Step 1: Write failing tests:** `self_take_needs_the_right_and_a_free_seat`, `second_commander_in_a_channel_is_refused`, `two_takes_at_once_give_one_commander` (two threads), `appointing_moves_the_status`, `an_appointed_commander_needs_no_right_and_may_resign`, `status_ends_on_leave_and_on_switch`, `losing_the_right_ends_a_self_taken_status_only`, `commanders_in_lists_one_category_only`, `channel_moved_reports_both_circles`, `state_carries_the_commander_flag`.
+- [ ] **Step 2:** Implement. **Step 3:** tests green. Commit `feat(singularity): channel commander status in the voice hub`.
+
+### Task 6: Server — targets and their recipient sets
+
+**Files:**
+- Create: `server/singularity/src/voice_targets.rs`
+- Modify: `server/singularity/src/voice.rs`, `lib.rs`
+
+**Interfaces:**
+- The module holds pure data and rules; `voice.rs`'s `Inner` owns one instance and calls it under the hub lock.
+  ```rust
+  pub struct ListSpec { pub channels: Vec<Id>, pub users: Vec<Id> }
+  pub struct Delta { pub sender: Id, pub slot: u8, pub user: Id, pub kind: Option<WhisperKind> /* None = removed */ }
+  pub struct Targets { /* per sender: [Option<Target>; 10]; reverse indexes by channel and by user; blocks */ }
+  impl Targets {
+      /// The view of the world the rules need, supplied by the hub.
+      pub fn set_list(&mut self, w: &dyn World, sender: &str, slot: u8, spec: ListSpec) -> Result<Vec<Delta>, &'static str>;
+      pub fn refresh_command(&mut self, w: &dyn World, category_id: &str) -> Vec<Delta>;
+      pub fn user_changed(&mut self, w: &dyn World, user: &str) -> Vec<Delta>;   // joined, left, switched, perms
+      pub fn sender_gone(&mut self, sender: &str) -> Vec<Delta>;
+      pub fn set_block(&mut self, w: &dyn World, blocker: &str, blocked: &str, on: bool) -> Vec<Delta>;
+      pub fn recipients(&self, sender: &str, slot: u8) -> Option<&HashMap<Id, WhisperKind>>;   // the per-frame lookup
+      pub fn dropped(&self, sender: &str, slot: u8) -> &[Id];
+      pub fn contains(&self, sender: &str, slot: u8, user: &str) -> bool;
+  }
+  pub trait World { fn channel_of(&self, user: &str) -> Option<&Id>; fn occupants(&self, channel: &str) -> Vec<&Id>;
+                    fn can_whisper_channel(&self, user: &str) -> bool; fn commanders(&self, category: &str) -> Vec<&Id>;
+                    fn category_of(&self, channel: &str) -> Option<&Id>; }
+  ```
+- Rules, all from the spec: recipients of a list = occupants of the listed channels (only while the sender has `whisper_channel`) plus the listed persons that are in voice and do not block the sender; never the sender; each person once. **Kind:** `Announce` if the recipient's channel is in the list (the channel wins over a person entry), else `Direct`; slot 9 is `Command`. A block removes only `Direct` recipients. Limits and drop order as in "Where the plan narrows". `set_list` refuses a slot outside 1..=8, more than 32 channels or 64 persons, and duplicates, with `ERR_INVALID`; an empty spec deletes the list. Unknown channel or member ids are kept in the spec and simply match nobody.
+- Every method returns the exact deltas; a kind change is one delta with the new kind. The per-frame path is `recipients(sender, slot)` — a lookup, never a computation.
+- `voice.rs` wires it: `join`, `leave`, `drop_room`, `set_perms`, `set_commander`, `channel_moved` collect deltas into their outcomes (`pub targets: Vec<Delta>` on `JoinOutcome`, `LeaveOutcome`, `PermOutcome`, `CommanderChange`); new `VoiceHub::set_list`, `set_block`, `load_blocks(Vec<(Id, Id)>)`, `target_snapshot(sender, slot) -> (Vec<(Occupant-like member data, WhisperKind)>, Vec<Id>)`.
+- **Once per session pair:** each seat keeps `told: HashSet<[u8; 8]>` — the sids whose `VoiceRemote` this session has been sent. Channel peers count as told (they arrived as `VoicePeerInfo`). `VoiceHub::member_for(viewer, about, kind) -> VoiceTargetMember` fills `remote` only for an untold sid and marks it.
+- `Inner::route` extends: slot 0 as today; slot 1..=9 requires the E2E flag, `can_speak`, a known non-empty target, and for slot 9 the commander status; it stores the frame once in the tick's whisper list and pushes its position into each recipient seat's pending list. One token from the same bucket whatever the slot.
+
+- [ ] **Step 1: Write failing tests** (unit tests with a small fake `World`): `list_reaches_channels_and_persons`, `without_the_right_only_persons_are_reached`, `channel_wins_over_a_person_entry`, `blocked_direct_recipient_is_left_out`, `a_block_does_not_touch_announcements_or_the_circle`, `the_sender_is_never_a_recipient`, `join_leave_and_switch_update_the_set`, `switch_moves_the_recipient_between_kinds`, `a_channel_over_the_limit_drops_whole`, `sender_total_limit_drops_later_slots_first_after_slot_9`, `a_growing_channel_falls_out_and_is_reported`, `circle_is_commanders_of_one_category`, `losing_whisper_channel_drops_the_channel_parts`, `oversized_or_bad_specs_are_refused`, `remote_is_sent_once_per_session_pair`; in `voice.rs`: `whisper_frame_reaches_exactly_the_recipients`, `whisper_frame_without_the_e2e_flag_is_dropped`, `frame_to_slot_9_without_the_status_is_dropped`, `frame_to_an_unknown_or_empty_slot_is_dropped`, `all_slots_share_one_rate_bucket`.
+- [ ] **Step 2:** Implement. **Step 3:** tests green. Commit `feat(singularity): whisper targets with maintained recipient sets`.
+
+### Task 7: Server — commands, relay rules, events
+
+**Files:**
+- Modify: `server/singularity/src/ws.rs`, `lib.rs`
+
+**Interfaces:**
+- `dispatch` adds (all under `st.mutate`, like every voice membership change):
+  - `VoiceTargetSet` → own bucket per connection (`TargetBucket`: burst 8, one per 5 s; excess `ERR_LIMIT`), needs a voice session (`ERR_NOT_IN_VOICE`), then `VoiceTarget { req: Some(req), … }` to the sender and `VoiceSource` to every affected recipient.
+  - `VoiceCommander { user_id, on }` → self: `set_commander(me, me, on)`; other: needs `perm::MANAGE_COMMANDERS` (`ERR_FORBIDDEN`). Errors map to `ERR_NOT_IN_VOICE`, `ERR_COMMANDER_TAKEN`, `ERR_FORBIDDEN`. On success `Ok`, `VoiceState` broadcasts for everyone whose flag changed, and the circle deltas.
+  - `SetWhisperBlock` → store, hub, `WhisperBlock { req, … }` to the blocker, deltas.
+- One helper sends deltas: `fn send_targets(st, deltas: Vec<Delta>)` — `VoiceTargetPeer` to the sender, `VoiceSource` to the recipient; a slot-9 target that came into being or was replaced for a new commander is sent as `VoiceTarget { req: None, slot: 9, … }`; a changed `dropped` list as `VoiceTargetDropped`. Called from `voice_join`, `voice_left`, `voice_ended`, `end_voice_on_close`, the member-left path, `MoveChannel`, `DeleteChannel`/`DeleteCategory`, and the permission refresh.
+- `refresh_can_speak` becomes `refresh_voice_perms` (`SPEAK`, `WHISPER_CHANNEL`, `CHANNEL_COMMANDER` in one read).
+- **Relay rules:** a `VoiceKeys` entry with slot 0 is relayed as in part 2; with slot 1..=9 only if `to` is in that target of the sender at this moment (slot 9: and the sender is commander). `VoiceKeyRequest { from, slot ≠ 0 }` is relayed only if the requester is in `from`'s target `slot` right now. Refused entries are dropped silently. The command bucket of part 2 is unchanged.
+- `valid`-style input checks: slot range, id shapes, list sizes before the hub is touched.
+- At start `lib.rs` loads `all_whisper_blocks` into the hub.
+- Test hooks: `VoiceHooks::record_frame` also records whisper frames with their slot (`TappedFrame` gains `slot: u8`).
+
+- [ ] **Step 1: Write failing socket tests** with the existing `spawn_server`/`join`/`next_msg`/`send_raw` helpers: `list_with_channels_and_persons_reaches_exactly_them`, `without_whisper_channel_a_list_reaches_only_persons`, `blocked_member_gets_no_direct_whisper`, `circle_reaches_only_commanders_of_the_category`, `second_commander_is_refused_and_rehanging_works`, `commander_status_ends_on_leave`, `recipient_set_follows_join_leave_and_switch`, `limits_drop_whole_channels_and_report_them`, `target_set_is_rate_limited`, `keys_for_a_slot_reach_only_its_recipients`, `key_request_from_a_non_recipient_is_dropped`, `whisper_frames_arrive_over_udp_and_over_the_fallback` (binary WS), `non_recipient_gets_no_frame`, and with `test-hooks`: `server_cannot_open_a_tapped_whisper` (both ends in standard channels; every secret the hooks recorded fails to open the tapped frame).
+- [ ] **Step 2:** Implement. **Step 3:** `cargo test -p subraum-singularity --features test-hooks` and `cargo clippy -p subraum-singularity --all-targets --features test-hooks -- -D warnings` green. Commit `feat(singularity): whisper and commander commands, slot-aware key relay`.
+
+### Task 8: Client — key ring with one chain per target
+
+**Files:**
+- Modify: `apps/singularity-client/src/voice/keys.rs`, `apps/singularity-client/src/kem.rs`
+
+**Interfaces:**
+- Internal split (names free, responsibilities fixed): **pair keys** per peer session (send pair + cached KEM ciphertext, receive pair + the ciphertext it came from), shared by all slots; **send chain** per own slot (`send`, `pending`, generation, per-recipient entry epoch, kind, and whether the ciphertext went out in this slot); **receive chain** per (sender session, slot) with everything `PeerState` holds today for end-to-end keys.
+- `kem.rs`: `pub fn wrap_key(pair: &[u8; 32], slot: u8) -> Zeroizing<[u8; 32]>` (HKDF with `voice::wrap_info(slot)`). Slot 0 uses it too.
+- `Peer` gains nothing; a remote outside the own channel is added with `add_remote(Peer)` (not in `by_index` for slot-0 opening unless it is a channel peer) and dropped with `remove_remote(sid)` when no target and no source references it.
+- Public additions (the slot-0 methods keep their signatures and behaviour):
+  ```rust
+  pub fn target_set(&mut self, identity: &Identity, slot: u8, members: &[(Id, WhisperKind)], now: Instant) -> Vec<VoiceKeyOut>;
+  pub fn target_clear(&mut self, slot: u8);
+  pub fn target_peer(&mut self, identity: &Identity, slot: u8, user: &str, kind: WhisperKind, now: Instant) -> Vec<VoiceKeyOut>;
+  pub fn target_peer_gone(&mut self, slot: u8, user: &str);
+  pub fn target_rotate(&mut self, identity: &Identity, slot: u8, now: Instant) -> Vec<VoiceKeyOut>;
+  pub fn target_key_for(&mut self, identity: &Identity, slot: u8, user: &str, now: Instant) -> Vec<VoiceKeyOut>;   // answers a request
+  pub fn target_recipients(&self, slot: u8) -> Vec<(Id, WhisperKind)>;
+  pub fn seal_to(&mut self, slot: u8, opus: &[u8], out: &mut Vec<u8>, now: Instant) -> Option<()>;
+  pub fn source_set(&mut self, user: &str, slot: u8, kind: WhisperKind);
+  pub fn source_gone(&mut self, user: &str, slot: u8, now: Instant);
+  pub fn open(&mut self, speaker_index: u16, slot: u8, inner: &Inner, now: Instant) -> Result<(Id, Vec<u8>), OpenError>;
+  pub fn on_key(&mut self, from: &str, slot: u8, epoch: u32, kem: Option<&[u8]>, wrapped: &[u8], sig: &[u8], now: Instant) -> Result<(), ()>;
+  pub fn set_blocked(&mut self, user: &str, on: bool);
+  ```
+- Rules: `target_set` on an occupied slot starts a fresh random key for the whole new set (old keys of the slot are gone). A recipient that joins a used chain gets one ratchet step and the new key alone; an unused chain's key is simply sent. `target_rotate` is the fresh random key after leaves. `seal_to` for slot ≠ 0 always sets the E2E flag and uses `whisper_frame_aad`. `open` for slot ≠ 0 refuses a frame without the E2E flag (`OpenError::Bad`), a sender that is no announced source of that slot, and never touches a server secret. `on_key` for slot ≠ 0 verifies `whisper_key_sig_payload` with the kind from `source_set`; no source, wrong kind, or a `Direct` key from a blocked user → `Err(())` and nothing stored. Replay window, previous-epoch grace, ratchet cap and key bound are per (sender, slot).
+
+- [ ] **Step 1: Write failing tests** (mandatory encryption cases of the spec are marked ★): `whisper_round_trip_between_two_rings`, ★`a_key_for_slot_a_does_not_open_slot_b`, ★`the_channel_key_never_opens_a_whisper_and_back`, ★`whisper_frame_without_the_e2e_flag_is_refused`, ★`a_forged_key_message_is_rejected` (re-signed by another identity; and a valid one replayed onto another slot), ★`left_recipient_cannot_open_the_next_epoch`, ★`a_newcomer_cannot_open_earlier_frames`, ★`blocked_direct_key_is_dropped_but_an_announcement_is_not`, `kind_mismatch_fails_the_signature`, `key_from_an_unannounced_source_is_dropped`, `wrap_keys_differ_per_slot_under_one_pair` (same epoch in two slots wraps under different keys), `kem_ciphertext_rides_in_each_slots_first_message`, `one_kem_step_per_session_pair` (count encapsulations through a test counter), `re_setting_a_slot_starts_a_fresh_key`, `counters_never_repeat_per_slot`, `standard_secret_is_never_used_for_a_whisper`.
+- [ ] **Step 2:** Implement; the existing part-2 tests must pass unchanged apart from the added `slot: 0` arguments.
+- [ ] **Step 3:** `cargo test -p singularity-client voice::keys` green. Commit `feat(singularity-client): one key chain per whisper target`.
+
+### Task 9: Client — `VoiceCore` targets, sources, events
+
+**Files:**
+- Modify: `apps/singularity-client/src/voice/core.rs`, `voice/mod.rs`
+
+**Interfaces:**
+- `VoiceEvent` adds (exact, `snake_case` tags):
+  ```rust
+  /// Full state of one of my targets after every change. Empty `recipients` = nobody reachable.
+  Target { slot: u8, recipients: Vec<TargetRecipient>, dropped: Vec<Id> },
+  /// `user_id` is (not) whispering to me right now.
+  Whisper { user_id: Id, kind: WhisperKind, on: bool },
+  WhisperKeyMissing { user_id: Id, kind: WhisperKind, missing: bool },
+  ```
+  with `pub struct TargetRecipient { pub user_id: Id, pub kind: WhisperKind }`.
+- `VoiceCore` adds:
+  ```rust
+  pub fn set_list(&mut self, slot: u8, channels: Vec<Id>, users: Vec<Id>) -> Vec<Out>;   // remembers the spec, emits VoiceTargetSet once joined
+  pub fn set_blocked(&mut self, user: &str, on: bool);
+  pub fn on_opus(&mut self, slot: u8, opus: &[u8], now: Instant) -> Vec<Out>;            // slot fixed at encode time
+  ```
+  `on_joined` returns the `VoiceTargetSet` for every remembered list after the part-2 outputs (re-announce after a rejoin comes for free: the manager builds a new core and feeds it the lists).
+- `on_server` handles `VoiceTarget`, `VoiceTargetPeer`, `VoiceTargetDropped`, `VoiceSource`, the slot-carrying `VoiceKey`/`VoiceKeyRequested`, and `WhisperBlock`. A `VoiceTargetMember` with `remote: Some` is verified once (KEM key signature over the remote's own `channel_id` and `sid`, against the identity key pinned for the connection) and remembered by sid; `remote: None` must match a remembered sid or the entry is ignored and — for a recipient — reported as unusable like part 2. Channel peers are remembered by sid too.
+- A `Command` source is shown and its frames are played only while the snapshot view passed in says the sender is commander: `on_server`'s existing `VoiceState` arm records `commander` per user; `Whisper { kind: Command }` is suppressed otherwise and the frames dropped.
+- Keys are distributed as soon as a target has recipients (not at the first key press). Recipient leaves start `WHISPER_REKEY_AFTER_LEAVE = 5 s`, then one `target_rotate`; several slots' rotations are chunked together (24 per `VoiceKeys`).
+- One jitter stream per (sender, slot); `Out::Play` stays keyed by user id. The "speaking" events of part 2 stay slot-0 only; whisper activity is the `Whisper` event (500 ms hold). A missing key for a whisper is requested with its slot and reported after 3 s as `WhisperKeyMissing`.
+
+- [ ] **Step 1: Write failing tests** (two or three cores wired back to back as in the part-2 tests): `list_is_announced_after_join_and_again_after_rejoin`, `keys_go_out_before_the_first_frame`, `whisper_plays_and_is_reported_with_its_kind`, `kind_change_needs_a_matching_key` (source flips direct → announce: old key refused, new key works), `leaves_are_bundled_into_one_rotation`, `missing_whisper_key_is_requested_with_its_slot_and_reported`, `command_whisper_from_a_non_commander_is_not_played`, ★`an_injected_recipient_shows_in_the_target_event` (server adds a recipient the list does not explain: it appears in `Target.recipients`), ★`blocked_direct_whisper_is_dropped_even_if_delivered`, `unknown_sid_without_remote_is_ignored`, `remote_with_a_bad_kem_signature_is_refused`, `whisper_does_not_touch_slot_0_speaking`, `nothing_is_sealed_for_an_empty_target`.
+- [ ] **Step 2:** Implement. **Step 3:** `cargo test -p singularity-client voice::` green. Commit `feat(singularity-client): whisper targets and sources in the voice core`.
+
+### Task 10: Client — driver and manager
+
+**Files:**
+- Modify: `apps/singularity-client/src/voice/driver.rs`, `voice/mod.rs`, `manager.rs`, `conn.rs` (only if the new messages need routing)
+
+**Interfaces:**
+- `VoiceIo.opus_rx` items are `slot[1] ‖ opus`; the driver splits the byte and drops an item with an invalid slot. Doc comment updated.
+- `Manager` adds:
+  ```rust
+  pub struct WhisperList { pub slot: u8, pub channels: Vec<Id>, pub users: Vec<Id> }
+  /// Replaces all lists of the current voice session (missing slots are deleted). Kept for the rejoin.
+  pub async fn voice_set_lists(&self, server_id: &str, lists: Vec<WhisperList>) -> Result<(), SgError>;
+  pub async fn voice_commander(&self, server_id: &str, user_id: &str, on: bool) -> Result<(), SgError>;
+  pub async fn whisper_block(&self, server_id: &str, user_id: &str, on: bool) -> Result<(), SgError>;
+  ```
+- Only changed slots are sent (the server's `VoiceTargetSet` bucket is tight); a `limit` answer is retried once after 5 s for the newest spec.
+- After an interruption and rejoin: lists are announced again by the new core; if this client was commander when the connection dropped, one `VoiceCommander { me, on: true }` follows. Its refusal is reported as `VoiceEvent::Left`-independent notice: new `VoiceEvent::CommanderLost { taken: bool }`.
+- Leaving a server or voice forgets lists and the commander memory.
+
+- [ ] **Step 1: Write failing tests** (manager tests against the in-process test server from `test_util.rs`): `rejoin_announces_targets_again`, `only_changed_lists_are_sent`, `a_limit_answer_is_retried_once`, `commander_is_requested_once_after_a_rejoin`, `a_refused_restore_is_reported`, `block_round_trips_into_the_snapshot_and_the_core`, and in the driver `opus_items_carry_their_slot`, `an_item_with_a_bad_slot_is_dropped`.
+- [ ] **Step 2:** Implement. **Step 3:** `cargo test -p singularity-client` and workspace clippy green — from here the whole workspace compiles again. Commit `feat(singularity-client): whisper lists, commander and blocks in the manager`.
+
+### Task 11: Load generator, smoke client, end-to-end script
+
+**Files:**
+- Modify: `apps/singularity-client/src/bin/sg-load/{args,main,participant,stats}.rs`, `bin/sg-smoke.rs`, `e2e/singularity.sh`
+
+**Interfaces:**
+- `sg-load` gains a whisper run, selected by `--whisper announce|direct|circle`:
+  - `--channels <a,b,c>` voice channels to spread `--count` participants over evenly; `--owner-code <code>` (participant 0 claims ownership; required for `announce` and `circle`); `--outsiders <n>` extra participants in `--outsider-channel <name>` that are in no target.
+  - `announce`: participant 0 whispers through one list containing every channel of `--channels`. `direct`: through lists of persons (64 per list, as many lists as needed, at most 8). `circle`: participant 0 appoints the first participant of each channel, then each commander sends in turn over slot 9.
+  - Pass: delivery ≥ `--min-delivery` to **every** recipient, p99 ≤ `--max-p99-ms`, the sender's `Target` event lists exactly the expected recipients, and **no outsider and no non-recipient opened or even received a frame** (count received bundle entries with slot ≠ 0 per participant; any at a non-recipient fails the run). The existing channel run is unchanged; the two cannot be combined.
+  - `args.rs` validation and usage text; the "cannot pass with a lighter load than claimed" checks of part 2 extend to the whisper run (frames actually sent by the sender, recipients actually joined).
+- `sg-smoke` gains `commander --channel <name> --user <name> --on|--off` and `whisper-block --user <name> --on|--off` (both print the server's answer as JSON).
+- `e2e/singularity.sh` adds, after the part-2 voice section: mint an owner code; `announce` over two channels with `--require-udp` and with `--no-udp`; `direct` both ways; `circle` with two commanders; one negative control proving the whisper checks can fail (`--min-delivery 101`).
+
+- [ ] **Step 1: Write failing tests** in `args.rs` (parsing, exclusions, required options) and `stats.rs` (`a_frame_at_a_non_recipient_fails_the_run`, `every_recipient_is_measured`).
+- [ ] **Step 2:** Implement. **Step 3:** `cargo test -p singularity-client`, then `bash e2e/singularity.sh` green. Commit `feat(singularity): sg-load whisper runs, e2e for announcement, direct whisper and circle`.
+
+### Task 12: Tauri shell — commands, transmit slot, keys
+
+**Files:**
+- Modify: `apps/companion/src-tauri/src/funk.rs`, `singularity.rs`, `lib.rs`
+
+**Interfaces:**
+- `funk.rs`: `prefix` becomes `fn prefix(slot: Option<u8>) -> Option<Bytes>` (`Some(s)` → one byte `s`). `Funk::set_transmit(on)` means slot 0 / off as before; new `Funk::set_transmit_slot(slot: Option<u8>)`. The click plays on every change of slot that starts or redirects transmit from off; `toggle_transmit` latches slot 0 only. `interrupt` and `Drop` clear it as today.
+- New commands (validated at the IPC boundary like their neighbours; `"unavailable"` on mobile):
+  ```rust
+  #[tauri::command] pub async fn sg_voice_set_lists(app: AppHandle, lists: Vec<WhisperListIn>) -> Result<(), String>;
+  #[tauri::command] pub fn      sg_voice_transmit_slot(state: State<AppState>, slot: Option<u8>) -> Result<(), String>;
+  #[tauri::command] pub async fn sg_voice_commander(app: AppHandle, user_id: String, on: bool) -> Result<(), String>;
+  #[tauri::command] pub async fn sg_whisper_block(app: AppHandle, server_id: String, user_id: String, on: bool) -> Result<(), String>;
+  ```
+  Pure validators with unit tests: `valid_whisper_lists` (slots 1..=8 unique, ≤ 8 lists, ≤ 32 channels, ≤ 64 users, id shapes, no duplicates), `valid_transmit_slot` (`None`, `0..=9`). `valid_request` keeps refusing the voice messages for `sg_request`, including the three new ones.
+- `lib.rs`: `valid_talk_id` also accepts `cmd` and `w:1`..`w:8`. Nothing else changes in the Raw Input path; the webview owns the meaning of a held key.
+- `sg_voice_transmit_slot` never takes `AppState.audio_owner` (same rule as the other transmit commands).
+
+- [ ] **Step 1: Write failing tests** in `funk.rs` (`prefix_carries_the_slot`, `leaving_clears_the_transmit_slot`, `an_interrupted_session_cannot_open_any_slot`, `only_slot_0_latches`) and in `singularity.rs`/`lib.rs` (validators, `talk_ids_for_whisper_and_commander_are_valid`, `sg_request_still_refuses_voice_messages`).
+- [ ] **Step 2:** Implement; register the commands in the invoke handler. **Step 3:** `cargo test` and clippy in `apps/companion/src-tauri` green (Docker, tauri volume). Commit `feat(app): whisper and commander commands, transmit slot`.
+
+### Task 13: Frontend logic — types, reducers, transmit intent
+
+**Files:**
+- Modify: `apps/companion/src/lib/transmit.ts`, `transmit.test.ts`, `singularity.ts`, `singularity.test.ts`
+
+**Interfaces:**
+- `transmit.ts` (it stays the one place that decides whether and where to send):
+  ```ts
+  export interface TxState { held: boolean; latched: boolean; /** Held whisper slots, most recent last. */ whisper: number[] }
+  export type TxAction = … | { t: "whisper_down"; slot: number } | { t: "whisper_up"; slot: number };
+  /** null = not sending. A held whisper or commander key wins over PTT and latch; the last pressed wins. */
+  export function transmitTarget(s: TxState, micMuted: boolean): number | null;
+  ```
+  `stop` clears `whisper` too. `isTransmitting` and `controlTransmitting` keep their meaning (a whisper counts as transmitting).
+- `singularity.ts`:
+  - Wire types for Task 1 (`WhisperKind`, `VoiceTargetMember`, changed `VoiceStateInfo`/`VoiceKeyOut`, new `ServerMsg`/`ClientMsg` variants, `VoiceEvent` additions, `PERM.MANAGE_COMMANDERS`, `Snapshot.whisper_blocks`), `applyDelta` for `whisper_block` and the commander flag.
+  - Lists: `interface WhisperList { slot: number; name: string; channels: string[]; users: string[]; key: string | null }`, `loadWhisperLists(raw: string | null): WhisperList[]` (drops malformed, caps at 8, unique slots), `cleanWhisperList`, `listEntries(s, list)` → per entry `{ id, name, gone: boolean }` ("gibt es nicht mehr"), `freeSlot(lists)`, `whisperKeyClash(lists, cmdKey, bindings, code)` → the label of what already uses the key, or null.
+  - `Funk` gains `targets: Record<number, { recipients: { userId: string; kind: WhisperKind }[]; dropped: string[] }>`, `whispers: { userId: string; kind: WhisperKind; keyMissing: boolean }[]`, `commanderLost: "taken" | "refused" | null`; `funkReducer` handles the three new voice events and clears all of it on leave/interrupt.
+  - Helpers and texts: `targetCount(f, slot)`, `unexpectedRecipients(s, list, recipients)` (a recipient neither in a listed channel per the channel list nor a listed person → `UNLISTED_TAG`), `whisperLine(name, kind, keyMissing)` → `"◂ Anna · direkt"` / `"· Durchsage"` / `"· Führungskreis"` / `"· Schlüssel fehlt"`, `sendingLabel(target, lists)` → `"SENDET an Alle Staffeln"` / `"SENDET an Führungskreis"`, `droppedNotice(channelName)` → `"Kanal X zu groß, nicht erreicht"`, `commanderItems(perms, me, target, snapshot)` → the context-menu entries that apply (`"Commander werden"`, `"Commander abgeben"`, `"Zum Commander machen"`, `"Commander entziehen"`), `blockItem(blocks, userId)`, `WHISPER_FOOTER = "Flüstern kann der Server nicht mithören. Er sieht, wer wem flüstert."`, `errorText` for `commander-taken`.
+
+- [ ] **Step 1: Write failing vitest cases:** `transmitTarget` — PTT alone → 0; whisper held → that slot, not 0; two held → last pressed; releasing the last falls back to the other still held; latch + whisper → whisper, back to 0 on release; muted → null; `stop` clears everything; a whisper slot is never latched. `singularity` — list loading and cleaning, gone entries, key clash, reducer for `target`/`whisper`/`whisper_key_missing`/`commander_lost`, unexpected recipients, every label above, menu entries per permission.
+- [ ] **Step 2:** Implement. **Step 3:** `ONLY=frontend bash e2e/test-all.sh` green. Commit `feat(app): transmit intent with a target, whisper list logic`.
+
+### Task 14: Frontend — bar, editor, tree, overlay
+
+**Files:**
+- Create: `apps/companion/src/singularity/WhisperEditor.tsx`
+- Modify: `FunkBar.tsx`, `ChannelTree.tsx`, `MemberList.tsx`, `ServerView.tsx`, `ServerShell.tsx`, `useSingularity.ts`, `singularity.css`, `src/App.tsx`, `src/Overlay.tsx`, `src/lib/overlay.ts` (+ test)
+
+**Behaviour (spec section "Was der Nutzer sieht" is binding):**
+- `◆` after a commander's name in the channel tree, visible to everyone.
+- "Im Funk" bar: hold button "◆ Führungskreis" only while I am commander; one hold button per list with name and current recipient count; "+" opens the editor; while sending the `sendingLabel`; one `whisperLine` per person whispering to me; a list without recipients shows "niemand erreichbar" and its button sends nothing.
+- Editor: name, channels (tick from the channel tree), persons (from the member list), key (capture through the existing talk-key capture; a clash is refused with the name of the other binding), expandable "wer gerade Empfänger ist" with `UNLISTED_TAG` on unexpected ones and `droppedNotice` per dropped channel. Changes are announced only on "Speichern".
+- Context menus: own name → take/resign commander; others (with the right) → appoint/remove; any person → block/allow whispering.
+- Wiring in `App.tsx`: lists are loaded from `sa.sg.whisper.<serverId>` and pushed with `sg_voice_set_lists` after every Funk `joined` and after every save; the talk-key list sent to the shell gains `w:<slot>` and `cmd` entries while server mode is on and in Funk; `talk-key` events for those ids and the hold buttons dispatch `whisper_down`/`whisper_up`; one effect turns `transmitTarget(...)` into `sg_voice_transmit_slot`. Mute blocks whispering; "Ton aus" silences whispers too (already true: same mixer).
+- Overlay: the receive lines (`whisperLine`) are part of the overlay payload.
+- With `sa.servermode` off, App renders exactly as before.
+
+- [ ] **Step 1:** Extend `overlay.test.ts` and `singularity.test.ts` for the pure parts the components need (overlay payload with whisper lines; talk-key list builder `funkTalkKeys(lists, cmdKey, isCommander)`). **Step 2:** Implement the components. **Step 3:** `ONLY=frontend bash e2e/test-all.sh` green (`tsc` with `noUnusedLocals` is the static check). **Step 4:** `bash e2e/desktop.sh` still green. Commit `feat(app): whisper lists, commander and receive lines in the server view`.
+
+### Task 15: Documentation
+
+**Files:**
+- Modify: `deploy/singularity/README.md`, `README.md`, `CHANGELOG.md`, `CLAUDE.md`
+
+- `deploy/singularity/README.md`: section "Flüstern und Commander" — what the server sees (who whispers to whom, when, how much; who is commander) and what it cannot (content), the limits table, no new ports or settings.
+- `README.md`: whispering and commander in the Singularity feature list, with the exact sentence from the constraints.
+- `CHANGELOG.md` under `## Unveröffentlicht`: `### Breaking` — "Singularity-Protokoll 3: Server und Client gemeinsam aktualisieren."; `### Neu` — Flüster-Listen, Channel Commander, Blocken.
+- `CLAUDE.md`: protocol version 3, the new module `voice_targets.rs`, the part-3 rules under "Singularity voice (Funk) rules" (whisper always E2E and its refusal rules, one target at a time, per-slot wrap key, key relay only to current recipients, `VoiceTargetSet` bucket, recipient limits, unchunked `VoiceTarget`), updated test counts, and the removal of "design only" from the `docs/superpowers` note.
+
+- [ ] **Step 1:** Write the texts. **Step 2:** `bash e2e/test-all.sh` green as the final local gate. Commit `docs(singularity): whispering and channel commander`.
+
+### Task 16: Deployment to LXC 115, load measurement, manual check (controller, not a subagent)
+
+- [ ] **Step 1:** Announce the rollout to the user: from this point the part-2 client no longer connects (protocol 3). Wait for the go-ahead.
+- [ ] **Step 2:** Deploy `subraum-singularity` to LXC 115 as in part 2 (`deploy/singularity/`); the database migrates to schema 3 in place — take a copy of the data volume first.
+- [ ] **Step 3: Measure** and record the numbers in `deploy/singularity/README.md`:
+  - Part-2 run unchanged: 100 in one channel, all sending, 300 s, standard and E2E, same thresholds; server CPU not noticeably above ~60 % of one core.
+  - Whisper run: 5 channels × 50, one sender announces to all 249 others for 300 s (`--whisper announce`), delivery ≥ 99.5 %, p99 < 40 ms, no frame at a non-recipient (add `--outsiders 2`).
+- [ ] **Step 4: Manual checklist** (three people, two channels, at least one on Windows):
+  - [ ] Announcement into the other channel is heard there and not in the own channel; the bar shows "SENDET an …"; listeners see `◂ … · Durchsage`.
+  - [ ] Direct whisper to one person; `◂ … · direkt`; a third person hears nothing.
+  - [ ] Block: the blocked person's list shows the recipient as not reachable; an announcement from the same person still arrives.
+  - [ ] Owner appoints a commander in each channel; `◆` shows for everyone; the circle button appears; `◂ … · Führungskreis`; the squads hear nothing of it.
+  - [ ] Re-hanging the status inside a channel; resigning; status gone after leaving and after a server restart.
+  - [ ] Two keys held: the last pressed wins; releasing it falls back; PTT alone goes to the channel again.
+  - [ ] Global keys on Windows with the game in the foreground; the hold buttons on Linux/macOS.
+  - [ ] Recipient switches channel during a whisper: audio resumes, no lasting "Schlüssel fehlt".
+  - [ ] Wi-Fi off/on while whispering: after the rejoin the lists work again without opening the editor.
+  - [ ] An E2E channel and a standard channel in one list: both hear the announcement.
+- [ ] **Step 5:** Report the measured numbers and any failed checklist item to the user before anything is tagged.
