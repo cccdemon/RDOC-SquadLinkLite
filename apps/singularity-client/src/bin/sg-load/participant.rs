@@ -2,6 +2,7 @@
 //! socket (no vault, no `Manager`), a `VoiceDriver`, and the loop that
 //! drives both plus the 20 ms frame clock.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,12 +46,14 @@ impl Shared {
 }
 
 /// When to send: from `start` until `stop`; frames stamped inside
-/// `window` are the measured ones.
-#[derive(Debug, Clone, Copy)]
+/// `window` are the measured ones. `ids` maps every participant's number
+/// to its user id (to check who the driver says spoke a frame).
+#[derive(Debug, Clone)]
 pub struct Schedule {
     pub start: Instant,
     pub stop: Instant,
     pub window: Window,
+    pub ids: Arc<HashMap<u32, String>>,
 }
 
 /// A registered member, past `Welcome`.
@@ -87,6 +90,10 @@ pub async fn register(url: &str, fp: Option<&str>, invite: &str, name: &str) -> 
 }
 
 impl Member {
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
     /// The voice channel called `name` in this member's snapshot.
     pub fn channel(&self, name: &str) -> Option<Channel> {
         self.snapshot.channels.iter().find(|c| c.kind == ChannelKind::Voice && c.name == name).cloned()
@@ -131,13 +138,16 @@ async fn sleep_or_pending(until: Option<Instant>) {
 
 /// Joins the channel and runs until the schedule's `stop` (plus a short
 /// drain). `start_rx` carries the schedule once everybody has joined.
+/// Always returns what the participant saw; `Part::finished` is set only
+/// if the run reached its end with the voice session live, and the error
+/// says why not.
 pub async fn run(
     member: Member,
     plan: Plan,
     shared: Arc<Shared>,
     notes: mpsc::UnboundedSender<Note>,
     mut start_rx: watch::Receiver<Option<Schedule>>,
-) -> Result<Part, String> {
+) -> (Part, Option<String>) {
     let Member { mut sock, identity, user_id, mut snapshot } = member;
     let (opus_tx, opus_rx) = mpsc::unbounded_channel();
     let (play_tx, mut play_rx) = mpsc::unbounded_channel::<(String, Bytes)>();
@@ -147,9 +157,11 @@ pub async fn run(
         // As if UDP were blocked: the WebSocket fallback from the start.
         driver = driver.without_udp();
     }
-    sock.send(&ClientFrame { req: JOIN_REQ, msg: join }).await.map_err(|e| e.to_string())?;
-
     let mut part = Part::new(plan.number);
+    if let Err(e) = sock.send(&ClientFrame { req: JOIN_REQ, msg: join }).await {
+        return (part, Some(e.to_string()));
+    }
+
     let mut req = JOIN_REQ;
     let mut schedule: Option<Schedule> = None;
     let mut frames: Option<tokio::time::Interval> = None;
@@ -183,13 +195,20 @@ pub async fn run(
                     let _ = notes.send(Note::Joined { number: plan.number, e2e });
                 }
                 DriverOut::Event(VoiceEvent::ModeChanged { e2e, .. }) => part.e2e = Some(e2e),
+                DriverOut::Event(VoiceEvent::Transport { udp }) => {
+                    let measuring = schedule.as_ref().is_some_and(|s| shared.us(Instant::now()) >= s.window.from_us);
+                    part.on_transport(udp, measuring);
+                }
                 DriverOut::Event(VoiceEvent::Left { reason }) => break Err(format!("voice session ended: {reason}")),
                 DriverOut::Event(_) => {}
             },
             p = play_rx.recv() => {
-                let Some((_, opus)) = p else { break Err("player closed".into()) };
+                let Some((speaker, opus)) = p else { break Err("player closed".into()) };
                 if let Some(s) = &schedule {
-                    if part.on_played(&s.window, &opus, shared.us(Instant::now())) {
+                    // Latency is stamped here, when this loop takes the frame
+                    // from the driver's play channel: it includes the server's
+                    // bundling tick and the client's jitter buffer.
+                    if part.on_played(&s.window, &s.ids, &speaker, &opus, shared.us(Instant::now())) {
                         shared.live.received.fetch_add(1, Ordering::Relaxed);
                     }
                 } else if opus.is_empty() {
@@ -200,18 +219,18 @@ pub async fn run(
                 if r.is_err() {
                     break Err("aborted".into());
                 }
-                let s = *start_rx.borrow_and_update();
+                let s = start_rx.borrow_and_update().clone();
                 if let Some(s) = s {
-                    schedule = Some(s);
                     if plan.sends {
                         let mut t = tokio::time::interval_at(s.start.into(), FRAME_EVERY);
                         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         frames = Some(t);
                     }
+                    schedule = Some(s);
                 }
             },
             _ = tick_or_pending(&mut frames) => {
-                let (Some(s), now) = (schedule, Instant::now()) else { continue };
+                let (Some(s), now) = (&schedule, Instant::now()) else { continue };
                 if now >= s.stop {
                     frames = None;
                     continue;
@@ -226,11 +245,17 @@ pub async fn run(
                 req += 1;
                 if let Err(e) = sock.send(&ClientFrame { req, msg: ClientMsg::Ping }).await { break Err(e.to_string()) }
             },
-            _ = sleep_or_pending(schedule.map(|s| s.stop + Duration::from_millis(200))) => break Ok(()),
+            _ = sleep_or_pending(schedule.as_ref().map(|s| s.stop + Duration::from_millis(200))) => break Ok(()),
         }
     };
     part.udp = driver.on_udp();
+    part.finished = result.is_ok() && driver.joined() && driver.left().is_none();
+    let err = match result {
+        Err(e) => Some(e),
+        Ok(()) if !part.finished => Some("the voice session was not live at the end".into()),
+        Ok(()) => None,
+    };
     drop(driver);
     sock.close().await;
-    result.map(|()| part)
+    (part, err)
 }

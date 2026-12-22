@@ -152,17 +152,23 @@ grep -qF '"members":1,' <<<"$STATUS" || fail "the owner is gone after a refused 
 grep -qF '"has_owner":true' <<<"$STATUS" || fail "owner role lost after a refused leave: $STATUS"
 
 echo "== voice: 4 participants over UDP, standard mode =="
-# 4 here, 2 for the self-check, 2 for the WebSocket fallback.
-VINVITE=$("$DOCKER" exec "$SRV" subraum-singularity invite --max-uses 8 | tr -d '[:space:]')
+# 4 here, 2 + 2 for the self-check, 2 for the WebSocket fallback.
+VINVITE=$("$DOCKER" exec "$SRV" subraum-singularity invite --max-uses 10 | tr -d '[:space:]')
 [ -n "$VINVITE" ] || fail "no voice invite code"
-OUT=$(sgload --invite "$VINVITE" --count 4 --secs 6) || fail "sg-load (standard, UDP) failed: $OUT"
+OUT=$(sgload --invite "$VINVITE" --count 4 --secs 6 --require-udp) || fail "sg-load (standard, UDP) failed: $OUT"
 echo "$OUT"
 grep -qF '"udp":4,' <<<"$OUT" || fail "expected all 4 participants on UDP: $OUT"
 grep -qF '"e2e":false,' <<<"$OUT" || fail "expected a standard-mode channel: $OUT"
 echo "PASS: voice over UDP, standard mode"
 
 echo "== voice: self-check, an impossible threshold must fail =="
-if OUT=$(sgload --invite "$VINVITE" --count 2 --secs 2 --settle-secs 1 --min-delivery 101); then
+# The same parameters first pass at the normal threshold, so the failure below
+# can only come from the threshold, not from a broken run.
+SELF=(--invite "$VINVITE" --count 2 --secs 2 --settle-secs 1)
+OUT=$(sgload "${SELF[@]}") || fail "the self-check run fails even at the normal threshold: $OUT"
+grep -qF '"joined":2,' <<<"$OUT" || fail "the self-check run did not join: $OUT"
+if grep -qE '"delivery_min":0(\.0)?,' <<<"$OUT"; then fail "the self-check run delivered nothing: $OUT"; fi
+if OUT=$(sgload "${SELF[@]}" --min-delivery 101); then
   fail "sg-load passed with --min-delivery 101: the voice checks cannot fail ($OUT)"
 else
   CODE=$?
@@ -176,7 +182,7 @@ E2E=$(sg set-e2e --channel Brücke --on true)
 grep -qE '"name":"Brücke","position":[0-9]+,"e2e":true' <<<"$E2E" || fail "set-e2e did not switch the channel: $E2E"
 VINVITE2=$("$DOCKER" exec "$SRV" subraum-singularity invite --max-uses 4 | tr -d '[:space:]')
 [ -n "$VINVITE2" ] || fail "no second voice invite code"
-OUT=$(sgload --invite "$VINVITE2" --count 4 --secs 6) || fail "sg-load (end-to-end, UDP) failed: $OUT"
+OUT=$(sgload --invite "$VINVITE2" --count 4 --secs 6 --require-udp) || fail "sg-load (end-to-end, UDP) failed: $OUT"
 echo "$OUT"
 grep -qF '"e2e":true,' <<<"$OUT" || fail "the sessions did not run end-to-end: $OUT"
 grep -qF '"udp":4,' <<<"$OUT" || fail "expected all 4 participants on UDP: $OUT"
