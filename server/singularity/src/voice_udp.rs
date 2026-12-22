@@ -353,10 +353,15 @@ impl VoiceRouter {
     /// every other occupant of its room, bundled. `out` is a scratch buffer
     /// reused across ticks.
     pub async fn tick(&self, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
-        for room in self.hub.take_tick() {
+        let tick = self.hub.take_tick();
+        for room in &tick.rooms {
             for l in &room.listeners {
-                let frames = room.frames.iter().filter(|(s, _)| *s != l.index).map(|(s, body)| (*s, TARGET_CHANNEL, &body[FRAME_HEAD..]));
-                for body in pack_bundles(frames, MAX_BODY) {
+                // The room's frames (never the listener's own), then the
+                // whisper frames addressed to this listener.
+                let room_frames =
+                    room.frames.iter().filter(|(s, _)| *s != l.index).map(|(s, body)| (*s, TARGET_CHANNEL, &body[FRAME_HEAD..]));
+                let whispers = l.whispers.iter().filter_map(|&i| tick.whispers.get(i as usize)).map(|w| (w.index, w.slot, &w.body[FRAME_HEAD..]));
+                for body in pack_bundles(room_frames.chain(whispers), MAX_BODY) {
                     match &l.dest {
                         Dest::Udp(addr) => out.push((*addr, l.out.seal(&body))),
                         Dest::Ws(q, serial) => q.push(*serial, body),
@@ -671,6 +676,44 @@ mod tests {
     async fn session(c: &mut TestClient, ch: &str) -> VoiceSession {
         let (s, _, _) = joined(voice_join(c, ch).await);
         s
+    }
+
+    #[tokio::test]
+    async fn tick_packs_room_frames_then_whispers() {
+        let hub = VoiceHub::new(10, 9000);
+        let router = VoiceRouter::new(hub.clone(), Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        let chan = |id: &str| Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e: false };
+        let queues: Vec<Arc<VoiceQueue>> = (0..3).map(|_| Arc::new(VoiceQueue::default())).collect();
+        let mut index = Vec::new();
+        for (i, (user, ch)) in [("a", "h1"), ("b", "h1"), ("c", "h2")].into_iter().enumerate() {
+            let out = hub.join(user, &chan(ch), true, [i as u8 + 1; 8], "k".into(), "s".into(), queues[i].clone()).unwrap();
+            index.push(out.session.index);
+        }
+        // Nobody has a confirmed UDP address: everything goes to the WebSocket queues.
+        let entries = |q: &VoiceQueue| -> Vec<(u16, u8, Vec<u8>)> {
+            q.take(WS_QUEUE_BODIES)
+                .iter()
+                .flat_map(|b| {
+                    let Some(Body::Bundle(raw)) = parse_body(b) else { panic!("not a bundle") };
+                    bundle_entries(raw).map(|(s, slot, i)| (s, slot, inner_bytes(&i))).collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let room = frame_body(false, 1, &payload(1));
+        let whisper = frame_body(true, 7, &payload(7));
+        assert!(hub.ws_frame("a", &queues[0], room.clone(), Instant::now()));
+        hub.inject_whisper(&["b", "c"], index[0], 4, whisper.clone());
+        router.tick(&mut Vec::new()).await;
+        let (room, whisper) = (room[FRAME_HEAD..].to_vec(), whisper[FRAME_HEAD..].to_vec());
+        assert!(entries(&queues[0]).is_empty(), "a sender never hears itself");
+        assert_eq!(entries(&queues[1]), vec![(index[0], TARGET_CHANNEL, room), (index[0], 4, whisper.clone())], "room frames first, one bundle");
+        assert_eq!(entries(&queues[2]), vec![(index[0], 4, whisper.clone())], "another room gets only the whisper");
+
+        // A whisper alone wakes only its listener, in a room without frames.
+        hub.inject_whisper(&["b"], index[2], 9, frame_body(true, 8, &payload(8)));
+        router.tick(&mut Vec::new()).await;
+        assert_eq!(entries(&queues[1]).iter().map(|e| (e.0, e.1)).collect::<Vec<_>>(), vec![(index[2], 9)]);
+        assert!(entries(&queues[0]).is_empty() && entries(&queues[2]).is_empty());
     }
 
     #[tokio::test]
@@ -1134,7 +1177,7 @@ mod tests {
             }
         }
         assert!(n as usize > ROOM_FRAMES_MAX, "the test must overflow the room");
-        let rooms = hub.take_tick();
+        let rooms = hub.take_tick().rooms;
         let counters: Vec<u32> = rooms[0].frames.iter().map(|(_, b)| parse_inner(&b[FRAME_HEAD..]).unwrap().counter).collect();
         assert_eq!(counters.len(), ROOM_FRAMES_MAX);
         assert_eq!(counters, (n - ROOM_FRAMES_MAX as u32..n).collect::<Vec<_>>(), "the oldest went first");
@@ -1223,7 +1266,7 @@ mod tests {
         assert!(!hub.ws_frame("a", &qa, frame_body(false, 5, &payload(5)), later), "the old flag after the grace");
         assert!(hub.ws_frame("a", &qa, frame_body(true, 6, &payload(6)), later));
 
-        let rooms = hub.take_tick();
+        let rooms = hub.take_tick().rooms;
         let counters: Vec<u32> = rooms[0].frames.iter().map(|(_, b)| parse_inner(&b[FRAME_HEAD..]).unwrap().counter).collect();
         assert_eq!(counters, vec![2, 3, 4, 6]);
         assert!(hub.take_tick().is_empty(), "taken once");

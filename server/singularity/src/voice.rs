@@ -29,7 +29,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::RngCore;
 use singularity_protocol::voice::{epoch, parse_body, Body, TARGET_CHANNEL};
 use singularity_protocol::{
-    Channel, ChannelKind, Id, VoicePeerInfo, VoiceSecretInfo, VoiceSession, VoiceStateInfo, ERR_CHANNEL_FULL, ERR_INVALID,
+    Channel, ChannelKind, Id, VoicePeerInfo, VoiceSecretInfo, VoiceSession, VoiceStateInfo, ERR_CHANNEL_FULL, ERR_INVALID, ERR_LIMIT,
 };
 use zeroize::Zeroizing;
 
@@ -39,6 +39,11 @@ use crate::voice_udp::{Dest, Media, Outbound, VoiceQueue, MODE_GRACE, ROOM_FRAME
 pub const ROTATE_AFTER_LEAVE: Duration = Duration::from_secs(3);
 /// How often the server checks for due rotations.
 pub const ROTATION_TICK: Duration = Duration::from_secs(1);
+/// How long a released speaker index stays unused. A listener maps an index
+/// to the session it was announced with; frames of the old session still in
+/// flight (bundle tick, reorder buffer, a slow fallback queue) must be long
+/// gone before another session may carry the same number.
+pub const INDEX_QUARANTINE: Duration = Duration::from_secs(30);
 /// `VoiceEnded.reason` values.
 pub const ENDED_SUPERSEDED: &str = "superseded";
 pub const ENDED_CHANNEL_DELETED: &str = "channel-deleted";
@@ -122,6 +127,41 @@ struct Seat {
     channel_id: Id,
     occ: Occupant,
     media: Media,
+    /// Whisper frames of the running tick addressed to this listener:
+    /// positions in `Inner::whispers`.
+    whispers: Vec<u32>,
+}
+
+/// Speaker indices, unique over the whole server: a whisper reaches
+/// listeners outside the sender's channel, so a number must name one voice
+/// session for every listener.
+#[derive(Default)]
+struct Indices {
+    /// The next never-used index; past `u16::MAX` the space was used once.
+    next: u32,
+    /// Released indices, oldest first, with the moment of their release.
+    free: VecDeque<(u16, Instant)>,
+}
+
+impl Indices {
+    /// A fresh index while there is one, then the longest-released one if
+    /// its quarantine is over. `None`: every index is taken or quarantined.
+    fn take(&mut self, now: Instant) -> Option<u16> {
+        if let Ok(i) = u16::try_from(self.next) {
+            self.next += 1;
+            return Some(i);
+        }
+        let &(i, at) = self.free.front()?;
+        if now.saturating_duration_since(at) < INDEX_QUARANTINE {
+            return None;
+        }
+        self.free.pop_front();
+        Some(i)
+    }
+
+    fn release(&mut self, i: u16, now: Instant) {
+        self.free.push_back((i, now));
+    }
 }
 
 /// A reply the media plane must seal with `out` and send to `to`.
@@ -136,14 +176,40 @@ pub(crate) struct Listener {
     pub index: u16,
     pub out: Arc<Outbound>,
     pub dest: Dest,
+    /// The whisper frames for this listener: positions in [`Tick::whispers`].
+    pub whispers: Vec<u32>,
 }
 
 /// A room's frames of one tick and who hears them. Frames are whole
 /// `Frame` bodies, byte-identical to what the sender sent; the inner frame
-/// starts at [`crate::voice_udp::FRAME_HEAD`].
+/// starts at [`crate::voice_udp::FRAME_HEAD`]. Without room frames only the
+/// listeners that have whisper frames are listed.
 pub(crate) struct TickRoom {
     pub frames: VecDeque<(u16, Vec<u8>)>,
     pub listeners: Vec<Listener>,
+}
+
+/// One whisper frame of a tick, stored once however many listeners get it.
+pub(crate) struct TickWhisper {
+    pub index: u16,
+    pub slot: u8,
+    /// The whole `Frame` body, like a room frame.
+    pub body: Vec<u8>,
+}
+
+/// Everything to send in one tick. Each listener hears its room's frames
+/// (but its own) and the whisper frames addressed to it.
+#[derive(Default)]
+pub(crate) struct Tick {
+    pub rooms: Vec<TickRoom>,
+    pub whispers: Vec<TickWhisper>,
+}
+
+#[cfg(test)]
+impl Tick {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rooms.is_empty()
+    }
 }
 
 /// A voice channel with at least one occupant.
@@ -161,12 +227,14 @@ struct Room {
     /// Frames accepted since the last tick: (sender index, Frame body). At
     /// most [`ROOM_FRAMES_MAX`]; the oldest is dropped beyond.
     frames: VecDeque<(u16, Vec<u8>)>,
+    /// An occupant has whisper frames waiting for the next tick.
+    whisper_pending: bool,
 }
 
 impl Room {
     fn new(e2e: bool) -> Self {
         let mut r =
-            Room { e2e, seats: BTreeMap::new(), gen: 0, secret: None, rotate_at: None, mode_since: None, frames: VecDeque::new() };
+            Room { e2e, seats: BTreeMap::new(), gen: 0, secret: None, rotate_at: None, mode_since: None, frames: VecDeque::new(), whisper_pending: false };
         if !e2e {
             let renewed = r.renew();
             debug_assert!(renewed, "generation 0 -> 1");
@@ -194,16 +262,6 @@ impl Room {
         self.secret.as_ref().map(|s| VoiceSecretInfo { epoch: epoch(self.gen, 0), secret: B64.encode(s.as_slice()) })
     }
 
-    fn free_index(&self) -> u16 {
-        let mut i = 0u16;
-        for &taken in self.seats.keys() {
-            if taken != i {
-                break;
-            }
-            i += 1;
-        }
-        i
-    }
 }
 
 #[derive(Default)]
@@ -214,6 +272,9 @@ struct Inner {
     /// Numbers every voice session, so a datagram opened with one session's
     /// key is never applied to a later session that reused its sid.
     next_serial: u64,
+    indices: Indices,
+    /// Whisper frames accepted since the last tick; seats point into it.
+    whispers: Vec<TickWhisper>,
 }
 
 impl Inner {
@@ -242,6 +303,7 @@ impl Inner {
     fn leave(&mut self, user_id: &str, now: Instant) -> Option<LeaveOutcome> {
         let seat = self.seats.remove(user_id)?;
         self.sids.remove(&seat.occ.sid);
+        self.indices.release(seat.occ.index, now);
         seat.media.ws.reset(0);
         let mut remaining = Vec::new();
         if let Some(room) = self.rooms.get_mut(&seat.channel_id) {
@@ -262,9 +324,11 @@ impl Inner {
     fn drop_room(&mut self, channel_id: &str) -> Vec<Id> {
         let Some(room) = self.rooms.remove(channel_id) else { return Vec::new() };
         let users: Vec<Id> = room.seats.into_values().collect();
+        let now = Instant::now();
         for u in &users {
             if let Some(seat) = self.seats.remove(u) {
                 self.sids.remove(&seat.occ.sid);
+                self.indices.release(seat.occ.index, now);
                 seat.media.ws.reset(0);
             }
         }
@@ -381,13 +445,15 @@ impl VoiceHub {
         if present - usize::from(already_here) >= self.channel_max {
             return Err(ERR_CHANNEL_FULL);
         }
-        let left = g.leave(user_id, Instant::now());
+        // Before anything changes: a refused join leaves the old session alone.
+        let now = Instant::now();
+        let index = g.indices.take(now).ok_or(ERR_LIMIT)?;
+        let left = g.leave(user_id, now);
         g.next_serial += 1;
         let serial = g.next_serial;
 
         let Inner { seats, sids, rooms, .. } = &mut *g;
         let room = rooms.entry(channel.id.clone()).or_insert_with(|| Room::new(channel.e2e));
-        let index = room.free_index();
         let peers = room.seats.values().filter_map(|u| seats.get(u)).map(|s| s.occ.peer_info()).collect();
         room.seats.insert(index, user_id.to_string());
         let secret = room.secret_info();
@@ -419,7 +485,7 @@ impl VoiceHub {
         let me = occ.peer_info();
         ws_out.reset(serial);
         let media = Media::new(serial, sid, occ.key_s2c.clone(), ws_out);
-        seats.insert(user_id.to_string(), Seat { channel_id: channel.id.clone(), occ, media });
+        seats.insert(user_id.to_string(), Seat { channel_id: channel.id.clone(), occ, media, whispers: Vec::new() });
         sids.insert(sid, user_id.to_string());
         let out = JoinOutcome { session, peers, secret, me, left };
         #[cfg(feature = "test-hooks")]
@@ -622,24 +688,64 @@ impl VoiceHub {
     /// Takes every room's queued frames with a snapshot of its occupants
     /// (an expired UDP address is dropped here). Rooms without frames are
     /// skipped.
-    pub(crate) fn take_tick(&self) -> Vec<TickRoom> {
+    pub(crate) fn take_tick(&self) -> Tick {
         let now = Instant::now();
         let mut g = self.lock();
-        let Inner { seats, rooms, .. } = &mut *g;
+        let Inner { seats, rooms, whispers, .. } = &mut *g;
         let mut out = Vec::new();
-        for (channel_id, r) in rooms.iter_mut().filter(|(_, r)| !r.frames.is_empty()) {
-            let mut listeners = Vec::with_capacity(r.seats.len());
+        for (channel_id, r) in rooms.iter_mut().filter(|(_, r)| !r.frames.is_empty() || r.whisper_pending) {
+            let everyone = !r.frames.is_empty();
+            let mut listeners = Vec::with_capacity(if everyone { r.seats.len() } else { 0 });
             for u in r.seats.values() {
                 if let Some(s) = seats.get_mut(u) {
+                    if !everyone && s.whispers.is_empty() {
+                        continue;
+                    }
                     if s.media.expire(now) {
                         tracing::debug!(user = %u, channel = %channel_id, "voice to the fallback: udp address went silent");
                     }
-                    listeners.push(Listener { index: s.occ.index, out: s.media.out.clone(), dest: s.media.dest(now) });
+                    listeners.push(Listener {
+                        index: s.occ.index,
+                        out: s.media.out.clone(),
+                        dest: s.media.dest(now),
+                        whispers: std::mem::take(&mut s.whispers),
+                    });
                 }
             }
+            r.whisper_pending = false;
             out.push(TickRoom { frames: std::mem::take(&mut r.frames), listeners });
         }
-        out
+        Tick { rooms: out, whispers: std::mem::take(whispers) }
+    }
+
+    /// Queues a whisper frame for `to` as if it had been routed.
+    #[cfg(test)]
+    pub(crate) fn inject_whisper(&self, to: &[&str], index: u16, slot: u8, body: Vec<u8>) {
+        let mut g = self.lock();
+        let Inner { seats, rooms, whispers, .. } = &mut *g;
+        let at = whispers.len() as u32;
+        whispers.push(TickWhisper { index, slot, body });
+        for u in to {
+            let seat = seats.get_mut(*u).expect("a seated listener");
+            seat.whispers.push(at);
+            rooms.get_mut(&seat.channel_id).expect("its room").whisper_pending = true;
+        }
+    }
+
+    /// Pretends `used` indices were handed out already.
+    #[cfg(test)]
+    pub(crate) fn set_next_index(&self, used: u32) {
+        self.lock().indices.next = used;
+    }
+
+    /// Makes every released index look released `by` ago.
+    #[cfg(test)]
+    pub(crate) fn backdate_released_indices(&self, by: Duration) {
+        for (_, at) in &mut self.lock().indices.free {
+            if let Some(t) = at.checked_sub(by) {
+                *at = t;
+            }
+        }
     }
 
     /// For relaying key messages from `from`: None if `from` is not in voice,
@@ -803,19 +909,101 @@ mod tests {
     }
 
     #[test]
-    fn smallest_free_index_is_reused() {
+    fn indices_are_unique_across_rooms() {
+        let hub = VoiceHub::new(100, 9000);
+        let (h1, h2) = (chan("h1", false), chan("h2", true));
+        let a = join(&hub, "a", &h1, 1);
+        let b = join(&hub, "b", &h2, 2);
+        let c = join(&hub, "c", &h1, 3);
+        let d = join(&hub, "d", &h2, 4);
+        let mut all = vec![a.me.index, b.me.index, c.me.index, d.me.index];
+        assert_eq!(a.session.index, a.me.index);
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 4, "one number per voice session on the whole server");
+        // Peers are listed in index order.
+        let e = join(&hub, "e", &h1, 5);
+        let idx: Vec<u16> = e.peers.iter().map(|p| p.index).collect();
+        assert_eq!(idx, vec![a.me.index, c.me.index]);
+        assert!(idx.is_sorted());
+    }
+
+    #[test]
+    fn a_released_index_is_quarantined() {
         let hub = VoiceHub::new(100, 9000);
         let ch = chan("h", false);
-        assert_eq!(join(&hub, "a", &ch, 1).me.index, 0);
-        assert_eq!(join(&hub, "b", &ch, 2).me.index, 1);
-        assert_eq!(join(&hub, "c", &ch, 3).me.index, 2);
+        let a = join(&hub, "a", &ch, 1).me.index;
+        let b = join(&hub, "b", &ch, 2).me.index;
         hub.leave("b").unwrap();
-        let d = join(&hub, "d", &ch, 4);
-        assert_eq!(d.me.index, 1, "the gap is filled first");
-        assert_eq!(d.session.index, 1);
-        assert_eq!(join(&hub, "e", &ch, 5).me.index, 3);
-        let idx: Vec<u16> = hub.occupants("h").iter().map(|o| o.index).collect();
-        assert_eq!(idx, vec![0, 1, 2, 3]);
+        // Fresh numbers first: the gap is not filled.
+        let c = join(&hub, "c", &ch, 3).me.index;
+        assert!(c != a && c != b);
+        // The space is used up: only the released index is left, and it is quarantined.
+        hub.set_next_index(u32::from(u16::MAX) + 1);
+        assert_eq!(hub.join("d", &ch, true, sid(4), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
+        hub.backdate_released_indices(INDEX_QUARANTINE);
+        assert_eq!(join(&hub, "d", &ch, 4).me.index, b, "after the quarantine it comes back");
+    }
+
+    #[test]
+    fn index_space_exhausted_refuses_the_join() {
+        let hub = VoiceHub::new(100, 9000);
+        let (h1, h2) = (chan("h1", false), chan("h2", false));
+        let a = join(&hub, "a", &h1, 1);
+        join(&hub, "b", &h1, 2);
+        hub.set_next_index(u32::from(u16::MAX) + 1);
+        // A newcomer and a switch are both refused, and the refused switch
+        // leaves the old session exactly as it was.
+        assert_eq!(hub.join("c", &h1, true, sid(3), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
+        assert_eq!(hub.join("a", &h2, true, sid(4), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
+        assert_eq!(hub.channel_of("a").as_deref(), Some("h1"));
+        assert_eq!(hub.session(&sid(1)).unwrap().index, a.me.index);
+        assert!(hub.session(&sid(4)).is_none());
+        assert_eq!(hub.occupant_ids("h1").len(), 2);
+    }
+
+    #[test]
+    fn a_switch_gets_a_new_index() {
+        let hub = VoiceHub::new(100, 9000);
+        let first = join(&hub, "a", &chan("h1", false), 1).me.index;
+        let second = join(&hub, "a", &chan("h2", false), 2).me.index;
+        let back = join(&hub, "a", &chan("h1", false), 3).me.index;
+        assert!(first != second && second != back && first != back, "a new voice session never reuses a live number");
+    }
+
+    #[test]
+    fn the_last_index_is_handed_out_once() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        hub.set_next_index(u32::from(u16::MAX));
+        assert_eq!(join(&hub, "a", &ch, 1).me.index, u16::MAX);
+        assert_eq!(hub.join("b", &ch, true, sid(2), "kem".into(), "sig".into(), q()).err(), Some(ERR_LIMIT));
+    }
+
+    #[test]
+    fn whisper_frames_reach_only_their_listeners_in_the_tick() {
+        let hub = VoiceHub::new(100, 9000);
+        let (h1, h2) = (chan("h1", false), chan("h2", false));
+        let a = join(&hub, "a", &h1, 1).me.index;
+        let b = join(&hub, "b", &h1, 2).me.index;
+        let c = join(&hub, "c", &h2, 3).me.index;
+        assert!(hub.take_tick().is_empty());
+        hub.inject_whisper(&["b", "c"], a, 3, vec![1, 2, 3]);
+        let tick = hub.take_tick();
+        assert_eq!(tick.whispers.len(), 1);
+        assert_eq!((tick.whispers[0].index, tick.whispers[0].slot), (a, 3));
+        // No room frames: only the two addressed listeners appear, one per room.
+        let mut got: Vec<(u16, Vec<u32>)> = tick.rooms.iter().flat_map(|r| r.listeners.iter().map(|l| (l.index, l.whispers.clone()))).collect();
+        got.sort();
+        let mut want = vec![(b, vec![0]), (c, vec![0])];
+        want.sort();
+        assert_eq!(got, want);
+        assert!(tick.rooms.iter().all(|r| r.frames.is_empty()));
+        assert!(hub.take_tick().is_empty(), "taken once");
+        // A listener that left before the tick takes its pending frames along.
+        hub.inject_whisper(&["c"], a, 3, vec![4]);
+        hub.leave("c").unwrap();
+        assert!(hub.take_tick().is_empty());
     }
 
     #[test]
@@ -946,7 +1134,8 @@ mod tests {
         assert_ne!(a1.session.key_c2s, a2.session.key_c2s);
         assert_ne!(a2.session.key_c2s, a2.session.key_s2c, "one key per direction");
         let s = hub.session(&sid(3)).unwrap();
-        assert_eq!((s.user_id.as_str(), s.channel_id.as_str(), s.index), ("a", "h2", 0));
+        assert_eq!((s.user_id.as_str(), s.channel_id.as_str(), s.index), ("a", "h2", a2.session.index));
+        assert_ne!(a1.session.index, a2.session.index, "a switch is a new voice session");
         assert_eq!(B64.encode(s.key_c2s.as_slice()), a2.session.key_c2s);
         assert_eq!(a2.session.udp_port, 9000);
         assert_eq!(a2.session.sid, "0303030303030303");
