@@ -54,7 +54,9 @@ pub enum ConnectError {
 /// What [`Socket::recv_any`] read.
 #[derive(Debug)]
 pub enum Incoming {
-    Msg(ServerMsg),
+    /// Boxed: a server message is many times the size of a voice body's
+    /// handle, and voice bodies are the frequent case on the fallback.
+    Msg(Box<ServerMsg>),
     /// A binary message: a voice body (WebSocket fallback, no outer layer).
     Voice(Vec<u8>),
 }
@@ -93,7 +95,7 @@ impl Socket {
     pub async fn recv(&mut self) -> Result<ServerMsg, ConnectError> {
         loop {
             if let Incoming::Msg(m) = self.recv_any().await? {
-                return Ok(m);
+                return Ok(*m);
             }
         }
     }
@@ -105,7 +107,7 @@ impl Socket {
         loop {
             match self.stream.next().await {
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<ServerMsg>(&t) {
-                    Ok(m) => return Ok(Incoming::Msg(m)),
+                    Ok(m) => return Ok(Incoming::Msg(Box::new(m))),
                     Err(e) => tracing::debug!("ignoring an unparseable frame: {e}"),
                 },
                 Some(Ok(Message::Binary(b))) => return Ok(Incoming::Voice(b)),

@@ -30,7 +30,7 @@ use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use singularity_protocol::voice::{
-    encode_inner, epoch, epoch_parts, frame_aad, key_sig_payload, Inner, MAX_OPUS_BYTES, WRAPPED_KEY_LEN,
+    encode_inner, epoch, epoch_parts, frame_aad, key_sig_payload, Inner, MAX_OPUS_BYTES, TARGET_CHANNEL, WRAPPED_KEY_LEN,
 };
 use singularity_protocol::{Id, VoiceKeyOut};
 use subtle::ConstantTimeEq;
@@ -908,6 +908,7 @@ fn wrap_key(channel_id: &str, my_sid: &[u8; 8], identity: &Identity, send: &Send
     }
     Some(VoiceKeyOut {
         to: ps.peer.user_id.clone(),
+        slot: TARGET_CHANNEL,
         epoch: send.epoch,
         kem: kem_ct.map(|c| B64.encode(c)),
         wrapped: B64.encode(&wrapped),

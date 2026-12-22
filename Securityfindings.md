@@ -13,6 +13,8 @@ Der Flüsterplan definiert ab Zeile 131 neue Zielnachrichten. `crates/singularit
 - [ ] Die Umstellung einschließlich Testhilfen abschließen. Unbekannte oder nicht unterstützte Ziele ablehnen. Prüfen, dass ein ungültiges oder leeres Flüsterziel bei gedrückter Taste stumm bleibt und niemals in den normalen Funkkanal wechselt.
 - [ ] Alle drei Pakete gemeinsam mit `cargo test --locked -p singularity-protocol -p subraum-singularity -p singularity-client` prüfen. Danach den in der Flüsterspezifikation ab Zeile 511 geforderten Zwei-Kanal-Test für UDP und WebSocket ergänzen und ausführen. Standardfunk, E2E-Funk, direkte Ansprache, Durchsage und Commander getrennt abnehmen.
 
+**Stand 22.12.2026:** --partial
+
 ### SG-02 | Hoch bei geteiltem Logzugriff | Besitzer-Code im Dienstprotokoll
 
 Fundament-Spezifikation Zeile 120 und `deploy/singularity/README.md:50` sehen Logausgabe vor. `server/singularity/src/main.rs:143` schreibt den Einmalcode auf Info-Ebene. Bis zur Einlösung oder Ersetzung haben Logleser damit Zugriff auf den Berechtigungsnachweis. Zur Einlösung ist eine angemeldete Sitzung erforderlich (`server/singularity/src/ws.rs:868`). Der separat gespeicherte Hash schützt die Logkopie nicht. Betroffen ist insbesondere der erste Start mit zentraler Logweiterleitung.
