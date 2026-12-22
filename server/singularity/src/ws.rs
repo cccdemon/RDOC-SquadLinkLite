@@ -26,11 +26,12 @@ use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use ipnet::IpNet;
 use rand::RngCore;
-use singularity_protocol::voice::{kem_sig_payload, parse_body, parse_sid, Body, KEM_CT_LEN, TARGET_CHANNEL, TARGET_COMMAND, WRAPPED_KEY_LEN};
+use singularity_protocol::voice::{is_list_slot, kem_sig_payload, parse_body, parse_sid, Body, KEM_CT_LEN, TARGET_CHANNEL, TARGET_COMMAND, WRAPPED_KEY_LEN};
 use singularity_protocol::{
-    is_terminal, login_payload, perm, register_payload, Category, Channel, ChannelKind, ClientFrame, ClientMsg, Member, ServerMsg,
+    is_terminal, login_payload, perm, register_payload, Category, Channel, ChannelKind, ClientFrame, ClientMsg, Id, Member, ServerMsg,
     VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
-    ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER, KEM_PUB_LEN, NONCE_LEN, SIGN_PUB_LEN,
+    ERR_COMMANDER_TAKEN, ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER, KEM_PUB_LEN, MAX_LIST_CHANNELS,
+    MAX_LIST_USERS, NONCE_LEN, SIGN_PUB_LEN,
     SINGULARITY_PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, watch};
@@ -40,7 +41,8 @@ use crate::db::Db;
 use crate::hub::{outbox, ConnId, Hub, Inbox, Outbox};
 use crate::store::{self, ServerMeta, StoreError};
 use crate::throttle::{Throttle, CONN_MAX_FAILURES};
-use crate::voice::{LeaveOutcome, Perms, Renewal, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
+use crate::voice::{CommanderError, LeaveOutcome, Perms, Renewal, TargetNews, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
+use crate::voice_targets::ListSpec;
 use crate::voice_udp::{VoiceQueue, WS_SEND_BATCH};
 use crate::{unix_now, Limits};
 
@@ -90,6 +92,37 @@ impl CommandBucket {
     pub(crate) fn take(&mut self, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
         self.tokens = (self.tokens + elapsed * COMMANDS_PER_SEC).min(self.burst);
+        self.at = self.at.max(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// `VoiceTargetSet` per connection: a burst (all eight lists once, as after
+/// a rejoin), then one every [`TARGET_SET_EVERY`]. Each one may recompute a
+/// target of 250 recipients and tell every one of them.
+/// Longest id a whisper list entry may carry; real ids are far shorter.
+const MAX_ID_LEN: usize = 128;
+pub const TARGET_SET_BURST: f64 = 8.0;
+pub const TARGET_SET_EVERY: Duration = Duration::from_secs(5);
+
+pub(crate) struct TargetBucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl TargetBucket {
+    pub(crate) fn new(now: Instant) -> Self {
+        TargetBucket { tokens: TARGET_SET_BURST, at: now }
+    }
+
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed / TARGET_SET_EVERY.as_secs_f64()).min(TARGET_SET_BURST);
         self.at = self.at.max(now);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -589,6 +622,8 @@ pub(crate) struct Session {
     pub voice_out: Arc<VoiceQueue>,
     /// The per-connection command rate limit.
     pub commands: CommandBucket,
+    /// The `VoiceTargetSet` rate limit.
+    pub target_sets: TargetBucket,
 }
 
 impl Session {
@@ -719,6 +754,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
             tx,
             voice_out: Arc::default(),
             commands: CommandBucket::new(st.command_burst, Instant::now()),
+            target_sets: TargetBucket::new(Instant::now()),
         };
         run(st, &mut s, &mut sink, &mut stream, &mut rx).await;
         end_voice_on_close(st, &user_id, conn_id).await;
@@ -923,16 +959,29 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
             }
         }
         ClientMsg::VoiceKeys { keys } => voice_keys(st, s, req, keys),
-        ClientMsg::VoiceKeyRequest { from, slot } => match st.voice.peers_among(&s.user_id, &[from.as_str()]) {
-            None => s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
-            Some((_, here)) => {
-                s.reply(ServerMsg::Ok { req });
-                // Whisper slots are not relayed yet (part 3, in progress).
-                if here[0] && slot == TARGET_CHANNEL {
-                    st.hub.send_to(&from, ServerMsg::VoiceKeyRequested { by: s.user_id.clone(), slot });
+        ClientMsg::VoiceKeyRequest { from, slot } => {
+            if slot > TARGET_COMMAND {
+                s.reply(error(Some(req), ERR_INVALID, "no such slot"));
+                return Flow::Continue;
+            }
+            match st.voice.peers_among(&s.user_id, &[from.as_str()]) {
+                None => s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
+                Some((_, here)) => {
+                    s.reply(ServerMsg::Ok { req });
+                    // The channel key: from someone in my channel. A whisper
+                    // key: only while I am in that target of `from`. Anything
+                    // else is dropped silently, so a member cannot make
+                    // another one mint keys for it.
+                    let entitled = if slot == TARGET_CHANNEL { here[0] } else { st.voice.in_target(&from, slot, &s.user_id) };
+                    if entitled {
+                        st.hub.send_to(&from, ServerMsg::VoiceKeyRequested { by: s.user_id.clone(), slot });
+                    }
                 }
             }
-        },
+        }
+        ClientMsg::VoiceTargetSet { slot, channels, users } => voice_target_set(st, s, req, slot, channels, users).await,
+        ClientMsg::VoiceCommander { user_id, on } => voice_commander(st, s, req, user_id, on).await,
+        ClientMsg::SetWhisperBlock { user_id, on } => set_whisper_block(st, s, req, user_id, on).await,
         msg => mutate(st, s, req, msg).await,
     }
     Flow::Continue
@@ -987,8 +1036,9 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             match structure(st, ClientMsg::DeleteChannel { id }).await {
                 Ok(events) => {
                     s.reply(ServerMsg::Ok { req });
-                    let (users, _targets) = st.voice.drop_channel(&gone);
+                    let (users, targets) = st.voice.drop_channel(&gone);
                     voice_ended(st, &gone, users, ENDED_CHANNEL_DELETED);
+                    send_targets(st, targets);
                     for e in &events {
                         st.hub.broadcast(e);
                     }
@@ -1002,12 +1052,29 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::MoveCategory { .. }
         | ClientMsg::DeleteCategory { .. }
         | ClientMsg::CreateChannel { .. }
-        | ClientMsg::RenameChannel { .. }
-        | ClientMsg::MoveChannel { .. }) => {
+        | ClientMsg::RenameChannel { .. }) => {
             if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
                 return;
             }
             structure(st, msg).await
+        }
+        ClientMsg::MoveChannel { id, category_id, position } => {
+            if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
+                return;
+            }
+            let (moved, into) = (id.clone(), category_id.clone());
+            match structure(st, ClientMsg::MoveChannel { id, category_id, position }).await {
+                Ok(events) => {
+                    s.reply(ServerMsg::Ok { req });
+                    for e in &events {
+                        st.hub.broadcast(e);
+                    }
+                    // The command circles follow the channel into its category.
+                    send_targets(st, st.voice.channel_moved(&moved, &into));
+                }
+                Err(e) => s.fail(req, e),
+            }
+            return;
         }
         // `dispatch` handles these itself. Listed (no catch-all) so a new
         // `ClientMsg` variant is a compile error here, not a silent
@@ -1145,6 +1212,8 @@ async fn leave(st: &AppState, s: &mut Session, req: u32) -> Flow {
             if let Some(out) = st.voice.leave(&s.user_id) {
                 voice_left(st, &s.user_id, &out);
             }
+            // The store dropped the leaver's blocks and those against it.
+            st.voice.forget_blocks(&s.user_id);
             st.hub.member_left(&s.user_id, s.conn_id);
             Flow::Close
         }
@@ -1171,6 +1240,19 @@ fn voice_left(st: &AppState, user_id: &str, out: &LeaveOutcome) {
         st.hub.send_to(u, ServerMsg::VoicePeerLeft { user_id: user_id.to_string() });
     }
     st.hub.broadcast(&ServerMsg::VoiceState { user_id: user_id.to_string(), state: None });
+    for (to, msg) in &out.targets.msgs {
+        st.hub.send_to(to, msg.clone());
+    }
+}
+
+/// Sends what a voice change did to the whisper targets: to each sender its
+/// changed recipients, to each recipient its changed sources. Caller holds
+/// `st.mutate`, and calls this after the events of the change itself, so
+/// nobody hears of a session before the event that brought it.
+fn send_targets(st: &AppState, news: TargetNews) {
+    for (to, msg) in news.msgs {
+        st.hub.send_to(&to, msg);
+    }
 }
 
 /// The server took `users` out of voice together (their room is gone, so
@@ -1192,7 +1274,10 @@ fn send_renewal(st: &AppState, channel_id: &str, renewal: Renewal) {
                 st.hub.send_to(u, ServerMsg::VoiceSecret { secret: secret.clone() });
             }
         }
-        Renewal::Reset { removed, .. } => voice_ended(st, channel_id, removed, ENDED_RESET),
+        Renewal::Reset { removed, targets } => {
+            voice_ended(st, channel_id, removed, ENDED_RESET);
+            send_targets(st, targets);
+        }
     }
 }
 
@@ -1230,6 +1315,7 @@ async fn refresh_voice_perms(st: &AppState, user_id: &str) {
                 st.hub.broadcast(&ServerMsg::VoiceState { user_id: user_id.to_string(), state: Some(state) });
             }
         }
+        send_targets(st, out.targets);
     }
 }
 
@@ -1274,11 +1360,13 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
         Ok(out) => out,
         Err(code) => return s.reply(error(Some(req), code, code)),
     };
-    if let Some(left) = &out.left {
+    if let Some(left) = out.left {
         tracing::debug!(user = %s.user_id, channel = %left.channel_id, "voice end: switched channels");
         for u in &left.remaining {
             st.hub.send_to(u, ServerMsg::VoicePeerLeft { user_id: s.user_id.clone() });
         }
+        // The old session leaves every target before the new one enters any.
+        send_targets(st, left.targets);
     }
     tracing::debug!(user = %s.user_id, channel = %channel.id, "voice join");
     let others: Vec<String> = out.peers.iter().map(|p| p.user_id.clone()).collect();
@@ -1290,6 +1378,72 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
     st.hub.broadcast(&ServerMsg::VoiceState { user_id: s.user_id.clone(), state: Some(state) });
     for u in &others {
         st.hub.send_to(u, ServerMsg::VoicePeerJoined { peer: out.me.clone() });
+    }
+    // After `VoiceJoined`: the joiner may be a recipient of someone's target.
+    send_targets(st, out.targets);
+}
+
+/// `VoiceTargetSet`: rate-limited per connection, shape-checked before the
+/// hub is touched, answered with the whole target.
+async fn voice_target_set(st: &AppState, s: &mut Session, req: u32, slot: u8, channels: Vec<Id>, users: Vec<Id>) {
+    if !s.target_sets.take(Instant::now()) {
+        return s.reply(error(Some(req), ERR_LIMIT, "too many list changes, slow down"));
+    }
+    let id_ok = |id: &Id| !id.is_empty() && id.len() <= MAX_ID_LEN;
+    if !is_list_slot(slot)
+        || channels.len() > MAX_LIST_CHANNELS
+        || users.len() > MAX_LIST_USERS
+        || !channels.iter().all(id_ok)
+        || !users.iter().all(id_ok)
+    {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed whisper list"));
+    }
+    let _order = st.mutate.lock().await;
+    match st.voice.set_list(&s.user_id, slot, ListSpec { channels, users }) {
+        Ok(set) => {
+            s.reply(ServerMsg::VoiceTarget { req: Some(req), slot, members: set.members, dropped: set.dropped });
+            send_targets(st, set.news);
+        }
+        Err(code) => s.reply(error(Some(req), code, code)),
+    }
+}
+
+/// `VoiceCommander`: one's own id takes or gives up the status of one's
+/// channel; another id appoints or removes and needs `MANAGE_COMMANDERS`.
+async fn voice_commander(st: &AppState, s: &Session, req: u32, user_id: Id, on: bool) {
+    let _order = st.mutate.lock().await;
+    if user_id != s.user_id && !s.allowed(st, req, perm::MANAGE_COMMANDERS).await {
+        return;
+    }
+    let change = match st.voice.set_commander(&s.user_id, &user_id, on) {
+        Ok(change) => change,
+        Err(CommanderError::NotInVoice) => return s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
+        Err(CommanderError::Taken) => return s.reply(error(Some(req), ERR_COMMANDER_TAKEN, "the channel has a commander")),
+        Err(CommanderError::Forbidden) => return s.reply(error(Some(req), ERR_FORBIDDEN, "not allowed")),
+    };
+    s.reply(ServerMsg::Ok { req });
+    // Who lost it first: nobody ever sees two commanders in one channel.
+    for u in change.lost.iter().chain(change.gained.iter()) {
+        if let Some(state) = st.voice.state(u) {
+            st.hub.broadcast(&ServerMsg::VoiceState { user_id: u.clone(), state: Some(state) });
+        }
+    }
+    send_targets(st, change.targets);
+}
+
+/// `SetWhisperBlock`: stored, applied to the running targets, answered to
+/// the blocker only. The blocked member is not told; its target just no
+/// longer lists the blocker.
+async fn set_whisper_block(st: &AppState, s: &Session, req: u32, user_id: Id, on: bool) {
+    let _order = st.mutate.lock().await;
+    let (me, other) = (s.user_id.clone(), user_id.clone());
+    match store_call(st, move |c| store::set_whisper_block(c, &me, &other, on)).await {
+        Ok(()) => {
+            let news = st.voice.set_block(&s.user_id, &user_id, on);
+            s.reply(ServerMsg::WhisperBlock { req, user_id, on });
+            send_targets(st, news);
+        }
+        Err(e) => s.fail(req, e),
     }
 }
 
@@ -1319,14 +1473,21 @@ fn voice_keys(st: &AppState, s: &Session, req: u32, keys: Vec<VoiceKeyOut>) {
         return s.reply(error(Some(req), ERR_INVALID, "malformed voice keys"));
     }
     let targets: Vec<&str> = keys.iter().map(|k| k.to.as_str()).collect();
-    let here = match st.voice.peers_among(&s.user_id, &targets) {
-        Some((true, here)) => here,
-        _ => return s.reply(error(Some(req), ERR_INVALID, "not in an end-to-end voice channel")),
+    let Some((e2e, here)) = st.voice.peers_among(&s.user_id, &targets) else {
+        return s.reply(error(Some(req), ERR_INVALID, "not in voice"));
     };
+    // Channel keys exist in an end-to-end channel only. Whisper keys do not
+    // depend on the channel's mode.
+    if !e2e && keys.iter().any(|k| k.slot == TARGET_CHANNEL) {
+        return s.reply(error(Some(req), ERR_INVALID, "not in an end-to-end voice channel"));
+    }
     s.reply(ServerMsg::Ok { req });
-    for (k, ok) in keys.into_iter().zip(here) {
-        // Whisper slots are not relayed yet (part 3, in progress).
-        if ok && k.slot == TARGET_CHANNEL {
+    for (k, here) in keys.into_iter().zip(here) {
+        // Slot 0: to someone in my channel. A whisper slot: only to someone
+        // in that target of mine at this moment (slot 9 exists only for a
+        // commander). An entry for anyone else is dropped silently.
+        let entitled = if k.slot == TARGET_CHANNEL { here } else { st.voice.in_target(&s.user_id, k.slot, &k.to) };
+        if entitled {
             let VoiceKeyOut { to, slot, epoch, kem, wrapped, sig } = k;
             st.hub.send_to(&to, ServerMsg::VoiceKey { from: s.user_id.clone(), slot, epoch, kem, wrapped, sig });
         }
