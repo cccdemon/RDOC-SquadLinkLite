@@ -53,10 +53,10 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 - [ ] Follow-up (needs a release run and `gh` on the deploy host, user decides): build attestations in the workflows and `gh attestation verify` with fixed repository and workflow in the pull script.
 
 ### R6: SUB-03 and SUB-08 — local control API
-- [ ] `control.rs::write_discovery`: temp file created `0600` (`OpenOptionsExt::mode`), then rename; an existing too-open file is replaced, not rewritten in place.
-- [ ] `serve_conn`: one deadline for handshake plus auth, a cap on concurrent connections, `WebSocketConfig` message and frame limits, bounded outbound queue (a client that does not read is dropped).
-- [ ] Tests: new file and replaced open file have `0600`; old token refused after restart; silent connection and late auth are closed; oversized message is refused by the decoder; connection cap.
-- [ ] `src-tauri` does not compile on this branch before Task 12. The module is checked in a scratch crate that includes `control.rs` by path; the real `cargo test` in `src-tauri` follows with Task 12.
+- [x] `control.rs::write_discovery`: temp file created `0600` (`OpenOptionsExt::mode`), then rename; an existing too-open file is replaced, not rewritten in place.
+- [x] `serve_conn`: one deadline for handshake plus auth, a cap on concurrent connections, `WebSocketConfig` message and frame limits, bounded outbound queue (a client that does not read is dropped).
+- [x] Tests: new file and replaced open file have `0600`; old token refused after restart; silent connection and late auth are closed; oversized message is refused by the decoder; connection cap.
+- [x] `src-tauri` does not compile on this branch before Task 12. The module is checked in a scratch crate that includes `control.rs` by path; the real `cargo test` in `src-tauri` follows with Task 12.
 
 ### R7: SG-03 — the client releases keys only to explainable recipients (amends whisper plan Tasks 8, 9, 13)
 - Rule in `VoiceCore`: a recipient named by the server gets a key for a slot only if the client can explain it from what the user chose:

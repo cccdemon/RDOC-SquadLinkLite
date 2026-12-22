@@ -50,7 +50,7 @@ dasselbe tun.
 
 ### Protokoll (für eigene Integrationen)
 
-Erste Nachricht nach dem Verbinden: `{"t":"auth","token":"…"}`. Danach:
+Erste Nachricht nach dem Verbinden: `{"t":"auth","token":"…"}`. Dafür bleiben 5 Sekunden ab Verbindungsaufbau, danach schließt die App die Verbindung. Nachrichten über 4096 Bytes werden abgelehnt, mehr als 16 gleichzeitige Verbindungen nicht angenommen. Die Datei gehört nur dem angemeldeten Benutzer (unter Linux und macOS Modus 0600). Danach:
 
 | Kommando | Wirkung |
 | --- | --- |
