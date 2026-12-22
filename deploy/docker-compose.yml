@@ -2,8 +2,10 @@
 # Media never touches these beyond TURN-relayed (encrypted) SRTP. Untested
 # scaffold — fill .env + certs before first deploy.
 #
-# .env needs: ROOM_AUTH_SECRET, TURN_SECRET, PUBLIC_HOST (FQDN of this server).
-# static-auth-secret in turnserver.conf MUST equal TURN_SECRET.
+# .env needs: ROOM_AUTH_SECRET, TURN_SECRET, PUBLIC_HOST (FQDN of this server);
+# optional TURN_EXTERNAL_IP. Both services read TURN_SECRET from the
+# environment; turnserver.conf is a template without any secret, and setup
+# changes no tracked file. A missing or placeholder secret refuses to start.
 # certs/: init-cert.pem + init-key.pem (init auto-generates on first run if the
 # volume is writable; coturn reuses them for turns://).
 
@@ -15,7 +17,7 @@ services:
     restart: unless-stopped
     environment:
       - ROOM_AUTH_SECRET=${ROOM_AUTH_SECRET}
-      - TURN_SECRET=${TURN_SECRET}
+      - TURN_SECRET=${TURN_SECRET:?set TURN_SECRET in .env}
       - TURN_URLS=turns:${PUBLIC_HOST}:5349
       - TLS_CERT=/certs/init-cert.pem
       - TLS_KEY=/certs/init-key.pem
@@ -33,7 +35,14 @@ services:
     # Host networking: WebRTC/TURN relay needs the real source ports (docker
     # NAT rewrites them and breaks ICE). Same gotcha as LiveKit.
     network_mode: host
+    environment:
+      - TURN_SECRET=${TURN_SECRET:?set TURN_SECRET in .env}
+      - TURN_EXTERNAL_IP=${TURN_EXTERNAL_IP:-}
     volumes:
       - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ./turn-entrypoint.sh:/turn-entrypoint.sh:ro
       - ./certs:/certs:ro
-    command: ["-c", "/etc/coturn/turnserver.conf"]
+    # The rendered config (with the secret) lives in memory only.
+    tmpfs:
+      - /tmp
+    entrypoint: ["/bin/sh", "/turn-entrypoint.sh"]

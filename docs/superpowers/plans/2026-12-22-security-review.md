@@ -43,9 +43,9 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 - [ ] **Production:** measure the peer the container sees, set the value, redeploy — only after announcing it to the user.
 
 ### R4: SUB-01 — no operating secrets in the build
-- [ ] `deploy/turnserver.conf` carries no secret; compose passes `--static-auth-secret=${TURN_SECRET:?…}` so a missing value refuses to start and setup changes no tracked file.
-- [ ] `.dockerignore`: `deploy/certs`, `**/certs`, `**/*.pem`, `**/*.key`, `deploy/turnserver.conf.local`.
-- [ ] Check script `deploy/check-build-context.sh`: plants marker files (`.env`, a `.pem`, a cert dir) and asserts none of them is in the context Docker would send (`docker build` with a context-listing Dockerfile). Runs offline.
+- [x] `deploy/turnserver.conf` carries no secret; compose passes `--static-auth-secret=${TURN_SECRET:?…}` so a missing value refuses to start and setup changes no tracked file.
+- [x] `.dockerignore`: `deploy/certs`, `**/certs`, `**/*.pem`, `**/*.key`, `deploy/turnserver.conf.local`.
+- [x] Check script `deploy/check-build-context.sh`: plants marker files (`.env`, a `.pem`, a cert dir) and asserts none of them is in the context Docker would send (`docker build` with a context-listing Dockerfile). Runs offline.
 
 ### R5: SUB-02 — installer checksums fail closed
 - [ ] `deploy/pull-installer.sh`: a release without checksum files, a failed checksum download, a missing entry, or an entry whose hash belongs to another file aborts before `DEST` is touched. A file name is matched exactly or in GitHub's renamed form (one explicit normalisation function).
