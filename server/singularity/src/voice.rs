@@ -305,6 +305,7 @@ impl Inner {
             channel_id: seat.channel_id.clone(),
             muted: seat.occ.muted,
             deafened: seat.occ.deafened,
+            commander: false,
         }
     }
 }
@@ -983,7 +984,7 @@ mod tests {
         let hub = VoiceHub::new(100, 9000);
         join(&hub, "a", &chan("h", false), 1);
         let st = hub.set_state("a", true, false).unwrap();
-        assert_eq!(st, VoiceStateInfo { user_id: "a".into(), channel_id: "h".into(), muted: true, deafened: false });
+        assert_eq!(st, VoiceStateInfo { user_id: "a".into(), channel_id: "h".into(), muted: true, deafened: false, commander: false });
         assert_eq!(hub.states(), vec![st]);
         assert!(hub.set_state("b", true, true).is_none());
         hub.set_can_speak("a", false);

@@ -194,8 +194,10 @@
 - `db.rs`: `SCHEMA_VERSION = 3`, the migration in the list.
 - `store.rs`: `pub fn set_whisper_block(c, user_id, blocked_id, on: bool) -> R<()>` (refuses self and unknown members with `Invalid`/`NotFound`; at most 500 blocks per member, then `Limit`), `pub fn whisper_blocks_of(c, user_id) -> R<Vec<Id>>`, `pub fn all_whisper_blocks(c) -> R<Vec<(Id, Id)>>` (for loading at start). The snapshot builder fills `whisper_blocks` for the member it is built for.
 
-- [ ] **Step 1: Write failing tests** in `store.rs` and `db.rs`: `migration_3_grants_owner_manage_commanders`, `member_keeps_default_perms_after_migration_3`, `block_round_trip`, `block_refuses_self_and_strangers`, `leaving_removes_blocks_both_ways`, `snapshot_shows_only_my_blocks`, `a_schema_2_database_migrates_in_place` (build one with migrations 1–2, open with the current code).
-- [ ] **Step 2:** Implement. **Step 3:** `cargo test -p subraum-singularity store:: db::` green (the crate compiles only once Task 7 is done if it is run after Task 1; if tasks run in order, keep the protocol call sites compiling with the minimal field additions needed: `commander: false`, `slot: 0`, `whisper_blocks`). Commit `feat(singularity): schema 3, whisper block list, MANAGE_COMMANDERS for owners`.
+- [x] **Step 1: Write failing tests** in `store.rs` and `db.rs`: `migration_3_grants_owner_manage_commanders`, `member_keeps_default_perms_after_migration_3`, `block_round_trip`, `block_refuses_self_and_strangers`, `leaving_removes_blocks_both_ways`, `snapshot_shows_only_my_blocks`, `a_schema_2_database_migrates_in_place` (build one with migrations 1–2, open with the current code).
+- [x] **Step 2:** Implement. **Step 3:** `cargo test -p subraum-singularity store:: db::` green (the crate compiles only once Task 7 is done if it is run after Task 1; if tasks run in order, keep the protocol call sites compiling with the minimal field additions needed: `commander: false`, `slot: 0`, `whisper_blocks`). Commit `feat(singularity): schema 3, whisper block list, MANAGE_COMMANDERS for owners`.
+
+> Done 2026-12-22: 210 + 4 server tests green, clippy clean. The server compiles against protocol 3 with stop-gaps that Tasks 5–7 replace: `commander` is always `false`, key messages and key requests for whisper slots are accepted but not relayed, and the three new commands answer `invalid`.
 
 ### Task 4: Server — server-wide speaker indices, per-listener tick
 
