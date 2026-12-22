@@ -26,18 +26,21 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::Serialize;
 use singularity_protocol::{
-    clean_name, is_terminal, login_payload, register_payload, ClientFrame, ClientMsg, ServerMsg, Snapshot, ERR_LEFT, ERR_TOO_MANY_ATTEMPTS,
+    clean_name, is_terminal, login_payload, register_payload, ClientFrame, ClientMsg, ServerMsg, Snapshot, ERR_LEFT, ERR_NOT_FOUND,
+    ERR_TOO_MANY_ATTEMPTS,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-use crate::conn::{backoff, msg_kind, open, ConnectError, Socket, PING_EVERY, REQUEST_TIMEOUT};
+use crate::conn::{backoff, msg_kind, open, ConnectError, Incoming, Socket, PING_EVERY, REQUEST_TIMEOUT};
 use crate::identity::Identity;
 use crate::keystore::Keystore;
 use crate::tls::{parse_pin, server_url_ok, url_host};
 use crate::vault::{self, ServerEntry, VaultData, VaultError, VAULT_FILE};
+use crate::voice::driver::{DriverOut, VoiceDriver};
+use crate::voice::{VoiceEvent, VoiceIo};
 
 /// How long a prepared join stays usable.
 pub const PENDING_TTL: Duration = Duration::from_secs(300);
@@ -45,6 +48,10 @@ pub const PENDING_TTL: Duration = Duration::from_secs(300);
 pub const MAX_PENDING: usize = 8;
 /// `ConnState::Stopped` code when the address now answers as another server.
 pub const ERR_SERVER_ID_CHANGED: &str = "server-id-changed";
+/// `VoiceEvent::Left` reason when the user (or the app) ended voice.
+pub const VOICE_LEFT: &str = "left";
+/// `VoiceEvent::Left` reason when the connection stopped on a certificate change.
+pub const VOICE_CERT_CHANGED: &str = "cert-changed";
 /// `ConnState::Stopped` code when a stored identity cannot be decoded.
 pub const ERR_BAD_IDENTITY: &str = "bad-identity";
 /// Delay before reconnecting after the server answered `too-many-attempts`
@@ -59,6 +66,10 @@ const FALLBACK_NAME: &str = "Server";
 const CMD_QUEUE: usize = 32;
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
+/// Receives every event. Voice events are emitted one at a time under an
+/// ordering lock (so a `Left` can never be overtaken); the sink may read
+/// the manager (`voice_channel`, `state`), but must not start a voice
+/// operation synchronously.
 pub type Sink = Arc<dyn Fn(ClientEvent) + Send + Sync>;
 
 #[derive(Clone, Serialize, Debug, PartialEq)]
@@ -102,6 +113,8 @@ pub enum ClientEvent {
     View { view: ServerView },
     Delta { server_id: String, msg: ServerMsg },
     Removed { server_id: String },
+    /// The server voice session on `server_id`. Never carries key material.
+    Voice { server_id: String, ev: VoiceEvent },
 }
 
 #[derive(Serialize, Debug)]
@@ -132,6 +145,13 @@ pub enum SgError {
     Offline,
     #[error("timeout")]
     Timeout,
+    /// Another voice operation is in progress, or the voice session is on
+    /// another server.
+    #[error("voice is busy")]
+    VoiceBusy,
+    /// No voice session (on that server, or at all).
+    #[error("not in voice")]
+    NotInVoice,
     #[error("{0}")]
     Other(String),
 }
@@ -213,9 +233,16 @@ struct Pending {
     joining: HashSet<String>,
 }
 
+/// The answer to a voice join: on success a token the caller drops once it
+/// has the result; the session's events wait for that.
+type JoinReply = oneshot::Sender<Result<oneshot::Sender<()>, SgError>>;
+
 enum Cmd {
     Request { msg: ClientMsg, reply: oneshot::Sender<Result<ServerMsg, SgError>> },
     Leave { reply: oneshot::Sender<Result<(), SgError>> },
+    VoiceJoin { channel_id: String, io: VoiceIo, reply: JoinReply },
+    VoiceLeave { reply: oneshot::Sender<Result<(), SgError>> },
+    VoiceSetState { muted: bool, deafened: bool, reply: oneshot::Sender<Result<(), SgError>> },
     Stop,
 }
 
@@ -229,6 +256,9 @@ struct Shared {
     mgr: Weak<Inner>,
     /// Delay before retrying after `too-many-attempts`.
     throttled_retry: Duration,
+    /// The voice driver's fallback re-probe interval.
+    #[cfg(test)]
+    voice_reprobe: Duration,
 }
 
 /// Debounce state of one server's name write.
@@ -267,6 +297,17 @@ struct Inner {
     /// Debounced server-name writes, per server_id.
     names: Mutex<HashMap<String, NameSync>>,
     name_every: Mutex<Duration>,
+    /// (server_id, channel_id) of the voice session, from the join until its
+    /// `Left` (kept while it is interrupted). Only ever held briefly.
+    voice: Mutex<Option<(String, String)>>,
+    /// Held across every voice event's sink call (and the removal that
+    /// emits a `Left` itself), so voice events keep their order and none
+    /// follows a server's removal.
+    voice_emit: Mutex<()>,
+    /// Serialises `voice_join`/`voice_leave`.
+    voice_op: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    voice_reprobe: Mutex<Duration>,
     /// Successful vault writes by `mutate` (tests count them).
     #[cfg(test)]
     writes: std::sync::atomic::AtomicUsize,
@@ -323,6 +364,11 @@ impl Manager {
                 throttled_retry: Mutex::new(THROTTLED_RETRY),
                 names: Mutex::new(HashMap::new()),
                 name_every: Mutex::new(NAME_WRITE_EVERY),
+                voice: Mutex::new(None),
+                voice_emit: Mutex::new(()),
+                voice_op: tokio::sync::Mutex::new(()),
+                #[cfg(test)]
+                voice_reprobe: Mutex::new(crate::voice::driver::REPROBE_EVERY),
                 #[cfg(test)]
                 writes: std::sync::atomic::AtomicUsize::new(0),
             }),
@@ -401,6 +447,12 @@ impl Manager {
     #[cfg(test)]
     fn set_throttled_retry(&self, d: Duration) {
         *lock(&self.inner.throttled_retry) = d;
+    }
+
+    /// Test knob: the voice fallback re-probe interval for servers started later.
+    #[cfg(test)]
+    fn set_voice_reprobe(&self, d: Duration) {
+        *lock(&self.inner.voice_reprobe) = d;
     }
 
     /// Test knob: the server-name write interval.
@@ -627,7 +679,7 @@ impl Manager {
         drop(old);
         drop(pending);
         for (id, h) in servers {
-            stop(h);
+            self.retire(h);
             self.emit(ClientEvent::Removed { server_id: id });
         }
         self.emit_vault();
@@ -669,6 +721,8 @@ impl Manager {
             sink: self.inner.sink.clone(),
             mgr: Arc::downgrade(&self.inner),
             throttled_retry: *lock(&self.inner.throttled_retry),
+            #[cfg(test)]
+            voice_reprobe: *lock(&self.inner.voice_reprobe),
         });
         let (tx, rx) = mpsc::channel(CMD_QUEUE);
         let (go_tx, go_rx) = oneshot::channel::<()>();
@@ -682,7 +736,7 @@ impl Manager {
         })?;
         let old = lock(&self.inner.servers).insert(shared.server_id.clone(), ServerHandle { tx, shared, task });
         if let Some(old) = old {
-            stop(old);
+            self.retire(old);
         }
         let _ = go_tx.send(());
         Ok(())
@@ -692,9 +746,31 @@ impl Manager {
     fn drop_server(&self, server_id: &str) {
         let h = lock(&self.inner.servers).remove(server_id);
         if let Some(h) = h {
-            stop(h);
+            self.retire(h);
         }
         self.emit(ClientEvent::Removed { server_id: server_id.to_string() });
+    }
+
+    /// Stops a server's task. Its voice session ends here: `Left` is emitted
+    /// now, and the task (marked removed under the same lock) emits nothing
+    /// more.
+    fn retire(&self, h: ServerHandle) {
+        {
+            let _order = lock(&self.inner.voice_emit);
+            let had_voice = {
+                let mut g = lock(&self.inner.voice);
+                h.shared.removed.store(true, Ordering::SeqCst);
+                let had = g.as_ref().is_some_and(|(s, _)| *s == h.shared.server_id);
+                if had {
+                    *g = None;
+                }
+                had
+            };
+            if had_voice {
+                self.emit(ClientEvent::Voice { server_id: h.shared.server_id.clone(), ev: VoiceEvent::Left { reason: VOICE_LEFT.into() } });
+            }
+        }
+        stop(h);
     }
 
     fn sender(&self, server_id: &str) -> Result<mpsc::Sender<Cmd>, SgError> {
@@ -866,7 +942,20 @@ impl Manager {
     /// Sends `msg` and waits for its reply. `Error` replies are `SgError::Server`.
     pub async fn request(&self, server_id: &str, msg: ClientMsg) -> Result<ServerMsg, SgError> {
         self.check_unlocked()?;
-        if matches!(msg, ClientMsg::Hello { .. } | ClientMsg::Register { .. } | ClientMsg::Login { .. } | ClientMsg::Leave) {
+        // Voice messages belong to the voice driver and the `voice_*` calls;
+        // `SetVoiceEncryption` is an ordinary channel setting.
+        if matches!(
+            msg,
+            ClientMsg::Hello { .. }
+                | ClientMsg::Register { .. }
+                | ClientMsg::Login { .. }
+                | ClientMsg::Leave
+                | ClientMsg::VoiceJoin { .. }
+                | ClientMsg::VoiceLeave
+                | ClientMsg::VoiceSetState { .. }
+                | ClientMsg::VoiceKeys { .. }
+                | ClientMsg::VoiceKeyRequest { .. }
+        ) {
             return Err(other("not allowed"));
         }
         let tx = self.sender(server_id)?;
@@ -876,6 +965,82 @@ impl Manager {
             rx.await.unwrap_or(Err(SgError::Offline))
         };
         tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))
+    }
+
+    /// Enters the voice channel `channel_id` of `server_id` with the audio
+    /// side `io`. Resolves once the server accepted the session (it does not
+    /// wait for UDP), or with the server's refusal as `SgError::Server`
+    /// (`channel-full`, `forbidden`, `not-found`, `invalid`,
+    /// `bad-kem-signature`); a refusal leaves the connection up.
+    ///
+    /// Voice runs on one server at a time: a session on another server is
+    /// left first, one on this server is replaced. Every event of a previous
+    /// session is emitted before this resolves; `Voice { Joined }` and the
+    /// session's later events only after it resolved. `VoiceBusy` while
+    /// another `voice_join` is in progress.
+    pub async fn voice_join(&self, server_id: &str, channel_id: &str, io: VoiceIo) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        let _op = self.inner.voice_op.try_lock().map_err(|_| SgError::VoiceBusy)?;
+        let tx = self.sender(server_id)?;
+        let other = lock(&self.inner.voice).as_ref().filter(|(s, _)| s != server_id).map(|(s, _)| s.clone());
+        if let Some(other) = other {
+            self.leave_voice_on(&other).await?;
+        }
+        let (reply, rx) = oneshot::channel();
+        let call = async {
+            tx.send(Cmd::VoiceJoin { channel_id: channel_id.to_string(), io, reply }).await.map_err(|_| SgError::Offline)?;
+            rx.await.unwrap_or(Err(SgError::Offline))
+        };
+        let ack = tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))?;
+        // Releases the session's events.
+        drop(ack);
+        Ok(())
+    }
+
+    /// Leaves voice on `server_id` (also an interrupted session that waits
+    /// for a reconnect); emits `Voice { Left { "left" } }`. `Ok` if there is
+    /// no voice session there.
+    pub async fn voice_leave(&self, server_id: &str) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        let _op = self.inner.voice_op.lock().await;
+        self.leave_voice_on(server_id).await
+    }
+
+    async fn leave_voice_on(&self, server_id: &str) -> Result<(), SgError> {
+        // A server without a task has no voice (`retire` ended it).
+        let Ok(tx) = self.sender(server_id) else { return Ok(()) };
+        let (reply, rx) = oneshot::channel();
+        let call = async {
+            tx.send(Cmd::VoiceLeave { reply }).await.map_err(|_| SgError::Offline)?;
+            rx.await.unwrap_or(Err(SgError::Offline))
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))
+    }
+
+    /// Mute / deafen in the voice session on `server_id`. Kept for the
+    /// session: re-applied after a reconnect, and taken over while the
+    /// session is interrupted. `NotInVoice` without a session, `VoiceBusy`
+    /// if it is on another server.
+    pub async fn voice_set_state(&self, server_id: &str, muted: bool, deafened: bool) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        match lock(&self.inner.voice).as_ref() {
+            None => return Err(SgError::NotInVoice),
+            Some((s, _)) if s != server_id => return Err(SgError::VoiceBusy),
+            Some(_) => {}
+        }
+        let tx = self.sender(server_id)?;
+        let (reply, rx) = oneshot::channel();
+        let call = async {
+            tx.send(Cmd::VoiceSetState { muted, deafened, reply }).await.map_err(|_| SgError::Offline)?;
+            rx.await.unwrap_or(Err(SgError::Offline))
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))
+    }
+
+    /// (server_id, channel_id) of the voice session, from a successful join
+    /// until it ended (also while it waits for a reconnect).
+    pub fn voice_channel(&self) -> Option<(String, String)> {
+        lock(&self.inner.voice).clone()
     }
 
     /// Leaves the server. Only the server's `Ok` removes the local entry.
@@ -1108,6 +1273,45 @@ impl Shared {
         (self.sink)(ClientEvent::View { view: v });
     }
 
+    /// Emits a voice event (nothing once the server was removed: the
+    /// manager emitted its `Left` then). `Left` clears the manager's voice
+    /// record.
+    fn emit_voice(&self, ev: VoiceEvent) {
+        let Some(inner) = self.mgr.upgrade() else { return };
+        // Held across the sink call: voice events keep their order. The
+        // record lock is taken only briefly, so the sink may read it.
+        let _order = lock(&inner.voice_emit);
+        {
+            let mut g = lock(&inner.voice);
+            if self.removed.load(Ordering::SeqCst) {
+                return;
+            }
+            if matches!(ev, VoiceEvent::Left { .. }) && g.as_ref().is_some_and(|(s, _)| *s == self.server_id) {
+                *g = None;
+            }
+        }
+        (self.sink)(ClientEvent::Voice { server_id: self.server_id.clone(), ev });
+    }
+
+    /// Records the voice session in the manager (a join succeeded).
+    fn set_voice(&self, channel_id: &str) {
+        let Some(inner) = self.mgr.upgrade() else { return };
+        let mut g = lock(&inner.voice);
+        if !self.removed.load(Ordering::SeqCst) {
+            *g = Some((self.server_id.clone(), channel_id.to_string()));
+        }
+    }
+
+    /// Takes back [`Self::set_voice`] for a join nobody waits for any more;
+    /// emits nothing.
+    fn clear_voice(&self) {
+        let Some(inner) = self.mgr.upgrade() else { return };
+        let mut g = lock(&inner.voice);
+        if g.as_ref().is_some_and(|(s, _)| *s == self.server_id) {
+            *g = None;
+        }
+    }
+
     fn set_conn(&self, c: ConnState) {
         lock(&self.view).conn = c;
         self.emit_view();
@@ -1235,6 +1439,8 @@ fn end_for(code: String) -> End {
 enum Waiter {
     Req(oneshot::Sender<Result<ServerMsg, SgError>>),
     Leave(oneshot::Sender<Result<(), SgError>>),
+    /// `VoiceSetState`: on `Ok` the state is kept for a rejoin.
+    SetState(oneshot::Sender<Result<(), SgError>>, VoiceState),
 }
 
 impl Waiter {
@@ -1243,15 +1449,237 @@ impl Waiter {
             Waiter::Req(tx) => {
                 let _ = tx.send(Err(e));
             }
-            Waiter::Leave(tx) => {
+            Waiter::Leave(tx) | Waiter::SetState(tx, _) => {
                 let _ = tx.send(Err(e));
             }
         }
     }
 }
 
+/// (muted, deafened) as last set by the user in a voice session.
+type VoiceState = (bool, bool);
+
+/// This server's voice session, owned by its task.
+#[derive(Default)]
+enum Voice {
+    #[default]
+    None,
+    /// Joining or joined on the current connection.
+    Active(Box<ActiveVoice>),
+    /// The connection dropped: joined again after the next login.
+    Interrupted { channel_id: String, io: VoiceIo, state: VoiceState },
+}
+
+struct ActiveVoice {
+    driver: VoiceDriver,
+    channel_id: String,
+    /// The `VoiceJoin` waiting for its reply: its request id and the caller
+    /// (`None` for the automatic rejoin after a reconnect).
+    join: Option<(u32, Option<JoinReply>)>,
+    /// The session's events wait until the joining caller has its result.
+    hold: Option<oneshot::Receiver<()>>,
+    /// Re-applied after a rejoin (the server starts every session unmuted).
+    state: VoiceState,
+}
+
+/// Messages that concern only a voice session: never shown to the UI
+/// (some carry key material), dropped without one.
+fn voice_only(m: &ServerMsg) -> bool {
+    matches!(
+        m,
+        ServerMsg::VoiceJoined { .. }
+            | ServerMsg::VoicePeerJoined { .. }
+            | ServerMsg::VoicePeerLeft { .. }
+            | ServerMsg::VoiceSecret { .. }
+            | ServerMsg::VoiceKey { .. }
+            | ServerMsg::VoiceKeyRequested { .. }
+            | ServerMsg::VoiceModeChanged { .. }
+            | ServerMsg::VoiceEnded { .. }
+    )
+}
+
+/// Messages that can only belong to a session the server already accepted.
+/// Before the current join's `VoiceJoined` they are an older session's
+/// (a channel switch, or a leave and a new join on the same socket).
+fn of_accepted_session(m: &ServerMsg) -> bool {
+    matches!(
+        m,
+        ServerMsg::VoiceJoined { .. }
+            | ServerMsg::VoicePeerJoined { .. }
+            | ServerMsg::VoicePeerLeft { .. }
+            | ServerMsg::VoiceSecret { .. }
+            | ServerMsg::VoiceKey { .. }
+            | ServerMsg::VoiceKeyRequested { .. }
+            | ServerMsg::VoiceEnded { .. }
+    )
+}
+
+/// Ends the voice session for good: driver, core, identity and audio side
+/// are dropped. A session the UI knows of (joined, or interrupted) gets
+/// `Left { reason }`; a join still waiting for its caller fails `Offline`.
+fn end_voice(voice: &mut Voice, shared: &Shared, reason: &str) {
+    match std::mem::take(voice) {
+        Voice::None => {}
+        Voice::Active(a) => match a.join {
+            Some((_, Some(reply))) => {
+                let _ = reply.send(Err(SgError::Offline));
+            }
+            _ => shared.emit_voice(VoiceEvent::Left { reason: reason.into() }),
+        },
+        Voice::Interrupted { .. } => shared.emit_voice(VoiceEvent::Left { reason: reason.into() }),
+    }
+}
+
+/// The connection dropped (not for good): a joined session keeps its audio
+/// side and its mute state and is joined again after the next login.
+fn interrupt_voice(voice: &mut Voice, shared: &Shared) {
+    match std::mem::take(voice) {
+        Voice::Active(a) => {
+            let ActiveVoice { driver, channel_id, join, state, .. } = *a;
+            match join {
+                Some((_, Some(reply))) => {
+                    let _ = reply.send(Err(SgError::Offline));
+                }
+                Some((_, None)) => *voice = Voice::Interrupted { channel_id, io: driver.into_io(), state },
+                None => {
+                    *voice = Voice::Interrupted { channel_id, io: driver.into_io(), state };
+                    shared.emit_voice(VoiceEvent::Interrupted);
+                }
+            }
+        }
+        other => *voice = other,
+    }
+}
+
+/// While interrupted nothing sends: captured frames are read and dropped
+/// so they neither pile up nor go out late. Never completes.
+async fn discard_capture(voice: &mut Voice) {
+    if let Voice::Interrupted { io, .. } = voice {
+        while io.opus_rx.recv().await.is_some() {}
+    }
+    std::future::pending().await
+}
+
+/// After every call into the driver: a session the server ended is
+/// finished here (its `Left` emitted, or the waiting join refused).
+fn check_left(voice: &mut Voice, shared: &Shared) {
+    let Voice::Active(a) = voice else { return };
+    let Some(reason) = a.driver.left().map(str::to_string) else { return };
+    let Voice::Active(a) = std::mem::take(voice) else { return };
+    match a.join {
+        Some((_, Some(reply))) => {
+            let _ = reply.send(Err(SgError::Server { code: reason.clone(), text: reason }));
+        }
+        _ => shared.emit_voice(VoiceEvent::Left { reason }),
+    }
+}
+
+/// A new driver for `channel_id` (from the current snapshot) with a freshly
+/// loaded identity, and its `VoiceJoin`. On failure the audio side is
+/// handed back.
+fn start_voice(shared: &Shared, entry: &ServerEntry, channel_id: &str, io: VoiceIo) -> Result<(VoiceDriver, ClientMsg), (SgError, VoiceIo)> {
+    let channel = lock(&shared.view).snapshot.as_ref().and_then(|s| s.channels.iter().find(|c| c.id == channel_id).cloned());
+    let Some(channel) = channel else {
+        return Err((SgError::Server { code: ERR_NOT_FOUND.into(), text: "unknown channel".into() }, io));
+    };
+    let Some(identity) = Identity::from_b64(&entry.sign_sk, &entry.kem_sk) else {
+        return Err((other(ERR_BAD_IDENTITY), io));
+    };
+    let (driver, join) = VoiceDriver::start(identity, entry.user_id.clone(), &channel, &entry.url, io);
+    #[cfg(test)]
+    let driver = driver.with_reprobe(shared.voice_reprobe);
+    Ok((driver, join))
+}
+
+/// The members' signing keys from the snapshot, for the voice core.
+fn sign_pub_in(shared: &Shared, user_id: &str) -> Option<[u8; 32]> {
+    let v = lock(&shared.view);
+    let m = v.snapshot.as_ref()?.members.iter().find(|m| m.user_id == user_id)?;
+    B64.decode(&m.sign_pub).ok()?.try_into().ok()
+}
+
+/// Voice's share of a server message. True if the message is consumed (it
+/// must not reach the snapshot or the UI). Control messages the session
+/// needs sent are pushed to `outbox`.
+fn voice_message(msg: &ServerMsg, voice: &mut Voice, shared: &Shared, outbox: &mut Vec<ClientMsg>) -> bool {
+    let only = voice_only(msg);
+    let Voice::Active(a) = voice else { return only };
+    let Some((join_req, _)) = &a.join else {
+        // Joined: everything in socket order.
+        a.driver.on_server(msg, &|u| sign_pub_in(shared, u));
+        check_left(voice, shared);
+        return only;
+    };
+    let join_req = *join_req;
+    match msg {
+        ServerMsg::Error { req: Some(r), code, text } if *r == join_req => {
+            // Refused: the session never started, its audio side is dropped.
+            let Voice::Active(a) = std::mem::take(voice) else { return false };
+            match a.join {
+                Some((_, Some(reply))) => {
+                    let _ = reply.send(Err(SgError::Server { code: code.clone(), text: text.clone() }));
+                }
+                _ => shared.emit_voice(VoiceEvent::Left { reason: code.clone() }),
+            }
+            false
+        }
+        ServerMsg::VoiceJoined { req, .. } if *req == join_req => {
+            a.driver.on_server(msg, &|u| sign_pub_in(shared, u));
+            if !a.driver.joined() {
+                // Not our session (cannot happen with a sane server).
+                let Voice::Active(a) = std::mem::take(voice) else { return true };
+                if let Some((_, Some(reply))) = a.join {
+                    let _ = reply.send(Err(SgError::Other("unexpected voice session".into())));
+                }
+                return true;
+            }
+            // Before the caller's `Ok`: it may use the session at once.
+            shared.set_voice(&a.channel_id);
+            if let Some((_, Some(reply))) = a.join.take() {
+                let (ack, wait) = oneshot::channel();
+                if reply.send(Ok(ack)).is_err() {
+                    // The caller gave up meanwhile: no zombie session.
+                    shared.clear_voice();
+                    outbox.push(ClientMsg::VoiceLeave);
+                    *voice = Voice::None;
+                    return true;
+                }
+                a.hold = Some(wait);
+            }
+            if a.state != (false, false) {
+                outbox.push(ClientMsg::VoiceSetState { muted: a.state.0, deafened: a.state.1 });
+            }
+            check_left(voice, shared);
+            true
+        }
+        // An older session's: the server only talks about this one after
+        // its `VoiceJoined`.
+        m if of_accepted_session(m) => true,
+        // Mode changes of the target channel: the core handles them while joining.
+        _ => {
+            a.driver.on_server(msg, &|u| sign_pub_in(shared, u));
+            check_left(voice, shared);
+            only
+        }
+    }
+}
+
+/// The driver's next output, once the joining caller has its result.
+async fn voice_next(voice: &mut Voice) -> DriverOut {
+    match voice {
+        Voice::Active(a) => {
+            if let Some(h) = a.hold.as_mut() {
+                let _ = h.await;
+                a.hold = None;
+            }
+            a.driver.next().await
+        }
+        _ => std::future::pending().await,
+    }
+}
+
 /// Answers a command while there is no authenticated socket. Returns false on Stop.
-fn idle_cmd(c: Option<Cmd>) -> bool {
+fn idle_cmd(c: Option<Cmd>, voice: &mut Voice, shared: &Shared) -> bool {
     match c {
         None | Some(Cmd::Stop) => false,
         Some(Cmd::Request { reply, .. }) => {
@@ -1262,24 +1690,47 @@ fn idle_cmd(c: Option<Cmd>) -> bool {
             let _ = reply.send(Err(SgError::Offline));
             true
         }
+        Some(Cmd::VoiceSetState { muted, deafened, reply }) => {
+            // An interrupted session takes it over into the rejoin.
+            let r = match voice {
+                Voice::Interrupted { state, .. } => {
+                    *state = (muted, deafened);
+                    Ok(())
+                }
+                _ => Err(SgError::Offline),
+            };
+            let _ = reply.send(r);
+            true
+        }
+        Some(Cmd::VoiceJoin { reply, .. }) => {
+            let _ = reply.send(Err(SgError::Offline));
+            true
+        }
+        Some(Cmd::VoiceLeave { reply }) => {
+            end_voice(voice, shared, VOICE_LEFT);
+            let _ = reply.send(Ok(()));
+            true
+        }
     }
 }
 
 /// Sleeps `d` while answering commands. False on Stop.
-async fn wait_backoff(rx: &mut mpsc::Receiver<Cmd>, d: Duration) -> bool {
+async fn wait_backoff(rx: &mut mpsc::Receiver<Cmd>, d: Duration, voice: &mut Voice, shared: &Shared) -> bool {
     let until = Instant::now() + d;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(until) => return true,
-            c = rx.recv() => if !idle_cmd(c) { return false },
+            c = rx.recv() => if !idle_cmd(c, voice, shared) { return false },
+            _ = discard_capture(voice) => {},
         }
     }
 }
 
 /// Parked (Stopped or CertChanged): answer commands until Stop. The manager
 /// restarts the task (`reconnect`, `accept_cert`) to leave this state.
-async fn park(rx: &mut mpsc::Receiver<Cmd>) {
-    while idle_cmd(rx.recv().await) {}
+async fn park(rx: &mut mpsc::Receiver<Cmd>, shared: &Shared) {
+    let mut none = Voice::None;
+    while idle_cmd(rx.recv().await, &mut none, shared) {}
 }
 
 /// Opens, checks the server's identity, logs in.
@@ -1327,6 +1778,14 @@ async fn connect_login(url: String, pin: Option<String>, server_id: String, user
 
 /// The single owner of one server's socket.
 async fn run(entry: ServerEntry, first: Option<(Socket, Snapshot)>, mut rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
+    let mut voice = Voice::None;
+    run_conn(&entry, first, &mut rx, &shared, &mut voice).await;
+    // Stopped: a voice session still alive ends with the task.
+    end_voice(&mut voice, &shared, VOICE_LEFT);
+}
+
+/// The connection loop, until Stop or a parked end.
+async fn run_conn(entry: &ServerEntry, first: Option<(Socket, Snapshot)>, rx: &mut mpsc::Receiver<Cmd>, shared: &Shared, voice: &mut Voice) {
     let mut first = first;
     // Failed attempts since the last connection that stayed up for PING_EVERY.
     let mut attempt: u32 = 0;
@@ -1346,32 +1805,35 @@ async fn run(entry: ServerEntry, first: Option<(Socket, Snapshot)>, mut rx: mpsc
                 let res = loop {
                     tokio::select! {
                         r = &mut fut => break Some(r),
-                        c = rx.recv() => if !idle_cmd(c) { break None },
+                        c = rx.recv() => if !idle_cmd(c, voice, shared) { break None },
+                        _ = discard_capture(voice) => {},
                     }
                 };
                 match res {
                     None => return,
                     Some(Ok(x)) => x,
                     Some(Err(Fail::Terminal(code))) => {
+                        end_voice(voice, shared, &code);
                         shared.set_conn(ConnState::Stopped { code });
-                        park(&mut rx).await;
+                        park(rx, shared).await;
                         return;
                     }
                     Some(Err(Fail::CertChanged(presented))) => {
+                        end_voice(voice, shared, VOICE_CERT_CHANGED);
                         shared.set_conn(ConnState::CertChanged { expected: entry.cert_sha256.clone().unwrap_or_default(), presented });
-                        park(&mut rx).await;
+                        park(rx, shared).await;
                         return;
                     }
                     Some(Err(Fail::Throttled)) => {
                         shared.set_conn(ConnState::Offline);
-                        if !wait_backoff(&mut rx, shared.throttled_retry).await {
+                        if !wait_backoff(rx, shared.throttled_retry, voice, shared).await {
                             return;
                         }
                         continue;
                     }
                     Some(Err(Fail::Retry)) => {
                         shared.set_conn(ConnState::Offline);
-                        if !wait_backoff(&mut rx, backoff(attempt)).await {
+                        if !wait_backoff(rx, backoff(attempt), voice, shared).await {
                             return;
                         }
                         attempt = attempt.saturating_add(1);
@@ -1382,35 +1844,39 @@ async fn run(entry: ServerEntry, first: Option<(Socket, Snapshot)>, mut rx: mpsc
         };
         shared.online(snapshot, &entry.server_name);
         let up = Instant::now();
-        match connected(sock, &mut rx, &shared).await {
+        match connected(sock, rx, shared, entry, voice).await {
             End::Stop => return,
             End::Left(reply) => {
+                end_voice(voice, shared, VOICE_LEFT);
                 // State first, so a failed vault write in `leave` leaves no
                 // "Online" view behind a finished task.
                 shared.set_conn(ConnState::Stopped { code: ERR_LEFT.into() });
                 let _ = reply.send(Ok(()));
-                park(&mut rx).await;
+                park(rx, shared).await;
                 return;
             }
             End::Terminal(code) => {
+                end_voice(voice, shared, &code);
                 shared.set_conn(ConnState::Stopped { code });
-                park(&mut rx).await;
+                park(rx, shared).await;
                 return;
             }
             End::Throttled => {
+                interrupt_voice(voice, shared);
                 shared.set_conn(ConnState::Offline);
-                if !wait_backoff(&mut rx, shared.throttled_retry).await {
+                if !wait_backoff(rx, shared.throttled_retry, voice, shared).await {
                     return;
                 }
             }
             End::Dropped => {
+                interrupt_voice(voice, shared);
                 shared.set_conn(ConnState::Offline);
                 // Only a connection that stayed up resets the backoff, so a
                 // server that welcomes and drops at once is not hammered.
                 if up.elapsed() >= PING_EVERY {
                     attempt = 0;
                 }
-                if !wait_backoff(&mut rx, backoff(attempt)).await {
+                if !wait_backoff(rx, backoff(attempt), voice, shared).await {
                     return;
                 }
                 attempt = attempt.saturating_add(1);
@@ -1428,46 +1894,166 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
     }
 }
 
+fn next_req(req: &mut u32) -> u32 {
+    *req = req.wrapping_add(1).max(1);
+    *req
+}
+
 /// Serves an authenticated socket until it ends.
-async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shared) -> End {
+async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shared, entry: &ServerEntry, voice: &mut Voice) -> End {
     let mut req: u32 = 0;
     let mut waiters: HashMap<u32, Waiter> = HashMap::new();
     let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
     let mut last_rx = Instant::now();
-    let end = loop {
-        tokio::select! {
-            m = sock.recv() => match m {
-                Err(_) => break End::Dropped,
-                Ok(msg) => {
-                    last_rx = Instant::now();
-                    if let Some(end) = on_message(msg, &mut waiters, shared) {
-                        break end;
-                    }
-                }
-            },
-            c = rx.recv() => {
-                let (msg, waiter) = match c {
-                    None | Some(Cmd::Stop) => break End::Stop,
-                    Some(Cmd::Request { msg, reply }) => (msg, Waiter::Req(reply)),
-                    Some(Cmd::Leave { reply }) => (ClientMsg::Leave, Waiter::Leave(reply)),
+    // A session interrupted by the last drop joins its channel again, with
+    // a fresh session (new sid and keys).
+    let mut end = None;
+    let mut outbox: Vec<ClientMsg> = Vec::new();
+    if let Voice::Interrupted { channel_id, io, state } = std::mem::take(voice) {
+        match start_voice(shared, entry, &channel_id, io) {
+            Err((e, _)) => {
+                let reason = match e {
+                    SgError::Server { code, .. } => code,
+                    _ => ERR_BAD_IDENTITY.into(),
                 };
-                req = req.wrapping_add(1).max(1);
-                if sock.send(&ClientFrame { req, msg }).await.is_err() {
-                    waiter.fail(SgError::Offline);
-                    break End::Dropped;
+                shared.emit_voice(VoiceEvent::Left { reason });
+            }
+            Ok((driver, join)) => {
+                let r = next_req(&mut req);
+                *voice = Voice::Active(Box::new(ActiveVoice { driver, channel_id, join: Some((r, None)), hold: None, state }));
+                if sock.send(&ClientFrame { req: r, msg: join }).await.is_err() {
+                    end = Some(End::Dropped);
                 }
-                waiters.insert(req, waiter);
-            },
-            _ = ping.tick() => {
-                if last_rx.elapsed() > PING_EVERY * 3 {
-                    break End::Dropped;
-                }
-                req = req.wrapping_add(1).max(1);
-                if sock.send(&ClientFrame { req, msg: ClientMsg::Ping }).await.is_err() {
-                    break End::Dropped;
-                }
-            },
+            }
         }
+    }
+    let end = match end {
+        Some(e) => e,
+        None => loop {
+            tokio::select! {
+                m = sock.recv_any() => match m {
+                    Err(_) => break End::Dropped,
+                    Ok(Incoming::Voice(body)) => {
+                        last_rx = Instant::now();
+                        if let Voice::Active(a) = voice {
+                            a.driver.on_ws_body(&body);
+                        }
+                    }
+                    Ok(Incoming::Msg(msg)) => {
+                        last_rx = Instant::now();
+                        let consumed = voice_message(&msg, voice, shared, &mut outbox);
+                        let mut sent = true;
+                        for m in outbox.drain(..) {
+                            sent &= sock.send(&ClientFrame { req: next_req(&mut req), msg: m }).await.is_ok();
+                        }
+                        if !sent {
+                            break End::Dropped;
+                        }
+                        if consumed {
+                            continue;
+                        }
+                        // A confirmed mute/deafen is kept for a rejoin.
+                        if let (ServerMsg::Ok { req: r }, Voice::Active(a)) = (&msg, &mut *voice) {
+                            if let Some(Waiter::SetState(_, st)) = waiters.get(r) {
+                                a.state = *st;
+                            }
+                        }
+                        if let Some(end) = on_message(msg, &mut waiters, shared) {
+                            break end;
+                        }
+                    }
+                },
+                out = voice_next(voice) => {
+                    let sent = match out {
+                        DriverOut::Send(msg) => sock.send(&ClientFrame { req: next_req(&mut req), msg }).await.is_ok(),
+                        DriverOut::SendBody(body) => sock.send_voice(&body).await.is_ok(),
+                        DriverOut::Event(ev) => {
+                            if !matches!(ev, VoiceEvent::Left { .. }) {
+                                shared.emit_voice(ev);
+                            }
+                            true
+                        }
+                    };
+                    check_left(voice, shared);
+                    if !sent {
+                        break End::Dropped;
+                    }
+                },
+                c = rx.recv() => {
+                    let (msg, waiter) = match c {
+                        None | Some(Cmd::Stop) => break End::Stop,
+                        Some(Cmd::Request { msg, reply }) => (msg, Waiter::Req(reply)),
+                        Some(Cmd::Leave { reply }) => (ClientMsg::Leave, Waiter::Leave(reply)),
+                        Some(Cmd::VoiceJoin { channel_id, io, reply }) => {
+                            // Out of the old channel first, so a refused join leaves
+                            // the server as the client sees it: in no channel.
+                            let left_ok = match voice {
+                                Voice::Active(_) => sock.send(&ClientFrame { req: next_req(&mut req), msg: ClientMsg::VoiceLeave }).await.is_ok(),
+                                _ => true,
+                            };
+                            end_voice(voice, shared, VOICE_LEFT);
+                            if !left_ok {
+                                let _ = reply.send(Err(SgError::Offline));
+                                break End::Dropped;
+                            }
+                            match start_voice(shared, entry, &channel_id, io) {
+                                Err((e, _)) => {
+                                    let _ = reply.send(Err(e));
+                                }
+                                Ok((driver, join)) => {
+                                    let r = next_req(&mut req);
+                                    if sock.send(&ClientFrame { req: r, msg: join }).await.is_err() {
+                                        let _ = reply.send(Err(SgError::Offline));
+                                        break End::Dropped;
+                                    }
+                                    *voice = Voice::Active(Box::new(ActiveVoice { driver, channel_id, join: Some((r, Some(reply))), hold: None, state: (false, false) }));
+                                }
+                            }
+                            continue;
+                        }
+                        Some(Cmd::VoiceLeave { reply }) => {
+                            let ok = match voice {
+                                Voice::Active(_) => sock.send(&ClientFrame { req: next_req(&mut req), msg: ClientMsg::VoiceLeave }).await.is_ok(),
+                                _ => true,
+                            };
+                            end_voice(voice, shared, VOICE_LEFT);
+                            let _ = reply.send(Ok(()));
+                            if !ok {
+                                break End::Dropped;
+                            }
+                            continue;
+                        }
+                        Some(Cmd::VoiceSetState { muted, deafened, reply }) => match voice {
+                            Voice::Active(a) if a.join.is_some() => {
+                                // Applied once the join is accepted.
+                                a.state = (muted, deafened);
+                                let _ = reply.send(Ok(()));
+                                continue;
+                            }
+                            Voice::Active(_) => (ClientMsg::VoiceSetState { muted, deafened }, Waiter::SetState(reply, (muted, deafened))),
+                            _ => {
+                                let _ = reply.send(Err(SgError::NotInVoice));
+                                continue;
+                            }
+                        },
+                    };
+                    let r = next_req(&mut req);
+                    if sock.send(&ClientFrame { req: r, msg }).await.is_err() {
+                        waiter.fail(SgError::Offline);
+                        break End::Dropped;
+                    }
+                    waiters.insert(r, waiter);
+                },
+                _ = ping.tick() => {
+                    if last_rx.elapsed() > PING_EVERY * 3 {
+                        break End::Dropped;
+                    }
+                    if sock.send(&ClientFrame { req: next_req(&mut req), msg: ClientMsg::Ping }).await.is_err() {
+                        break End::Dropped;
+                    }
+                },
+            }
+        },
     };
     for (_, w) in waiters.drain() {
         w.fail(SgError::Offline);
@@ -1490,11 +2076,14 @@ fn on_message(msg: ServerMsg, waiters: &mut HashMap<u32, Waiter>, shared: &Share
             (Some(Waiter::Req(tx)), m) => {
                 let _ = tx.send(Ok(m));
             }
-            (Some(Waiter::Leave(tx)), ServerMsg::Error { code, text, .. }) => {
+            (Some(Waiter::Leave(tx) | Waiter::SetState(tx, _)), ServerMsg::Error { code, text, .. }) => {
                 let _ = tx.send(Err(SgError::Server { code, text }));
             }
             (Some(Waiter::Leave(tx)), ServerMsg::Ok { .. }) => return Some(End::Left(tx)),
-            (Some(Waiter::Leave(tx)), m) => {
+            (Some(Waiter::SetState(tx, _)), ServerMsg::Ok { .. }) => {
+                let _ = tx.send(Ok(()));
+            }
+            (Some(Waiter::Leave(tx) | Waiter::SetState(tx, _)), m) => {
                 let _ = tx.send(Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))));
             }
             (None, _) => {} // a keepalive Pong, or a reply nobody waits for any more
@@ -1810,6 +2399,12 @@ mod tests {
             ClientMsg::Register { invite: "i".into(), password: None, name: "n".into(), sign_pub: "s".into(), kem_pub: "k".into(), sig: "g".into() },
             ClientMsg::Login { user_id: "u".into(), sig: "g".into() },
             ClientMsg::Leave,
+            // Voice belongs to the driver and the voice_* calls.
+            ClientMsg::VoiceJoin { channel_id: "c".into(), sid: "00112233aabbccdd".into(), kem_pub: "k".into(), kem_sig: "s".into() },
+            ClientMsg::VoiceLeave,
+            ClientMsg::VoiceSetState { muted: true, deafened: false },
+            ClientMsg::VoiceKeys { keys: vec![] },
+            ClientMsg::VoiceKeyRequest { from: "u".into() },
         ] {
             assert!(matches!(t.m.request(&id, msg).await, Err(SgError::Other(s)) if s == "not allowed"));
         }
@@ -2411,6 +3006,7 @@ mod tests {
             sink,
             mgr: Arc::downgrade(&t.m.inner),
             throttled_retry: THROTTLED_RETRY,
+            voice_reprobe: crate::voice::driver::REPROBE_EVERY,
         };
         let stored_name = |dir: &Path| {
             let bytes = vault::read(&dir.join(VAULT_FILE)).unwrap().unwrap();
@@ -2474,5 +3070,674 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(fields.len(), 4);
+    }
+
+    // ------------------------------------------------------------------ voice
+
+    use crate::voice::VoiceEvent;
+    use bytes::Bytes;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+    /// The application's audio side in a test: push captured frames, read
+    /// played ones.
+    struct Audio {
+        opus_tx: mpsc::UnboundedSender<Bytes>,
+        played: mpsc::UnboundedReceiver<(String, Bytes)>,
+        bitrate: Arc<AtomicU32>,
+    }
+
+    fn audio() -> (VoiceIo, Audio) {
+        let (opus_tx, opus_rx) = mpsc::unbounded_channel();
+        let (play_tx, played) = mpsc::unbounded_channel();
+        let bitrate = Arc::new(AtomicU32::new(0));
+        (VoiceIo { opus_rx, play_tx, bitrate: bitrate.clone() }, Audio { opus_tx, played, bitrate })
+    }
+
+    fn opus() -> Bytes {
+        Bytes::from(vec![7u8; 60])
+    }
+
+    fn is_voice(e: &ClientEvent, pred: impl Fn(&VoiceEvent) -> bool) -> bool {
+        matches!(e, ClientEvent::Voice { ev, .. } if pred(ev))
+    }
+
+    /// The next voice event of `server_id` matching `pred` within `secs`.
+    async fn wait_voice(rx: &mut Rx, secs: u64, server_id: &str, pred: impl Fn(&VoiceEvent) -> bool) -> VoiceEvent {
+        match wait_for(rx, secs, |e| matches!(e, ClientEvent::Voice { server_id: s, ev } if s == server_id && pred(ev))).await {
+            ClientEvent::Voice { ev, .. } => ev,
+            _ => unreachable!(),
+        }
+    }
+
+    fn transport(udp: bool) -> impl Fn(&VoiceEvent) -> bool {
+        move |e| *e == VoiceEvent::Transport { udp }
+    }
+
+    fn joined(e: &VoiceEvent) -> bool {
+        matches!(e, VoiceEvent::Joined { .. })
+    }
+
+    /// `from` sends a frame every 20 ms until `to` played `n` non-empty
+    /// frames of `from_id`.
+    async fn hear(from: &Audio, to: &mut Audio, from_id: &str, n: usize) -> Vec<Bytes> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let mut got = 0;
+        let mut frames = Vec::new();
+        while got < n {
+            tokio::select! {
+                _ = tick.tick() => {
+                    assert!(tokio::time::Instant::now() < deadline, "heard {got} of {n} frames");
+                    from.opus_tx.send(opus()).unwrap();
+                }
+                p = to.played.recv() => {
+                    let (u, o) = p.unwrap();
+                    if u == from_id && !o.is_empty() {
+                        got += 1;
+                        frames.push(o);
+                    }
+                }
+            }
+        }
+        frames
+    }
+
+    /// Claims the owner role on `id` (first member) and creates one voice
+    /// channel per name; returns their ids.
+    async fn voice_channels(t: &mut T, run: &Running, id: &str, names: &[&str]) -> Vec<String> {
+        t.m.request(id, ClientMsg::ClaimOwner { code: run.owner_code.clone().unwrap() }).await.unwrap();
+        t.m.request(id, ClientMsg::CreateCategory { name: "Funk".into() }).await.unwrap();
+        let ev = wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::CategoryUpserted { .. }, .. })).await;
+        let ClientEvent::Delta { msg: ServerMsg::CategoryUpserted { category }, .. } = ev else { unreachable!() };
+        let mut out = Vec::new();
+        for name in names {
+            t.m.request(id, ClientMsg::CreateChannel { category_id: category.id.clone(), kind: ChannelKind::Voice, name: name.to_string() }).await.unwrap();
+            let ev = wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::ChannelUpserted { channel }, .. } if channel.name == *name)).await;
+            let ClientEvent::Delta { msg: ServerMsg::ChannelUpserted { channel }, .. } = ev else { unreachable!() };
+            out.push(channel.id);
+        }
+        out
+    }
+
+    /// Two members on one server; `a` owns it and made the channels.
+    struct Funk {
+        run: Running,
+        id: String,
+        chans: Vec<String>,
+        a: T,
+        b: T,
+        a_id: String,
+        b_id: String,
+    }
+
+    async fn funk_with(run: Running, reprobe: Option<Duration>) -> Funk {
+        let mut a = unlocked().await;
+        let mut b = unlocked().await;
+        if let Some(d) = reprobe {
+            a.m.set_voice_reprobe(d);
+            b.m.set_voice_reprobe(d);
+        }
+        let id = join(&mut a, &run, "A").await;
+        let chans = voice_channels(&mut a, &run, &id, &["Lagezentrum", "Stab"]).await;
+        join(&mut b, &run, "B").await;
+        let (a_id, b_id) = (a.m.state()[0].user_id.clone(), b.m.state()[0].user_id.clone());
+        Funk { run, id, chans, a, b, a_id, b_id }
+    }
+
+    async fn funk() -> (Funk, tempfile::TempDir) {
+        let (run, sd) = server(false).await;
+        (funk_with(run, None).await, sd)
+    }
+
+    #[tokio::test]
+    async fn two_members_hear_each_other_over_udp() {
+        let (mut f, _sd) = funk().await;
+        let (io_a, mut au_a) = audio();
+        let (io_b, mut au_b) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io_a).await.unwrap();
+        f.b.m.voice_join(&f.id, &f.chans[0], io_b).await.unwrap();
+        assert_eq!(f.a.m.voice_channel(), Some((f.id.clone(), f.chans[0].clone())));
+        assert_eq!(au_a.bitrate.load(Ordering::SeqCst), 32_000);
+        wait_voice(&mut f.a.rx, 5, &f.id, transport(true)).await;
+        wait_voice(&mut f.b.rx, 5, &f.id, transport(true)).await;
+        // Warm up (b must know a's key), then exactly ten frames.
+        hear(&au_a, &mut au_b, &f.a_id, 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while au_b.played.try_recv().is_ok() {}
+        for _ in 0..10 {
+            au_a.opus_tx.send(opus()).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut got = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while got.len() < 10 {
+            let (u, o) = tokio::time::timeout_at(deadline, au_b.played.recv()).await.expect("frames missing").unwrap();
+            assert_eq!(u, f.a_id);
+            assert!(!o.is_empty(), "no frame was lost on loopback");
+            got.push(o);
+        }
+        assert!(got.iter().all(|o| *o == opus()));
+        hear(&au_b, &mut au_a, &f.b_id, 3).await;
+        assert!(none_within(&mut f.a.rx, 300, |e| is_voice(e, |v| matches!(v, VoiceEvent::Transport { udp: false }))).await);
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn e2e_channel_works_end_to_end() {
+        let (mut f, _sd) = funk().await;
+        f.a.m.request(&f.id, ClientMsg::SetVoiceEncryption { channel_id: f.chans[0].clone(), on: true }).await.unwrap();
+        for t in [&mut f.a, &mut f.b] {
+            wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::ChannelUpserted { channel }, .. } if channel.e2e)).await;
+        }
+        let (io_a, mut au_a) = audio();
+        let (io_b, mut au_b) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io_a).await.unwrap();
+        f.b.m.voice_join(&f.id, &f.chans[0], io_b).await.unwrap();
+        for t in [&mut f.a, &mut f.b] {
+            let ev = wait_voice(&mut t.rx, 5, &f.id, joined).await;
+            assert!(matches!(ev, VoiceEvent::Joined { e2e: true, .. }), "{ev:?}");
+            wait_voice(&mut t.rx, 5, &f.id, transport(true)).await;
+        }
+        hear(&au_a, &mut au_b, &f.a_id, 10).await;
+        hear(&au_b, &mut au_a, &f.b_id, 10).await;
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn blocked_udp_falls_back_to_the_websocket() {
+        let (mut f, _sd) = funk().await;
+        f.run.voice_hooks().set_udp_paused(true);
+        let (io_a, mut au_a) = audio();
+        let (io_b, mut au_b) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io_a).await.unwrap();
+        f.b.m.voice_join(&f.id, &f.chans[0], io_b).await.unwrap();
+        for t in [&mut f.a, &mut f.b] {
+            wait_voice(&mut t.rx, 3, &f.id, transport(false)).await;
+        }
+        hear(&au_a, &mut au_b, &f.a_id, 10).await;
+        hear(&au_b, &mut au_a, &f.b_id, 10).await;
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn path_loss_falls_back_and_recovers() {
+        let (run, _sd) = server(false).await;
+        let mut f = funk_with(run, Some(Duration::from_secs(1))).await;
+        let hooks = f.run.voice_hooks();
+        let (io_a, mut au_a) = audio();
+        let (io_b, mut au_b) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io_a).await.unwrap();
+        f.b.m.voice_join(&f.id, &f.chans[0], io_b).await.unwrap();
+        for t in [&mut f.a, &mut f.b] {
+            wait_voice(&mut t.rx, 5, &f.id, transport(true)).await;
+        }
+        hear(&au_a, &mut au_b, &f.a_id, 3).await;
+        // The server's UDP path dies: both fall back after 3 s of silence.
+        hooks.set_udp_paused(true);
+        for t in [&mut f.a, &mut f.b] {
+            wait_voice(&mut t.rx, 5, &f.id, transport(false)).await;
+        }
+        hear(&au_a, &mut au_b, &f.a_id, 10).await;
+        hear(&au_b, &mut au_a, &f.b_id, 10).await;
+        // It comes back: the next probe round finds it.
+        hooks.set_udp_paused(false);
+        for t in [&mut f.a, &mut f.b] {
+            wait_voice(&mut t.rx, 5, &f.id, transport(true)).await;
+        }
+        hear(&au_a, &mut au_b, &f.a_id, 10).await;
+        hear(&au_b, &mut au_a, &f.b_id, 10).await;
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_rejoins_with_a_fresh_session() {
+        let port = free_port();
+        let sd = tempfile::tempdir().unwrap();
+        let run = server_at(sd.path(), port, false).await;
+        let mut f = funk_with(run, None).await;
+        let (io_a, mut au_a) = audio();
+        let (io_b, mut au_b) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io_a).await.unwrap();
+        f.b.m.voice_join(&f.id, &f.chans[0], io_b).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, joined).await;
+        hear(&au_a, &mut au_b, &f.a_id, 3).await;
+        f.a.m.voice_set_state(&f.id, true, false).await.unwrap();
+        let first: Vec<[u8; 8]> = f.run.voice_hooks().joins().into_iter().filter(|(u, _)| *u == f.a_id).map(|(_, s)| s).collect();
+        assert_eq!(first.len(), 1);
+        f.run.shutdown().await;
+        wait_voice(&mut f.a.rx, 5, &f.id, |e| *e == VoiceEvent::Interrupted).await;
+        // Still in voice for the UI while it waits; a state change is taken over.
+        assert_eq!(f.a.m.voice_channel(), Some((f.id.clone(), f.chans[0].clone())));
+        f.a.m.voice_set_state(&f.id, true, true).await.unwrap();
+        // Frames captured during the outage are never sent, and they are
+        // consumed (dropped) while the server is still down: nothing piles up.
+        struct Counted(Arc<AtomicUsize>);
+        impl AsRef<[u8]> for Counted {
+            fn as_ref(&self) -> &[u8] {
+                &[0x55; 60]
+            }
+        }
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        for _ in 0..50 {
+            au_a.opus_tx.send(Bytes::from_owner(Counted(dropped.clone()))).unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        while dropped.load(Ordering::SeqCst) < 50 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "only {} of 50 outage frames consumed while interrupted", dropped.load(Ordering::SeqCst));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let run = server_at(sd.path(), port, false).await;
+        wait_voice(&mut f.a.rx, 15, &f.id, joined).await;
+        wait_voice(&mut f.b.rx, 15, &f.id, joined).await;
+        let second: Vec<[u8; 8]> = run.voice_hooks().joins().into_iter().filter(|(u, _)| *u == f.a_id).map(|(_, s)| s).collect();
+        assert_eq!(second.len(), 1);
+        assert_ne!(first[0], second[0], "a fresh session id after the reconnect");
+        let played = hear(&au_a, &mut au_b, &f.a_id, 5).await;
+        assert!(played.iter().all(|o| o[0] != 0x55), "a frame from the outage was sent late");
+        hear(&au_b, &mut au_a, &f.b_id, 5).await;
+        // The rejoined session carries the mute state, for everyone to see.
+        let t0 = std::time::Instant::now();
+        loop {
+            let st = snapshot_of(&f.b.m, &f.id).voice.into_iter().find(|v| v.user_id == f.a_id);
+            if st.as_ref().is_some_and(|v| v.muted && v.deafened) {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(5), "a is shown as {st:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn joining_voice_on_another_server_leaves_the_first() {
+        let (run1, _sd1) = server(false).await;
+        let (run2, _sd2) = server(false).await;
+        let mut a = unlocked().await;
+        let s1 = join(&mut a, &run1, "A").await;
+        let c1 = voice_channels(&mut a, &run1, &s1, &["Eins"]).await.remove(0);
+        let s2 = join(&mut a, &run2, "A").await;
+        let c2 = voice_channels(&mut a, &run2, &s2, &["Zwei"]).await.remove(0);
+        let (io1, _au1) = audio();
+        a.m.voice_join(&s1, &c1, io1).await.unwrap();
+        wait_voice(&mut a.rx, 5, &s1, joined).await;
+        let (io2, _au2) = audio();
+        a.m.voice_join(&s2, &c2, io2).await.unwrap();
+        // The first session's Left is already out when the join resolved.
+        let mut left = false;
+        while let Ok(e) = a.rx.try_recv() {
+            if let ClientEvent::Voice { server_id, ev } = &e {
+                assert_ne!(server_id, &s2, "s2 events before its join resolved: {e:?}");
+                left |= *ev == VoiceEvent::Left { reason: "left".into() };
+            }
+        }
+        assert!(left, "no Left for the first server");
+        assert_eq!(a.m.voice_channel(), Some((s2.clone(), c2.clone())));
+        wait_voice(&mut a.rx, 5, &s2, joined).await;
+        // The first server took a out of voice.
+        let me1 = a.m.state().into_iter().find(|v| v.server_id == s1).unwrap().user_id;
+        let t0 = std::time::Instant::now();
+        while snapshot_of(&a.m, &s1).voice.iter().any(|v| v.user_id == me1) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "still in voice on the first server");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        run1.shutdown().await;
+        run2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn locking_ends_voice() {
+        let (mut f, _sd) = funk().await;
+        let (io, _au) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, joined).await;
+        let m = f.a.m.clone();
+        tokio::task::spawn_blocking(move || m.lock()).await.unwrap().unwrap();
+        let ev = wait_for(&mut f.a.rx, 5, |e| is_voice(e, |v| matches!(v, VoiceEvent::Left { .. })) || matches!(e, ClientEvent::Removed { .. })).await;
+        assert!(is_voice(&ev, |v| *v == VoiceEvent::Left { reason: "left".into() }), "Left comes before Removed: {ev:?}");
+        assert_eq!(f.a.m.voice_channel(), None);
+        assert!(none_within(&mut f.a.rx, 300, |e| matches!(e, ClientEvent::Voice { .. })).await);
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn join_errors_surface_as_codes() {
+        let (run, _sd) = crate::test_util::server_with_voice_max(1).await;
+        let mut f = funk_with(run, None).await;
+        let (io_a, _au_a) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io_a).await.unwrap();
+        let (io_b, _au_b) = audio();
+        match f.b.m.voice_join(&f.id, &f.chans[0], io_b).await {
+            Err(SgError::Server { code, .. }) => assert_eq!(code, "channel-full"),
+            other => panic!("{other:?}"),
+        }
+        let (io_b, _au_b) = audio();
+        match f.b.m.voice_join(&f.id, "no-such-channel", io_b).await {
+            Err(SgError::Server { code, .. }) => assert_eq!(code, "not-found"),
+            other => panic!("{other:?}"),
+        }
+        assert!(none_within(&mut f.b.rx, 300, |e| matches!(e, ClientEvent::Voice { .. })).await, "no voice events for refused joins");
+        assert_eq!(f.b.m.voice_channel(), None);
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_join_keeps_the_connection() {
+        let (run, _sd) = crate::test_util::server_with_voice_max(1).await;
+        let mut f = funk_with(run, None).await;
+        let (io_a, _au_a) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io_a).await.unwrap();
+        let (io_b, _au_b) = audio();
+        assert!(matches!(f.b.m.voice_join(&f.id, &f.chans[0], io_b).await, Err(SgError::Server { .. })));
+        // Not in voice: state changes are refused, nothing else changes.
+        assert!(f.b.m.voice_set_state(&f.id, true, false).await.is_err());
+        assert!(none_within(&mut f.b.rx, 300, |e| is_conn(e, |c| *c != ConnState::Online)).await);
+        assert_eq!(f.b.m.state()[0].conn, ConnState::Online);
+        assert!(matches!(f.b.m.request(&f.id, ClientMsg::Ping).await, Ok(ServerMsg::Pong { .. })));
+        f.a.m.voice_leave(&f.id).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, |e| *e == VoiceEvent::Left { reason: "left".into() }).await;
+        let (io_b, _au_b) = audio();
+        f.b.m.voice_join(&f.id, &f.chans[0], io_b).await.unwrap();
+        wait_voice(&mut f.b.rx, 5, &f.id, joined).await;
+        f.b.m.voice_set_state(&f.id, true, false).await.unwrap();
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn voice_events_come_after_the_join_resolves() {
+        let (mut f, _sd) = funk().await;
+        let (io, _au) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io).await.unwrap();
+        // Nothing of the session was emitted while the call was in flight.
+        while let Ok(e) = f.a.rx.try_recv() {
+            assert!(!matches!(e, ClientEvent::Voice { .. }), "voice event before the join resolved: {e:?}");
+        }
+        let first = wait_for(&mut f.a.rx, 5, |e| matches!(e, ClientEvent::Voice { .. })).await;
+        assert!(is_voice(&first, joined), "Joined comes first: {first:?}");
+        let next = wait_for(&mut f.a.rx, 5, |e| matches!(e, ClientEvent::Voice { .. })).await;
+        assert!(is_voice(&next, |v| matches!(v, VoiceEvent::Transport { .. })), "then Transport: {next:?}");
+        // Switching channels: the old session's Left is out before the new join resolves.
+        let (io, _au) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[1], io).await.unwrap();
+        let mut saw_left = false;
+        while let Ok(e) = f.a.rx.try_recv() {
+            if let ClientEvent::Voice { ev, .. } = e {
+                assert_eq!(ev, VoiceEvent::Left { reason: "left".into() });
+                saw_left = true;
+            }
+        }
+        assert!(saw_left);
+        wait_voice(&mut f.a.rx, 5, &f.id, joined).await;
+        assert_eq!(f.a.m.voice_channel(), Some((f.id.clone(), f.chans[1].clone())));
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn superseded_ends_voice_with_its_reason() {
+        let (mut f, _sd) = funk().await;
+        let (io, _au) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, joined).await;
+        let exp = tempfile::tempdir().unwrap();
+        let path = exp.path().join("me.vault");
+        f.a.m.export(&path, "x", Some(&f.id)).unwrap();
+        let c = unlocked().await;
+        c.m.import(&path, "x", false).unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, |e| *e == VoiceEvent::Left { reason: "superseded".into() }).await;
+        wait_for(&mut f.a.rx, 5, |e| is_conn(e, |c| *c == ConnState::Stopped { code: "superseded".into() })).await;
+        assert_eq!(f.a.m.voice_channel(), None);
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stray_voice_messages_without_a_session_are_ignored() {
+        let t = unlocked().await;
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(move |e| {
+            let _ = tx.send(e);
+        });
+        let shared = Shared {
+            server_id: "sid".into(),
+            view: Mutex::new(ServerView {
+                server_id: "sid".into(),
+                url: "ws://127.0.0.1:1/ws".into(),
+                cert_sha256: None,
+                server_name: "S".into(),
+                user_id: "u".into(),
+                conn: ConnState::Online,
+                snapshot: None,
+                saved: true,
+            }),
+            removed: AtomicBool::new(false),
+            sink,
+            mgr: Arc::downgrade(&t.m.inner),
+            throttled_retry: THROTTLED_RETRY,
+            voice_reprobe: crate::voice::driver::REPROBE_EVERY,
+        };
+        use singularity_protocol::{VoicePeerInfo, VoiceSecretInfo, VoiceSession};
+        let session = VoiceSession { sid: "00112233aabbccdd".into(), key_c2s: B64.encode([1u8; 32]), key_s2c: B64.encode([2u8; 32]), udp_port: 1, index: 1 };
+        let secret = VoiceSecretInfo { epoch: 1, secret: B64.encode([3u8; 32]) };
+        let peer = VoicePeerInfo { user_id: "p".into(), index: 2, sid: "0011223344556677".into(), kem_pub: "k".into(), kem_sig: "s".into() };
+        let stray = [
+            ServerMsg::VoiceJoined { req: 1, channel_id: "c".into(), session, peers: vec![peer.clone()], secret: Some(secret.clone()) },
+            ServerMsg::VoicePeerJoined { peer },
+            ServerMsg::VoicePeerLeft { user_id: "p".into() },
+            ServerMsg::VoiceSecret { secret },
+            ServerMsg::VoiceKey { from: "p".into(), epoch: 1, kem: None, wrapped: "w".into(), sig: "s".into() },
+            ServerMsg::VoiceKeyRequested { by: "p".into() },
+            ServerMsg::VoiceModeChanged { channel_id: "c".into(), e2e: true, by: "p".into() },
+            ServerMsg::VoiceEnded { reason: "superseded".into() },
+        ];
+        let mut voice = Voice::None;
+        let mut waiters = HashMap::new();
+        let mut outbox = Vec::new();
+        for m in stray {
+            assert!(voice_message(&m, &mut voice, &shared, &mut outbox), "{m:?} must not reach the UI");
+        }
+        // Ordinary messages still pass, and nothing ended the connection.
+        let plain = ServerMsg::Presence { user_id: "p".into(), online: true };
+        assert!(!voice_message(&plain, &mut voice, &shared, &mut outbox));
+        assert!(outbox.is_empty());
+        assert!(on_message(plain, &mut waiters, &shared).is_none());
+        let got: Vec<ClientEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert_eq!(got.len(), 1, "only the Presence delta: {got:?}");
+        assert!(matches!(&got[0], ClientEvent::Delta { msg: ServerMsg::Presence { .. }, .. }));
+        assert!(matches!(voice, Voice::None));
+    }
+
+    /// A task-less `Shared` on `t`'s manager, with its own event stream.
+    fn bare_shared(t: &T) -> (Shared, Rx) {
+        let (tx, events) = mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(move |e| {
+            let _ = tx.send(e);
+        });
+        let channel = singularity_protocol::Channel {
+            id: "ch".into(),
+            category_id: "cat".into(),
+            kind: ChannelKind::Voice,
+            name: "Funk".into(),
+            position: 0,
+            e2e: false,
+        };
+        let snapshot = Snapshot {
+            server_id: "sid".into(),
+            server_name: "S".into(),
+            me: "u".into(),
+            categories: vec![],
+            channels: vec![channel],
+            roles: vec![],
+            members: vec![],
+            voice: vec![],
+        };
+        let shared = Shared {
+            server_id: "sid".into(),
+            view: Mutex::new(ServerView {
+                server_id: "sid".into(),
+                url: "ws://127.0.0.1:1/ws".into(),
+                cert_sha256: None,
+                server_name: "S".into(),
+                user_id: "u".into(),
+                conn: ConnState::Online,
+                snapshot: Some(snapshot),
+                saved: true,
+            }),
+            removed: AtomicBool::new(false),
+            sink,
+            mgr: Arc::downgrade(&t.m.inner),
+            throttled_retry: THROTTLED_RETRY,
+            voice_reprobe: crate::voice::driver::REPROBE_EVERY,
+        };
+        (shared, events)
+    }
+
+    /// A session of `shared`'s channel "ch" whose `VoiceJoin` (request 5)
+    /// waits for its reply; and the `VoiceJoined` that accepts it.
+    fn pending_session(caller: Option<JoinReply>, state: VoiceState) -> (Voice, ServerMsg) {
+        let channel = singularity_protocol::Channel {
+            id: "ch".into(),
+            category_id: "cat".into(),
+            kind: ChannelKind::Voice,
+            name: "Funk".into(),
+            position: 0,
+            e2e: false,
+        };
+        let (io, _au) = audio();
+        let (driver, _join) = VoiceDriver::start(Identity::generate(), "u".into(), &channel, "ws://127.0.0.1:1/ws", io);
+        let session = singularity_protocol::VoiceSession {
+            sid: hex::encode(driver.sid().unwrap()),
+            key_c2s: B64.encode([1u8; 32]),
+            key_s2c: B64.encode([2u8; 32]),
+            udp_port: 9,
+            index: 1,
+        };
+        let joined = ServerMsg::VoiceJoined { req: 5, channel_id: "ch".into(), session, peers: vec![], secret: None };
+        let voice = Voice::Active(Box::new(ActiveVoice { driver, channel_id: "ch".into(), join: Some((5, caller)), hold: None, state }));
+        (voice, joined)
+    }
+
+    #[tokio::test]
+    async fn an_old_sessions_messages_do_not_touch_the_pending_join() {
+        let t = unlocked().await;
+        let (shared, _events) = bare_shared(&t);
+        let (reply, mut res) = oneshot::channel();
+        let (mut voice, joined) = pending_session(Some(reply), (false, false));
+        let mut outbox = Vec::new();
+        // Queued by the server before it read our VoiceLeave + VoiceJoin.
+        let stale = [
+            ServerMsg::VoiceEnded { reason: "channel-deleted".into() },
+            ServerMsg::VoicePeerLeft { user_id: "p".into() },
+            ServerMsg::VoiceSecret { secret: singularity_protocol::VoiceSecretInfo { epoch: 9, secret: B64.encode([3u8; 32]) } },
+            ServerMsg::VoiceKeyRequested { by: "p".into() },
+        ];
+        for m in &stale {
+            assert!(voice_message(m, &mut voice, &shared, &mut outbox), "{m:?}");
+            assert!(matches!(&voice, Voice::Active(a) if a.join.is_some()), "the pending join survives {m:?}");
+        }
+        assert!(res.try_recv().is_err(), "the caller has no answer yet");
+        assert!(voice_message(&joined, &mut voice, &shared, &mut outbox));
+        assert!(matches!(res.try_recv(), Ok(Ok(_))), "the join succeeds");
+        assert!(matches!(&voice, Voice::Active(a) if a.join.is_none() && a.driver.joined()), "and the session is live");
+        assert_eq!(t.m.voice_channel(), Some(("sid".into(), "ch".into())));
+        assert!(outbox.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_join_whose_caller_is_gone_leaves_again() {
+        let t = unlocked().await;
+        let (shared, mut events) = bare_shared(&t);
+        let (reply, res) = oneshot::channel();
+        drop(res);
+        let (mut voice, joined) = pending_session(Some(reply), (true, false));
+        let mut outbox = Vec::new();
+        assert!(voice_message(&joined, &mut voice, &shared, &mut outbox));
+        assert!(matches!(voice, Voice::None), "no zombie session");
+        assert_eq!(outbox, vec![ClientMsg::VoiceLeave]);
+        assert_eq!(t.m.voice_channel(), None);
+        assert!(events.try_recv().is_err(), "nothing shown for a join nobody waits for");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_caller_is_answered_only_after_the_record_is_set() {
+        let t = unlocked().await;
+        let (shared, _events) = bare_shared(&t);
+        let (reply, mut res) = oneshot::channel();
+        let (mut voice, joined) = pending_session(Some(reply), (false, false));
+        let rt = tokio::runtime::Handle::current();
+        // While the record cannot be written, the caller must not have its `Ok`.
+        let record = lock(&t.m.inner.voice);
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| {
+                let _rt = rt.enter();
+                voice_message(&joined, &mut voice, &shared, &mut Vec::new())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(res.try_recv().is_err(), "the caller was answered before the voice record was set");
+            drop(record);
+            assert!(worker.join().unwrap());
+        });
+        assert!(matches!(res.try_recv(), Ok(Ok(_))), "the join succeeds");
+        assert_eq!(t.m.voice_channel(), Some(("sid".into(), "ch".into())));
+    }
+
+    #[tokio::test]
+    async fn a_rejoin_sends_the_kept_mute_state() {
+        let t = unlocked().await;
+        let (shared, _events) = bare_shared(&t);
+        let (mut voice, joined) = pending_session(None, (true, true));
+        let mut outbox = Vec::new();
+        assert!(voice_message(&joined, &mut voice, &shared, &mut outbox));
+        assert_eq!(outbox, vec![ClientMsg::VoiceSetState { muted: true, deafened: true }]);
+        // Without a state there is nothing to send.
+        let (mut voice, joined) = pending_session(None, (false, false));
+        let mut outbox = Vec::new();
+        voice_message(&joined, &mut voice, &shared, &mut outbox);
+        assert!(outbox.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_session_is_usable_as_soon_as_the_join_returns() {
+        let (f, _sd) = funk().await;
+        for i in 0..8 {
+            let (io, _au) = audio();
+            f.a.m.voice_join(&f.id, &f.chans[i % 2], io).await.unwrap();
+            assert_eq!(f.a.m.voice_channel(), Some((f.id.clone(), f.chans[i % 2].clone())), "round {i}");
+            f.a.m.voice_set_state(&f.id, true, false).await.unwrap_or_else(|e| panic!("round {i}: {e:?}"));
+        }
+        f.a.m.voice_leave(&f.id).await.unwrap();
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sink_may_read_the_voice_record() {
+        let (run, _sd) = server(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let me: Arc<std::sync::OnceLock<Manager>> = Arc::default();
+        let me2 = me.clone();
+        let sink: Sink = Arc::new(move |e| {
+            if let (ClientEvent::Voice { .. }, Some(m)) = (&e, me2.get()) {
+                let _ = m.voice_channel();
+            }
+            let _ = tx.send(e);
+        });
+        let m = Manager::new_with(dir.path().to_path_buf(), Arc::new(MemKeystore::new(true)), sink, PENDING_TTL);
+        let _ = me.set(m.clone());
+        m.vault_create("pw", false).await.unwrap();
+        let mut t = T { m, rx, ks: Arc::new(MemKeystore::new(true)), dir };
+        let id = join(&mut t, &run, "A").await;
+        let ch = voice_channels(&mut t, &run, &id, &["Eins"]).await.remove(0);
+        let run_it = async {
+            let (io, _au) = audio();
+            t.m.voice_join(&id, &ch, io).await.unwrap();
+            wait_voice(&mut t.rx, 5, &id, joined).await;
+            t.m.voice_leave(&id).await.unwrap();
+            wait_voice(&mut t.rx, 5, &id, |e| matches!(e, VoiceEvent::Left { .. })).await;
+        };
+        tokio::time::timeout(Duration::from_secs(15), run_it).await.expect("deadlock: a sink reading the voice record");
+        run.shutdown().await;
     }
 }

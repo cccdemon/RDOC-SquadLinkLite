@@ -51,6 +51,14 @@ pub enum ConnectError {
     Io(String),
 }
 
+/// What [`Socket::recv_any`] read.
+#[derive(Debug)]
+pub enum Incoming {
+    Msg(ServerMsg),
+    /// A binary message: a voice body (WebSocket fallback, no outer layer).
+    Voice(Vec<u8>),
+}
+
 /// An open WebSocket to a server, split so a reader can wait while frames
 /// are written. Exactly one owner at a time.
 pub struct Socket {
@@ -69,16 +77,38 @@ impl Socket {
         }
     }
 
+    /// Writes one binary message: a voice body for the WebSocket fallback
+    /// (bounded by `REQUEST_TIMEOUT`).
+    pub async fn send_voice(&mut self, body: &[u8]) -> Result<(), ConnectError> {
+        match tokio::time::timeout(REQUEST_TIMEOUT, self.sink.send(Message::Binary(body.to_vec()))).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(ConnectError::Io(e.to_string())),
+            Err(_) => Err(ConnectError::Io("send timed out".into())),
+        }
+    }
+
     /// The next server message; `Err` once the socket is closed or broken.
-    /// Frames that are not a `ServerMsg` are skipped. Cancel-safe: the only
-    /// await point is the stream's `next()`.
+    /// Frames that are not a `ServerMsg` (binary voice included) are skipped.
+    /// Cancel-safe: the only await point is the stream's `next()`.
     pub async fn recv(&mut self) -> Result<ServerMsg, ConnectError> {
+        loop {
+            if let Incoming::Msg(m) = self.recv_any().await? {
+                return Ok(m);
+            }
+        }
+    }
+
+    /// The next server message or binary voice body; `Err` once the socket
+    /// is closed or broken. Unparseable text frames are skipped. Cancel-safe
+    /// like [`Socket::recv`].
+    pub async fn recv_any(&mut self) -> Result<Incoming, ConnectError> {
         loop {
             match self.stream.next().await {
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<ServerMsg>(&t) {
-                    Ok(m) => return Ok(m),
+                    Ok(m) => return Ok(Incoming::Msg(m)),
                     Err(e) => tracing::debug!("ignoring an unparseable frame: {e}"),
                 },
+                Some(Ok(Message::Binary(b))) => return Ok(Incoming::Voice(b)),
                 Some(Ok(Message::Close(_))) | None => return Err(ConnectError::Io("connection closed".into())),
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => return Err(ConnectError::Io(e.to_string())),

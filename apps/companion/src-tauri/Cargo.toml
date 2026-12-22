@@ -20,6 +20,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
+# Funk: the audio rig's frame type (companion-core's TxPrefix / opus channels).
+bytes = "1"
 # Local control API (Stream Deck etc.): loopback WS server + token generation.
 tokio-tungstenite = "0.24"
 futures = "0.3"

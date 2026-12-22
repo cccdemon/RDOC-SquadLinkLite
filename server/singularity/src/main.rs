@@ -135,6 +135,7 @@ fn serve() -> Result<()> {
     tokio::runtime::Runtime::new().context("starting the async runtime")?.block_on(async {
         let run = start(cfg).await?;
         tracing::info!("listening on {} ({mode})", run.addr);
+        tracing::info!("voice on udp {}", run.voice_addr);
         tracing::info!("server id: {}", run.server_id);
         if let Some(fp) = &run.cert_sha256 {
             tracing::info!("TLS fingerprint (SHA-256): {fp}");

@@ -3,7 +3,11 @@
 //! One task per socket. Before `Welcome` it reads and writes the socket
 //! directly; after `Welcome` everything the socket sends (replies and events
 //! pushed by the [`Hub`]) goes through its one outbound channel, so the order
-//! a client sees is the order the messages were queued in.
+//! a client sees is the order the messages were queued in. Voice for the
+//! WebSocket fallback goes through a second, bounded queue
+//! ([`VoiceQueue`]) as binary messages; it may drop the oldest voice, never
+//! a control message. A binary message from the client is a voice `Frame`
+//! body; before `Welcome` it is invalid like any non-JSON frame.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -22,7 +26,7 @@ use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use ipnet::IpNet;
 use rand::RngCore;
-use singularity_protocol::voice::{kem_sig_payload, parse_sid, KEM_CT_LEN, WRAPPED_KEY_LEN};
+use singularity_protocol::voice::{kem_sig_payload, parse_body, parse_sid, Body, KEM_CT_LEN, WRAPPED_KEY_LEN};
 use singularity_protocol::{
     is_terminal, login_payload, perm, register_payload, Category, Channel, ChannelKind, ClientFrame, ClientMsg, Member, ServerMsg,
     VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_NOT_IN_VOICE,
@@ -37,6 +41,7 @@ use crate::hub::{ConnId, Hub};
 use crate::store::{self, ServerMeta, StoreError};
 use crate::throttle::{Throttle, CONN_MAX_FAILURES};
 use crate::voice::{LeaveOutcome, Renewal, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
+use crate::voice_udp::{VoiceQueue, WS_SEND_BATCH};
 use crate::{unix_now, Limits};
 
 /// Set as BOTH max_message_size and max_frame_size on the upgrade, so an
@@ -158,6 +163,8 @@ pub(crate) struct Hooks {
     pub before_attach: Pause,
     /// In `leave`, before the departure is written.
     pub before_leave: Pause,
+    /// In the authenticated loop, before a batch of voice bodies is written.
+    pub before_voice_send: Pause,
 }
 
 #[cfg(test)]
@@ -232,16 +239,31 @@ async fn send(sink: &mut Sink, msg: &ServerMsg) -> bool {
     matches!(tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Text(text))).await, Ok(Ok(())))
 }
 
-/// The next text frame; a binary frame comes back as "" (which never parses).
-/// None once the socket is closed, broken or a frame was too large.
-async fn recv_text(stream: &mut Stream) -> Option<String> {
+/// A data frame from the client.
+enum Incoming {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// The next data frame. None once the socket is closed, broken or a frame
+/// was too large.
+async fn recv(stream: &mut Stream) -> Option<Incoming> {
     loop {
         match stream.next().await? {
-            Ok(Message::Text(t)) => return Some(t),
-            Ok(Message::Binary(_)) => return Some(String::new()),
+            Ok(Message::Text(t)) => return Some(Incoming::Text(t)),
+            Ok(Message::Binary(b)) => return Some(Incoming::Binary(b)),
             Ok(Message::Ping(_) | Message::Pong(_)) => continue,
             Ok(Message::Close(_)) | Err(_) => return None,
         }
+    }
+}
+
+/// The next text frame; a binary frame comes back as "" (which never
+/// parses): before login nothing binary is valid.
+async fn recv_text(stream: &mut Stream) -> Option<String> {
+    match recv(stream).await? {
+        Incoming::Text(t) => Some(t),
+        Incoming::Binary(_) => Some(String::new()),
     }
 }
 
@@ -519,6 +541,9 @@ pub(crate) struct Session {
     /// This socket's outbound channel: replies go here so they keep their
     /// order relative to events the hub pushes.
     pub tx: mpsc::UnboundedSender<ServerMsg>,
+    /// This socket's voice bodies (WebSocket fallback): bounded, separate
+    /// from `tx`, so voice can be dropped and control messages cannot.
+    pub voice_out: Arc<VoiceQueue>,
 }
 
 impl Session {
@@ -640,7 +665,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     if welcomed {
         guard.promote();
         announce(&st.hub, &user_id, conn_id, joined);
-        let mut s = Session { user_id: user_id.clone(), conn_id, ip: ip.to_string(), failures: 0, tx };
+        let mut s = Session { user_id: user_id.clone(), conn_id, ip: ip.to_string(), failures: 0, tx, voice_out: Arc::default() };
         run(st, &mut s, &mut sink, &mut stream, &mut rx).await;
         end_voice_on_close(st, &user_id, conn_id).await;
         close(&mut sink, &mut stream).await;
@@ -689,11 +714,43 @@ fn is_terminal_error(msg: &ServerMsg) -> bool {
     matches!(msg, ServerMsg::Error { code, .. } if is_terminal(code))
 }
 
+/// Writes the next batch of voice bodies waiting in `q` (the rest after
+/// the next turn of the loop, so control messages interleave); false if
+/// the socket failed.
+async fn send_voice(sink: &mut Sink, q: &VoiceQueue) -> bool {
+    for body in q.take(WS_SEND_BATCH) {
+        if !matches!(tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Binary(body))).await, Ok(Ok(()))) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A binary message from an authenticated client: a voice `Frame` body
+/// (the WebSocket fallback), routed like one that came over UDP, or a bare
+/// `Ping` body, which means "my UDP path is gone, send voice here" (no
+/// reply; ignored without a voice session). Anything else is a protocol
+/// violation.
+fn voice_in(st: &AppState, s: &Session, body: Vec<u8>) -> Flow {
+    match parse_body(&body) {
+        Some(Body::Frame { .. }) => {
+            st.voice.ws_frame(&s.user_id, &s.voice_out, body, Instant::now());
+        }
+        Some(Body::Ping) => st.voice.ws_unbind(&s.user_id, &s.voice_out),
+        _ => {
+            s.reply(error(None, ERR_INVALID, "unexpected binary frame"));
+            return Flow::Close;
+        }
+    }
+    Flow::Continue
+}
+
 /// The authenticated loop. Returns when the socket should be closed.
 async fn run(st: &AppState, s: &mut Session, sink: &mut Sink, stream: &mut Stream, rx: &mut mpsc::UnboundedReceiver<ServerMsg>) {
     let mut stop = st.shutdown.clone();
     let idle = tokio::time::sleep(st.limits.idle_timeout);
     tokio::pin!(idle);
+    let voice_out = s.voice_out.clone();
     let flush = loop {
         tokio::select! {
             _ = stopped(&mut stop) => break false,
@@ -704,15 +761,28 @@ async fn run(st: &AppState, s: &mut Session, sink: &mut Sink, stream: &mut Strea
                     break false;
                 }
             }
+            _ = voice_out.ready() => {
+                #[cfg(test)]
+                Hooks::pass(&st.hooks.before_voice_send).await;
+                if !send_voice(sink, &voice_out).await {
+                    break false;
+                }
+            }
             _ = &mut idle => break false,
-            text = recv_text(stream) => {
-                let Some(text) = text else { break false };
+            got = recv(stream) => {
+                let Some(got) = got else { break false };
                 idle.as_mut().reset(tokio::time::Instant::now() + st.limits.idle_timeout);
-                let Ok(frame) = serde_json::from_str::<ClientFrame>(&text) else {
-                    s.reply(error(None, ERR_INVALID, "malformed frame"));
-                    break true;
+                let flow = match got {
+                    Incoming::Text(text) => match serde_json::from_str::<ClientFrame>(&text) {
+                        Ok(frame) => dispatch(st, s, frame).await,
+                        Err(_) => {
+                            s.reply(error(None, ERR_INVALID, "malformed frame"));
+                            Flow::Close
+                        }
+                    },
+                    Incoming::Binary(body) => voice_in(st, s, body),
                 };
-                if dispatch(st, s, frame).await == Flow::Close {
+                if flow == Flow::Close {
                     break true;
                 }
             }
@@ -1112,7 +1182,7 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
     if !st.hub.is_current(&s.user_id, s.conn_id) {
         return s.reply(error(Some(req), ERR_INVALID, "connection superseded"));
     }
-    let out = match st.voice.join(&s.user_id, &channel, perms & perm::SPEAK != 0, sid, kem_pub, kem_sig) {
+    let out = match st.voice.join(&s.user_id, &channel, perms & perm::SPEAK != 0, sid, kem_pub, kem_sig, s.voice_out.clone()) {
         Ok(out) => out,
         Err(code) => return s.reply(error(Some(req), code, code)),
     };
@@ -1187,11 +1257,13 @@ async fn set_voice_encryption(st: &AppState, s: &Session, req: u32, channel_id: 
     // Read before the renewal: a reset empties the room.
     let occupants = st.voice.occupant_ids(&channel_id);
     let renewal = st.voice.mode_changed(&channel_id, on);
-    st.hub.broadcast(&ServerMsg::ChannelUpserted { channel });
+    // Occupants hear who switched first: `ChannelUpserted` carries no name, and
+    // the client applies the mode at whichever of the two arrives first.
     let changed = ServerMsg::VoiceModeChanged { channel_id, e2e: on, by: s.user_id.clone() };
     for u in &occupants {
         st.hub.send_to(u, changed.clone());
     }
+    st.hub.broadcast(&ServerMsg::ChannelUpserted { channel });
     if let Some(renewal) = renewal {
         send_renewal(st, renewal);
     }
@@ -1229,7 +1301,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -2539,7 +2611,7 @@ mod tests {
     }
 
     /// Next message that is not member noise (`MemberUpserted`, `Presence`).
-    async fn next_voice(c: &mut TestClient) -> ServerMsg {
+    pub(crate) async fn next_voice(c: &mut TestClient) -> ServerMsg {
         loop {
             let m = c.next().await;
             if !matches!(m, ServerMsg::MemberUpserted { .. } | ServerMsg::Presence { .. }) {
@@ -2550,7 +2622,7 @@ mod tests {
 
     /// Joins with a fresh sid and a correctly signed dummy KEM key; returns the
     /// reply (`VoiceJoined` or `Error`), checked against the request.
-    async fn voice_join(c: &mut TestClient, channel_id: &str) -> ServerMsg {
+    pub(crate) async fn voice_join(c: &mut TestClient, channel_id: &str) -> ServerMsg {
         let sign = c.sign.clone();
         voice_join_as(c, channel_id, new_sid(), &sign).await
     }
@@ -2570,11 +2642,11 @@ mod tests {
     }
 
     /// Reads until nothing arrives for 150 ms.
-    async fn settle(c: &mut TestClient) {
+    pub(crate) async fn settle(c: &mut TestClient) {
         while !c.quiet(150).await {}
     }
 
-    fn joined(m: ServerMsg) -> (VoiceSession, Vec<VoicePeerInfo>, Option<VoiceSecretInfo>) {
+    pub(crate) fn joined(m: ServerMsg) -> (VoiceSession, Vec<VoicePeerInfo>, Option<VoiceSecretInfo>) {
         match m {
             ServerMsg::VoiceJoined { session, peers, secret, .. } => (session, peers, secret),
             other => panic!("expected VoiceJoined, got {other:?}"),
@@ -2592,19 +2664,19 @@ mod tests {
         ServerMsg::VoiceState { user_id: user.into(), state: None }
     }
 
-    struct World {
-        o: TestClient,
-        oid: String,
+    pub(crate) struct World {
+        pub(crate) o: TestClient,
+        pub(crate) oid: String,
         /// (client, id) in the order of `names`.
-        m: Vec<(TestClient, String)>,
+        pub(crate) m: Vec<(TestClient, String)>,
         /// Two voice channels and a text channel.
-        v1: Channel,
-        v2: Channel,
-        text: Channel,
+        pub(crate) v1: Channel,
+        pub(crate) v2: Channel,
+        pub(crate) text: Channel,
     }
 
     /// An owner, three channels and one member per name; every socket idle.
-    async fn world(run: &Running, names: &[&str]) -> World {
+    pub(crate) async fn world(run: &Running, names: &[&str]) -> World {
         let (mut o, oid, mut first, first_id) = owner_and_member(run).await;
         let cat = make_category(&mut o, &mut first, "Einsatz").await;
         let v1 = make_channel(&mut o, &mut first, &cat.id, ChannelKind::Voice, "Brücke").await;
@@ -2644,7 +2716,7 @@ mod tests {
         }
     }
 
-    async fn set_e2e(o: &mut TestClient, ch: &str, on: bool) {
+    pub(crate) async fn set_e2e(o: &mut TestClient, ch: &str, on: bool) {
         let req = o.send(ClientMsg::SetVoiceEncryption { channel_id: ch.into(), on }).await;
         assert_eq!(next_non_event(o).await, ServerMsg::Ok { req });
     }
@@ -2907,12 +2979,13 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+        // An occupant learns who switched before the (nameless) channel update.
         let a = &mut w.m[0].0;
-        match next_voice(a).await {
+        assert_eq!(a.next().await, ServerMsg::VoiceModeChanged { channel_id: ch.clone(), e2e: true, by: w.oid.clone() });
+        match a.next().await {
             ServerMsg::ChannelUpserted { channel } => assert!(channel.e2e),
             other => panic!("{other:?}"),
         }
-        assert_eq!(next_voice(a).await, ServerMsg::VoiceModeChanged { channel_id: ch.clone(), e2e: true, by: w.oid.clone() });
         assert!(a.quiet(300).await, "no secret when turning e2e on");
         assert!(w.m[1].0.quiet(100).await, "VoiceModeChanged goes to the occupants only");
         // Text channels have no mode.
@@ -2955,9 +3028,9 @@ mod tests {
         settle(&mut w.m[0].0).await;
         set_e2e(&mut w.o, &ch, false).await;
         let a = &mut w.m[0].0;
-        assert!(matches!(next_voice(a).await, ServerMsg::ChannelUpserted { channel } if !channel.e2e));
-        assert_eq!(next_voice(a).await, ServerMsg::VoiceModeChanged { channel_id: ch.clone(), e2e: false, by: w.oid.clone() });
-        match next_voice(a).await {
+        assert_eq!(a.next().await, ServerMsg::VoiceModeChanged { channel_id: ch.clone(), e2e: false, by: w.oid.clone() });
+        assert!(matches!(a.next().await, ServerMsg::ChannelUpserted { channel } if !channel.e2e));
+        match a.next().await {
             ServerMsg::VoiceSecret { secret } => {
                 assert!(secret.epoch > first.epoch, "a fresh generation");
                 assert_ne!(secret.secret, first.secret);
