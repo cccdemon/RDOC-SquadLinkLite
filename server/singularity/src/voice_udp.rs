@@ -528,7 +528,7 @@ mod tests {
     use super::*;
     use crate::test_util::*;
     use crate::voice::Perms;
-    use crate::ws::tests::{joined, next_voice, settle, voice_join, world};
+    use crate::ws::tests::{joined, next_voice, settle, target_set, voice_join, world};
     use crate::Running;
 
     const SPEAK: Perms = Perms { speak: true, whisper_channel: false, commander: false };
@@ -645,6 +645,26 @@ mod tests {
         async fn recv_frames(&self, ms: u64) -> Vec<(u16, Vec<u8>)> {
             self.recv_frames_on(&self.sock, ms).await
         }
+
+        /// Sends one frame to `slot`; returns its inner bytes.
+        async fn send_to_slot(&mut self, slot: u8, e2e: bool, counter: u32, payload: &[u8]) -> Vec<u8> {
+            let body = slot_body(slot, e2e, counter, payload);
+            let d = seal_datagram(&self.c2s, &self.sid, self.ctr, &body);
+            self.ctr += 1;
+            self.sock.send_to(&d, self.server).await.unwrap();
+            body[FRAME_HEAD..].to_vec()
+        }
+
+        /// Every bundled entry with its slot, until quiet for `ms`.
+        async fn recv_entries(&self, ms: u64) -> Vec<(u16, u8, Vec<u8>)> {
+            let mut got = Vec::new();
+            while let Some((_, b)) = self.recv_on(&self.sock, ms).await {
+                if let Some(Body::Bundle(raw)) = parse_body(&b) {
+                    got.extend(bundle_entries(raw).map(|(s, slot, i)| (s, slot, inner_bytes(&i))));
+                }
+            }
+            got
+        }
     }
 
     fn inner_bytes(i: &Inner) -> Vec<u8> {
@@ -662,6 +682,98 @@ mod tests {
 
     fn payload(n: u32) -> Vec<u8> {
         vec![n as u8; 40]
+    }
+
+    /// A `Frame` body for any slot.
+    fn slot_body(slot: u8, e2e: bool, counter: u32, payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        encode_body(&Body::Frame { target: slot, inner: Inner { e2e, epoch: epoch(1, 0), counter, sealed: payload } }, &mut b);
+        b
+    }
+
+    /// Like [`ws_frames`], with the slot of every entry.
+    async fn ws_entries(c: &mut TestClient, ms: u64) -> Vec<(u16, u8, Vec<u8>)> {
+        let mut got = Vec::new();
+        while let Some(b) = c.next_binary(ms).await {
+            let Some(Body::Bundle(raw)) = parse_body(&b) else { panic!("not a bundle") };
+            got.extend(bundle_entries(raw).map(|(s, slot, i)| (s, slot, inner_bytes(&i))));
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn whisper_frames_arrive_over_udp_and_over_the_fallback() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (v1, v2) = (w.v1.id.clone(), w.v2.id.clone());
+        let (b_id, c_id) = (w.m[1].1.clone(), w.m[2].1.clone());
+        // Sender in one standard channel, both recipients in another one.
+        let sa = session(&mut w.m[0].0, &v1).await;
+        let sb = session(&mut w.m[1].0, &v2).await;
+        session(&mut w.m[2].0, &v2).await;
+        assert!(matches!(target_set(&mut w.m[0].0, 3, &[], &[&b_id, &c_id]).await, ServerMsg::VoiceTarget { .. }));
+        for (c, _) in &mut w.m {
+            settle(c).await;
+        }
+        // B listens on UDP; C never probes and gets its voice over the WebSocket.
+        let (mut a, mut b) = (VoiceClient::for_run(&run, &sa).await, VoiceClient::for_run(&run, &sb).await);
+        a.probe_until_ready().await;
+        b.probe_until_ready().await;
+
+        // Up over UDP.
+        let inner = a.send_to_slot(3, true, 1, &payload(1)).await;
+        assert_eq!(b.recv_entries(300).await, vec![(sa.index, 3, inner.clone())], "byte-identical, with the sender's index and the slot");
+        assert_eq!(ws_entries(&mut w.m[2].0, 300).await, vec![(sa.index, 3, inner)]);
+
+        // Up over the WebSocket (the sender's UDP path is gone).
+        ws_unbind(&mut w.m[0].0).await;
+        let body = slot_body(3, true, 2, &payload(2));
+        w.m[0].0.send_binary(body.clone()).await;
+        let inner = body[FRAME_HEAD..].to_vec();
+        assert_eq!(b.recv_entries(300).await, vec![(sa.index, 3, inner.clone())]);
+        assert_eq!(ws_entries(&mut w.m[2].0, 300).await, vec![(sa.index, 3, inner)]);
+    }
+
+    #[tokio::test]
+    async fn non_recipient_gets_no_frame() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (v1, v2) = (w.v1.id.clone(), w.v2.id.clone());
+        let (b_id, c_id) = (w.m[1].1.clone(), w.m[2].1.clone());
+        let sa = session(&mut w.m[0].0, &v1).await;
+        let sb = session(&mut w.m[1].0, &v2).await;
+        let sc = session(&mut w.m[2].0, &v2).await;
+        // The owner sits in the sender's own channel.
+        let so = session(&mut w.o, &v1).await;
+        assert!(matches!(target_set(&mut w.m[0].0, 1, &[], &[&b_id]).await, ServerMsg::VoiceTarget { .. }));
+        let mut a = VoiceClient::for_run(&run, &sa).await;
+        let mut b = VoiceClient::for_run(&run, &sb).await;
+        let mut c = VoiceClient::for_run(&run, &sc).await;
+        let mut o = VoiceClient::for_run(&run, &so).await;
+        for v in [&mut a, &mut b, &mut c, &mut o] {
+            v.probe_until_ready().await;
+        }
+        // Only the listed one: not its channel neighbour, not the sender's channel.
+        let inner = a.send_to_slot(1, true, 1, &payload(1)).await;
+        assert_eq!(b.recv_entries(300).await, vec![(sa.index, 1, inner)]);
+        assert!(c.recv_entries(150).await.is_empty(), "same channel as the recipient, not listed");
+        assert!(o.recv_entries(150).await.is_empty(), "a whisper is not heard in the sender's own channel");
+        // Without the E2E flag, to a slot without a list, to the command slot
+        // without the status: dropped, and never forwarded to the channel.
+        a.send_to_slot(1, false, 2, &payload(2)).await;
+        a.send_to_slot(2, true, 3, &payload(3)).await;
+        a.send_to_slot(TARGET_COMMAND, true, 4, &payload(4)).await;
+        for v in [&b, &c, &o] {
+            assert!(v.recv_entries(150).await.is_empty());
+        }
+        // The list changes: the one who fell out hears nothing more, at once.
+        assert!(matches!(target_set(&mut w.m[0].0, 1, &[], &[&c_id]).await, ServerMsg::VoiceTarget { .. }));
+        let inner = a.send_to_slot(1, true, 5, &payload(5)).await;
+        assert_eq!(c.recv_entries(300).await, vec![(sa.index, 1, inner)]);
+        assert!(b.recv_entries(150).await.is_empty());
+        // The channel itself still works as before.
+        let inner = a.send_frame(6, &payload(6)).await;
+        assert_eq!(o.recv_entries(300).await, vec![(sa.index, TARGET_CHANNEL, inner)]);
     }
 
     /// Every WebSocket voice body's frames until `ms` pass without one.
@@ -1389,6 +1501,38 @@ mod tests {
                 assert_eq!(&t.inner, inner, "exactly the bytes B received");
             }
             assert!(hooks.take_frames().is_empty(), "drained");
+        }
+
+        #[tokio::test]
+        async fn a_whisper_is_tapped_with_its_slot_and_adds_no_secret() {
+            let (run, _d) = spawn(None).await;
+            let hooks = run.voice_hooks();
+            let mut w = world(&run, &["A", "B"]).await;
+            let (v1, v2) = (w.v1.id.clone(), w.v2.id.clone());
+            let (a_id, b_id) = (w.m[0].1.clone(), w.m[1].1.clone());
+            // Both ends in standard channels: the server holds a secret for each.
+            let sa = session(&mut w.m[0].0, &v1).await;
+            let sb = session(&mut w.m[1].0, &v2).await;
+            let secrets = hooks.secrets();
+            assert_eq!(secrets.len(), 2);
+            assert!(matches!(target_set(&mut w.m[0].0, 2, &[], &[&b_id]).await, ServerMsg::VoiceTarget { .. }));
+            let (mut a, mut b) = (VoiceClient::for_run(&run, &sa).await, VoiceClient::for_run(&run, &sb).await);
+            a.probe_until_ready().await;
+            b.probe_until_ready().await;
+            let inner = a.send_to_slot(2, true, 1, &payload(1)).await;
+            assert_eq!(b.recv_entries(300).await.len(), 1);
+            let tapped = hooks.take_frames();
+            assert_eq!(tapped.len(), 1);
+            assert_eq!((tapped[0].speaker.as_str(), tapped[0].slot, &tapped[0].inner), (a_id.as_str(), 2, &inner));
+            // What the server relays for a whisper is an end-to-end frame, and
+            // setting up or using the target gave it no key material.
+            assert!(parse_inner(&tapped[0].inner).unwrap().e2e);
+            assert_eq!(hooks.secrets(), secrets, "no secret was issued for the whisper");
+            // A frame that is refused is not tapped.
+            a.send_to_slot(2, false, 2, &payload(2)).await;
+            a.send_to_slot(5, true, 3, &payload(3)).await;
+            assert!(b.recv_entries(150).await.is_empty());
+            assert!(hooks.take_frames().is_empty());
         }
 
         #[tokio::test]

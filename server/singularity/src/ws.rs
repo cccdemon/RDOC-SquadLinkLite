@@ -3786,8 +3786,14 @@ pub(crate) mod tests {
         assert_eq!(next_target(&mut w.m[0].0).await, ServerMsg::VoiceTarget { req: None, slot: 9, members: vec![], dropped: vec![] });
         assert!(is_ok(&commander(&mut w.o, &b, true).await));
         assert_eq!(target_reply(next_target(&mut w.m[1].0).await).0, vec![(a.clone(), WhisperKind::Command, true)], "B gets its circle whole");
-        assert_eq!(peer(next_target(&mut w.m[0].0).await), (9, b.clone(), WhisperKind::Command, true, true));
-        assert_eq!(source(next_target(&mut w.m[0].0).await), (9, b.clone(), WhisperKind::Command, true, false));
+        // A hears of B twice, as a recipient of its circle and as a source;
+        // whichever comes first (the order follows the ids) carries B's keys.
+        let mut two = vec![next_target(&mut w.m[0].0).await, next_target(&mut w.m[0].0).await];
+        two.sort_by_key(|m| matches!(m, ServerMsg::VoiceSource { .. }));
+        let (as_peer, as_source) = (peer(two.remove(0)), source(two.remove(0)));
+        assert_eq!((as_peer.0, &as_peer.1, as_peer.2, as_peer.3), (9, &b, WhisperKind::Command, true));
+        assert_eq!((as_source.0, &as_source.1, as_source.2, as_source.3), (9, &b, WhisperKind::Command, true));
+        assert!(as_peer.4 != as_source.4, "the remote is sent exactly once");
         assert_eq!(source(next_target(&mut w.m[1].0).await), (9, a.clone(), WhisperKind::Command, true, false));
         // Another category is another circle.
         assert!(is_ok(&commander(&mut w.o, &c, true).await));
