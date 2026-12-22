@@ -5,18 +5,22 @@
 //
 // Voice rows (FUNK) list the members standing in them, for every member of
 // the server. A click on one enters it; who is speaking and whose key is
-// missing is only known for my own channel.
+// missing is only known for my own channel. My own channel also lists
+// everyone my client treats as in it (its key recipients in the encrypted
+// mode), tagged "nicht in der Kanalliste" when the server does not show them.
 //
 // The tree only ever renders the server's state: a move or rename sends a
 // request and waits for the server's event; nothing is reordered locally.
 
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
+  UNLISTED_TAG,
+  channelOccupants,
   dropTarget,
   encryptionItem,
   kindLabel,
-  occupantsOf,
   occupantTags,
+  shortId,
   type Category,
   type Channel,
   type ClientMsg,
@@ -61,6 +65,8 @@ export function ChannelTree(props: {
   snapshot: Snapshot | null;
   /** My voice session if it is on this server. */
   funk: Funk | null;
+  /** Peers of that session the server has long not listed in its channel. */
+  unlisted: string[];
   /** A click on a voice row. */
   onVoice(channelId: string): void;
   /** My user id (my own occupant line has no volume). */
@@ -344,8 +350,8 @@ export function ChannelTree(props: {
           </div>
           {t.channels.map((ch, j) => {
             const voice = ch.kind === "voice";
-            const occ = voice && props.snapshot ? occupantsOf(props.snapshot, ch.id) : [];
             const mf = voice && funk !== null && funk.channelId === ch.id ? funk : null;
+            const occ = voice && props.snapshot ? channelOccupants(props.snapshot, ch.id, mf ? mf.peers : null) : [];
             const mine = mf !== null;
             const more = canManage || encryptionItem(perms, ch) !== null;
             return (
@@ -384,40 +390,48 @@ export function ChannelTree(props: {
                 )}
                 {occ.length > 0 && (
                   <ul className="sg-occs" aria-label="Im Kanal">
-                    {occ.map(({ member, state }) => {
-                      const speaking = mf !== null && member.user_id in mf.speaking;
-                      const keyMissing = mf !== null && member.user_id in mf.keyMissing;
+                    {occ.map(({ userId, member, state }) => {
+                      const speaking = mf !== null && userId in mf.speaking;
+                      const keyMissing = mf !== null && userId in mf.keyMissing;
+                      const unlisted = mf !== null && state === null && props.unlisted.includes(userId);
+                      const label = member ? member.name : shortId(userId);
                       const vol =
-                        mf !== null && member.user_id !== props.me
+                        mf !== null && userId !== props.me
                           ? (): MenuItem[] => [
                               {
                                 label: "Lautstärke…",
-                                onSelect: () => setDialog({ k: "volume", serverId: mf.serverId, userId: member.user_id, name: member.name }),
+                                onSelect: () => setDialog({ k: "volume", serverId: mf.serverId, userId, name: label }),
                               },
                             ]
                           : null;
                       return (
                         <li
-                          key={member.user_id}
+                          key={userId}
                           className={`sg-occ${speaking ? " spk" : ""}`}
                           onContextMenu={(e) => {
                             // My own line and other channels' lines fall through to the row menu.
                             if (!vol) return;
                             e.stopPropagation();
-                            onContext(e, vol, member.name);
+                            onContext(e, vol, label);
                           }}
                         >
                           <span className="sg-occmark" aria-hidden="true">
                             ▸
                           </span>
-                          <bdi className="sg-occname">{member.name}</bdi>
+                          {member ? (
+                            <bdi className="sg-occname">{member.name}</bdi>
+                          ) : (
+                            <span className="sg-occname sg-mono" title={userId}>
+                              {shortId(userId)}
+                            </span>
+                          )}
                           {speaking && (
                             <span className="sg-spk" title="spricht" aria-label="spricht">
                               ◉
                             </span>
                           )}
-                          {occupantTags(state, keyMissing).map((tag) => (
-                            <span key={tag} className={`sg-occtag${tag === "Schlüssel fehlt" ? " bad" : ""}`}>
+                          {occupantTags(state, keyMissing, unlisted).map((tag) => (
+                            <span key={tag} className={`sg-occtag${tag === "Schlüssel fehlt" || tag === UNLISTED_TAG ? " bad" : ""}`}>
                               {tag}
                             </span>
                           ))}
@@ -428,7 +442,7 @@ export function ChannelTree(props: {
                               title="Mehr"
                               aria-label="Mehr"
                               aria-haspopup="menu"
-                              onClick={(e) => toggleMenu(e, vol, member.name)}
+                              onClick={(e) => toggleMenu(e, vol, label)}
                             >
                               ⋯
                             </button>

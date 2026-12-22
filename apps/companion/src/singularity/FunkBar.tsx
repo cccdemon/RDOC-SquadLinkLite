@@ -7,7 +7,7 @@
 // them for the mesh as well); the bar only shows and drives them.
 
 import { useState, type PointerEvent as ReactPointerEvent } from "react";
-import { clampPeerVol, funkStatusLabel, modeMismatchText, parsePeerVol, peerVolKey, type Funk } from "../lib/singularity";
+import { clampPeerVol, funkStatusLabel, modeMismatchText, parsePeerVol, peerVolKey, unlistedNotice, type Funk } from "../lib/singularity";
 import { Modal } from "./common";
 
 export interface FunkAudio {
@@ -28,6 +28,8 @@ export function FunkBar(props: {
   channelName: string;
   /** The channel's flag in the server snapshot (may differ from `funk.e2e`). */
   channelE2e: boolean | undefined;
+  /** Peers my client has in the channel that the server has long not shown. */
+  unlistedCount: number;
   serverName: string;
   audio: FunkAudio;
   onLeave(): void;
@@ -39,6 +41,7 @@ export function FunkBar(props: {
   const latched = !audio.micMuted && audio.latched;
   const mismatch = modeMismatchText(funk.e2e, props.channelE2e);
   const live = !audio.micMuted && audio.transmitting;
+  const unlisted = unlistedNotice(props.unlistedCount, funk.e2e);
 
   return (
     <section className="sg-funkbar" aria-label="Funk">
@@ -76,6 +79,11 @@ export function FunkBar(props: {
       </div>
       {funk.lossBad && <div className="sg-notice warn">Leitung reicht nicht, Stimmen setzen aus.</div>}
       {mismatch && <div className="sg-notice warn" role="status">{mismatch}</div>}
+      {unlisted && (
+        <div className="sg-notice warn" role="alert">
+          {unlisted}
+        </div>
+      )}
       {funk.notices.map((n, i) => (
         <div key={`${i}:${n}`} className="sg-notice sg-notice-row" role="status">
           <span>{n}</span>
