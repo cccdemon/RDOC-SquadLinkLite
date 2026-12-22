@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # End-to-end test of the Singularity server and client core in Docker: join with
 # a pinned self-signed certificate, claim ownership, build structure, restart the
-# server, and check that the state survived. Also checks that a server started
-# on the same data volume with the wrong DATA_KEY refuses to run.
+# server, and check that the state survived. Then voice ("Funk"): simulated
+# participants in standard and end-to-end mode, over UDP and over the WebSocket
+# fallback. Also checks that a server started on the same data volume with the
+# wrong DATA_KEY refuses to run.
 #
 #   bash e2e/singularity.sh      # from anywhere; needs Docker (Linux engine)
+#   TARGET_VOL=my-volume bash e2e/singularity.sh   # another cargo target volume
 #
-# The client is `sg-smoke` (apps/singularity-client/src/bin/sg-smoke.rs). It is
-# built with the subraum-test image into the shared cargo target volume rather
+# The clients are `sg-smoke` (apps/singularity-client/src/bin/sg-smoke.rs) and
+# the load generator `sg-load` (src/bin/sg-load/, built in release mode). They
+# are built with the subraum-test image into the shared cargo target volume rather
 # than in e2e/Dockerfile, so the mesh e2e build stays untouched and the
 # incremental cache is reused. Everything this script creates carries the
 # per-run prefix $RUN and is removed on exit, success or failure.
@@ -70,6 +74,11 @@ sg() { sgdir /vault "$@"; }
 sgdir() { local d=$1; shift; "$DOCKER" run --rm --network "$NET" -e SG_PASS="$PASS" \
   -v "$TARGET_VOL:/target:ro" -v "$VAULT:/vault" "$TEST_IMG" /target/debug/sg-smoke --dir "$d" "$@"; }
 sg2() { sgdir /vault/second "$@"; }   # a second identity in its own vault dir
+# sg-load (release) on the e2e network against the voice channel Brücke. The
+# server's UDP voice port (8443/udp, same as TCP) is reachable container to
+# container, so nothing is published.
+sgload() { "$DOCKER" run --rm --network "$NET" -v "$TARGET_VOL:/target:ro" "$TEST_IMG" \
+  /target/release/sg-load --url "$URL" --fp "$FP" --channel Brücke "$@"; }
 
 echo "== build =="
 "$DOCKER" build -q -t "$SERVER_IMG" -f server/singularity/Dockerfile . >/dev/null
@@ -78,6 +87,9 @@ if ! "$DOCKER" image inspect "$TEST_IMG" >/dev/null 2>&1; then
 fi
 "$DOCKER" run --rm -v "$ROOT:/work" -v "$TARGET_VOL:/target" -w /work "$TEST_IMG" \
   cargo build -q -p singularity-client --bin sg-smoke
+# The load generator only measures anything meaningful in a release build.
+"$DOCKER" run --rm -v "$ROOT:/work" -v "$TARGET_VOL:/target" -w /work "$TEST_IMG" \
+  cargo build -q --release -p singularity-client --bin sg-load
 
 echo "== server =="
 "$DOCKER" network create "$NET" >/dev/null
@@ -138,6 +150,50 @@ if sg leave >/dev/null 2>&1; then fail "the sole owner was allowed to leave"; fi
 STATUS=$(sg status)
 grep -qF '"members":1,' <<<"$STATUS" || fail "the owner is gone after a refused leave: $STATUS"
 grep -qF '"has_owner":true' <<<"$STATUS" || fail "owner role lost after a refused leave: $STATUS"
+
+echo "== voice: 4 participants over UDP, standard mode =="
+# 4 here, 2 for the self-check, 2 for the WebSocket fallback.
+VINVITE=$("$DOCKER" exec "$SRV" subraum-singularity invite --max-uses 8 | tr -d '[:space:]')
+[ -n "$VINVITE" ] || fail "no voice invite code"
+OUT=$(sgload --invite "$VINVITE" --count 4 --secs 6) || fail "sg-load (standard, UDP) failed: $OUT"
+echo "$OUT"
+grep -qF '"udp":4,' <<<"$OUT" || fail "expected all 4 participants on UDP: $OUT"
+grep -qF '"e2e":false,' <<<"$OUT" || fail "expected a standard-mode channel: $OUT"
+echo "PASS: voice over UDP, standard mode"
+
+echo "== voice: self-check, an impossible threshold must fail =="
+if OUT=$(sgload --invite "$VINVITE" --count 2 --secs 2 --settle-secs 1 --min-delivery 101); then
+  fail "sg-load passed with --min-delivery 101: the voice checks cannot fail ($OUT)"
+else
+  CODE=$?
+fi
+[ "$CODE" = "1" ] || fail "sg-load with --min-delivery 101 exited $CODE, expected 1: $OUT"
+grep -qF '"joined":2,' <<<"$OUT" || fail "the self-check run did not join: $OUT"
+echo "PASS: an impossible delivery threshold is reported as a failure"
+
+echo "== voice: end-to-end mode =="
+E2E=$(sg set-e2e --channel Brücke --on true)
+grep -qE '"name":"Brücke","position":[0-9]+,"e2e":true' <<<"$E2E" || fail "set-e2e did not switch the channel: $E2E"
+VINVITE2=$("$DOCKER" exec "$SRV" subraum-singularity invite --max-uses 4 | tr -d '[:space:]')
+[ -n "$VINVITE2" ] || fail "no second voice invite code"
+OUT=$(sgload --invite "$VINVITE2" --count 4 --secs 6) || fail "sg-load (end-to-end, UDP) failed: $OUT"
+echo "$OUT"
+grep -qF '"e2e":true,' <<<"$OUT" || fail "the sessions did not run end-to-end: $OUT"
+grep -qF '"udp":4,' <<<"$OUT" || fail "expected all 4 participants on UDP: $OUT"
+echo "PASS: voice over UDP, end-to-end mode"
+
+echo "== voice: WebSocket fallback without UDP =="
+OUT=$(sgload --invite "$VINVITE" --count 2 --secs 6 --no-udp) || fail "sg-load (no UDP) failed: $OUT"
+echo "$OUT"
+grep -qF '"udp":0,' <<<"$OUT" || fail "expected no participant on UDP: $OUT"
+echo "PASS: voice over the WebSocket fallback"
+
+echo "== voice: the snapshot shows the end-to-end channel =="
+SNAP=$(sg snapshot)
+grep -qE '"name":"Brücke","position":[0-9]+,"e2e":true' <<<"$SNAP" || fail "snapshot does not show Brücke as end-to-end: $SNAP"
+STATUS=$(sg status)
+grep -qF '{"e2e":true,"name":"Brücke"}' <<<"$STATUS" || fail "status does not show Brücke as end-to-end: $STATUS"
+echo "PASS: snapshot and status show the end-to-end channel"
 
 echo "== wrong DATA_KEY refuses to start =="
 "$DOCKER" stop "$SRV" >/dev/null

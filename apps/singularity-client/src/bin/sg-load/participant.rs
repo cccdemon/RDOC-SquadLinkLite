@@ -1,0 +1,236 @@
+//! One simulated participant: a fresh identity registered over a bare
+//! socket (no vault, no `Manager`), a `VoiceDriver`, and the loop that
+//! drives both plus the 20 ms frame clock.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use bytes::Bytes;
+use singularity_client::conn::{self, Incoming, Socket};
+use singularity_client::identity::Identity;
+use singularity_client::voice::driver::{DriverOut, VoiceDriver};
+use singularity_client::voice::{VoiceEvent, VoiceIo};
+use singularity_protocol::{register_payload, Channel, ChannelKind, ClientFrame, ClientMsg, ServerMsg, Snapshot};
+use tokio::sync::{mpsc, watch};
+
+use crate::stats::{frame, Part, Window};
+
+/// Opus frame period.
+pub const FRAME_EVERY: Duration = Duration::from_millis(20);
+/// The authenticated socket's keepalive (the server drops idle ones after 90 s).
+const KEEPALIVE: Duration = conn::PING_EVERY;
+/// Request id of the `VoiceJoin`.
+const JOIN_REQ: u32 = 1;
+
+/// Counters every participant bumps, for the progress line.
+#[derive(Default)]
+pub struct Live {
+    pub sent: AtomicU64,
+    pub received: AtomicU64,
+}
+
+/// The run's clock and counters.
+pub struct Shared {
+    pub epoch: Instant,
+    pub live: Live,
+}
+
+impl Shared {
+    pub fn us(&self, t: Instant) -> u64 {
+        t.saturating_duration_since(self.epoch).as_micros() as u64
+    }
+}
+
+/// When to send: from `start` until `stop`; frames stamped inside
+/// `window` are the measured ones.
+#[derive(Debug, Clone, Copy)]
+pub struct Schedule {
+    pub start: Instant,
+    pub stop: Instant,
+    pub window: Window,
+}
+
+/// A registered member, past `Welcome`.
+pub struct Member {
+    sock: Socket,
+    identity: Identity,
+    user_id: String,
+    snapshot: Snapshot,
+}
+
+/// Connects, registers `name` with a fresh identity and returns the member.
+pub async fn register(url: &str, fp: Option<&str>, invite: &str, name: &str) -> Result<Member, String> {
+    let identity = Identity::generate();
+    let (mut sock, ch) = conn::open(url, fp).await.map_err(|e| match e {
+        conn::ConnectError::UntrustedCert { sha256 } => format!("untrusted certificate (observed fingerprint: {sha256}); pass it as --fp"),
+        e => e.to_string(),
+    })?;
+    let (sign_pub, kem_pub) = (identity.sign_pub(), identity.kem_pub());
+    let sig = identity.sign(&register_payload(&ch.nonce, &ch.server_id, &sign_pub, &kem_pub));
+    let msg = ClientMsg::Register {
+        invite: invite.to_string(),
+        password: None,
+        name: name.to_string(),
+        sign_pub: B64.encode(sign_pub),
+        kem_pub: B64.encode(&kem_pub),
+        sig: B64.encode(sig),
+    };
+    sock.send(&ClientFrame { req: 0, msg }).await.map_err(|e| e.to_string())?;
+    match sock.recv_timeout().await.map_err(|e| e.to_string())? {
+        ServerMsg::Welcome { user_id, snapshot } => Ok(Member { sock, identity, user_id, snapshot }),
+        ServerMsg::Error { code, text, .. } => Err(format!("register refused: {code} ({text})")),
+        _ => Err("unexpected reply to register".into()),
+    }
+}
+
+impl Member {
+    /// The voice channel called `name` in this member's snapshot.
+    pub fn channel(&self, name: &str) -> Option<Channel> {
+        self.snapshot.channels.iter().find(|c| c.kind == ChannelKind::Voice && c.name == name).cloned()
+    }
+}
+
+/// What a participant reports while it runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Note {
+    /// The server accepted the voice session; `e2e` is its mode.
+    Joined { number: u32, e2e: bool },
+}
+
+pub struct Plan {
+    pub number: u32,
+    pub sends: bool,
+    pub no_udp: bool,
+    pub url: String,
+    pub channel: Channel,
+}
+
+fn sign_pub_of(snap: &Snapshot, user: &str) -> Option<[u8; 32]> {
+    let m = snap.members.iter().find(|m| m.user_id == user)?;
+    B64.decode(&m.sign_pub).ok()?.try_into().ok()
+}
+
+async fn tick_or_pending(t: &mut Option<tokio::time::Interval>) {
+    match t {
+        Some(t) => {
+            t.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_or_pending(until: Option<Instant>) {
+    match until {
+        Some(u) => tokio::time::sleep_until(u.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Joins the channel and runs until the schedule's `stop` (plus a short
+/// drain). `start_rx` carries the schedule once everybody has joined.
+pub async fn run(
+    member: Member,
+    plan: Plan,
+    shared: Arc<Shared>,
+    notes: mpsc::UnboundedSender<Note>,
+    mut start_rx: watch::Receiver<Option<Schedule>>,
+) -> Result<Part, String> {
+    let Member { mut sock, identity, user_id, mut snapshot } = member;
+    let (opus_tx, opus_rx) = mpsc::unbounded_channel();
+    let (play_tx, mut play_rx) = mpsc::unbounded_channel::<(String, Bytes)>();
+    let io = VoiceIo { opus_rx, play_tx, bitrate: Arc::new(AtomicU32::new(0)) };
+    let (mut driver, join) = VoiceDriver::start(identity, user_id, &plan.channel, &plan.url, io);
+    if plan.no_udp {
+        // As if UDP were blocked: the WebSocket fallback from the start.
+        driver = driver.without_udp();
+    }
+    sock.send(&ClientFrame { req: JOIN_REQ, msg: join }).await.map_err(|e| e.to_string())?;
+
+    let mut part = Part::new(plan.number);
+    let mut req = JOIN_REQ;
+    let mut schedule: Option<Schedule> = None;
+    let mut frames: Option<tokio::time::Interval> = None;
+    let mut keepalive = tokio::time::interval_at((Instant::now() + KEEPALIVE).into(), KEEPALIVE);
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15 ^ u64::from(plan.number);
+    let mut seq: u32 = 0;
+    let result = loop {
+        tokio::select! {
+            m = sock.recv_any() => match m {
+                Err(e) => break Err(format!("connection lost: {e}")),
+                Ok(Incoming::Voice(b)) => driver.on_ws_body(&b),
+                Ok(Incoming::Msg(m)) => {
+                    if let ServerMsg::Error { req: Some(JOIN_REQ), code, text } = &m {
+                        break Err(format!("voice join refused: {code} ({text})"));
+                    }
+                    snapshot.apply(&m);
+                    let snap = &snapshot;
+                    driver.on_server(&m, &|u: &str| sign_pub_of(snap, u));
+                }
+            },
+            out = driver.next() => match out {
+                DriverOut::Send(msg) => {
+                    req += 1;
+                    if let Err(e) = sock.send(&ClientFrame { req, msg }).await { break Err(e.to_string()) }
+                }
+                DriverOut::SendBody(b) => {
+                    if let Err(e) = sock.send_voice(&b).await { break Err(e.to_string()) }
+                }
+                DriverOut::Event(VoiceEvent::Joined { e2e, .. }) => {
+                    part.e2e = Some(e2e);
+                    let _ = notes.send(Note::Joined { number: plan.number, e2e });
+                }
+                DriverOut::Event(VoiceEvent::ModeChanged { e2e, .. }) => part.e2e = Some(e2e),
+                DriverOut::Event(VoiceEvent::Left { reason }) => break Err(format!("voice session ended: {reason}")),
+                DriverOut::Event(_) => {}
+            },
+            p = play_rx.recv() => {
+                let Some((_, opus)) = p else { break Err("player closed".into()) };
+                if let Some(s) = &schedule {
+                    if part.on_played(&s.window, &opus, shared.us(Instant::now())) {
+                        shared.live.received.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if opus.is_empty() {
+                    part.lost_markers += 1;
+                }
+            },
+            r = start_rx.changed(), if schedule.is_none() => {
+                if r.is_err() {
+                    break Err("aborted".into());
+                }
+                let s = *start_rx.borrow_and_update();
+                if let Some(s) = s {
+                    schedule = Some(s);
+                    if plan.sends {
+                        let mut t = tokio::time::interval_at(s.start.into(), FRAME_EVERY);
+                        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        frames = Some(t);
+                    }
+                }
+            },
+            _ = tick_or_pending(&mut frames) => {
+                let (Some(s), now) = (schedule, Instant::now()) else { continue };
+                if now >= s.stop {
+                    frames = None;
+                    continue;
+                }
+                let t = shared.us(now);
+                seq = seq.wrapping_add(1);
+                part.on_sent(&s.window, t);
+                shared.live.sent.fetch_add(1, Ordering::Relaxed);
+                let _ = opus_tx.send(Bytes::from(frame(plan.number, seq, t, &mut rng)));
+            },
+            _ = keepalive.tick() => {
+                req += 1;
+                if let Err(e) = sock.send(&ClientFrame { req, msg: ClientMsg::Ping }).await { break Err(e.to_string()) }
+            },
+            _ = sleep_or_pending(schedule.map(|s| s.stop + Duration::from_millis(200))) => break Ok(()),
+        }
+    };
+    part.udp = driver.on_udp();
+    drop(driver);
+    sock.close().await;
+    result.map(|()| part)
+}
