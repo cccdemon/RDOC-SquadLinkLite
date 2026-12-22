@@ -20,7 +20,7 @@
 - **One target at a time:** while a whisper or commander key is held the voice goes only to that target, not into the own channel. Whisper and commander keys are hold-only; latching exists for slot 0 only.
 - UI and docs never claim Funk as a whole is end-to-end encrypted. Exact wording for whispering: "Flüstern kann der Server nicht mithören. Er sieht, wer wem flüstert."
 - Code, comments, commit messages English; user-facing strings German. Must not look like Discord (`sg-` CSS prefix, existing rules in `style.css`).
-- No local `cargo` (Windows: broken toolchain; macOS dev machine: none installed). Workspace: `docker run --rm -v "$PWD:/work" -v subraum-target:/target -w /work subraum-test cargo …`; src-tauri: same with `-v subraum-target-tauri:/target -w /work/apps/companion/src-tauri`. Frontend and Stream Deck stages run through `ONLY=frontend bash e2e/test-all.sh` on a machine without pnpm. In Git Bash, **unset** `MSYS_NO_PATHCONV` for `bash e2e/*.sh`.
+- No local `cargo` (Windows: broken toolchain; macOS dev machine: none installed). On the notebook the full `subraum-test` image is not built; a local image `subraum-rust-local` (rustc 1.100.1 + clippy on `python:3.13.15`, made with rustup inside a container) stands in for the workspace crates: `docker run --rm -v "$PWD:/work" -v subraum-target:/target -v subraum-cargo:/usr/local/cargo/registry -w /work subraum-rust-local cargo …`. It has no webkit2gtk, node or pnpm, so the Tauri and frontend stages still need the full image. Workspace: `docker run --rm -v "$PWD:/work" -v subraum-target:/target -w /work subraum-test cargo …`; src-tauri: same with `-v subraum-target-tauri:/target -w /work/apps/companion/src-tauri`. Frontend and Stream Deck stages run through `ONLY=frontend bash e2e/test-all.sh` on a machine without pnpm. In Git Bash, **unset** `MSYS_NO_PATHCONV` for `bash e2e/*.sh`.
 - `cargo clippy --all-targets -- -D warnings` clean in both cargo roots. Full gate: `bash e2e/test-all.sh`, then `bash e2e/singularity.sh`.
 - Desktop only: everything Singularity in src-tauri stays behind the existing `cfg(desktop)` install; commands answer `"unavailable"` on mobile.
 - Commits end with `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`.
@@ -134,10 +134,9 @@
 - `ERR_COMMANDER_TAKEN` is an ordinary request error, not terminal.
 
 - [x] **Step 1: Write failing tests** in the existing test module: `version_and_perm_bits_part_3` (version 3, `MANAGE_COMMANDERS == 65536`, `ALL == 131071`, `MEMBER_DEFAULT == 7`), a JSON round trip for every new and changed message (exact tag names: `voice_target_set`, `voice_commander`, `set_whisper_block`, `voice_target`, `voice_target_peer`, `voice_target_dropped`, `voice_source`, `whisper_block`; kinds `"direct"`, `"announce"`, `"command"`), `a_part_2_voice_key_without_slot_does_not_parse`, `apply_tracks_whisper_blocks_and_commander`.
-- [ ] **Step 2:** Run `cargo test -p singularity-protocol` (Docker) — expect the new tests to fail to compile.
+- [x] **Step 2:** Run `cargo test -p singularity-protocol` (Docker) — expect the new tests to fail to compile.
 - [x] **Step 3:** Implement. Fix every construction site of the changed types inside this crate only.
-  > Written on 2026-12-22 without a compiler at hand (no `subraum-test` image on the notebook). Steps 2 and 4 are open: the code has **not** been compiled or tested yet.
-- [ ] **Step 4:** `cargo test -p singularity-protocol` green; the rest of the workspace does not compile yet — that is expected until Task 7 (server) and Task 10 (client). Commit `feat(singularity-protocol): whisper targets and commander messages (protocol 3)`.
+- [x] **Step 4:** `cargo test -p singularity-protocol` green; the rest of the workspace does not compile yet — that is expected until Task 7 (server) and Task 10 (client). Commit `feat(singularity-protocol): whisper targets and commander messages (protocol 3)`.
 
 ### Task 2: Protocol — voice wire format
 
@@ -171,8 +170,7 @@
 
 - [x] **Step 1: Write failing tests:** `bundle_round_trip_keeps_the_slot`, `bundle_entry_with_a_bad_slot_stops_the_iteration`, `frame_with_slot_above_9_is_rejected`, `whisper_aad_differs_by_slot_sender_sid_and_epoch`, `whisper_and_channel_aad_never_collide` (label prefix), `whisper_key_payload_binds_slot_and_kind`, `whisper_key_payload_is_total` (bad `kem`/`wrapped` lengths give `None`), `wrap_info_differs_per_slot`.
 - [x] **Step 2:** Implement; adapt the existing bundle tests to the new tuple.
-  > Written on 2026-12-22, committed uncompiled like Task 1; Step 3 is open.
-- [ ] **Step 3:** `cargo test -p singularity-protocol` green. Commit `feat(singularity-protocol): slot in bundle entries, whisper AAD and key payloads`.
+- [x] **Step 3:** `cargo test -p singularity-protocol` green. Commit `feat(singularity-protocol): slot in bundle entries, whisper AAD and key payloads`.
 
 ### Task 3: Server — schema 3, block list
 
