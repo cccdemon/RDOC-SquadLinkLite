@@ -137,7 +137,8 @@ struct Link {
     sid: [u8; 8],
     key_c2s: Zeroizing<[u8; 32]>,
     key_s2c: Zeroizing<[u8; 32]>,
-    /// False when the session keys did not decode: no UDP at all.
+    /// False when UDP is not used at all (the session keys did not decode,
+    /// or the driver runs [`VoiceDriver::without_udp`]).
     keys_ok: bool,
     port: u16,
     socket: Option<UdpSocket>,
@@ -171,6 +172,8 @@ pub struct VoiceDriver {
     tick: tokio::time::Interval,
     buf: Box<[u8; MAX_DATAGRAM_BYTES + 1]>,
     timing: Timing,
+    /// Set by [`VoiceDriver::without_udp`].
+    no_udp: bool,
 }
 
 fn decode_key(b64: &str) -> Option<Zeroizing<[u8; 32]>> {
@@ -242,6 +245,7 @@ impl VoiceDriver {
             tick,
             buf: Box::new([0u8; MAX_DATAGRAM_BYTES + 1]),
             timing: Timing::PRODUCTION,
+            no_udp: false,
         };
         (d, join)
     }
@@ -258,6 +262,17 @@ impl VoiceDriver {
     #[cfg(test)]
     pub(crate) fn with_timing(mut self, t: Timing) -> Self {
         self.timing = t;
+        self
+    }
+
+    /// Runs the session as if UDP were blocked (load tests): no socket is
+    /// ever bound and nothing is probed. Once the join is accepted the path
+    /// is decided as the fallback at once (`Transport { udp: false }`, after
+    /// `Joined`, with the WebSocket `Ping` body `[0x05]` in the same step and
+    /// every 5 s after), and the driver never tries UDP again. Call it right
+    /// after [`VoiceDriver::start`].
+    pub fn without_udp(mut self) -> Self {
+        self.no_udp = true;
         self
     }
 
@@ -308,6 +323,10 @@ impl VoiceDriver {
             m => core.on_server(&self.identity, m, sign_pub_of, now),
         };
         self.handle(outs);
+        // Without UDP the path is decided right after `Joined`.
+        if self.no_udp && self.link.as_ref().is_some_and(|l| matches!(l.path, Path::Probing { .. })) {
+            self.switch_to_fallback(now);
+        }
     }
 
     /// A binary WebSocket message (a voice body without the outer layer).
@@ -362,7 +381,7 @@ impl VoiceDriver {
         // Frames captured before the session was live belong to nobody.
         while self.io.opus_rx.try_recv().is_ok() {}
         let mut link = match (decode_key(c2s), decode_key(s2c)) {
-            (Some(c2s), Some(s2c)) => Link::new(sid, c2s, s2c, true, port, now, &self.timing),
+            (Some(c2s), Some(s2c)) => Link::new(sid, c2s, s2c, !self.no_udp, port, now, &self.timing),
             // Unusable keys: no UDP. The path is decided as fallback.
             _ => Link::new(sid, Zeroizing::new([0; 32]), Zeroizing::new([0; 32]), false, port, now, &self.timing),
         };
@@ -659,11 +678,16 @@ mod tests {
     }
 
     async fn bare(run: &Running, name: &str, channel: &Channel) -> Bare {
+        bare_with(run, name, channel, false).await
+    }
+
+    async fn bare_with(run: &Running, name: &str, channel: &Channel, no_udp: bool) -> Bare {
         let (mut sock, identity, user_id, mut snapshot) = member(run, name).await;
         let (opus_tx, opus_rx) = mpsc::unbounded_channel();
         let (play_tx, played) = mpsc::unbounded_channel();
         let io = VoiceIo { opus_rx, play_tx, bitrate: Arc::new(AtomicU32::new(0)) };
-        let (mut driver, join) = VoiceDriver::start(identity, user_id.clone(), channel, &run.local_url(), io);
+        let (driver, join) = VoiceDriver::start(identity, user_id.clone(), channel, &run.local_url(), io);
+        let mut driver = if no_udp { driver.without_udp() } else { driver };
         sock.send(&ClientFrame { req: 1, msg: join }).await.unwrap();
         let (ev_tx, events) = mpsc::unbounded_channel();
         let session = Arc::new(Mutex::new(None));
@@ -869,6 +893,10 @@ mod tests {
 
     /// A joined standalone driver whose UDP target is a fake server.
     async fn standalone(timing: Timing, fake: Arc<Fake>) -> (VoiceDriver, tokio::task::AbortHandle) {
+        standalone_with(timing, fake, false).await
+    }
+
+    async fn standalone_with(timing: Timing, fake: Arc<Fake>, no_udp: bool) -> (VoiceDriver, tokio::task::AbortHandle) {
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let port = sock.local_addr().unwrap().port();
         let channel = Channel { id: "ch".into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e: false };
@@ -876,7 +904,8 @@ mod tests {
         let (play_tx, _played) = mpsc::unbounded_channel();
         let io = VoiceIo { opus_rx, play_tx, bitrate: Arc::new(AtomicU32::new(0)) };
         let (driver, _join) = VoiceDriver::start(Identity::generate(), "me".into(), &channel, "ws://127.0.0.1:1/ws", io);
-        let mut driver = driver.with_timing(timing);
+        let driver = driver.with_timing(timing);
+        let mut driver = if no_udp { driver.without_udp() } else { driver };
         let sid = driver.sid().unwrap();
         let session = VoiceSession { sid: hex::encode(sid), key_c2s: B64.encode(C2S), key_s2c: B64.encode(S2C), udp_port: port, index: 1 };
         driver.on_server(&ServerMsg::VoiceJoined { req: 1, channel_id: "ch".into(), session, peers: vec![], secret: None }, &|_| None);
@@ -988,5 +1017,33 @@ mod tests {
         outputs_until(&mut d, 5, is_transport(true)).await;
         let last = *f.seen.lock().unwrap().last().unwrap();
         assert_ne!(first.port(), last.port(), "a fresh socket");
+    }
+
+    #[tokio::test]
+    async fn without_udp_runs_on_the_websocket_only() {
+        // Against a fake UDP server: nothing is ever sent there.
+        let f = fake(true, true, true);
+        let (driver, _task) = standalone_with(fast(), f.clone(), true).await;
+        let mut d = driver;
+        let outs = outputs_until(&mut d, 5, |o| matches!(o, DriverOut::Event(VoiceEvent::Transport { .. }))).await;
+        assert_eq!(outs.last(), Some(&DriverOut::Event(VoiceEvent::Transport { udp: false })), "the first path is the fallback: {outs:?}");
+        assert!(outs.contains(&DriverOut::SendBody(vec![0x05])), "{outs:?}");
+        let joined_at = outs.iter().position(|o| matches!(o, DriverOut::Event(VoiceEvent::Joined { .. }))).expect("Joined");
+        assert!(joined_at < outs.len() - 1, "Transport comes after Joined: {outs:?}");
+        // A second of probe rounds and pings: still no UDP, never back to UDP.
+        let quiet = tokio::time::timeout(Duration::from_secs(1), outputs_until(&mut d, 60, is_transport(true))).await;
+        assert!(quiet.is_err(), "went to UDP");
+        assert!(f.seen.lock().unwrap().is_empty(), "a datagram reached the UDP address");
+
+        // Against the real server: frames flow both ways over the WebSocket.
+        let (run, _d) = server(false).await;
+        let ch = setup(&run, &[false]).await.remove(0);
+        let mut a = bare_with(&run, "A", &ch, true).await;
+        let mut b = bare(&run, "B", &ch).await;
+        wait_event(&mut a, 5, |e| matches!(e, VoiceEvent::Transport { .. })).await;
+        until_heard(&a, &mut b).await;
+        until_heard(&b, &mut a).await;
+        assert!(tokio::time::timeout(Duration::from_millis(500), wait_event(&mut a, 60, |e| matches!(e, VoiceEvent::Transport { udp: true }))).await.is_err());
+        run.shutdown().await;
     }
 }
