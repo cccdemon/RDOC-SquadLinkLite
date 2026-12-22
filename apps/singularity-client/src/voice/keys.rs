@@ -43,6 +43,9 @@ const STD_INFO: &[u8] = b"subraum-singularity-voice-std-v1";
 const RATCHET_INFO: &[u8] = b"subraum-singularity-voice-ratchet-v1";
 /// How long an older epoch keeps opening frames once a newer one is in use.
 const GRACE: Duration = Duration::from_secs(5);
+/// After a member leaves, how long until every peer's current generation is
+/// retired: 2 s debounce + 0.5 s send delay + 5 s grace + margin.
+pub const LEAVE_RETIRE: Duration = Duration::from_secs(10);
 /// How long a fresh key is distributed before we send with it.
 const ROTATE_SEND_DELAY: Duration = Duration::from_millis(500);
 /// Most ratchet steps a receiver computes to catch up with a sender.
@@ -319,21 +322,30 @@ impl PeerState {
     /// held retires as a whole `GRACE` from now (or earlier, if it already
     /// was due), and each of its keys expires with it.
     fn retire_below(&mut self, g: u16, now: Instant, wake: &mut Option<Instant>) {
-        let at = now + GRACE;
         let mut gens: Vec<u16> = self.keys.iter().map(|k| gen_of(k.epoch)).filter(|&h| h < g).collect();
         gens.sort_unstable();
         gens.dedup();
         for h in gens {
-            match self.retire.iter_mut().find(|(x, _)| *x == h) {
-                Some((_, d)) => *d = (*d).min(at),
-                None => self.retire.push((h, at)),
-            }
+            self.retire_gen(h, now + GRACE, wake);
         }
-        let retire = &self.retire;
-        for k in &mut self.keys {
-            if let Some((_, d)) = retire.iter().find(|(h, _)| *h == gen_of(k.epoch)) {
-                set_expiry(&mut k.expires, *d, wake);
+    }
+
+    /// Retires generation `h` as a whole at `at`, or earlier if it already
+    /// was due; every key of it held now expires with it.
+    fn retire_gen(&mut self, h: u16, at: Instant, wake: &mut Option<Instant>) {
+        let due = match self.retire.iter_mut().find(|(x, _)| *x == h) {
+            Some((_, d)) => {
+                *d = (*d).min(at);
+                *d
             }
+            None => {
+                self.retire.push((h, at));
+                at
+            }
+        };
+        earliest(wake, Some(due));
+        for k in self.keys.iter_mut().filter(|k| gen_of(k.epoch) == h) {
+            set_expiry(&mut k.expires, due, wake);
         }
     }
 
@@ -344,6 +356,7 @@ impl PeerState {
     fn store(&mut self, mut k: RecvKey, now: Instant, wake: &mut Option<Instant>) {
         if let Some(at) = self.retire_at(gen_of(k.epoch)) {
             if now >= at {
+                // Unreachable while `prune` runs first (it drops past deadlines); kept as a belt.
                 return;
             }
             set_expiry(&mut k.expires, at, wake);
@@ -717,6 +730,29 @@ impl KeyRing {
         Ok(())
     }
 
+    /// A member left the channel. Every remaining sender must rotate; every
+    /// generation of each peer known now (by message or held key) is
+    /// therefore retired at `now + LEAVE_RETIRE` unless it was already due
+    /// earlier, whether or not a newer key message ever arrives. A later key
+    /// message of a higher generation is accepted normally. Calls only ever
+    /// move deadlines earlier. Our own send keys are untouched. E2E mode
+    /// only; no-op in standard mode.
+    pub fn expect_rotation(&mut self, now: Instant) {
+        if !self.e2e {
+            return;
+        }
+        self.prune(now);
+        let at = now + LEAVE_RETIRE;
+        for ps in self.peers.values_mut() {
+            let mut gens: Vec<u16> = ps.keys.iter().map(|k| gen_of(k.epoch)).chain(ps.max_msg_epoch.map(gen_of)).collect();
+            gens.sort_unstable();
+            gens.dedup();
+            for h in gens {
+                ps.retire_gen(h, at, &mut self.wake);
+            }
+        }
+    }
+
     /// Whether frames of this peer can be opened in the current mode: in
     /// E2E, a key of the sender's newest generation we know of is held.
     pub fn has_key_for(&self, user_id: &str) -> bool {
@@ -826,6 +862,8 @@ fn open_wrapped(pair: &[u8; 32], epoch: u32, aad: &[u8], wrapped: &[u8]) -> Opti
 
 fn open_e2e(ps: &mut PeerState, inner: &Inner, aad: &[u8], now: Instant, wake: &mut Option<Instant>) -> Result<Vec<u8>, OpenError> {
     let c = inner.counter;
+    // The retired check is unreachable while `prune` runs first (the floor
+    // already covers a retired generation); kept as a belt.
     if ps.below_floor(inner.epoch) || ps.retired(gen_of(inner.epoch), now) {
         return Err(OpenError::NoKey);
     }
@@ -1849,5 +1887,150 @@ mod tests {
         let f = seal(&mut a, b"x", at);
         assert_eq!(inner(&f).epoch, epoch(3, 0));
         assert_eq!(open(&mut b, &a, &f, at), heard(&a, b"x"));
+    }
+
+    #[test]
+    fn a_withheld_rotation_cannot_keep_an_old_generation_alive() {
+        let t = Instant::now();
+        let (mut a, mut b, mut c) = (ring("a", true), ring("b", true), ring("c", true));
+        link(&mut a, &mut b);
+        link(&mut a, &mut c);
+        link(&mut b, &mut c);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        deliver(&msgs, &a, &mut c, t);
+        let old: Vec<Vec<u8>> = (0..2).map(|_| seal(&mut a, b"gen 1", t)).collect();
+        // c leaves; b learns it; the server withholds a's rotation from b.
+        a.ring.remove_peer("c");
+        b.ring.remove_peer("c");
+        b.ring.expect_rotation(t);
+        let withheld = a.ring.rotate_fresh(&a.id, t);
+        let c_key = Zeroizing::new(*c.ring.peers["a"].keys[0].key);
+        assert_eq!(open(&mut b, &a, &old[0], t + secs(9.9)), heard(&a, b"gen 1"));
+        let after = t + secs(10.1);
+        assert_eq!(open(&mut b, &a, &old[1], after), Err(OpenError::NoKey));
+        assert!(!b.ring.has_key_for("a"));
+        assert!(open(&mut b, &a, &forge(&c_key, &a, epoch(1, 0), 1000, b"fake"), after).is_err());
+        assert!(open(&mut b, &a, &forge(&ratchet(&c_key), &a, epoch(1, 1), 0, b"fake"), after).is_err());
+        // The rotation arrives late: accepted normally, a is heard again.
+        deliver(&withheld, &a, &mut b, after);
+        assert!(b.ring.has_key_for("a"));
+        let f = seal(&mut a, b"gen 2", after);
+        assert_eq!(inner(&f).epoch, epoch(2, 0));
+        assert_eq!(open(&mut b, &a, &f, after), heard(&a, b"gen 2"));
+    }
+
+    #[test]
+    fn expect_rotation_does_not_disturb_a_rotation_that_arrives_after_it() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        let old: Vec<Vec<u8>> = (0..2).map(|_| seal(&mut a, b"gen 1", t)).collect();
+        b.ring.expect_rotation(t);
+        // a's rotation arrives 2 s later: gen 1 now dies on the earlier 5 s clock.
+        let at = t + secs(2.0);
+        let msgs = a.ring.rotate_fresh(&a.id, at);
+        deliver(&msgs, &a, &mut b, at);
+        assert_eq!(open(&mut b, &a, &old[0], at + secs(4.9)), heard(&a, b"gen 1"));
+        assert_eq!(open(&mut b, &a, &old[1], at + secs(5.0)), Err(OpenError::NoKey));
+        // The new generation outlives the leave deadline.
+        let late = t + secs(30.0);
+        let f = seal(&mut a, b"gen 2", late);
+        assert_eq!(inner(&f).epoch, epoch(2, 0));
+        assert_eq!(open(&mut b, &a, &f, late), heard(&a, b"gen 2"));
+        assert!(b.ring.has_key_for("a"));
+        // A second call only ever moves a deadline earlier.
+        b.ring.expect_rotation(late);
+        b.ring.expect_rotation(late + secs(3.0));
+        assert_eq!(b.ring.peers["a"].retire_at(2), Some(late + LEAVE_RETIRE));
+    }
+
+    #[test]
+    fn expect_rotation_retires_a_generation_accepted_before_the_leave() {
+        // b cannot tell a rotation that answers this leave from one the
+        // leaving member also received, so it retires that one too.
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        for _ in 0..2 {
+            let msgs = a.ring.rotate_fresh(&a.id, t);
+            deliver(&msgs, &a, &mut b, t);
+        }
+        let f = seal(&mut a, b"gen 2", t + ROTATE_SEND_DELAY);
+        b.ring.expect_rotation(t);
+        assert_eq!(open(&mut b, &a, &f, t + secs(10.1)), Err(OpenError::NoKey));
+        assert!(!b.ring.has_key_for("a"));
+    }
+
+    #[test]
+    fn expect_rotation_is_a_no_op_in_standard_mode() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        // b still holds a's E2E keys (in their grace) after switching off.
+        let msgs = a.ring.rotate_fresh(&a.id, t);
+        deliver(&msgs, &a, &mut b, t);
+        for m in [&mut a, &mut b] {
+            m.ring.set_mode(false, t);
+            m.ring.set_secret(epoch(1, 0), [7; 32], t).unwrap();
+        }
+        assert!(!b.ring.peers["a"].keys.is_empty());
+        b.ring.expect_rotation(t);
+        assert!(b.ring.peers["a"].retire.is_empty());
+        let f = seal(&mut a, b"x", t + secs(60.0));
+        assert_eq!(open(&mut b, &a, &f, t + secs(60.0)), heard(&a, b"x"));
+        assert!(b.ring.has_key_for("a"));
+    }
+
+    #[test]
+    fn expect_rotation_leaves_our_own_send_keys_alone() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        a.ring.rotate_fresh(&a.id, t);
+        a.ring.expect_rotation(t);
+        assert_eq!(inner(&seal(&mut a, b"x", t + secs(60.0))).epoch, epoch(1, 0));
+    }
+
+    fn lone_peer() -> PeerState {
+        PeerState::new(Peer { user_id: "p".into(), index: 1, sid: [1; 8], sign_pub: [0; 32], kem_pub: Vec::new() }, None)
+    }
+
+    fn recv_key(ep: u32) -> RecvKey {
+        RecvKey { epoch: ep, key: Zeroizing::new([3; 32]), window: Window::default(), expires: None }
+    }
+
+    #[test]
+    fn storing_into_a_retiring_generation_expires_with_it() {
+        let t = Instant::now();
+        let mut wake = None;
+        let mut ps = lone_peer();
+        ps.retire_gen(1, t + secs(7.0), &mut wake);
+        ps.store(recv_key(epoch(1, 3)), t, &mut wake);
+        ps.store(recv_key(epoch(2, 0)), t, &mut wake);
+        assert_eq!(ps.keys[0].expires, Some(t + secs(7.0)));
+        assert_eq!(ps.keys[1].expires, None);
+        assert_eq!(wake, Some(t + secs(7.0)));
+    }
+
+    #[test]
+    fn pruning_past_a_deadline_moves_the_floor_over_the_whole_generation() {
+        let t = Instant::now();
+        let (mut a, mut b) = (ring("a", true), ring("b", true));
+        link(&mut a, &mut b);
+        let ps = b.ring.peers.get_mut("a").unwrap();
+        // Keys of the generation carry no expiry of their own.
+        ps.keys.push(recv_key(epoch(1, 0)));
+        ps.keys.push(recv_key(epoch(1, 9)));
+        ps.keys.push(recv_key(epoch(2, 0)));
+        ps.retire.push((1, t + secs(1.0)));
+        b.ring.wake = Some(t + secs(1.0));
+        b.ring.prune(t + secs(1.0));
+        let ps = &b.ring.peers["a"];
+        assert_eq!(ps.floor, Some(epoch(1, u16::MAX)));
+        assert_eq!(ps.keys.iter().map(|k| k.epoch).collect::<Vec<_>>(), [epoch(2, 0)]);
+        assert!(ps.retire.is_empty());
     }
 }
