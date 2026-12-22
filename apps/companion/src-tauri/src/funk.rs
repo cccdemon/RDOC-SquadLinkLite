@@ -5,10 +5,11 @@
 //! stop); the two transport ends (`opus_rx`, `decode_tx`) are handed out once
 //! as `FunkIo` for the voice transport. Mesh/serverless and Funk exclude each
 //! other: one audio rig, one microphone at a time.
-
-// The join path (`join_with`, `FunkIo`, `may_join_funk`, the ids) is driven by
-// the `sg_voice_*` commands of Task 12b; until they land only tests call it.
-#![cfg_attr(not(test), allow(dead_code))]
+//!
+//! **Lock rule:** every session start (mesh `connect`, the serverless starts,
+//! the Funk join) holds `AppState::audio_owner` from its `busy` check until
+//! the new session is stored, so two starts cannot both see `Free`. Short
+//! commands (stop, transmit, audio setters, `end_funk`) never take it.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -27,6 +28,7 @@ pub(crate) enum Busy {
 }
 
 /// Joining Funk is refused while a mesh or serverless session runs.
+#[allow(dead_code)] // used by 12b (sg_voice_join)
 pub(crate) fn may_join_funk(b: &Busy) -> Result<(), &'static str> {
     match b {
         Busy::Mesh => Err("mesh-active"),
@@ -56,18 +58,28 @@ fn busy_of(mesh: bool, funk: bool) -> Busy {
 /// Who owns the audio right now, read from the app state. Each slot is
 /// locked on its own, never nested.
 pub(crate) fn busy(state: &crate::AppState) -> Busy {
-    let mesh = state.engine.lock().unwrap().is_some() || state.serverless.lock().unwrap().is_some();
+    let engine = state.engine.lock().unwrap().is_some();
+    let serverless = state.serverless.lock().unwrap().is_some();
     let funk = state.funk.lock().unwrap().is_some();
-    busy_of(mesh, funk)
+    busy_of(engine || serverless, funk)
 }
 
-/// Server voice PTT: transmit with an empty frame prefix (the server routes by
+/// Server voice PTT prefix: empty while transmitting (the server routes by
 /// channel, nothing extra rides in the frame), `None` = not transmitting.
+fn prefix(on: bool) -> Option<Bytes> {
+    if on {
+        Some(Bytes::new())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn apply_transmit(tx: &audio::TxPrefix, on: bool) {
-    *tx.lock().unwrap() = if on { Some(Bytes::new()) } else { None };
+    *tx.lock().unwrap() = prefix(on);
 }
 
 /// The transport ends of the rig, handed out once per Funk session.
+#[allow(dead_code)] // used by 12b (becomes the client crate's VoiceIo)
 pub(crate) struct FunkIo {
     /// Encoded outgoing frames (only while transmitting: DTX is on).
     pub(crate) opus_rx: mpsc::UnboundedReceiver<Bytes>,
@@ -81,7 +93,9 @@ pub(crate) struct FunkIo {
 /// A live Funk session's audio side. Dropping it stops the rig's threads
 /// (closing the microphone) and clears transmit.
 pub(crate) struct Funk {
+    #[allow(dead_code)] // used by 12b (sg_voice_current)
     pub(crate) server_id: String,
+    #[allow(dead_code)] // used by 12b (sg_voice_current)
     pub(crate) channel_id: String,
     tx: audio::TxPrefix,
     gains: Arc<audio::Gains>,
@@ -125,16 +139,26 @@ impl Funk {
     /// PTT: an onset plays the local click, as the mesh does for its own
     /// transmit; a release is silent.
     pub(crate) fn set_transmit(&self, on: bool) {
-        let was = self.tx.lock().unwrap().is_some();
-        apply_transmit(&self.tx, on);
-        if on && !was {
-            self.earcon.click();
-        }
+        self.update_transmit(|_| on);
     }
 
     pub(crate) fn toggle_transmit(&self) {
-        let on = self.tx.lock().unwrap().is_none();
-        self.set_transmit(on);
+        self.update_transmit(|was| !was);
+    }
+
+    /// Read the old state and write the new one under one lock, so two
+    /// concurrent onsets cannot both click. The click itself runs unlocked.
+    fn update_transmit(&self, next: impl FnOnce(bool) -> bool) {
+        let onset = {
+            let mut tx = self.tx.lock().unwrap();
+            let was = tx.is_some();
+            let on = next(was);
+            *tx = prefix(on);
+            on && !was
+        };
+        if onset {
+            self.earcon.click();
+        }
     }
 
     pub(crate) fn set_master_volume(&self, v: f32) {
@@ -172,9 +196,17 @@ impl Funk {
 }
 
 /// Open the audio rig on the blocking pool, split it, and hand the transport
-/// ends to `join`. Audio failure → `"audio"` (detail logged only) and `join`
-/// is never called. A failed `join` drops the `Funk`, which stops the rig;
-/// its error code is passed through.
+/// ends to `join`. Audio failure (error or panic) → `"audio"` (detail logged
+/// only) and `join` is never called. A failed `join` drops the `Funk`, which
+/// stops the rig; its error code is passed through.
+///
+/// The `Funk` is built inside the blocking task, so its `Drop` owns the rig
+/// from the moment the devices are open: if this future is dropped while the
+/// open is still running, tokio drops the unread output and the rig stops.
+///
+/// The caller holds `AppState::audio_owner` from its `busy` check until the
+/// returned `Funk` is stored (see the module's lock rule).
+#[allow(dead_code)] // used by 12b (sg_voice_join)
 pub(crate) async fn join_with<A, J, Fut>(
     server_id: String,
     channel_id: String,
@@ -186,8 +218,12 @@ where
     J: FnOnce(FunkIo) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
-    let rig = match tauri::async_runtime::spawn_blocking(open_audio).await {
-        Ok(Ok(rig)) => rig,
+    let opened = tauri::async_runtime::spawn_blocking(move || {
+        open_audio().map(|rig| Funk::new(rig, server_id, channel_id))
+    })
+    .await;
+    let (funk, io) = match opened {
+        Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             eprintln!("funk: audio devices could not be opened: {e}");
             return Err("audio".into());
@@ -197,7 +233,6 @@ where
             return Err("audio".into());
         }
     };
-    let (funk, io) = Funk::new(rig, server_id, channel_id);
     // On error `funk` is dropped here, which stops the rig.
     join(io).await?;
     Ok(funk)
@@ -289,8 +324,84 @@ mod tests {
             engine: Mutex::new(None),
             serverless: Mutex::new(None),
             funk: Mutex::new(funk),
+            audio_owner: tokio::sync::Mutex::new(()),
             control: Mutex::new(None),
         }
+    }
+
+    /// Poll a flag for up to 5 s (the blocking pool finishes asynchronously).
+    fn eventually(flag: &AtomicBool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !flag.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        flag.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_join_still_stops_the_rig() {
+        let (rig, _mix, _dev) = fake_rig();
+        let (stop, tx) = (rig.stop.clone(), rig.tx.clone());
+        *tx.lock().unwrap() = Some(Bytes::new());
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let joined = Arc::new(AtomicBool::new(false));
+        let j = joined.clone();
+        let fut = join_with(
+            "s".into(),
+            "c".into(),
+            move || {
+                gate_rx.recv().unwrap(); // the devices are "still opening"
+                Ok(rig)
+            },
+            move |_io| {
+                j.store(true, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        );
+        // Poll once (the open is spawned), then give up: the future is dropped.
+        let r = tokio::time::timeout(std::time::Duration::from_millis(20), fut).await;
+        assert!(r.is_err(), "still opening when cancelled");
+        assert!(!stop.load(Ordering::SeqCst));
+        gate_tx.send(()).unwrap(); // the open finishes with nobody waiting
+        assert!(eventually(&stop), "the unread rig is stopped");
+        assert!(tx.lock().unwrap().is_none());
+        assert!(!joined.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_audio_open_is_an_audio_error() {
+        let r = join_with("s".into(), "c".into(), || -> anyhow::Result<AudioRig> { panic!("device driver") }, |_io| async {
+            Ok(())
+        })
+        .await;
+        assert_eq!(r.err().as_deref(), Some("audio"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_cannot_both_pass_the_busy_check() {
+        let state = app_state(None);
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        // A Funk join: owner lock → check → slow start → store.
+        let funk_start = async {
+            let _owner = state.audio_owner.lock().await;
+            let ok = may_join_funk(&busy(&state));
+            locked_tx.send(()).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            if ok.is_ok() {
+                *state.funk.lock().unwrap() = Some(funk().0);
+            }
+            ok
+        };
+        // A mesh connect arriving while the join is still starting.
+        let mesh_start = async {
+            locked_rx.await.unwrap();
+            assert_eq!(busy(&state), Busy::Free, "without the lock it would see a free slot");
+            let _owner = state.audio_owner.lock().await;
+            may_start_mesh(&busy(&state))
+        };
+        let (a, b) = tokio::join!(funk_start, mesh_start);
+        assert_eq!(a, Ok(()));
+        assert_eq!(b, Err("funk-active"));
     }
 
     #[test]

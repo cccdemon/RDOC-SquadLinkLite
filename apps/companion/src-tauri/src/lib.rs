@@ -21,6 +21,10 @@ struct AppState {
     serverless: Mutex<Option<Arc<Serverless>>>,
     /// Server voice (Singularity Funk); excludes `engine` and `serverless`.
     funk: Mutex<Option<funk::Funk>>,
+    /// Held by session starts (mesh, serverless, Funk) from the `busy` check
+    /// until the new session is stored, so two starts cannot both see "free"
+    /// and open two audio rigs. Never taken by stop/transmit/setter commands.
+    audio_owner: tokio::sync::Mutex<()>,
     /// Local control API (Stream Deck etc.); None until the server is up.
     control: Mutex<Option<Arc<control::ControlServer>>>,
 }
@@ -1117,6 +1121,8 @@ async fn connect(
     output_device: Option<String>,
     relay_enabled: Option<bool>,
 ) -> Result<(), String> {
+    // Held until the engine is stored (lock rule in funk.rs).
+    let _owner = state.audio_owner.lock().await;
     funk::may_start_mesh(&funk::busy(&state))?;
     // ── Rust-side validation (never trust the webview) ──────────────────────
     let relay_enabled = relay_enabled.unwrap_or(false);
@@ -1161,6 +1167,7 @@ async fn connect(
 // ── Serverless 1:1 (copy-paste SDP) ───────────────────────────────────────
 #[tauri::command]
 async fn serverless_offer(app: AppHandle, state: State<'_, AppState>, name: String) -> Result<String, String> {
+    let _owner = state.audio_owner.lock().await;
     funk::may_start_mesh(&funk::busy(&state))?;
     let name = name.trim().to_string();
     if !valid_name(&name) {
@@ -1173,6 +1180,7 @@ async fn serverless_offer(app: AppHandle, state: State<'_, AppState>, name: Stri
 
 #[tauri::command]
 async fn serverless_accept_offer(app: AppHandle, state: State<'_, AppState>, name: String, code: String) -> Result<String, String> {
+    let _owner = state.audio_owner.lock().await;
     funk::may_start_mesh(&funk::busy(&state))?;
     let name = name.trim().to_string();
     if !valid_name(&name) {
@@ -1575,6 +1583,7 @@ pub fn run() {
             engine: Mutex::new(None),
             serverless: Mutex::new(None),
             funk: Mutex::new(None),
+            audio_owner: tokio::sync::Mutex::new(()),
             control: Mutex::new(None),
         })
         .setup(|app| {
