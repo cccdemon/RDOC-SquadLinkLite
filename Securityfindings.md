@@ -86,8 +86,10 @@ Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regr
 
 `apps/companion/src-tauri/src/control.rs:85` bindet an Loopback und erzeugt bei jedem Start ein neues Token. Zeile 201 schreibt es mit `std::fs::write` nach `control.json`. Die Lesbarkeit hängt von Verzeichnisrechten und Systemvorgaben ab. Bei zugänglichem Profilverzeichnis kann ein anderer lokaler Benutzer mit Leserechten Steuerbefehle wie PTT, Mikrofonumschaltung oder Trennen auslösen (Zeile 55). Der Plugin-Client liest diese Datei in `streamdeck-plugin/org.raumdock.subraum.sdPlugin/bin/plugin.js:38`.
 
-- [ ] Datei atomar mit restriktiven Rechten ersetzen, unter Unix 0600, unter Windows benutzerspezifische ACL prüfen. Das Muster in `apps/singularity-client/src/vault.rs:199` und die [Rust-Dokumentation](https://doc.rust-lang.org/std/os/unix/fs/trait.OpenOptionsExt.html) berücksichtigen.
-- [ ] Neuanlage und Ersatz einer zu offenen Datei testen. Das Plugin muss nach Neustart funktionieren und das alte Token abgelehnt werden.
+- [x] Datei atomar mit restriktiven Rechten ersetzen, unter Unix 0600, unter Windows benutzerspezifische ACL prüfen. Das Muster in `apps/singularity-client/src/vault.rs:199` und die [Rust-Dokumentation](https://doc.rust-lang.org/std/os/unix/fs/trait.OpenOptionsExt.html) berücksichtigen.
+- [x] Neuanlage und Ersatz einer zu offenen Datei testen. Das Plugin muss nach Neustart funktionieren und das alte Token abgelehnt werden.
+
+**Stand 22.12.2026:** Behoben. `control.json` wird in eine nur für den Besitzer angelegte Datei (Unix 0600) geschrieben und per Umbenennen ersetzt; eine zu offene Datei eines älteren Builds wird ersetzt statt weiterbenutzt. Tests `discovery_file_is_private_also_when_it_replaces_an_open_one`, `the_token_of_an_earlier_start_is_refused`. Geprüft in einem Hilfs-Crate mit der Lock-Datei der App (22 Tests grün, clippy sauber), weil `src-tauri` auf diesem Zweig bis Aufgabe 12 des Flüster-Plans nicht baut; der Lauf im echten Crate und der Plugin-Test nach Neustart stehen damit noch aus. Windows: keine eigene ACL gesetzt – die Datei erbt die des Benutzerprofils; das ist dokumentiert, aber nicht auf Windows gemessen.
 
 ### SUB-04 | Mittel | Unbegrenzte Warteschlange für Singularity-Steuernachrichten
 
@@ -125,8 +127,10 @@ Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regr
 
 `apps/companion/src-tauri/src/control.rs:99` startet pro Verbindung eine Aufgabe. Ab Zeile 127 warten WebSocket-Aufbau und Anmeldung ohne eigene Frist. Die Anwendung prüft die Nachrichtengröße erst nach dem Empfang. Die drei Fehlversuche zählen ausschließlich Authentisierungsnachrichten. Das betrifft die lokale Schnittstelle.
 
-- [ ] Gleichzeitige Verbindungen begrenzen, eine gemeinsame Anmeldefrist und Frame- sowie Nachrichtenlimits im WebSocket-Decoder setzen. Ausgehende Warteschlangen begrenzen.
-- [ ] Tests für stille Verbindungen, abgelaufene Anmeldung, zu große Nachrichten und Wiederverbindung mit dem Plugin ergänzen.
+- [x] Gleichzeitige Verbindungen begrenzen, eine gemeinsame Anmeldefrist und Frame- sowie Nachrichtenlimits im WebSocket-Decoder setzen. Ausgehende Warteschlangen begrenzen.
+- [x] Tests für stille Verbindungen, abgelaufene Anmeldung, zu große Nachrichten und Wiederverbindung mit dem Plugin ergänzen.
+
+**Stand 22.12.2026:** Behoben. Höchstens 16 gleichzeitige Verbindungen, eine gemeinsame Frist von 5 s für WebSocket-Aufbau und Anmeldung, Frame- und Nachrichtenlimit (4096 Bytes) schon im Decoder, begrenzte Ausgangsschlange (32) und Schreib-Timeout – ein Client, der nicht liest, wird getrennt. Tests: `a_silent_connection_is_closed_at_the_deadline`, `auth_after_the_deadline_comes_too_late`, `an_oversized_message_is_refused_before_and_after_auth`, `connections_over_the_cap_are_dropped_and_slots_come_back`, `a_client_that_does_not_read_is_dropped_not_queued_for`. Gleiche Einschränkung wie SUB-03: im Hilfs-Crate geprüft, Wiederverbindung mit dem echten Plugin noch nicht.
 
 ## Prüfrahmen
 

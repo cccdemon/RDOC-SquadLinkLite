@@ -6,7 +6,10 @@
 //! into the app config dir. A controller running as the same user reads it,
 //! connects to `ws://127.0.0.1:<port>`, and MUST send
 //! `{"t":"auth","token":"…"}` as its first message; everything before a valid
-//! auth is ignored and three bad attempts drop the connection. The bind is
+//! auth is ignored and three bad attempts drop the connection. A connection
+//! has [`AUTH_DEADLINE`] for the WebSocket handshake plus its auth, at most
+//! [`MAX_CONNS`] connections exist at a time, and the decoder itself refuses
+//! anything larger than [`MAX_MSG`]. The bind is
 //! loopback-only, so nothing off-machine can ever reach it; the token gates
 //! other local users on a shared box and makes drive-by localhost probing from
 //! a browser useless (browsers can open ws://127.0.0.1 but don't know the
@@ -18,12 +21,20 @@
 //! `control_state` Tauri command, which we cache and broadcast to every
 //! authenticated client. One source of truth, no drift.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
-use tokio::net::TcpListener;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{channel, Sender, UnboundedSender};
+use tokio::sync::Semaphore;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+
+type WsTx = SplitSink<WebSocketStream<TcpStream>, Message>;
+type WsRx = SplitStream<WebSocketStream<TcpStream>>;
 
 /// Commands leaving the control server toward the app. Kept as an enum (not
 /// raw JSON passthrough) so the surface is enumerable and testable.
@@ -45,9 +56,22 @@ pub enum CtlOut {
     Refresh,
 }
 
-/// Max inbound frame we bother parsing. Commands are tiny; anything bigger is
-/// not a controller.
+/// Max inbound message. Commands are tiny; anything bigger is not a
+/// controller. Enforced by the WebSocket decoder (frame and message size), so
+/// an oversized message is refused while it arrives, not buffered first.
 const MAX_MSG: usize = 4096;
+/// Time a new connection has for the WebSocket handshake and a valid auth,
+/// together. A controller authenticates in its first frame; a socket that
+/// just sits there is closed.
+const AUTH_DEADLINE: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Duration::from_secs(5) };
+/// Connections served at once, authenticated or not. Real setups have one or
+/// two controllers; further connections are dropped right after accept.
+const MAX_CONNS: usize = 16;
+/// State broadcasts that may wait for one client. A client that does not
+/// read them is dropped instead of growing a queue.
+const CLIENT_QUEUE: usize = 32;
+/// Longest a single write to a client may take.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Failed auth attempts before the connection is dropped.
 const MAX_AUTH_TRIES: u32 = 3;
 
@@ -76,7 +100,7 @@ pub struct ControlServer {
     pub token: String,
     /// Last state snapshot the webview reported; sent to every client on auth.
     state: Mutex<serde_json::Value>,
-    clients: Mutex<Vec<UnboundedSender<Message>>>,
+    clients: Mutex<Vec<Sender<Message>>>,
 }
 
 impl ControlServer {
@@ -97,12 +121,16 @@ impl ControlServer {
         });
 
         let accept_srv = srv.clone();
+        let slots = Arc::new(Semaphore::new(MAX_CONNS));
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else { break };
+                // Over the cap: closed at once, no task, no buffer.
+                let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
                 let srv = accept_srv.clone();
                 let out = out.clone();
                 tokio::spawn(async move {
+                    let _slot = slot;
                     let _ = srv.serve_conn(stream, out).await;
                 });
             }
@@ -115,41 +143,46 @@ impl ControlServer {
         let msg = serde_json::json!({ "t": "state", "state": state });
         *self.state.lock().unwrap() = state;
         let text = msg.to_string();
-        // Drop clients whose channel is gone (task ended).
-        self.clients.lock().unwrap().retain(|c| c.send(Message::text(text.clone())).is_ok());
+        // Drop clients whose channel is gone (task ended) or full (the
+        // client does not read): its task ends when the sender is dropped.
+        self.clients.lock().unwrap().retain(|c| c.try_send(Message::text(text.clone())).is_ok());
     }
 
-    async fn serve_conn(
-        &self,
-        stream: tokio::net::TcpStream,
-        out: UnboundedSender<CtlOut>,
-    ) -> anyhow::Result<()> {
-        let ws = tokio_tungstenite::accept_async(stream).await?;
+    /// The WebSocket handshake and the auth gate. `None`: the connection
+    /// ended or used up its tries; the caller bounds the whole of it by
+    /// [`AUTH_DEADLINE`].
+    async fn admit(&self, stream: TcpStream) -> Option<(WsTx, WsRx)> {
+        let limits = WebSocketConfig { max_message_size: Some(MAX_MSG), max_frame_size: Some(MAX_MSG), ..Default::default() };
+        let ws = tokio_tungstenite::accept_async_with_config(stream, Some(limits)).await.ok()?;
         let (mut tx, mut rx) = ws.split();
-
-        // ── Auth gate ────────────────────────────────────────────────────────
         let mut tries = 0u32;
         loop {
-            let Some(Ok(msg)) = rx.next().await else { return Ok(()) };
+            // An oversized message is a decoder error and ends it here.
+            let msg = rx.next().await?.ok()?;
             let Ok(text) = msg.into_text() else { continue };
             if text.len() > MAX_MSG {
-                return Ok(());
+                return None;
             }
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
             if v.get("t").and_then(|t| t.as_str()) == Some("auth") {
                 let presented = v.get("token").and_then(|t| t.as_str()).unwrap_or("");
                 if constant_time_eq(presented.as_bytes(), self.token.as_bytes()) {
-                    break;
+                    return Some((tx, rx));
                 }
                 tries += 1;
-                let _ = tx
-                    .send(Message::text(r#"{"t":"auth-failed"}"#.to_string()))
-                    .await;
+                send(&mut tx, Message::text(r#"{"t":"auth-failed"}"#.to_string())).await;
                 if tries >= MAX_AUTH_TRIES {
-                    return Ok(());
+                    return None;
                 }
             }
         }
+    }
+
+    async fn serve_conn(&self, stream: TcpStream, out: UnboundedSender<CtlOut>) -> anyhow::Result<()> {
+        // ── Auth gate ────────────────────────────────────────────────────────
+        let Ok(Some((mut tx, mut rx))) = tokio::time::timeout(AUTH_DEADLINE, self.admit(stream)).await else {
+            return Ok(());
+        };
 
         // Hello + current state snapshot, then register for broadcasts.
         let hello = serde_json::json!({
@@ -157,8 +190,10 @@ impl ControlServer {
             "app": "subraum",
             "state": *self.state.lock().unwrap(),
         });
-        tx.send(Message::text(hello.to_string())).await?;
-        let (ctx, mut crx) = unbounded_channel::<Message>();
+        if !send(&mut tx, Message::text(hello.to_string())).await {
+            return Ok(());
+        }
+        let (ctx, mut crx) = channel::<Message>(CLIENT_QUEUE);
         self.clients.lock().unwrap().push(ctx);
         let _ = out.send(CtlOut::Refresh); // pull a fresh snapshot for this client
 
@@ -166,8 +201,9 @@ impl ControlServer {
         loop {
             tokio::select! {
                 broadcast = crx.recv() => {
+                    // None: the server dropped this client (it fell behind).
                     let Some(m) = broadcast else { break };
-                    if tx.send(m).await.is_err() { break; }
+                    if !send(&mut tx, m).await { break; }
                 }
                 inbound = rx.next() => {
                     let Some(Ok(msg)) = inbound else { break };
@@ -186,6 +222,11 @@ impl ControlServer {
     }
 }
 
+/// One write, bounded: a client that stops reading must not hold its task.
+async fn send(tx: &mut WsTx, m: Message) -> bool {
+    matches!(tokio::time::timeout(SEND_TIMEOUT, tx.send(m)).await, Ok(Ok(())))
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -195,10 +236,36 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Write the discovery file `control.json` into `dir`. Rewritten on every
 /// start, so a controller always finds the live port + token.
+///
+/// The token is a credential for this user's controllers only. The file is
+/// written to a temporary name created for the owner alone (`0600` on Unix)
+/// and renamed over the old one, so there is no moment at which another local
+/// user can read it, and a file left too open by an older build is replaced,
+/// not rewritten in place. On Windows the file takes the ACL of the app
+/// config dir under the user profile, which other standard users cannot read.
 pub fn write_discovery(dir: &std::path::Path, port: u16, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
     std::fs::create_dir_all(dir)?;
     let body = serde_json::json!({ "port": port, "token": token });
-    std::fs::write(dir.join("control.json"), body.to_string())
+    let tmp = dir.join(format!("control.json.{}.tmp", std::process::id()));
+    // A leftover of a crashed start with the same pid.
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = opts.open(&tmp).and_then(|mut f| {
+        f.write_all(body.to_string().as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, dir.join("control.json"))
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -538,5 +605,154 @@ mod tests {
         srv.publish_state(serde_json::json!({ "connected": false }));
         let m = recv_json(&mut b).await;
         assert_eq!(m["state"]["connected"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_file_is_private_also_when_it_replaces_an_open_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("subraum-ctl-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("control.json");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // New file.
+        write_discovery(&dir, 1, "first").unwrap();
+        assert_eq!(mode(&file), 0o600);
+        // A world-readable file left by an older build is replaced, not reused.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_discovery(&dir, 2, "second").unwrap();
+        assert_eq!(mode(&file), 0o600);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!((v["port"].as_u64(), v["token"].as_str()), (Some(2), Some("second")));
+        // Nothing but the file is left behind.
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("control.json")]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// True if the server closes the connection within `within`.
+    async fn closes(ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, within: Duration) -> bool {
+        tokio::time::timeout(within, async {
+            loop {
+                match ws.next().await {
+                    None | Some(Err(_)) => break,
+                    Some(Ok(m)) if m.is_close() => break,
+                    Some(Ok(_)) => continue,
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn the_token_of_an_earlier_start_is_refused() {
+        let (tx1, _k1) = chan();
+        let (tx2, mut out2) = chan();
+        let old = ControlServer::start(tx1).await.unwrap();
+        let new = ControlServer::start(tx2).await.unwrap();
+        let mut ws = client(new.port).await;
+        ws.send(Message::text(format!(r#"{{"t":"auth","token":"{}"}}"#, old.token))).await.unwrap();
+        assert_eq!(recv_json(&mut ws).await["t"], "auth-failed");
+        // The plugin re-reads control.json and gets in with the new one.
+        ws.send(Message::text(format!(r#"{{"t":"auth","token":"{}"}}"#, new.token))).await.unwrap();
+        assert_eq!(recv_json(&mut ws).await["t"], "hello");
+        assert_eq!(out2.recv().await, Some(CtlOut::Refresh));
+    }
+
+    #[tokio::test]
+    async fn a_silent_connection_is_closed_at_the_deadline() {
+        let (out_tx, mut out_rx) = chan();
+        let srv = ControlServer::start(out_tx).await.unwrap();
+        // A WebSocket that never authenticates.
+        let mut ws = client(srv.port).await;
+        // A TCP connection that never even starts the handshake.
+        let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", srv.port)).await.unwrap();
+        assert!(closes(&mut ws, AUTH_DEADLINE + Duration::from_secs(3)).await, "no auth within the deadline");
+        let mut buf = [0u8; 8];
+        let read = tokio::time::timeout(Duration::from_secs(3), tokio::io::AsyncReadExt::read(&mut raw, &mut buf)).await;
+        assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "the idle TCP connection is closed too: {read:?}");
+        assert!(out_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_after_the_deadline_comes_too_late() {
+        let (out_tx, mut out_rx) = chan();
+        let srv = ControlServer::start(out_tx).await.unwrap();
+        let mut ws = client(srv.port).await;
+        // Wrong tries do not extend the deadline.
+        ws.send(Message::text(r#"{"t":"auth","token":"wrong"}"#.to_string())).await.unwrap();
+        assert_eq!(recv_json(&mut ws).await["t"], "auth-failed");
+        tokio::time::sleep(AUTH_DEADLINE + Duration::from_millis(300)).await;
+        let _ = ws.send(Message::text(format!(r#"{{"t":"auth","token":"{}"}}"#, srv.token))).await;
+        assert!(closes(&mut ws, Duration::from_secs(3)).await);
+        assert!(out_rx.try_recv().is_err(), "no refresh: it never got in");
+        assert!(srv.clients.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_message_is_refused_before_and_after_auth() {
+        let (out_tx, mut out_rx) = chan();
+        let srv = ControlServer::start(out_tx).await.unwrap();
+        let big = format!(r#"{{"t":"ptt","on":true,"pad":"{}"}}"#, "x".repeat(MAX_MSG * 4));
+        // Before auth.
+        let mut ws = client(srv.port).await;
+        let _ = ws.send(Message::text(big.clone())).await;
+        assert!(closes(&mut ws, Duration::from_secs(1)).await, "closed at once, not at the auth deadline");
+        // After auth.
+        let mut ws = client(srv.port).await;
+        ws.send(Message::text(format!(r#"{{"t":"auth","token":"{}"}}"#, srv.token))).await.unwrap();
+        assert_eq!(recv_json(&mut ws).await["t"], "hello");
+        assert_eq!(out_rx.recv().await, Some(CtlOut::Refresh));
+        let _ = ws.send(Message::text(big)).await;
+        assert!(closes(&mut ws, Duration::from_secs(3)).await);
+        assert!(out_rx.try_recv().is_err(), "the oversized command was not forwarded");
+    }
+
+    #[tokio::test]
+    async fn connections_over_the_cap_are_dropped_and_slots_come_back() {
+        let (out_tx, mut out_rx) = chan();
+        let srv = ControlServer::start(out_tx).await.unwrap();
+        let mut idle = Vec::new();
+        for _ in 0..MAX_CONNS {
+            idle.push(client(srv.port).await);
+        }
+        // The next one is accepted by the OS and closed by the server.
+        let extra = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", srv.port)).await;
+        assert!(extra.is_err(), "no handshake over the cap");
+        // The idle ones run into the deadline and free their slots.
+        for ws in &mut idle {
+            assert!(closes(ws, AUTH_DEADLINE + Duration::from_secs(3)).await);
+        }
+        let mut ws = client(srv.port).await;
+        ws.send(Message::text(format!(r#"{{"t":"auth","token":"{}"}}"#, srv.token))).await.unwrap();
+        assert_eq!(recv_json(&mut ws).await["t"], "hello");
+        assert_eq!(out_rx.recv().await, Some(CtlOut::Refresh));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_does_not_read_is_dropped_not_queued_for() {
+        let (out_tx, _k) = chan();
+        let srv = ControlServer::start(out_tx).await.unwrap();
+        let mut slow = client(srv.port).await;
+        let mut ok = client(srv.port).await;
+        for ws in [&mut slow, &mut ok] {
+            ws.send(Message::text(format!(r#"{{"t":"auth","token":"{}"}}"#, srv.token))).await.unwrap();
+            assert_eq!(recv_json(ws).await["t"], "hello");
+        }
+        assert_eq!(srv.clients.lock().unwrap().len(), 2);
+        // No await in between: nobody's task can forward, both queues fill.
+        // (Single-threaded test runtime.) One more than fits drops both.
+        for n in 0..=CLIENT_QUEUE {
+            srv.publish_state(serde_json::json!({ "n": n }));
+        }
+        assert!(srv.clients.lock().unwrap().is_empty(), "the queue is bounded");
+        // A dropped client is closed and reconnects into the current state.
+        assert!(closes(&mut slow, Duration::from_secs(3)).await);
+        let mut again = client(srv.port).await;
+        again.send(Message::text(format!(r#"{{"t":"auth","token":"{}"}}"#, srv.token))).await.unwrap();
+        let hello = recv_json(&mut again).await;
+        assert_eq!(hello["state"]["n"], CLIENT_QUEUE);
+        let _ = ok;
     }
 }
