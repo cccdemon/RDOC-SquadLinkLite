@@ -43,6 +43,8 @@ rcgen = "0.13"
 serde_json = "1"
 futures = "0.3"
 tracing = "0.1"
+# Already in the tree through tokio; used to raise the voice socket buffers.
+socket2 = "0.6"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ipnet = "2"
 zeroize = "1"

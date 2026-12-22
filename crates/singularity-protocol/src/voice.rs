@@ -225,6 +225,8 @@ pub fn pack_bundles<'a>(frames: impl Iterator<Item = (u16, &'a [u8])>, max_body:
             bodies.push(std::mem::take(&mut cur));
         }
         if cur.is_empty() {
+            // One allocation per body.
+            cur.reserve_exact(max_body);
             cur.push(KIND_BUNDLE);
         }
         cur.extend_from_slice(&speaker.to_be_bytes());

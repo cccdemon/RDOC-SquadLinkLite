@@ -20,7 +20,7 @@
 //! change. Lock order: `mutate` -> `VoiceHub` (released) -> `Hub`; the
 //! `VoiceHub` and `Hub` locks are never held at the same time.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ use singularity_protocol::{
 };
 use zeroize::Zeroizing;
 
-use crate::voice_udp::{Dest, Media, Outbound, VoiceQueue, MODE_GRACE};
+use crate::voice_udp::{Dest, Media, Outbound, VoiceQueue, MODE_GRACE, ROOM_FRAMES_MAX};
 
 /// A standard-mode secret rotates this long after the first leave of a burst.
 pub const ROTATE_AFTER_LEAVE: Duration = Duration::from_secs(3);
@@ -142,7 +142,7 @@ pub(crate) struct Listener {
 /// `Frame` bodies, byte-identical to what the sender sent; the inner frame
 /// starts at [`crate::voice_udp::FRAME_HEAD`].
 pub(crate) struct TickRoom {
-    pub frames: Vec<(u16, Vec<u8>)>,
+    pub frames: VecDeque<(u16, Vec<u8>)>,
     pub listeners: Vec<Listener>,
 }
 
@@ -158,14 +158,15 @@ struct Room {
     /// When the mode last changed; frames with the old mode's flag are still
     /// accepted for [`MODE_GRACE`] after it.
     mode_since: Option<Instant>,
-    /// Frames accepted since the last tick: (sender index, Frame body).
-    frames: Vec<(u16, Vec<u8>)>,
+    /// Frames accepted since the last tick: (sender index, Frame body). At
+    /// most [`ROOM_FRAMES_MAX`]; the oldest is dropped beyond.
+    frames: VecDeque<(u16, Vec<u8>)>,
 }
 
 impl Room {
     fn new(e2e: bool) -> Self {
         let mut r =
-            Room { e2e, seats: BTreeMap::new(), gen: 0, secret: None, rotate_at: None, mode_since: None, frames: Vec::new() };
+            Room { e2e, seats: BTreeMap::new(), gen: 0, secret: None, rotate_at: None, mode_since: None, frames: VecDeque::new() };
         if !e2e {
             let renewed = r.renew();
             debug_assert!(renewed, "generation 0 -> 1");
@@ -231,7 +232,10 @@ impl Inner {
         if !seat.media.take_token(now) {
             return false;
         }
-        room.frames.push((seat.occ.index, body));
+        if room.frames.len() >= ROOM_FRAMES_MAX {
+            room.frames.pop_front();
+        }
+        room.frames.push_back((seat.occ.index, body));
         true
     }
 
@@ -535,25 +539,46 @@ impl VoiceHub {
     /// with `serial`) with outer counter `ctr` from `from`. Replays are
     /// dropped; a frame from an unconfirmed address is dropped; a control
     /// body may yield a reply.
+    ///
+    /// `Frame` and `Ping` are only good from the confirmed address, so for
+    /// them the address is checked before the replay window is touched: a
+    /// copy raced from elsewhere must not use up the counter of the
+    /// original. `Probe` and `CookieEcho` are how a new address gets
+    /// confirmed, so they come from unconfirmed addresses by design and the
+    /// replay check comes first, as for anything that may cause a reply.
     pub(crate) fn udp_in(&self, sid: &[u8; 8], serial: u64, ctr: u64, from: SocketAddr, body: Vec<u8>, now: Instant) -> Option<Reply> {
         #[cfg(feature = "test-hooks")]
         let tap = body.clone();
         let mut g = self.lock();
         let user_id = g.sids.get(sid)?.clone();
-        let media = &mut g.seats.get_mut(&user_id)?.media;
-        if media.serial != serial || !media.replay_ok(ctr) {
+        let seat = g.seats.get_mut(&user_id)?;
+        let media = &mut seat.media;
+        if media.serial != serial {
+            return None;
+        }
+        if media.expire(now) {
+            tracing::debug!(user = %user_id, channel = %seat.channel_id, "voice to the fallback: udp address went silent");
+        }
+        let parsed = parse_body(&body)?;
+        let only_confirmed = matches!(parsed, Body::Frame { .. } | Body::Ping);
+        if only_confirmed && !media.is_confirmed(from, now) {
+            return None;
+        }
+        if !media.replay_ok(ctr) {
             return None;
         }
         media.seen(from, now);
-        if matches!(parse_body(&body), Some(Body::Frame { .. })) {
-            if media.live_confirmed(now) == Some(from) {
-                let _routed = g.route(&user_id, body, now);
-                #[cfg(feature = "test-hooks")]
-                self.tap(g, &user_id, _routed, tap);
-            }
+        if matches!(parsed, Body::Frame { .. }) {
+            let _routed = g.route(&user_id, body, now);
+            #[cfg(feature = "test-hooks")]
+            self.tap(g, &user_id, _routed, tap);
             return None;
         }
-        let (to, reply) = media.control(from, &parse_body(&body)?, now)?;
+        let was = media.live_confirmed(now);
+        let (to, reply) = media.control(from, &parsed, now)?;
+        if was != Some(from) && media.is_confirmed(from, now) {
+            tracing::debug!(user = %user_id, channel = %seat.channel_id, "voice on udp: address confirmed");
+        }
         Some(Reply { to, body: reply, out: media.out.clone() })
     }
 
@@ -578,7 +603,9 @@ impl VoiceHub {
     /// address is confirmed again. Otherwise nothing happens.
     pub(crate) fn ws_unbind(&self, user_id: &str, conn: &Arc<VoiceQueue>) {
         if let Some(seat) = self.lock().seats.get_mut(user_id).filter(|s| Arc::ptr_eq(&s.media.ws, conn)) {
-            seat.media.unbind();
+            if seat.media.unbind() {
+                tracing::debug!(user = %user_id, channel = %seat.channel_id, "voice to the fallback: the client gave up udp");
+            }
         }
     }
 
@@ -599,10 +626,13 @@ impl VoiceHub {
         let mut g = self.lock();
         let Inner { seats, rooms, .. } = &mut *g;
         let mut out = Vec::new();
-        for r in rooms.values_mut().filter(|r| !r.frames.is_empty()) {
+        for (channel_id, r) in rooms.iter_mut().filter(|(_, r)| !r.frames.is_empty()) {
             let mut listeners = Vec::with_capacity(r.seats.len());
             for u in r.seats.values() {
                 if let Some(s) = seats.get_mut(u) {
+                    if s.media.expire(now) {
+                        tracing::debug!(user = %u, channel = %channel_id, "voice to the fallback: udp address went silent");
+                    }
                     listeners.push(Listener { index: s.occ.index, out: s.media.out.clone(), dest: s.media.dest(now) });
                 }
             }

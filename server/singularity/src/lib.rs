@@ -56,6 +56,8 @@ pub struct Running {
     pub cert_sha256: Option<String>,
     /// The bound voice UDP socket (`0.0.0.0:<voice_port>`).
     pub voice_addr: SocketAddr,
+    /// The UDP port clients are told to send voice to.
+    pub voice_public_port: u16,
     tls: bool,
     gate: Gate,
     db: Db,
@@ -63,8 +65,12 @@ pub struct Running {
     server: tokio::task::JoinHandle<std::io::Result<()>>,
     stop: watch::Sender<bool>,
     alive: mpsc::Receiver<()>,
-    /// The voice receive loop and tick; they end on the stop signal.
-    voice_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Supervises the voice receive loop and tick; ends once both ended
+    /// on the stop signal.
+    voice_tasks: tokio::task::JoinHandle<()>,
+    /// Set when a voice task ended before shutdown: the server has no
+    /// voice any more and must stop.
+    voice_fatal: watch::Receiver<Option<String>>,
     /// The live hub and the pause points, so tests can force interleavings
     /// and check who is attached.
     #[cfg(test)]
@@ -107,6 +113,16 @@ impl Running {
         &self.db
     }
 
+    /// Resolves if the server can no longer serve voice (a voice task ended
+    /// before shutdown), with the reason; the caller must shut it down and
+    /// exit with an error. Never resolves otherwise.
+    pub async fn failed(&mut self) -> String {
+        match self.voice_fatal.wait_for(Option::is_some).await {
+            Ok(why) => why.clone().unwrap_or_default(),
+            Err(_) => std::future::pending().await,
+        }
+    }
+
     /// Stops accepting, closes every socket, and returns once the listening
     /// port and the database are released.
     pub async fn shutdown(self) {
@@ -115,9 +131,7 @@ impl Running {
         handle.shutdown();
         let _ = server.await;
         // Ends them and releases the UDP port.
-        for t in voice_tasks {
-            let _ = t.await;
-        }
+        let _ = voice_tasks.await;
         // Resolves once the shared state (and every socket task holding it) is gone.
         let _ = alive.recv().await;
         release(db).await;
@@ -184,6 +198,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     let addr = listener.local_addr()?;
     let udp = std::net::UdpSocket::bind(("0.0.0.0", cfg.voice_port)).with_context(|| format!("binding voice port {}", cfg.voice_port))?;
     udp.set_nonblocking(true)?;
+    voice_udp::tune_socket(&udp);
     let udp = tokio::net::UdpSocket::from_std(udp)?;
     let voice_addr = udp.local_addr()?;
     // Configured 0 (tests): announce the port that was actually bound.
@@ -215,7 +230,8 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         hooks: hooks.clone(),
     });
     spawn_rotation(state.clone());
-    let voice_tasks = voice_udp::spawn_tasks(VoiceRouter::new(voice.clone(), Arc::new(udp)), stop_rx_voice);
+    let (fatal, voice_fatal) = watch::channel(None);
+    let voice_tasks = voice_udp::spawn_tasks(VoiceRouter::new(voice.clone(), Arc::new(udp)), stop_rx_voice, fatal);
     let app = ws::router(state).into_make_service_with_connect_info::<SocketAddr>();
     let handle = axum_server::Handle::new();
     let server = match rustls {
@@ -228,6 +244,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         owner_code,
         cert_sha256: tls.map(|t| t.fingerprint),
         voice_addr,
+        voice_public_port: public_port,
         tls: matches!(cfg.tls, TlsMode::SelfSigned { .. } | TlsMode::Provided { .. }),
         gate,
         db: db.clone(),
@@ -236,6 +253,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         stop,
         alive,
         voice_tasks,
+        voice_fatal,
         #[cfg(test)]
         hub,
         #[cfg(test)]

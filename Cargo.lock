@@ -3278,6 +3278,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "singularity-protocol",
+ "socket2 0.6.4",
  "subtle",
  "tempfile",
  "tokio",

@@ -42,6 +42,10 @@ use crate::voice::{Key, VoiceHub};
 
 /// The bundling interval.
 pub const TICK: Duration = Duration::from_millis(10);
+/// Frames a room keeps between two ticks; beyond it the oldest is dropped,
+/// so a stalled tick cannot grow memory. Far above what a full channel
+/// sends in one tick (100 speakers at 50 frames/s: about 50).
+pub const ROOM_FRAMES_MAX: usize = 512;
 /// At most one cookie per session in this time.
 pub const COOKIE_INTERVAL: Duration = Duration::from_millis(200);
 /// After a mode change, frames with the old mode's flag still pass this long.
@@ -189,11 +193,19 @@ impl Media {
         self.replay.check_and_set(ctr)
     }
 
-    /// The confirmed address, unless it expired (then it is forgotten).
-    pub(crate) fn live_confirmed(&mut self, now: Instant) -> Option<SocketAddr> {
+    /// Forgets the confirmed address if it stayed silent for
+    /// [`UDP_ADDR_TTL`]; true if this call forgot it.
+    pub(crate) fn expire(&mut self, now: Instant) -> bool {
         if self.confirmed.is_some() && now.saturating_duration_since(self.last_seen) >= UDP_ADDR_TTL {
             self.confirmed = None;
+            return true;
         }
+        false
+    }
+
+    /// The confirmed address, unless it expired (then it is forgotten).
+    pub(crate) fn live_confirmed(&mut self, now: Instant) -> Option<SocketAddr> {
+        self.expire(now);
         self.confirmed
     }
 
@@ -206,10 +218,17 @@ impl Media {
     }
 
     /// The client gave up on UDP: voice goes over the WebSocket until an
-    /// address is confirmed again.
-    pub(crate) fn unbind(&mut self) {
-        self.confirmed = None;
-        self.pending = None;
+    /// address is confirmed again. A cookie round in flight is left alone:
+    /// the client repeats this message while it is on the fallback, and one
+    /// that crosses its own re-probe must not void that probe's cookie. True
+    /// if an address was confirmed until now.
+    pub(crate) fn unbind(&mut self) -> bool {
+        self.confirmed.take().is_some()
+    }
+
+    /// Whether `from` is the live confirmed address.
+    pub(crate) fn is_confirmed(&mut self, from: SocketAddr, now: Instant) -> bool {
+        self.live_confirmed(now) == Some(from)
     }
 
     /// Test only: makes the confirmed address look silent for `by` longer.
@@ -288,11 +307,13 @@ impl Media {
 pub struct VoiceRouter {
     hub: VoiceHub,
     socket: Arc<UdpSocket>,
+    /// Datagrams dropped because the socket's send buffer was full.
+    dropped: Arc<AtomicU64>,
 }
 
 impl VoiceRouter {
     pub fn new(hub: VoiceHub, socket: Arc<UdpSocket>) -> Self {
-        VoiceRouter { hub, socket }
+        VoiceRouter { hub, socket, dropped: Arc::default() }
     }
 
     /// One received datagram (already bounded to `MAX_DATAGRAM_BYTES`).
@@ -303,17 +324,28 @@ impl VoiceRouter {
         drop(key);
         if let Some(reply) = self.hub.udp_in(&sid, serial, ctr, from, body, Instant::now()) {
             let d = reply.out.seal(&reply.body);
-            self.send_to(&d, reply.to).await;
+            self.send_to(&d, reply.to);
         }
     }
 
     /// The one place the server writes a UDP datagram (replies and voice).
-    async fn send_to(&self, d: &[u8], to: SocketAddr) {
+    /// Never waits: with the send buffer full the datagram is dropped and
+    /// counted, so neither the tick nor the receive loop can stall on it.
+    /// Voice is useless late, and every control reply (cookie, `Ready`,
+    /// `Pong`) answers a message the client repeats until it is answered.
+    /// False if it was dropped for a full buffer.
+    fn send_to(&self, d: &[u8], to: SocketAddr) -> bool {
         #[cfg(feature = "test-hooks")]
         if self.hub.hooks().udp_paused() {
-            return;
+            return true;
         }
-        let _ = self.socket.send_to(d, to).await;
+        match self.socket.try_send_to(d, to) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            _ => true,
+        }
     }
 
     /// One bundling round: every frame queued since the last one goes to
@@ -331,23 +363,87 @@ impl VoiceRouter {
                 }
             }
         }
-        self.flush(out).await;
+        self.flush(out);
     }
 
     /// The one place outbound voice datagrams are written (batching goes
     /// here, should it ever be needed).
-    async fn flush(&self, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
+    fn flush(&self, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
+        let mut dropped = 0u64;
         for (addr, d) in out.drain(..) {
-            self.send_to(&d, addr).await;
+            if !self.send_to(&d, addr) {
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            let total = self.dropped.load(Ordering::Relaxed);
+            tracing::debug!("voice udp send buffer full: dropped {dropped} datagrams this tick, {total} in all");
         }
     }
 }
 
-/// Whether a receive error counts towards the back-off. `ConnectionReset`
-/// does not: Windows reports an ICMP port-unreachable for an earlier send
-/// that way, which says nothing about the socket itself.
-fn counts_towards_backoff(kind: std::io::ErrorKind) -> bool {
-    kind != std::io::ErrorKind::ConnectionReset
+/// The voice socket's receive and send buffers are raised to this (best
+/// effort: the OS may cap it, e.g. Linux at `net.core.rmem_max`/`wmem_max`).
+pub const SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Raises the socket's buffers to [`SOCKET_BUFFER_BYTES`] where the OS
+/// allows it and logs what it got. A refusal is not an error.
+pub fn tune_socket(socket: &std::net::UdpSocket) {
+    let s = socket2::SockRef::from(socket);
+    if let Err(e) = s.set_recv_buffer_size(SOCKET_BUFFER_BYTES) {
+        tracing::debug!("voice udp: raising the receive buffer: {e}");
+    }
+    if let Err(e) = s.set_send_buffer_size(SOCKET_BUFFER_BYTES) {
+        tracing::debug!("voice udp: raising the send buffer: {e}");
+    }
+    let got = |r: std::io::Result<usize>| r.map_or_else(|e| format!("unknown ({e})"), |n| n.to_string());
+    tracing::debug!(
+        "voice udp buffers: receive {} bytes, send {} bytes (asked for {SOCKET_BUFFER_BYTES})",
+        got(s.recv_buffer_size()),
+        got(s.send_buffer_size())
+    );
+}
+
+/// `WSAEMSGSIZE`: Windows fails a receive whose datagram was larger than the
+/// buffer (and discards the datagram). No other platform uses this number
+/// as an error code (errno values are far smaller), so it is matched
+/// everywhere, which keeps the rule testable on Linux.
+const WSAEMSGSIZE: i32 = 10040;
+
+/// Whether a receive error counts towards the back-off. Errors caused by
+/// one datagram rather than by the socket do not: `ConnectionReset`
+/// (Windows reports an ICMP port-unreachable for an earlier send that way)
+/// and an oversized datagram (`WSAEMSGSIZE` on Windows; Linux truncates it
+/// silently and the length check drops it).
+fn counts_towards_backoff(e: &std::io::Error) -> bool {
+    e.kind() != std::io::ErrorKind::ConnectionReset && e.raw_os_error() != Some(WSAEMSGSIZE)
+}
+
+/// Watches the voice tasks. One that ends before shutdown was signalled
+/// (returned, panicked or was cancelled) leaves the server without voice:
+/// that is logged as an error and reported through `fatal`, which makes
+/// the process stop. Returns once every task has ended.
+pub(crate) async fn supervise(tasks: Vec<(&'static str, JoinHandle<()>)>, stop: watch::Receiver<bool>, fatal: watch::Sender<Option<String>>) {
+    let mut running: futures::stream::FuturesUnordered<_> = tasks.into_iter().map(|(name, h)| async move { (name, h.await) }).collect();
+    while let Some((name, ended)) = futures::StreamExt::next(&mut running).await {
+        if *stop.borrow() {
+            continue;
+        }
+        let how = match ended {
+            Ok(()) => "ended",
+            Err(e) if e.is_panic() => "panicked",
+            Err(_) => "was cancelled",
+        };
+        let why = format!("the voice {name} task {how} before shutdown");
+        tracing::error!("{why}: stopping the server");
+        fatal.send_if_modified(|f| {
+            let first = f.is_none();
+            if first {
+                *f = Some(why.clone());
+            }
+            first
+        });
+    }
 }
 
 /// Resolves once shutdown has been signalled (or the signal is gone).
@@ -358,8 +454,8 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
 /// Reads the socket until shutdown. Datagrams longer than
 /// `MAX_DATAGRAM_BYTES` are dropped. Receive errors are skipped; after
 /// several in a row the loop pauses briefly, so a persistent error cannot
-/// spin a core. A `ConnectionReset` (an ICMP unreachable for an earlier
-/// send, on Windows) is skipped without counting.
+/// spin a core. Errors that concern one datagram, not the socket (see
+/// [`counts_towards_backoff`]), are skipped without counting.
 pub async fn recv_loop(router: VoiceRouter, stop: watch::Receiver<bool>) {
     let stopped = stopped(stop);
     tokio::pin!(stopped);
@@ -375,7 +471,7 @@ pub async fn recv_loop(router: VoiceRouter, stop: watch::Receiver<bool>) {
                         router.on_datagram(from, &buf[..n]).await;
                     }
                 }
-                Err(e) if !counts_towards_backoff(e.kind()) => {}
+                Err(e) if !counts_towards_backoff(&e) => {}
                 Err(e) => {
                     tracing::debug!("voice udp receive: {e}");
                     errors = errors.saturating_add(1);
@@ -404,9 +500,14 @@ pub async fn tick_loop(router: VoiceRouter, stop: watch::Receiver<bool>) {
     }
 }
 
-/// Starts the receive loop and the tick; both end on shutdown.
-pub fn spawn_tasks(router: VoiceRouter, stop: watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
-    vec![tokio::spawn(recv_loop(router.clone(), stop.clone())), tokio::spawn(tick_loop(router, stop))]
+/// Starts the receive loop and the tick under a supervisor (see
+/// [`supervise`]); the returned task ends once both ended on shutdown.
+pub fn spawn_tasks(router: VoiceRouter, stop: watch::Receiver<bool>, fatal: watch::Sender<Option<String>>) -> JoinHandle<()> {
+    let tasks = vec![
+        ("udp receive", tokio::spawn(recv_loop(router.clone(), stop.clone()))),
+        ("tick", tokio::spawn(tick_loop(router, stop.clone()))),
+    ];
+    tokio::spawn(supervise(tasks, stop, fatal))
 }
 
 #[cfg(test)]
@@ -957,6 +1058,87 @@ mod tests {
         assert!(w.m[1].0.next_binary(100).await.is_none());
     }
 
+    /// Sends a WebSocket `[0x05]` and waits until the server processed it
+    /// (a `Ping` after it is answered in order).
+    async fn ws_unbind(c: &mut TestClient) {
+        c.send_binary(vec![0x05]).await;
+        let req = c.send(ClientMsg::Ping).await;
+        assert_eq!(next_voice(c).await, ServerMsg::Pong { req });
+    }
+
+    #[tokio::test]
+    async fn ws_ping_during_a_cookie_round_does_not_undo_it() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let v1 = w.v1.id.clone();
+        let sa = session(&mut w.m[0].0, &v1).await;
+        let sb = session(&mut w.m[1].0, &v1).await;
+        settle(&mut w.m[1].0).await;
+        let (mut a, mut b) = (VoiceClient::for_run(&run, &sa).await, VoiceClient::for_run(&run, &sb).await);
+        a.probe_until_ready().await;
+        b.probe_until_ready().await;
+
+        // B is on the fallback and re-probes; its periodic WebSocket ping
+        // lands between the Probe and the CookieEcho.
+        tokio::time::sleep(COOKIE_INTERVAL + Duration::from_millis(50)).await;
+        ws_unbind(&mut w.m[1].0).await;
+        b.send(&Body::Probe).await;
+        let (_, cookie) = b.recv_on(&b.sock, 500).await.expect("a cookie");
+        let Some(Body::Cookie(cookie)) = parse_body(&cookie) else { panic!("not a cookie") };
+        ws_unbind(&mut w.m[1].0).await;
+        b.send(&Body::CookieEcho(cookie)).await;
+        let (_, ready) = b.recv_on(&b.sock, 500).await.expect("the echo still confirms the address");
+        assert_eq!(parse_body(&ready), Some(Body::Ready));
+        let f = a.send_frame(1, &payload(1)).await;
+        assert_eq!(b.recv_frames(300).await, vec![(a.index, f)], "voice is back on UDP");
+        assert!(w.m[1].0.next_binary(100).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_frame_replayed_from_another_address_does_not_burn_its_counter() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let v1 = w.v1.id.clone();
+        let sa = session(&mut w.m[0].0, &v1).await;
+        let sb = session(&mut w.m[1].0, &v1).await;
+        let (mut a, mut b) = (VoiceClient::for_run(&run, &sa).await, VoiceClient::for_run(&run, &sb).await);
+        a.probe_until_ready().await;
+        b.probe_until_ready().await;
+
+        // An on-path attacker captured A's frame and races it from elsewhere.
+        let body = frame_body(false, 1, &payload(1));
+        let captured = seal_datagram(&a.c2s, &a.sid, a.ctr, &body);
+        a.ctr += 1;
+        let elsewhere = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        elsewhere.send_to(&captured, a.server).await.unwrap();
+        assert!(b.recv_frames(200).await.is_empty(), "the copy from another address is dropped");
+        a.sock.send_to(&captured, a.server).await.unwrap();
+        assert_eq!(b.recv_frames(300).await, vec![(a.index, body[FRAME_HEAD..].to_vec())], "the original still counts");
+        a.sock.send_to(&captured, a.server).await.unwrap();
+        assert!(b.recv_frames(200).await.is_empty(), "a replay from the confirmed address is still dropped");
+    }
+
+    #[tokio::test]
+    async fn room_frames_are_capped_between_ticks() {
+        let hub = VoiceHub::new(100, 9000);
+        let ch = chan("h", false);
+        let now = Instant::now();
+        let mut n = 0u32;
+        for u in 0..10u8 {
+            let q = Arc::new(VoiceQueue::default());
+            hub.join(&format!("u{u}"), &ch, true, [u + 1; 8], "k".into(), "s".into(), q.clone()).unwrap();
+            for _ in 0..RATE_BURST as u32 {
+                assert!(hub.ws_frame(&format!("u{u}"), &q, frame_body(false, n, &payload(n)), now));
+                n += 1;
+            }
+        }
+        assert!(n as usize > ROOM_FRAMES_MAX, "the test must overflow the room");
+        let rooms = hub.take_tick();
+        let counters: Vec<u32> = rooms[0].frames.iter().map(|(_, b)| parse_inner(&b[FRAME_HEAD..]).unwrap().counter).collect();
+        assert_eq!(counters.len(), ROOM_FRAMES_MAX);
+        assert_eq!(counters, (n - ROOM_FRAMES_MAX as u32..n).collect::<Vec<_>>(), "the oldest went first");
+    }
+
     #[tokio::test]
     async fn ws_ping_without_a_voice_session_is_ignored() {
         let (run, _d) = spawn(None).await;
@@ -1081,11 +1263,51 @@ mod tests {
 
     #[test]
     fn connection_reset_does_not_trigger_the_back_off() {
-        use std::io::ErrorKind;
-        assert!(!counts_towards_backoff(ErrorKind::ConnectionReset), "an ICMP unreachable for an earlier send");
+        use std::io::{Error, ErrorKind};
+        assert!(!counts_towards_backoff(&Error::from(ErrorKind::ConnectionReset)), "an ICMP unreachable for an earlier send");
         for k in [ErrorKind::Other, ErrorKind::PermissionDenied, ErrorKind::WouldBlock, ErrorKind::ConnectionRefused] {
-            assert!(counts_towards_backoff(k), "{k:?}");
+            assert!(counts_towards_backoff(&Error::from(k)), "{k:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_voice_task_that_ends_before_shutdown_is_fatal() {
+        let (_stop, stop_rx) = watch::channel(false);
+        let (fatal, mut fatal_rx) = watch::channel(None);
+        let quiet = tokio::spawn(std::future::pending::<()>());
+        let tasks = vec![("udp receive", tokio::spawn(async {})), ("tick", quiet)];
+        let sup = tokio::spawn(supervise(tasks, stop_rx, fatal));
+        let why = tokio::time::timeout(Duration::from_secs(2), fatal_rx.wait_for(Option::is_some)).await.unwrap().unwrap().clone();
+        assert!(why.unwrap().contains("udp receive"));
+        sup.abort();
+
+        let (_stop, stop_rx) = watch::channel(false);
+        let (fatal, mut fatal_rx) = watch::channel(None);
+        let dying = tokio::spawn(std::future::pending::<()>());
+        dying.abort();
+        tokio::spawn(supervise(vec![("tick", dying)], stop_rx, fatal));
+        let why = tokio::time::timeout(Duration::from_secs(2), fatal_rx.wait_for(Option::is_some)).await.unwrap().unwrap().clone();
+        assert!(why.unwrap().contains("tick"), "a task that did not finish normally counts too");
+    }
+
+    #[tokio::test]
+    async fn voice_tasks_ending_on_shutdown_are_not_fatal() {
+        let (stop, stop_rx) = watch::channel(false);
+        let (fatal, fatal_rx) = watch::channel(None);
+        let mut rx = stop_rx.clone();
+        let task = tokio::spawn(async move {
+            let _ = rx.wait_for(|v| *v).await;
+        });
+        let sup = tokio::spawn(supervise(vec![("tick", task)], stop_rx, fatal));
+        stop.send_replace(true);
+        sup.await.unwrap();
+        assert!(fatal_rx.borrow().is_none());
+    }
+
+    #[test]
+    fn an_oversized_datagram_does_not_trigger_the_back_off() {
+        let msgsize = std::io::Error::from_raw_os_error(WSAEMSGSIZE);
+        assert!(!counts_towards_backoff(&msgsize), "Windows reports a datagram larger than the buffer as an error");
     }
 
     /// The `test-hooks` feature, driven through a real server.

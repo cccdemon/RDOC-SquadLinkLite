@@ -133,9 +133,9 @@ fn serve() -> Result<()> {
         tracing::info!("trusting X-Forwarded-For from loopback and {}", list.join(", "));
     }
     tokio::runtime::Runtime::new().context("starting the async runtime")?.block_on(async {
-        let run = start(cfg).await?;
+        let mut run = start(cfg).await?;
         tracing::info!("listening on {} ({mode})", run.addr);
-        tracing::info!("voice on udp {}", run.voice_addr);
+        tracing::info!("voice on udp {}, clients are told port {}", run.voice_addr, run.voice_public_port);
         tracing::info!("server id: {}", run.server_id);
         if let Some(fp) = &run.cert_sha256 {
             tracing::info!("TLS fingerprint (SHA-256): {fp}");
@@ -143,10 +143,16 @@ fn serve() -> Result<()> {
         if let Some(code) = &run.owner_code {
             tracing::info!("OWNER CODE: {code}");
         }
-        wait_for_shutdown().await;
+        let failed = tokio::select! {
+            _ = wait_for_shutdown() => None,
+            why = run.failed() => Some(why),
+        };
         tracing::info!("shutting down");
         run.shutdown().await;
-        Ok(())
+        match failed {
+            None => Ok(()),
+            Some(why) => Err(anyhow!("{why}")),
+        }
     })
 }
 

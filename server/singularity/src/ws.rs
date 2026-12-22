@@ -29,7 +29,7 @@ use rand::RngCore;
 use singularity_protocol::voice::{kem_sig_payload, parse_body, parse_sid, Body, KEM_CT_LEN, WRAPPED_KEY_LEN};
 use singularity_protocol::{
     is_terminal, login_payload, perm, register_payload, Category, Channel, ChannelKind, ClientFrame, ClientMsg, Member, ServerMsg,
-    VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_NOT_IN_VOICE,
+    VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
     ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER, KEM_PUB_LEN, NONCE_LEN, SIGN_PUB_LEN,
     SINGULARITY_PROTOCOL_VERSION,
 };
@@ -60,6 +60,37 @@ pub const MAX_UNAUTH_CONNS_PER_IP: usize = 8;
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a refused socket waits for the client's close reply.
 const CLOSE_LINGER: Duration = Duration::from_secs(1);
+/// Commands per second an authenticated connection may send, and the burst
+/// it may save up. Every command after `Welcome` counts (voice bodies over
+/// the WebSocket have their own limit). The largest legitimate burst is a
+/// join to a full end-to-end channel: five `VoiceKeys` plus a few others.
+pub const COMMANDS_PER_SEC: f64 = 20.0;
+pub const COMMAND_BURST: f64 = 40.0;
+
+/// Token bucket for [`COMMANDS_PER_SEC`]/[`COMMAND_BURST`].
+pub(crate) struct CommandBucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl CommandBucket {
+    pub(crate) fn new(now: Instant) -> Self {
+        CommandBucket { tokens: COMMAND_BURST, at: now }
+    }
+
+    /// One command's worth; false when the bucket is empty.
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * COMMANDS_PER_SEC).min(COMMAND_BURST);
+        self.at = self.at.max(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 // ------------------------------------------------------------------ gate
 
@@ -544,6 +575,8 @@ pub(crate) struct Session {
     /// This socket's voice bodies (WebSocket fallback): bounded, separate
     /// from `tx`, so voice can be dropped and control messages cannot.
     pub voice_out: Arc<VoiceQueue>,
+    /// The per-connection command rate limit.
+    pub commands: CommandBucket,
 }
 
 impl Session {
@@ -608,6 +641,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
         {
             let _order = st.mutate.lock().await;
             if let Some(out) = st.voice.leave(&user_id) {
+                tracing::debug!(user = %user_id, channel = %out.channel_id, "voice end: {ENDED_SUPERSEDED}");
                 let _ = old.send(ServerMsg::VoiceEnded { reason: ENDED_SUPERSEDED.into() });
                 voice_left(st, &user_id, &out);
             }
@@ -665,7 +699,15 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     if welcomed {
         guard.promote();
         announce(&st.hub, &user_id, conn_id, joined);
-        let mut s = Session { user_id: user_id.clone(), conn_id, ip: ip.to_string(), failures: 0, tx, voice_out: Arc::default() };
+        let mut s = Session {
+            user_id: user_id.clone(),
+            conn_id,
+            ip: ip.to_string(),
+            failures: 0,
+            tx,
+            voice_out: Arc::default(),
+            commands: CommandBucket::new(Instant::now()),
+        };
         run(st, &mut s, &mut sink, &mut stream, &mut rx).await;
         end_voice_on_close(st, &user_id, conn_id).await;
         close(&mut sink, &mut stream).await;
@@ -774,6 +816,11 @@ async fn run(st: &AppState, s: &mut Session, sink: &mut Sink, stream: &mut Strea
                 idle.as_mut().reset(tokio::time::Instant::now() + st.limits.idle_timeout);
                 let flow = match got {
                     Incoming::Text(text) => match serde_json::from_str::<ClientFrame>(&text) {
+                        // Refused, not processed; the connection stays.
+                        Ok(frame) if !s.commands.take(Instant::now()) => {
+                            s.reply(error(Some(frame.req), ERR_LIMIT, "too many commands, slow down"));
+                            Flow::Continue
+                        }
                         Ok(frame) => dispatch(st, s, frame).await,
                         Err(_) => {
                             s.reply(error(None, ERR_INVALID, "malformed frame"));
@@ -835,6 +882,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
             let _order = st.mutate.lock().await;
             match st.voice.leave(&s.user_id) {
                 Some(out) => {
+                    tracing::debug!(user = %s.user_id, channel = %out.channel_id, "voice leave");
                     s.reply(ServerMsg::Ok { req });
                     voice_left(st, &s.user_id, &out);
                 }
@@ -916,7 +964,7 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             match structure(st, ClientMsg::DeleteChannel { id }).await {
                 Ok(events) => {
                     s.reply(ServerMsg::Ok { req });
-                    voice_ended(st, st.voice.drop_channel(&gone), ENDED_CHANNEL_DELETED);
+                    voice_ended(st, &gone, st.voice.drop_channel(&gone), ENDED_CHANNEL_DELETED);
                     for e in &events {
                         st.hub.broadcast(e);
                     }
@@ -1098,22 +1146,23 @@ fn voice_left(st: &AppState, user_id: &str, out: &LeaveOutcome) {
 /// The server took `users` out of voice together (their room is gone, so
 /// there is nobody left to send `VoicePeerLeft` to): `VoiceEnded` to each,
 /// `VoiceState{None}` to everyone. Caller holds `st.mutate`.
-fn voice_ended(st: &AppState, users: Vec<String>, reason: &str) {
+fn voice_ended(st: &AppState, channel_id: &str, users: Vec<String>, reason: &str) {
     for user_id in users {
+        tracing::debug!(user = %user_id, channel = %channel_id, "voice end: {reason}");
         st.hub.send_to(&user_id, ServerMsg::VoiceEnded { reason: reason.into() });
         st.hub.broadcast(&ServerMsg::VoiceState { user_id, state: None });
     }
 }
 
 /// Sends what a secret renewal produced. Caller holds `st.mutate`.
-fn send_renewal(st: &AppState, renewal: Renewal) {
+fn send_renewal(st: &AppState, channel_id: &str, renewal: Renewal) {
     match renewal {
         Renewal::Secret { secret, occupants } => {
             for u in &occupants {
                 st.hub.send_to(u, ServerMsg::VoiceSecret { secret: secret.clone() });
             }
         }
-        Renewal::Reset { removed } => voice_ended(st, removed, ENDED_RESET),
+        Renewal::Reset { removed } => voice_ended(st, channel_id, removed, ENDED_RESET),
     }
 }
 
@@ -1128,6 +1177,7 @@ async fn end_voice_on_close(st: &AppState, user_id: &str, conn_id: ConnId) {
     let _order = st.mutate.lock().await;
     if st.hub.is_current(user_id, conn_id) {
         if let Some(out) = st.voice.leave(user_id) {
+            tracing::debug!(user = %user_id, channel = %out.channel_id, "voice end: connection closed");
             voice_left(st, user_id, &out);
         }
     }
@@ -1187,10 +1237,12 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
         Err(code) => return s.reply(error(Some(req), code, code)),
     };
     if let Some(left) = &out.left {
+        tracing::debug!(user = %s.user_id, channel = %left.channel_id, "voice end: switched channels");
         for u in &left.remaining {
             st.hub.send_to(u, ServerMsg::VoicePeerLeft { user_id: s.user_id.clone() });
         }
     }
+    tracing::debug!(user = %s.user_id, channel = %channel.id, "voice join");
     let others: Vec<String> = out.peers.iter().map(|p| p.user_id.clone()).collect();
     s.reply(ServerMsg::VoiceJoined { req, channel_id: channel.id.clone(), session: out.session, peers: out.peers, secret: out.secret });
     for u in &others {
@@ -1259,13 +1311,13 @@ async fn set_voice_encryption(st: &AppState, s: &Session, req: u32, channel_id: 
     let renewal = st.voice.mode_changed(&channel_id, on);
     // Occupants hear who switched first: `ChannelUpserted` carries no name, and
     // the client applies the mode at whichever of the two arrives first.
-    let changed = ServerMsg::VoiceModeChanged { channel_id, e2e: on, by: s.user_id.clone() };
+    let changed = ServerMsg::VoiceModeChanged { channel_id: channel_id.clone(), e2e: on, by: s.user_id.clone() };
     for u in &occupants {
         st.hub.send_to(u, changed.clone());
     }
     st.hub.broadcast(&ServerMsg::ChannelUpserted { channel });
     if let Some(renewal) = renewal {
-        send_renewal(st, renewal);
+        send_renewal(st, &channel_id, renewal);
     }
 }
 
@@ -1279,8 +1331,8 @@ pub(crate) async fn rotate_secrets(st: &AppState) {
         return;
     }
     let _order = st.mutate.lock().await;
-    for (_, renewal) in st.voice.rotate_due(Instant::now()) {
-        send_renewal(st, renewal);
+    for (channel_id, renewal) in st.voice.rotate_due(Instant::now()) {
+        send_renewal(st, &channel_id, renewal);
     }
 }
 
@@ -1309,7 +1361,10 @@ pub(crate) mod tests {
     use singularity_protocol::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{client_ip, Gate, GateGuard, CLOSE_LINGER, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS, MAX_UNAUTH_CONNS_PER_IP};
+    use super::{
+        client_ip, Gate, GateGuard, CLOSE_LINGER, COMMAND_BURST, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS,
+        MAX_UNAUTH_CONNS_PER_IP,
+    };
     use crate::test_util::*;
     use crate::{start, Limits, Running};
 
@@ -3090,6 +3145,57 @@ pub(crate) mod tests {
         // Not in voice: no key messages either.
         let req = w.o.send(ClientMsg::VoiceKeys { keys: vec![] }).await;
         assert_eq!(err_code(&next_non_event(&mut w.o).await, req), ERR_INVALID);
+    }
+
+    #[tokio::test]
+    async fn commands_beyond_the_burst_get_limit_and_the_connection_stays() {
+        let (run, _d) = spawn(None).await;
+        let (mut a, _) = member(&run, "A").await;
+        settle(&mut a).await;
+        let mut reqs = Vec::new();
+        for _ in 0..60 {
+            reqs.push(a.send(ClientMsg::Ping).await);
+        }
+        let mut limited = 0;
+        for (i, req) in reqs.into_iter().enumerate() {
+            match a.next().await {
+                ServerMsg::Pong { req: r } => assert_eq!(r, req),
+                ServerMsg::Error { req: r, code, .. } => {
+                    assert!(i >= COMMAND_BURST as usize, "command {i} refused within the burst");
+                    assert_eq!((r, code.as_str()), (Some(req), ERR_LIMIT));
+                    limited += 1;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // A few tokens may have come back while the 60 were read.
+        assert!(limited >= 17, "only {limited} of the 20 beyond the burst were refused");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let req = a.send(ClientMsg::Ping).await;
+        assert_eq!(a.next().await, ServerMsg::Pong { req }, "not closed, and usable again");
+    }
+
+    #[tokio::test]
+    async fn a_voice_keys_flood_is_bounded_by_the_command_limit() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let ch = w.v1.id.clone();
+        set_e2e(&mut w.o, &ch, true).await;
+        let b_id = w.m[1].1.clone();
+        joined(voice_join(&mut w.m[0].0, &ch).await);
+        joined(voice_join(&mut w.m[1].0, &ch).await);
+        for (c, _) in &mut w.m {
+            settle(c).await;
+        }
+        let a = &mut w.m[0].0;
+        for _ in 0..200 {
+            a.send(ClientMsg::VoiceKeys { keys: vec![key_out(&b_id, false)] }).await;
+        }
+        let mut relayed = 0;
+        while !w.m[1].0.quiet(300).await {
+            relayed += 1;
+        }
+        assert!((COMMAND_BURST as usize..=COMMAND_BURST as usize + 5).contains(&relayed), "{relayed} key messages reached B");
     }
 
     #[tokio::test]

@@ -152,11 +152,20 @@ Set DATA_KEY=<at least 16 characters>, or ALLOW_PLAINTEXT_DATA=1 for local dev o
 
         let main_port = port("PORT", raw.port, 8443)?;
         let voice_port = port("VOICE_PORT", raw.voice_port, main_port)?;
+        // 0 would bind a random port that no client is told about (direct
+        // construction in tests keeps 0 = "announce the bound port").
+        if voice_port == 0 {
+            bail!("VOICE_PORT must not be 0 (it defaults to PORT): clients could not reach voice");
+        }
+        let voice_public_port = port("VOICE_PUBLIC_PORT", raw.voice_public_port, voice_port)?;
+        if voice_public_port == 0 {
+            bail!("VOICE_PUBLIC_PORT must not be 0");
+        }
         Ok(Config {
             data_dir: set(raw.data_dir).unwrap_or("/data").into(),
             port: main_port,
             voice_port,
-            voice_public_port: port("VOICE_PUBLIC_PORT", raw.voice_public_port, voice_port)?,
+            voice_public_port,
             voice_channel_max: voice_channel_max(raw.voice_channel_max)?,
             tls,
             server_password: set(raw.server_password).map(String::from),
@@ -214,6 +223,19 @@ mod tests {
             let e = Config::from_values(RawEnv { voice_channel_max: Some(bad), ..raw() }).err().unwrap().to_string();
             assert!(e.contains("VOICE_CHANNEL_MAX"), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn zero_voice_ports_from_the_environment_are_errors() {
+        let e = Config::from_values(RawEnv { voice_port: Some("0"), ..raw() }).err().expect("VOICE_PORT=0").to_string();
+        assert!(e.contains("VOICE_PORT"), "{e}");
+        let e = Config::from_values(RawEnv { voice_public_port: Some("0"), ..raw() }).err().expect("VOICE_PUBLIC_PORT=0").to_string();
+        assert!(e.contains("VOICE_PUBLIC_PORT"), "{e}");
+        // VOICE_PORT defaults to PORT: PORT=0 without VOICE_PORT would bind a random voice port.
+        let e = Config::from_values(RawEnv { port: Some("0"), ..raw() }).err().expect("PORT=0 as the voice port").to_string();
+        assert!(e.contains("VOICE_PORT"), "{e}");
+        // An explicit voice port is fine with any PORT.
+        assert!(Config::from_values(RawEnv { port: Some("0"), voice_port: Some("9001"), ..raw() }).is_ok());
     }
 
     #[test]
