@@ -10,7 +10,8 @@ use singularity_protocol::Id;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum VoiceEvent {
-    Joined { channel_id: Id },
+    /// `e2e`: the mode this voice session starts in.
+    Joined { channel_id: Id, e2e: bool },
     Left { reason: String },
     Transport { udp: bool },
     Speaking { user_id: Id, on: bool },

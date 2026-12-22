@@ -46,6 +46,8 @@ pub const MAX_KEYS_PER_MSG: usize = 24;
 /// The Opus bitrate the driver starts with; never emitted.
 pub const INITIAL_BITRATE: u32 = 32_000;
 const SIG_LEN: usize = 64;
+/// Bound on malformed peer announcements remembered (for deduplication).
+const MAX_UNUSABLE: usize = 1024;
 
 /// What the driver must do. Frames are sealed; nothing here is key material.
 #[derive(Debug, Clone, PartialEq)]
@@ -177,8 +179,10 @@ pub struct VoiceCore {
     sid: [u8; 8],
     ring: KeyRing,
     phase: Phase,
-    /// The mode the UI was last told about.
-    announced_e2e: bool,
+    /// Users announced with a malformed session (not in `peers`), and
+    /// whether `KeyMissing{true}` was reported for them. At most
+    /// `MAX_UNUSABLE` are tracked.
+    unusable: HashMap<Id, bool>,
     peers: HashMap<Id, PeerState>,
     by_index: HashMap<u16, Id>,
     rotate_at: Option<Instant>,
@@ -210,7 +214,7 @@ impl VoiceCore {
             me,
             sid,
             phase: Phase::Joining,
-            announced_e2e: channel.e2e,
+            unusable: HashMap::new(),
             peers: HashMap::new(),
             by_index: HashMap::new(),
             rotate_at: None,
@@ -243,11 +247,10 @@ impl VoiceCore {
             return Vec::new();
         }
         self.phase = Phase::Joined;
-        self.announced_e2e = self.ring.mode();
         self.loss_since = now;
-        let mut out = vec![Out::Event(VoiceEvent::Joined { channel_id: self.channel_id.clone() })];
+        let mut out = vec![Out::Event(VoiceEvent::Joined { channel_id: self.channel_id.clone(), e2e: self.ring.mode() })];
         for p in peers {
-            self.admit(p, sign_pub_of, &mut out);
+            self.admit(p, sign_pub_of, now, &mut out);
         }
         if self.ring.mode() {
             let keys = self.ring.rotate_fresh(identity, now);
@@ -277,30 +280,31 @@ impl VoiceCore {
                 self.finish();
                 out.push(Out::Event(VoiceEvent::Left { reason: reason.clone() }));
             }
-            ServerMsg::ChannelUpserted { channel } if channel.id == self.channel_id => {
-                self.apply_mode(identity, channel.e2e, now, &mut out);
+            // A bare channel update can only upgrade: a downgrade needs the
+            // announcing `VoiceModeChanged`, so none happens unannounced.
+            ServerMsg::ChannelUpserted { channel } if channel.id == self.channel_id && channel.e2e => {
+                self.change_mode(identity, true, "", now, &mut out);
+            }
+            ServerMsg::VoiceModeChanged { channel_id, e2e, by } if *channel_id == self.channel_id => {
+                self.change_mode(identity, *e2e, by, now, &mut out);
             }
             _ if self.phase == Phase::Joining => {}
-            ServerMsg::VoiceModeChanged { channel_id, e2e, by } if *channel_id == self.channel_id => {
-                self.apply_mode(identity, *e2e, now, &mut out);
-                if *e2e != self.announced_e2e {
-                    self.announced_e2e = *e2e;
-                    out.push(Out::Event(VoiceEvent::ModeChanged { channel_id: channel_id.clone(), e2e: *e2e, by: by.clone() }));
-                }
-            }
             ServerMsg::VoicePeerJoined { peer } => {
-                let fresh_e2e_peer = self.admit(peer, sign_pub_of, &mut out);
+                let fresh_e2e_peer = self.admit(peer, sign_pub_of, now, &mut out);
                 if fresh_e2e_peer && self.ring.mode() {
                     let keys = self.ring.on_peer_joined(identity, &peer.user_id, now);
                     out.extend(self.chunk(keys));
                 }
             }
             ServerMsg::VoicePeerLeft { user_id } => {
+                if let Some(reported) = self.unusable.remove(user_id) {
+                    if reported {
+                        out.push(Out::Event(VoiceEvent::KeyMissing { user_id: user_id.clone(), missing: false }));
+                    }
+                }
                 if let Some(p) = self.peers.remove(user_id) {
                     self.forget(user_id, p, &mut out);
-                    if self.ring.mode() && self.rotate_at.is_none() {
-                        self.rotate_at = Some(now + REKEY_AFTER_LEAVE);
-                    }
+                    self.departed(now);
                 }
             }
             ServerMsg::VoiceSecret { secret } => self.install_secret(secret, now),
@@ -314,7 +318,9 @@ impl VoiceCore {
                     if let Some(p) = self.peers.get_mut(by) {
                         p.last_answer = Some(now);
                     }
-                    let keys = self.ring.key_for(identity, by, now);
+                    // May start a fresh rotation for everyone: the requester
+                    // may have retired our current generation.
+                    let keys = self.ring.answer_request(identity, by, now);
                     out.extend(self.chunk(keys));
                 }
             }
@@ -435,7 +441,13 @@ impl VoiceCore {
 
     /// Registers a peer from the server's announcement. Returns true for a
     /// new session whose KEM key is properly signed (keys may go to it).
-    fn admit(&mut self, info: &VoicePeerInfo, sign_pub_of: &dyn Fn(&str) -> Option<[u8; 32]>, out: &mut Vec<Out>) -> bool {
+    fn admit(
+        &mut self,
+        info: &VoicePeerInfo,
+        sign_pub_of: &dyn Fn(&str) -> Option<[u8; 32]>,
+        now: Instant,
+        out: &mut Vec<Out>,
+    ) -> bool {
         if info.user_id == self.me {
             return false;
         }
@@ -444,11 +456,20 @@ impl VoiceCore {
             if let Some(old) = self.peers.remove(&info.user_id) {
                 self.forget(&info.user_id, old, out);
             }
-            if self.ring.mode() {
+            let e2e = self.ring.mode();
+            let tracked = self.unusable.len() < MAX_UNUSABLE || self.unusable.contains_key(&info.user_id);
+            let reported = self.unusable.get(&info.user_id).copied().unwrap_or(false);
+            if tracked {
+                self.unusable.insert(info.user_id.clone(), reported || e2e);
+            }
+            if e2e && !reported {
                 out.push(Out::Event(VoiceEvent::KeyMissing { user_id: info.user_id.clone(), missing: true }));
             }
             return false;
         };
+        if self.unusable.remove(&info.user_id) == Some(true) {
+            out.push(Out::Event(VoiceEvent::KeyMissing { user_id: info.user_id.clone(), missing: false }));
+        }
         let kem_pub = B64.decode(&info.kem_pub).ok().filter(|k| k.len() == KEM_PUB_LEN);
         let sig = B64.decode(&info.kem_sig).ok();
         let sign_pub = sign_pub_of(&info.user_id);
@@ -481,10 +502,12 @@ impl VoiceCore {
                 self.forget(&info.user_id, old, out);
             }
         }
-        // An index taken over from a session we did not see leave.
+        // An index taken over from a session we did not see leave: that
+        // user left, with everything a leave means.
         if let Some(prev) = self.by_index.get(&info.index).cloned() {
             if let Some(old) = self.peers.remove(&prev) {
                 self.forget(&prev, old, out);
+                self.departed(now);
             }
         }
         self.ring.add_peer(peer);
@@ -513,16 +536,32 @@ impl VoiceCore {
         }
     }
 
+    /// A peer session left (or lost its index to another user). In E2E
+    /// mode: everyone's current generations start retiring, and our own
+    /// fresh key follows after the debounce.
+    fn departed(&mut self, now: Instant) {
+        if !self.ring.mode() {
+            return;
+        }
+        self.ring.expect_rotation(now);
+        if self.rotate_at.is_none() {
+            self.rotate_at = Some(now + REKEY_AFTER_LEAVE);
+        }
+    }
+
     fn finish(&mut self) {
         self.phase = Phase::Finished;
         self.peers.clear();
         self.by_index.clear();
+        self.unusable.clear();
         self.rotate_at = None;
     }
 
-    /// Switches the ring to the channel's mode if it differs. To E2E: our
-    /// fresh key goes out at once; to standard the server sends a secret.
-    fn apply_mode(&mut self, identity: &Identity, e2e: bool, now: Instant, out: &mut Vec<Out>) {
+    /// Switches the ring to `e2e` if it differs. While joining that is all
+    /// (`Joined` reports the mode); once joined every change is announced
+    /// exactly once (`by` empty if unknown). To E2E: our fresh key goes out
+    /// at once; to standard the server sends a secret.
+    fn change_mode(&mut self, identity: &Identity, e2e: bool, by: &str, now: Instant, out: &mut Vec<Out>) {
         if self.ring.mode() == e2e {
             return;
         }
@@ -530,17 +569,28 @@ impl VoiceCore {
         if self.phase != Phase::Joined {
             return;
         }
+        out.push(Out::Event(VoiceEvent::ModeChanged { channel_id: self.channel_id.clone(), e2e, by: by.into() }));
         self.rotate_at = None;
         for p in self.peers.values_mut() {
             p.reset_missing_timer();
         }
-        if e2e {
-            for (user, p) in &mut self.peers {
-                if !p.e2e_ok && !p.missing_reported {
-                    p.missing_reported = true;
-                    out.push(Out::Event(VoiceEvent::KeyMissing { user_id: user.clone(), missing: true }));
-                }
+        // E2E: whoever cannot get keys is reported; standard: the server
+        // secret covers everyone, so every report is cleared.
+        let missing = |user: &Id, on: bool| Out::Event(VoiceEvent::KeyMissing { user_id: user.clone(), missing: on });
+        for (user, p) in &mut self.peers {
+            let reported = e2e && (p.missing_reported || !p.e2e_ok);
+            if reported != p.missing_reported {
+                p.missing_reported = reported;
+                out.push(missing(user, reported));
             }
+        }
+        for (user, reported) in &mut self.unusable {
+            if *reported != e2e {
+                *reported = e2e;
+                out.push(missing(user, e2e));
+            }
+        }
+        if e2e {
             let keys = self.ring.rotate_fresh(identity, now);
             out.extend(self.chunk(keys));
         }
@@ -706,6 +756,8 @@ mod tests {
         tamper: Vec<Id>,
         drop_frame: Option<Filter>,
         frame_n: HashMap<(Id, Id), u64>,
+        /// Nodes that are never told about a leave.
+        hide_leave_from: Vec<Id>,
     }
 
     impl Net {
@@ -723,6 +775,7 @@ mod tests {
                 tamper: Vec::new(),
                 drop_frame: None,
                 frame_n: HashMap::new(),
+                hide_leave_from: Vec::new(),
             }
         }
 
@@ -789,7 +842,7 @@ mod tests {
         fn leave(&mut self, name: &str) {
             let i = self.i(name);
             self.nodes.remove(i);
-            for n in &mut self.nodes {
+            for n in self.nodes.iter_mut().filter(|n| !self.hide_leave_from.contains(&n.user)) {
                 n.inbox.push_back(ServerMsg::VoicePeerLeft { user_id: name.into() });
             }
             if !self.ch.e2e {
@@ -818,6 +871,24 @@ mod tests {
                 self.reissue();
             }
             self.pump();
+        }
+
+        /// A server message to one node.
+        fn deliver(&mut self, name: &str, msg: ServerMsg) {
+            self.node(name).inbox.push_back(msg);
+            self.pump();
+        }
+
+        /// A server message to every node, delivered together.
+        fn deliver_all(&mut self, msg: ServerMsg) {
+            for n in &mut self.nodes {
+                n.inbox.push_back(msg.clone());
+            }
+            self.pump();
+        }
+
+        fn mode_events(&self, name: &str) -> Vec<VoiceEvent> {
+            self.nodes[self.i(name)].events.iter().filter(|e| matches!(e, VoiceEvent::ModeChanged { .. })).cloned().collect()
         }
 
         fn pump(&mut self) {
@@ -972,6 +1043,15 @@ mod tests {
         format!("{name}#{n}").into_bytes()
     }
 
+    fn frame_epoch(body: &[u8]) -> u32 {
+        let Some(Body::Frame { inner, .. }) = parse_body(body) else { panic!("not a frame") };
+        inner.epoch
+    }
+
+    fn secret_msg(gen: u16) -> ServerMsg {
+        ServerMsg::VoiceSecret { secret: VoiceSecretInfo { epoch: epoch(gen, 0), secret: B64.encode([gen as u8; 32]) } }
+    }
+
     fn frame_is_e2e(body: &[u8]) -> bool {
         let Some(Body::Frame { inner, .. }) = parse_body(body) else { panic!("not a frame") };
         inner.e2e
@@ -982,7 +1062,7 @@ mod tests {
     #[test]
     fn two_cores_talk_in_standard_mode() {
         let mut net = Net::with(false, &["a", "b"]);
-        assert_eq!(net.node("a").events, [VoiceEvent::Joined { channel_id: CH.into() }]);
+        assert_eq!(net.node("a").events, [VoiceEvent::Joined { channel_id: CH.into(), e2e: false }]);
         net.all_hear_all();
         assert!(!frame_is_e2e(&net.speak("a")[0]));
         assert!(net.key_log.is_empty());
@@ -1075,8 +1155,8 @@ mod tests {
         net.all_hear_all();
         net.set_mode(true);
         for n in ["a", "b"] {
-            let changed: Vec<_> = net.node(n).events.iter().filter(|e| matches!(e, VoiceEvent::ModeChanged { .. })).cloned().collect();
-            assert_eq!(changed, [VoiceEvent::ModeChanged { channel_id: CH.into(), e2e: true, by: OP.into() }]);
+            // The server sends `ChannelUpserted` first: it triggers the upgrade.
+            assert_eq!(net.mode_events(n), [VoiceEvent::ModeChanged { channel_id: CH.into(), e2e: true, by: String::new() }]);
         }
         assert!(!net.keys_from("a").is_empty(), "keys sent at once");
         assert!(frame_is_e2e(&net.speak("a")[0]), "the server secret no longer seals");
@@ -1090,8 +1170,72 @@ mod tests {
         net.set_mode(false);
         assert!(!frame_is_e2e(&net.speak("a")[0]));
         net.all_hear_all();
-        let changes = net.node("b").events.iter().filter(|e| matches!(e, VoiceEvent::ModeChanged { .. })).count();
-        assert_eq!(changes, 2);
+        assert_eq!(net.mode_events("b")[1], VoiceEvent::ModeChanged { channel_id: CH.into(), e2e: false, by: OP.into() });
+        assert_eq!(net.mode_events("b").len(), 2);
+    }
+
+    #[test]
+    fn a_bare_channel_upsert_cannot_downgrade() {
+        let mut net = Net::with(true, &["a", "b"]);
+        net.all_hear_all();
+        let e2e_epoch = frame_epoch(&net.speak("a")[0]);
+        net.deliver("a", ServerMsg::ChannelUpserted { channel: channel(false) });
+        net.deliver("a", secret_msg(5));
+        let f = net.speak("a").remove(0);
+        assert!(frame_is_e2e(&f), "still sealed end to end");
+        assert_eq!(frame_epoch(&f), e2e_epoch);
+        assert!(net.mode_events("a").is_empty());
+        net.deliver("a", ServerMsg::VoiceModeChanged { channel_id: CH.into(), e2e: false, by: OP.into() });
+        assert_eq!(net.mode_events("a"), [VoiceEvent::ModeChanged { channel_id: CH.into(), e2e: false, by: OP.into() }]);
+        net.deliver("a", secret_msg(6));
+        let f = net.speak("a").remove(0);
+        assert!(!frame_is_e2e(&f));
+        assert_eq!(frame_epoch(&f), epoch(6, 0));
+        net.deliver("a", ServerMsg::ChannelUpserted { channel: channel(false) });
+        assert_eq!(net.mode_events("a").len(), 1);
+    }
+
+    #[test]
+    fn an_upgrade_by_channel_upsert_is_announced_once() {
+        let mut net = Net::with(false, &["a", "b"]);
+        net.ch.e2e = true;
+        net.deliver_all(ServerMsg::ChannelUpserted { channel: channel(true) });
+        let up = VoiceEvent::ModeChanged { channel_id: CH.into(), e2e: true, by: String::new() };
+        for n in ["a", "b"] {
+            assert_eq!(net.mode_events(n), std::slice::from_ref(&up));
+        }
+        net.deliver_all(ServerMsg::VoiceModeChanged { channel_id: CH.into(), e2e: true, by: OP.into() });
+        for n in ["a", "b"] {
+            assert_eq!(net.mode_events(n), std::slice::from_ref(&up), "the second message is idempotent");
+        }
+        assert!(frame_is_e2e(&net.speak("a")[0]));
+        net.all_hear_all();
+    }
+
+    #[test]
+    fn joined_reports_the_session_mode() {
+        for e2e in [false, true] {
+            let net = Net::with(e2e, &["a"]);
+            assert_eq!(net.nodes[0].events[0], VoiceEvent::Joined { channel_id: CH.into(), e2e });
+        }
+        // Mode messages while joining: an upgrade by either message, a
+        // downgrade only by `VoiceModeChanged`; none is announced separately.
+        let t = Instant::now();
+        let id = Identity::generate();
+        let cases = [
+            (false, ServerMsg::ChannelUpserted { channel: channel(true) }, true),
+            (false, ServerMsg::VoiceModeChanged { channel_id: CH.into(), e2e: true, by: OP.into() }, true),
+            (true, ServerMsg::ChannelUpserted { channel: channel(false) }, true),
+            (true, ServerMsg::VoiceModeChanged { channel_id: CH.into(), e2e: false, by: OP.into() }, false),
+        ];
+        for (start_e2e, msg, want) in cases {
+            let (mut core, join) = VoiceCore::start(&id, "a".into(), &channel(start_e2e), t);
+            let ClientMsg::VoiceJoin { sid, .. } = join else { panic!() };
+            assert!(core.on_server(&id, &msg, &|_| None, t).is_empty());
+            let session = VoiceSession { sid, key_c2s: String::new(), key_s2c: String::new(), udp_port: 0, index: 1 };
+            let out = core.on_joined(&id, &session, &[], None, &|_| None, t);
+            assert_eq!(out, [Out::Event(VoiceEvent::Joined { channel_id: CH.into(), e2e: want })], "{msg:?}");
+        }
     }
 
     #[test]
@@ -1113,6 +1257,74 @@ mod tests {
         let (a, b) = (net.i("a"), net.i("b"));
         assert!(net.nodes[b].plays.iter().any(|(u, _)| u == "a"));
         assert!(net.nodes[a].plays.iter().all(|(u, _)| u != "c"));
+        // Each guard on its own. The ring holds no KEM key for c, so it
+        // cannot wrap one even when asked directly ...
+        let t = net.t;
+        let n = net.node("a");
+        assert!(n.core.ring.key_for(&n.identity, "c", t).is_empty());
+        assert!(!n.core.ring.key_for(&n.identity, "b", t).is_empty());
+        // ... and chunking drops anything addressed to c.
+        let k = |to: &str| VoiceKeyOut { to: to.into(), epoch: 1, kem: None, wrapped: String::new(), sig: String::new() };
+        assert_eq!(n.core.chunk(vec![k("c"), k("b")]), [Out::Control(ClientMsg::VoiceKeys { keys: vec![k("b")] })]);
+    }
+
+    #[test]
+    fn missing_key_reports_are_deduplicated_and_cleared_in_standard_mode() {
+        let mut net = Net::with(true, &["a", "b"]);
+        net.tamper.push("c".into());
+        net.join("c");
+        let malformed = VoicePeerInfo { user_id: "m".into(), index: 77, sid: "not-hex".into(), kem_pub: String::new(), kem_sig: String::new() };
+        for _ in 0..3 {
+            net.deliver("a", ServerMsg::VoicePeerJoined { peer: malformed.clone() });
+        }
+        assert_eq!(net.key_missing("a", "m"), [true]);
+        assert_eq!(net.key_missing("a", "c"), [true]);
+        net.set_mode(false);
+        assert_eq!(net.key_missing("a", "m"), [true, false]);
+        assert_eq!(net.key_missing("a", "c"), [true, false]);
+        net.all_hear_all();
+        // Back to E2E: reported again, once each.
+        net.set_mode(true);
+        assert_eq!(net.key_missing("a", "m"), [true, false, true]);
+        assert_eq!(net.key_missing("a", "c"), [true, false, true]);
+        net.deliver("a", ServerMsg::VoicePeerLeft { user_id: "m".into() });
+        assert_eq!(net.key_missing("a", "m"), [true, false, true, false]);
+    }
+
+    /// a leaves, but c is never told: c keeps sending with the generation
+    /// it had. b's retirement clock (10 s after the leave) must catch that.
+    fn leave_hidden_from_c() -> Net {
+        let mut net = Net::with(true, &["a", "b", "c"]);
+        net.all_hear_all();
+        net.hide_leave_from.push("c".into());
+        net.leave("a");
+        net.run(ms(9000), &["c"]);
+        assert!(net.key_missing("b", "c").is_empty());
+        let heard = net.node("b").plays.iter().filter(|(u, o)| u == "c" && o.is_some()).count();
+        assert!(heard > 400, "b still hears c before the clock runs out ({heard})");
+        net
+    }
+
+    #[test]
+    fn a_leave_starts_the_retirement_clock() {
+        let mut net = leave_hidden_from_c();
+        // The answer is withheld, so the missing state stays visible.
+        net.swallow = Some(("c".into(), "b".into()));
+        net.run(ms(4500), &["c"]);
+        assert_eq!(net.key_missing("b", "c"), [true]);
+        assert!(net.node("b").controls.contains(&ClientMsg::VoiceKeyRequest { from: "c".into() }));
+    }
+
+    #[test]
+    fn a_key_request_is_answered_with_answer_request() {
+        let mut net = leave_hidden_from_c();
+        net.key_log.clear();
+        net.run(ms(5500), &["c"]);
+        assert_eq!(net.key_missing("b", "c"), [true, false]);
+        // b retired c's generation 1: only a fresh generation could heal it.
+        assert!(net.keys_from("c").iter().flat_map(|m| m.iter()).any(|k| k.to == "b" && gen_of(k.epoch) == 2));
+        let said = payload("c", net.node("c").said);
+        assert!(net.heard("b", "c", &said));
     }
 
     #[test]
@@ -1296,23 +1508,38 @@ mod tests {
         }
         net.run(ms(4000), &[]);
         assert!(net.node("b").events.iter().all(|e| matches!(e, VoiceEvent::Joined { .. } | VoiceEvent::Speaking { .. })));
-        // Malformed or foreign key messages, in E2E mode.
-        let mut net = Net::with(true, &["a", "b"]);
-        let (t, sign_pubs) = (net.t, net.sign_pubs.clone());
+        // Malformed or foreign messages, in E2E mode. a's key to b is held
+        // back so that b's state shows whether anything was taken.
+        let mut net = Net::with(true, &["a"]);
+        net.swallow = Some(("a".into(), "b".into()));
+        net.join("b");
+        net.swallow = None;
+        // A leave of someone who was never a peer schedules no rotation.
+        let sent = net.keys_from("b").len();
+        net.deliver("b", ServerMsg::VoicePeerLeft { user_id: "x".into() });
+        net.run(ms(3000), &[]);
+        assert_eq!(net.keys_from("b").len(), sent, "no rotation");
+        // Another channel's mode messages change nothing.
+        net.deliver("b", ServerMsg::VoiceModeChanged { channel_id: "other".into(), e2e: false, by: OP.into() });
+        net.deliver("b", ServerMsg::ChannelUpserted { channel: Channel { id: "other".into(), ..channel(false) } });
+        assert!(frame_is_e2e(&net.speak("b")[0]));
+        assert!(net.mode_events("b").is_empty());
+        // Malformed keys are not taken: a stays unheard.
         let good = net.keys_from("a")[0][0].clone();
+        assert_eq!(good.to, "b");
         let bad = [
             ServerMsg::VoiceKey { from: "a".into(), epoch: good.epoch, kem: Some("!!".into()), wrapped: good.wrapped.clone(), sig: good.sig.clone() },
-            ServerMsg::VoiceKey { from: "a".into(), epoch: good.epoch, kem: None, wrapped: B64.encode([0u8; 47]), sig: good.sig.clone() },
-            ServerMsg::VoiceKey { from: "a".into(), epoch: good.epoch, kem: None, wrapped: good.wrapped.clone(), sig: B64.encode([0u8; 63]) },
+            ServerMsg::VoiceKey { from: "a".into(), epoch: good.epoch, kem: good.kem.clone(), wrapped: B64.encode([0u8; 47]), sig: good.sig.clone() },
+            ServerMsg::VoiceKey { from: "a".into(), epoch: good.epoch, kem: good.kem.clone(), wrapped: good.wrapped.clone(), sig: B64.encode([0u8; 63]) },
             ServerMsg::VoiceKey { from: "x".into(), epoch: good.epoch, kem: good.kem.clone(), wrapped: good.wrapped.clone(), sig: good.sig.clone() },
-            ServerMsg::VoicePeerLeft { user_id: "x".into() },
-            ServerMsg::VoiceModeChanged { channel_id: "other".into(), e2e: false, by: OP.into() },
-            ServerMsg::ChannelUpserted { channel: Channel { id: "other".into(), ..channel(false) } },
         ];
-        for m in &bad {
-            let n = net.node("b");
-            assert!(n.core.on_server(&n.identity, m, &|u| sign_pubs.get(u).copied(), t).is_empty(), "{m:?}");
+        for m in bad {
+            net.deliver("b", m);
         }
+        net.speak("a");
+        assert!(!net.node("b").plays.iter().any(|(u, _)| u == "a"));
+        // The genuine message is.
+        net.deliver("b", ServerMsg::VoiceKey { from: "a".into(), epoch: good.epoch, kem: good.kem, wrapped: good.wrapped, sig: good.sig });
         net.all_hear_all();
     }
 
@@ -1327,15 +1554,19 @@ mod tests {
         assert!(core.on_opus(b"x", t).is_empty(), "not joined yet");
         let session = VoiceSession { sid, key_c2s: String::new(), key_s2c: String::new(), udp_port: 0, index: 1 };
         let out = core.on_joined(&id, &session, &[], None, &|_| None, t);
-        assert_eq!(out, [Out::Event(VoiceEvent::Joined { channel_id: CH.into() })]);
+        assert_eq!(out, [Out::Event(VoiceEvent::Joined { channel_id: CH.into(), e2e: false })]);
         assert!(core.on_opus(b"x", t).is_empty(), "no server secret yet");
         let secret = VoiceSecretInfo { epoch: epoch(1, 0), secret: B64.encode([1u8; 32]) };
         assert!(core.on_server(&id, &ServerMsg::VoiceSecret { secret }, &|_| None, t).is_empty());
         let out = core.on_opus(b"x", t);
-        assert!(matches!(out.as_slice(), [Out::Frame(b)] if !frame_is_e2e(b)));
-        // A secret of the wrong length is ignored.
+        assert!(matches!(out.as_slice(), [Out::Frame(b)] if !frame_is_e2e(b) && frame_epoch(b) == epoch(1, 0)));
+        // A secret of the wrong length is ignored: still sealing with epoch 1.
         let bad = VoiceSecretInfo { epoch: epoch(2, 0), secret: B64.encode([1u8; 31]) };
-        assert!(core.on_server(&id, &ServerMsg::VoiceSecret { secret: bad }, &|_| None, t).is_empty());
+        core.on_server(&id, &ServerMsg::VoiceSecret { secret: bad }, &|_| None, t);
+        assert!(matches!(core.on_opus(b"x", t).as_slice(), [Out::Frame(b)] if frame_epoch(b) == epoch(1, 0)));
+        let good = VoiceSecretInfo { epoch: epoch(2, 0), secret: B64.encode([1u8; 32]) };
+        core.on_server(&id, &ServerMsg::VoiceSecret { secret: good }, &|_| None, t);
+        assert!(matches!(core.on_opus(b"x", t).as_slice(), [Out::Frame(b)] if frame_epoch(b) == epoch(2, 0)));
     }
 
     #[test]

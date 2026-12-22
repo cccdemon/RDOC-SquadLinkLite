@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 const REORDER_WINDOW: Duration = Duration::from_millis(60);
 /// Held out-of-order frames that force a gap to be released.
 const MAX_HELD: usize = 3;
-/// A seq further than this from the expected one resyncs instead of reporting losses.
+/// A seq further than this ahead of the expected one resyncs instead of reporting losses.
 const RESYNC_DISTANCE: u64 = 50;
 /// Upper bound of `Lost` entries reported for a single gap.
 const MAX_LOST_PER_GAP: u64 = 3;
@@ -27,6 +27,8 @@ pub struct Jitter {
     /// Arrival time of the oldest held frame (start of the gap).
     since: Option<Instant>,
     ready: Vec<Popped>,
+    /// Seq `u64::MAX` was played: nothing can follow it.
+    closed: bool,
 }
 
 impl Jitter {
@@ -34,33 +36,29 @@ impl Jitter {
         Self::default()
     }
 
+    /// A frame below the expected seq (late or repeated) is always dropped:
+    /// a stream's counter never restarts (the caller opens a new `Jitter`
+    /// per key).
     pub fn push(&mut self, seq: u64, opus: Vec<u8>, now: Instant) {
+        if self.closed {
+            return;
+        }
         let Some(next) = self.next else {
-            self.ready.push(Popped::Frame(opus));
-            self.next = Some(seq.saturating_add(1));
+            self.play(seq, opus);
             return;
         };
         if seq < next {
-            if next - seq > RESYNC_DISTANCE {
-                // Sender restarted its numbering.
-                self.held.clear();
-                self.since = None;
-                self.ready.push(Popped::Frame(opus));
-                self.next = Some(seq.saturating_add(1));
-            }
             return; // late or duplicate
         }
         if seq - next > RESYNC_DISTANCE {
             self.flush_held();
             let lost = (seq - next).min(MAX_LOST_PER_GAP);
             self.ready.extend((0..lost).map(|_| Popped::Lost));
-            self.ready.push(Popped::Frame(opus));
-            self.next = Some(seq.saturating_add(1));
+            self.play(seq, opus);
             return;
         }
         if seq == next {
-            self.ready.push(Popped::Frame(opus));
-            self.next = Some(seq.saturating_add(1));
+            self.play(seq, opus);
             self.drain_contiguous();
             if self.held.is_empty() {
                 self.since = None;
@@ -89,15 +87,28 @@ impl Jitter {
         std::mem::take(&mut self.ready)
     }
 
+    /// Plays `seq` and expects the one after it; after `u64::MAX` the
+    /// stream is closed.
+    fn play(&mut self, seq: u64, opus: Vec<u8>) {
+        self.ready.push(Popped::Frame(opus));
+        match seq.checked_add(1) {
+            Some(n) => self.next = Some(n),
+            None => {
+                self.closed = true;
+                self.held.clear();
+                self.since = None;
+            }
+        }
+    }
+
     /// Plays the contiguous run of held frames starting at `next`.
     fn drain_contiguous(&mut self) {
         while let (Some(next), Some((s, _))) = (self.next, self.held.first()) {
-            if *s != next {
+            if *s != next || self.closed {
                 break;
             }
             let (s, f) = self.held.remove(0);
-            self.ready.push(Popped::Frame(f));
-            self.next = Some(s.saturating_add(1));
+            self.play(s, f);
         }
     }
 
@@ -212,29 +223,43 @@ mod tests {
     }
 
     #[test]
-    fn a_backwards_restart_resyncs() {
+    fn a_far_backwards_frame_is_dropped_and_the_stream_continues() {
         let t = Instant::now();
         let mut j = Jitter::new();
         j.push(1000, f(1), t);
         j.push(1001, f(2), t);
         j.push(0, f(7), t);
         j.push(1, f(8), t);
-        assert_eq!(j.pop(t), vec![fr(1), fr(2), fr(7), fr(8)]);
+        j.push(1002, f(3), t);
+        assert_eq!(j.pop(t), vec![fr(1), fr(2), fr(3)]);
     }
 
     #[test]
     fn no_overflow_near_the_end_of_the_range() {
         let t = Instant::now();
+        let later = t + Duration::from_secs(1);
         let mut j = Jitter::new();
         j.push(u64::MAX - 2, f(1), t);
         j.push(u64::MAX, f(3), t);
         j.push(u64::MAX - 1, f(2), t);
+        assert_eq!(j.pop(t), vec![fr(1), fr(2), fr(3)]);
+        // Nothing follows u64::MAX: neither a repeat nor a wrapped seq.
         j.push(u64::MAX, f(3), t);
         j.push(0, f(4), t);
-        let _ = j.pop(t + Duration::from_secs(1));
+        assert!(j.pop(later).is_empty());
         let mut k = Jitter::new();
         k.push(0, f(0), t);
         k.push(u64::MAX, f(1), t);
-        let _ = k.pop(t + Duration::from_secs(1));
+        assert_eq!(k.pop(t), vec![fr(0), Popped::Lost, Popped::Lost, Popped::Lost, fr(1)]);
+        k.push(u64::MAX, f(1), t);
+        assert!(k.pop(later).is_empty());
+        // Held up to the end: the gap before u64::MAX is released in time.
+        let mut h = Jitter::new();
+        h.push(u64::MAX - 3, f(0), t);
+        h.push(u64::MAX, f(3), t);
+        assert_eq!(h.pop(t), vec![fr(0)]);
+        assert_eq!(h.pop(later), vec![Popped::Lost, Popped::Lost, fr(3)]);
+        h.push(u64::MAX, f(3), later);
+        assert!(h.pop(later).is_empty());
     }
 }
