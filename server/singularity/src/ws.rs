@@ -37,7 +37,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::codes::password_matches;
 use crate::db::Db;
-use crate::hub::{ConnId, Hub};
+use crate::hub::{outbox, ConnId, Hub, Inbox, Outbox};
 use crate::store::{self, ServerMeta, StoreError};
 use crate::throttle::{Throttle, CONN_MAX_FAILURES};
 use crate::voice::{LeaveOutcome, Perms, Renewal, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
@@ -206,6 +206,8 @@ pub(crate) struct Hooks {
     pub before_leave: Pause,
     /// In the authenticated loop, before a batch of voice bodies is written.
     pub before_voice_send: Pause,
+    /// In the authenticated loop, before a reply or event is written.
+    pub before_event_send: Pause,
 }
 
 #[cfg(test)]
@@ -581,7 +583,7 @@ pub(crate) struct Session {
     pub failures: u32,
     /// This socket's outbound channel: replies go here so they keep their
     /// order relative to events the hub pushes.
-    pub tx: mpsc::UnboundedSender<ServerMsg>,
+    pub tx: Outbox,
     /// This socket's voice bodies (WebSocket fallback): bounded, separate
     /// from `tx`, so voice can be dropped and control messages cannot.
     pub voice_out: Arc<VoiceQueue>,
@@ -591,7 +593,7 @@ pub(crate) struct Session {
 
 impl Session {
     fn reply(&self, msg: ServerMsg) {
-        let _ = self.tx.send(msg);
+        self.tx.send(msg);
     }
 
     /// The error reply for a failed store call. A database failure is logged
@@ -642,7 +644,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     };
     #[cfg(test)]
     Hooks::pass(&st.hooks.before_attach).await;
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = outbox(st.limits.conn_queue_max);
     let (conn_id, old) = st.hub.attach(&user_id, tx.clone());
     if let Some(old) = old {
         // Always under `mutate`: the old connection may be inside a
@@ -652,11 +654,11 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
             let _order = st.mutate.lock().await;
             if let Some(out) = st.voice.leave(&user_id) {
                 tracing::debug!(user = %user_id, channel = %out.channel_id, "voice end: {ENDED_SUPERSEDED}");
-                let _ = old.send(ServerMsg::VoiceEnded { reason: ENDED_SUPERSEDED.into() });
+                old.send(ServerMsg::VoiceEnded { reason: ENDED_SUPERSEDED.into() });
                 voice_left(st, &user_id, &out);
             }
         }
-        let _ = old.send(error(None, ERR_SUPERSEDED, "signed in from another connection"));
+        old.send(error(None, ERR_SUPERSEDED, "signed in from another connection"));
     }
 
     // `attach` MUST come before the snapshot: every presence change of
@@ -798,17 +800,27 @@ fn voice_in(st: &AppState, s: &Session, body: Vec<u8>) -> Flow {
 }
 
 /// The authenticated loop. Returns when the socket should be closed.
-async fn run(st: &AppState, s: &mut Session, sink: &mut Sink, stream: &mut Stream, rx: &mut mpsc::UnboundedReceiver<ServerMsg>) {
+async fn run(st: &AppState, s: &mut Session, sink: &mut Sink, stream: &mut Stream, rx: &mut Inbox) {
     let mut stop = st.shutdown.clone();
     let idle = tokio::time::sleep(st.limits.idle_timeout);
     tokio::pin!(idle);
     let voice_out = s.voice_out.clone();
+    let overflow = rx.overflow();
     let flush = loop {
         tokio::select! {
             _ = stopped(&mut stop) => break false,
+            // The client does not read fast enough and its queue is full:
+            // events were dropped, so its view is broken. Closing makes it
+            // reconnect and start from a fresh snapshot.
+            _ = overflow.overflowed() => {
+                tracing::warn!(user = %s.user_id, "closing a connection that fell {} messages behind", st.limits.conn_queue_max);
+                break false;
+            }
             out = rx.recv() => {
                 // `s.tx` keeps the channel open, so None cannot happen.
                 let Some(msg) = out else { break false };
+                #[cfg(test)]
+                Hooks::pass(&st.hooks.before_event_send).await;
                 if !send(sink, &msg).await || is_terminal_error(&msg) {
                     break false;
                 }
@@ -1731,7 +1743,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn silent_socket_is_dropped_after_the_handshake_timeout() {
-        let (run, _d) = spawn_with(Limits { handshake_timeout: Duration::from_millis(300), idle_timeout: IDLE_TIMEOUT }).await;
+        let (run, _d) = spawn_with(Limits { handshake_timeout: Duration::from_millis(300), ..Limits::default() }).await;
         let t = std::time::Instant::now();
         let mut c = connect(&run).await;
         c.expect_closed().await;
@@ -1744,7 +1756,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn idle_authenticated_socket_is_closed() {
-        let (run, _d) = spawn_with(Limits { handshake_timeout: HANDSHAKE_TIMEOUT, idle_timeout: Duration::from_millis(400) }).await;
+        let (run, _d) = spawn_with(Limits { idle_timeout: Duration::from_millis(400), ..Limits::default() }).await;
         let (mut a, _) = member(&run, "A").await;
         // Frames keep it alive past the idle timeout.
         for _ in 0..3 {
@@ -2050,6 +2062,36 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         };
         ch
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_does_not_read_is_closed_and_the_others_go_on() {
+        let (run, _d) = spawn_with(Limits { conn_queue_max: 4, ..Limits::default() }).await;
+        let (mut o, _oid, mut m, mid) = owner_and_member(&run).await;
+        // The member's writer stalls on its next message, as on a socket
+        // whose peer has stopped reading. Only its own task has one to write.
+        let (reached, go) = super::Hooks::arm(&run.hooks.before_event_send);
+        m.send(ClientMsg::Ping).await;
+        reached.await.unwrap();
+        // More events than its queue holds. The owner gets every one of them.
+        for n in 0..8 {
+            let name = format!("Basis {n}");
+            let req = o.send(ClientMsg::SetServerName { name: name.clone() }).await;
+            ok(&mut o, req).await;
+            assert_eq!(o.next().await, ServerMsg::ServerRenamed { name });
+        }
+        go.send(()).unwrap();
+        // The member is closed with at most what was queued before the
+        // overflow, and the others see it go offline.
+        let mut got = 0;
+        while m.next_opt().await.is_some() {
+            got += 1;
+        }
+        assert!((1..=5).contains(&got), "the stalled message and at most a full queue, got {got}");
+        assert_eq!(o.next().await, ServerMsg::Presence { user_id: mid.clone(), online: false });
+        // The owner's connection is unharmed.
+        let req = o.send(ClientMsg::Ping).await;
+        assert_eq!(o.next().await, ServerMsg::Pong { req });
     }
 
     #[tokio::test]

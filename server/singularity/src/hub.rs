@@ -3,16 +3,120 @@
 //! Every method takes the lock briefly and never across an `.await`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use singularity_protocol::{Member, ServerMsg, ERR_LEFT};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 /// Identifies one connection, so a superseded connection's cleanup cannot
 /// remove its successor.
 pub type ConnId = u64;
 
-type Tx = mpsc::UnboundedSender<ServerMsg>;
+/// How many replies and events may wait for one connection's socket. Far
+/// above anything a reading client builds up (a mass rejoin of a full
+/// server included); a connection that falls this far behind is closed and
+/// gets a fresh snapshot when it reconnects.
+pub const CONN_QUEUE_MAX: usize = 8192;
+
+struct Backlog {
+    max: usize,
+    queued: AtomicUsize,
+    over: AtomicBool,
+    wake: Notify,
+}
+
+/// The sending side of a connection's queue of replies and events. Sending
+/// never waits (it happens under the hub lock): when the queue is full the
+/// connection is marked overflowed, which its task notices and closes on,
+/// and everything sent from then on is dropped.
+#[derive(Clone)]
+pub struct Outbox {
+    tx: mpsc::UnboundedSender<ServerMsg>,
+    backlog: Arc<Backlog>,
+}
+
+/// The receiving side, owned by the connection's task.
+pub struct Inbox {
+    rx: mpsc::UnboundedReceiver<ServerMsg>,
+    backlog: Arc<Backlog>,
+}
+
+/// Resolves when a connection's queue has overflowed. One waiter at a time.
+pub struct Overflow(Arc<Backlog>);
+
+impl Overflow {
+    pub async fn overflowed(&self) {
+        while !self.0.over.load(Ordering::Acquire) {
+            self.0.wake.notified().await;
+        }
+    }
+}
+
+/// A connection's queue holding at most `max` messages.
+pub fn outbox(max: usize) -> (Outbox, Inbox) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let backlog = Arc::new(Backlog { max, queued: AtomicUsize::new(0), over: AtomicBool::new(false), wake: Notify::new() });
+    (Outbox { tx, backlog: backlog.clone() }, Inbox { rx, backlog })
+}
+
+impl Outbox {
+    /// Queues `msg`; false if it was dropped (overflowed, or the connection
+    /// is gone).
+    pub fn send(&self, msg: ServerMsg) -> bool {
+        let b = &self.backlog;
+        if b.over.load(Ordering::Acquire) {
+            return false;
+        }
+        if b.queued.fetch_add(1, Ordering::AcqRel) >= b.max {
+            b.queued.fetch_sub(1, Ordering::AcqRel);
+            b.over.store(true, Ordering::Release);
+            b.wake.notify_one();
+            return false;
+        }
+        if self.tx.send(msg).is_err() {
+            b.queued.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+}
+
+impl Inbox {
+    pub async fn recv(&mut self) -> Option<ServerMsg> {
+        let msg = self.rx.recv().await;
+        if msg.is_some() {
+            self.backlog.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        msg
+    }
+
+    pub fn try_recv(&mut self) -> Result<ServerMsg, mpsc::error::TryRecvError> {
+        let msg = self.rx.try_recv();
+        if msg.is_ok() {
+            self.backlog.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        msg
+    }
+
+    /// Whether the queue overflowed: the connection must be closed.
+    pub fn is_over(&self) -> bool {
+        self.backlog.over.load(Ordering::Acquire)
+    }
+
+    /// A handle to wait for the overflow while the inbox itself is read.
+    pub fn overflow(&self) -> Overflow {
+        Overflow(self.backlog.clone())
+    }
+
+    /// Messages waiting right now.
+    #[cfg(test)]
+    pub fn queued(&self) -> usize {
+        self.backlog.queued.load(Ordering::Acquire)
+    }
+}
+
+type Tx = Outbox;
 
 struct Entry {
     id: ConnId,
@@ -36,7 +140,7 @@ impl Inner {
     fn send_except(&self, user_id: &str, msg: &ServerMsg) {
         for (uid, e) in &self.conns {
             if uid != user_id {
-                let _ = e.tx.send(msg.clone());
+                e.tx.send(msg.clone());
             }
         }
     }
@@ -129,7 +233,7 @@ impl Hub {
         member.online = g.online(&member.user_id);
         let msg = ServerMsg::MemberUpserted { member };
         for e in g.conns.values() {
-            let _ = e.tx.send(msg.clone());
+            e.tx.send(msg.clone());
         }
     }
 
@@ -145,7 +249,7 @@ impl Hub {
         let mut g = self.inner.lock().unwrap();
         if let Some(e) = g.conns.remove(user_id) {
             if e.id != own {
-                let _ = e.tx.send(ServerMsg::Error { req: None, code: ERR_LEFT.to_string(), text: "left the server".to_string() });
+                e.tx.send(ServerMsg::Error { req: None, code: ERR_LEFT.to_string(), text: "left the server".to_string() });
             }
         }
         g.send_except(user_id, &ServerMsg::MemberLeft { user_id: user_id.to_string() });
@@ -190,7 +294,7 @@ impl Hub {
     /// To every attached connection.
     pub fn broadcast(&self, msg: &ServerMsg) {
         for e in self.inner.lock().unwrap().conns.values() {
-            let _ = e.tx.send(msg.clone());
+            e.tx.send(msg.clone());
         }
     }
 
@@ -201,7 +305,7 @@ impl Hub {
 
     pub fn send_to(&self, user_id: &str, msg: ServerMsg) {
         if let Some(e) = self.inner.lock().unwrap().conns.get(user_id) {
-            let _ = e.tx.send(msg);
+            e.tx.send(msg);
         }
     }
 }
@@ -210,8 +314,52 @@ impl Hub {
 mod tests {
     use super::*;
 
-    fn chan() -> (mpsc::UnboundedSender<ServerMsg>, mpsc::UnboundedReceiver<ServerMsg>) {
-        mpsc::unbounded_channel()
+    fn chan() -> (Outbox, Inbox) {
+        outbox(CONN_QUEUE_MAX)
+    }
+
+    #[test]
+    fn a_full_queue_overflows_instead_of_growing() {
+        let hub = Hub::new();
+        let (slow, mut slow_rx) = outbox(3);
+        let (fast, mut fast_rx) = chan();
+        let (slow_id, _) = hub.attach("slow", slow);
+        hub.attach("fast", fast);
+        let event = |n: u32| ServerMsg::Ok { req: n };
+        for n in 0..10 {
+            hub.broadcast(&event(n));
+            // The reader that keeps up is not affected by the one that does not.
+            assert_eq!(fast_rx.try_recv().unwrap(), event(n));
+        }
+        assert!(slow_rx.is_over());
+        assert_eq!(slow_rx.queued(), 3, "the backlog stops at the limit");
+        // What was queued before the overflow is still there, nothing after it.
+        for n in 0..3 {
+            assert_eq!(slow_rx.try_recv().unwrap(), event(n));
+        }
+        assert!(slow_rx.try_recv().is_err());
+        // Draining does not revive it: the connection is to be closed.
+        hub.broadcast(&event(99));
+        assert!(slow_rx.try_recv().is_err() && slow_rx.is_over());
+        assert_eq!(fast_rx.try_recv().unwrap(), event(99));
+        // Its task closes it through the normal path.
+        assert!(hub.detach_offline("slow", slow_id));
+        assert!(!hub.is_attached("slow"));
+    }
+
+    #[tokio::test]
+    async fn overflow_wakes_the_connection_task() {
+        let (tx, rx) = outbox(1);
+        let waiter = tokio::spawn(async move {
+            rx.overflow().overflowed().await;
+            rx.queued()
+        });
+        tokio::task::yield_now().await;
+        assert!(tx.send(ServerMsg::Ok { req: 1 }));
+        assert!(!tx.send(ServerMsg::Ok { req: 2 }));
+        assert!(!tx.send(ServerMsg::Ok { req: 3 }), "dropped from then on");
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.expect("woken").unwrap();
+        assert_eq!(queued, 1);
     }
 
     #[test]
@@ -225,7 +373,7 @@ mod tests {
         assert!(!hub.is_online("a"), "online for others only once announced");
         let (_id2, old) = hub.attach("a", tx2);
         let old = old.expect("first sender is handed back");
-        old.send(ServerMsg::Pong { req: 9 }).unwrap();
+        assert!(old.send(ServerMsg::Pong { req: 9 }));
         assert_eq!(rx1.try_recv().unwrap(), ServerMsg::Pong { req: 9 });
     }
 
@@ -314,7 +462,7 @@ mod tests {
         Member { user_id: id.into(), name: id.into(), sign_pub: String::new(), kem_pub: String::new(), online: false, roles: vec![] }
     }
 
-    fn upserted_online(rx: &mut mpsc::UnboundedReceiver<ServerMsg>) -> bool {
+    fn upserted_online(rx: &mut Inbox) -> bool {
         match rx.try_recv().unwrap() {
             ServerMsg::MemberUpserted { member } => member.online,
             other => panic!("expected MemberUpserted, got {other:?}"),
@@ -376,7 +524,7 @@ mod tests {
     }
 
     /// Folds what a watcher received into its view of `user`'s presence.
-    fn view(rx: &mut mpsc::UnboundedReceiver<ServerMsg>, user: &str) -> Option<bool> {
+    fn view(rx: &mut Inbox, user: &str) -> Option<bool> {
         let mut seen = None;
         while let Ok(m) = rx.try_recv() {
             match m {
@@ -435,8 +583,8 @@ mod tests {
     #[test]
     fn broadcast_member_reports_only_announced_presence_and_reaches_everyone() {
         let hub = Hub::new();
-        let (tx_w, mut w) = mpsc::unbounded_channel();
-        let (tx_a, mut a_rx) = mpsc::unbounded_channel();
+        let (tx_w, mut w) = chan();
+        let (tx_a, mut a_rx) = chan();
         hub.attach("w", tx_w);
         let (a1, _) = hub.attach("a", tx_a);
         let member = |online| Member { user_id: "a".into(), name: "A".into(), sign_pub: String::new(), kem_pub: String::new(), online, roles: vec![] };
@@ -464,8 +612,8 @@ mod tests {
     #[test]
     fn member_left_is_not_followed_by_offline_presence() {
         let hub = Hub::new();
-        let (tx_w, mut w) = mpsc::unbounded_channel();
-        let (tx_a, mut a_rx) = mpsc::unbounded_channel();
+        let (tx_w, mut w) = chan();
+        let (tx_a, mut a_rx) = chan();
         let (wid, _) = hub.attach("w", tx_w);
         let (a, _) = hub.attach("a", tx_a);
         hub.announce("w", wid, &ServerMsg::Pong { req: 0 });
