@@ -3,13 +3,19 @@
 // then "+". The Mesh tab is the unchanged app; it stays mounted (hidden) while
 // another tab is open, so nothing in it resets, and it works in every vault
 // state.
+//
+// Funk (server voice) is run from here: entering a channel (with the "leave
+// the mesh room first?" question), the "Im Funk" bar under every tab, and the
+// mute/deafen state sent to the server. Funk and a mesh room exclude each
+// other; the shell refuses the second one, the questions here just ask first.
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { errorText, tabMark, type ServerLink, type ServerView as View } from "../lib/singularity";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { errorText, funkEndsTransmit, tabMark, type Funk, type ServerLink, type ServerView as View } from "../lib/singularity";
 import { AddServerDialog } from "./AddServerDialog";
+import { FunkBar, readPeerVol, storePeerVol } from "./FunkBar";
 import { VaultDialog } from "./VaultDialog";
 import { ServerView } from "./ServerView";
-import { asCode } from "./common";
+import { ErrorLine, Modal, asCode, isBusy, useAlive } from "./common";
 import { useSingularity } from "./useSingularity";
 import "./singularity.css";
 
@@ -33,8 +39,32 @@ function sortedViews(views: Record<string, View>): View[] {
   );
 }
 
+/** What the shell needs of App's audio state (App owns mute, deafen and
+ *  the transmit intent for the mesh and Funk alike). */
+export interface ShellAudio {
+  meshConnected: boolean;
+  /** Ends the mesh session; resolves once the shell has dropped it. */
+  leaveMesh(): Promise<void>;
+  micMuted: boolean;
+  deafened: boolean;
+  toggleMic(): void;
+  toggleDeaf(): void;
+  /** Transmit intent (held or latched), not the mesh engine's status. */
+  transmitting: boolean;
+  latched: boolean;
+  pttDown(e: ReactPointerEvent): void;
+  pttUp(e: ReactPointerEvent): void;
+  /** Clears hold, long-press timer and latch and sends `set_transmit(false)`. */
+  stopTransmit(): void;
+  /** Re-sends DSP, radio, volumes and earcon (as App does after a mesh connect). */
+  pushSettings(): void;
+  /** App feeds the overlay and the control API from it; `leave` ends Funk. */
+  onFunkChange(f: { channel: string; leave(): Promise<void> } | null): void;
+}
+
 export function ServerShell(props: {
   mesh: ReactNode;
+  audio: ShellAudio;
   pendingLink: ServerLink | null;
   onLinkConsumed(): void;
   /** A link notice from useServerMode (e.g. an invalid server link). */
@@ -42,7 +72,9 @@ export function ServerShell(props: {
   onNoticeDismissed?(): void;
 }) {
   const sg = useSingularity(true);
-  const { vault, vaultError, views, call, failure } = sg;
+  const { vault, vaultError, views, call, failure, funk } = sg;
+  const { audio } = props;
+  const alive = useAlive();
 
   const [tab, setTabState] = useState<string>(storedTab);
   const setTab = (t: string) => {
@@ -106,6 +138,89 @@ export function ServerShell(props: {
   }
   const current = shown !== MESH && shown !== ADD && shown !== UNLOCK ? views[shown] : undefined;
 
+  // ------------------------------------------------------------------ funk
+  const [voiceAsk, setVoiceAsk] = useState<{ serverId: string; channelId: string } | null>(null);
+  const [voiceErr, setVoiceErr] = useState<string | null>(null);
+  const joining = useRef(false);
+  const audioRef = useRef(audio);
+  audioRef.current = audio;
+
+  const join = async (serverId: string, channelId: string, leaveMesh: boolean) => {
+    if (joining.current) return;
+    joining.current = true;
+    setVoiceErr(null);
+    try {
+      audioRef.current.stopTransmit();
+      if (leaveMesh) await audioRef.current.leaveMesh();
+      await sg.joinFunk(serverId, channelId);
+      audioRef.current.pushSettings();
+    } catch (e) {
+      const code = asCode(e);
+      if (alive.current && !isBusy(code)) setVoiceErr(code);
+    } finally {
+      joining.current = false;
+    }
+  };
+  const onVoice = (serverId: string, channelId: string) => {
+    if (joining.current) return;
+    if (funk && funk.serverId === serverId && funk.channelId === channelId) return;
+    if (audio.meshConnected) setVoiceAsk({ serverId, channelId });
+    else void join(serverId, channelId, false);
+  };
+
+  // The server learns my mute/deafen state once I am in, and on every change.
+  const inVoice = funk?.state === "in";
+  useEffect(() => {
+    if (inVoice) call("sg_voice_set_state", { muted: audio.micMuted, deafened: audio.deafened }).catch(() => {});
+  }, [inVoice, audio.micMuted, audio.deafened, call]);
+
+  // Never send without the bar saying so: every end, switch, interruption and
+  // failed join of the session stops transmitting (and drops a latch).
+  const prevFunk = useRef<Funk | null>(null);
+  useEffect(() => {
+    if (funkEndsTransmit(prevFunk.current, funk)) audioRef.current.stopTransmit();
+    prevFunk.current = funk;
+  }, [funk]);
+
+  // Per-person volume: pushed for everyone in my channel after a join and
+  // whenever someone (re)appears in it.
+  const meId = funk ? views[funk.serverId]?.user_id : undefined;
+  const occIds =
+    inVoice && funk
+      ? (views[funk.serverId]?.snapshot?.voice ?? [])
+          .filter((v) => v.channel_id === funk.channelId && v.user_id !== meId)
+          .map((v) => v.user_id)
+          .sort()
+          .join("\n")
+      : "";
+  const volPushed = useRef(new Set<string>());
+  const volServer = inVoice && funk ? funk.serverId : null;
+  useEffect(() => {
+    const ids = occIds ? occIds.split("\n") : [];
+    const done = volPushed.current;
+    for (const id of [...done]) if (!ids.includes(id)) done.delete(id);
+    if (volServer === null) return;
+    for (const id of ids) {
+      if (done.has(id)) continue;
+      done.add(id);
+      const v = readPeerVol(volServer, id);
+      if (v !== null) call("set_peer_volume", { userId: id, volume: v / 100 }).catch(() => {});
+    }
+  }, [occIds, volServer, call]);
+  const onPeerVolume = (serverId: string, userId: string, percent: number) => {
+    storePeerVol(serverId, userId, percent);
+    call("set_peer_volume", { userId, volume: percent / 100 }).catch(() => {});
+  };
+
+  // Overlay and control API follow the Funk channel's name.
+  const funkView = funk ? views[funk.serverId] : undefined;
+  const funkChannel = funk ? funkView?.snapshot?.channels.find((c) => c.id === funk.channelId) : undefined;
+  const funkChannelName = funk ? funkChannel?.name ?? "…" : null;
+  useEffect(() => {
+    audioRef.current.onFunkChange(funkChannelName === null ? null : { channel: funkChannelName, leave: sg.leaveFunk });
+  }, [funkChannelName, sg.leaveFunk]);
+  useEffect(() => () => audioRef.current.onFunkChange(null), []);
+
   const tabButton = (id: string, label: ReactNode, mark?: string) => (
     <button
       key={id}
@@ -160,7 +275,18 @@ export function ServerShell(props: {
       </div>
     );
   } else if (current) {
-    body = <ServerView key={current.server_id} view={current} vault={vault} call={call} />;
+    const sid = current.server_id;
+    body = (
+      <ServerView
+        key={sid}
+        view={current}
+        vault={vault}
+        call={call}
+        funk={funk && funk.serverId === sid ? funk : null}
+        onVoice={(channelId) => onVoice(sid, channelId)}
+        onPeerVolume={(userId, percent) => onPeerVolume(sid, userId, percent)}
+      />
+    );
   }
 
   return (
@@ -206,6 +332,56 @@ export function ServerShell(props: {
         </div>
         {body}
       </div>
+      {funk && (
+        <FunkBar
+          funk={funk}
+          channelName={funkChannelName ?? "…"}
+          e2e={funkChannel?.e2e === true}
+          serverName={funkView?.server_name ?? "…"}
+          audio={audio}
+          onLeave={() => void sg.leaveFunk()}
+          onDismissNotice={sg.dismissFunkNotice}
+        />
+      )}
+      {!funk && (voiceErr || sg.funkEnded) && (
+        <section className="sg-funkbar" aria-label="Funk">
+          <div className="sg-notice sg-notice-row warn">
+            {voiceErr ? <ErrorLine code={voiceErr} /> : <span role="status">{sg.funkEnded}</span>}
+            <button
+              type="button"
+              className="sg-link"
+              onClick={() => {
+                setVoiceErr(null);
+                sg.clearFunkEnded();
+              }}
+            >
+              Schließen
+            </button>
+          </div>
+        </section>
+      )}
+      {voiceAsk && (
+        <Modal label="Funk-Kanal betreten" onClose={() => setVoiceAsk(null)}>
+          <h4>Funk-Kanal betreten</h4>
+          <div className="sg-s sg-s0">Du bist in einem Mesh-Raum. Raum verlassen und Funk-Kanal betreten?</div>
+          <button
+            type="button"
+            className="btn primary sg-wide"
+            onClick={() => {
+              const ask = voiceAsk;
+              setVoiceAsk(null);
+              void join(ask.serverId, ask.channelId, true);
+            }}
+          >
+            Verlassen und betreten
+          </button>
+          <div className="sg-row">
+            <button type="button" className="sg-link" autoFocus onClick={() => setVoiceAsk(null)}>
+              Abbrechen
+            </button>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

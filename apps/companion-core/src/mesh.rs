@@ -1635,6 +1635,21 @@ mod gate_tests {
         assert!(admit_payload(&chan_on("Alpha"), &rx_room, "p", &wire).is_none());
     }
 
+    /// A zero-length payload is the decoder's "lost frame" marker (server
+    /// voice), so the mesh must never forward one: a frame whose Opus part is
+    /// empty after the target header yields nothing, sealed or raw.
+    #[test]
+    fn empty_opus_after_the_header_is_not_forwarded() {
+        let t = TxTarget { home: true, ..Default::default() };
+        let hdr = t.header().unwrap();
+        let (tx_room, rx_room) = keyed_pair();
+        let wire = tx_room.seal_outbound("p", &hdr).unwrap();
+        assert!(admit_payload(&chan_on("Alpha"), &rx_room, "p", &wire).is_none());
+        let (tx_raw, rx_raw) = (RoomAudio::new(), RoomAudio::new());
+        let wire = tx_raw.seal_outbound("p", &hdr).unwrap();
+        assert!(admit_payload(&chan_on("Alpha"), &rx_raw, "p", &wire).is_none());
+    }
+
     #[test]
     fn raw_prekey_frame_carries_the_header_too() {
         // Un-keyed RoomAudio on both sides: AUDIO_RAW || header || opus.

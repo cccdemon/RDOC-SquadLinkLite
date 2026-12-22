@@ -4879,6 +4879,7 @@ name = "subraum"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "companion-core",
  "futures",
  "getrandom 0.2.17",

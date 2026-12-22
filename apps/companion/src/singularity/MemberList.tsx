@@ -1,6 +1,7 @@
 // Member list of a server: one bordered row per member with a presence lamp,
 // the name, a role tag for owners and the identity fingerprint (the same one
 // the member saw when joining, so two people can compare it out of band).
+// Members standing in a voice channel carry its name.
 
 import { useEffect, useRef, useState } from "react";
 import { fingerprintOf, type Member, type Snapshot } from "../lib/singularity";
@@ -49,6 +50,12 @@ export function MemberList({ snapshot, me }: { snapshot: Snapshot; me: string })
     (a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name) || (a.user_id < b.user_id ? -1 : 1),
   );
   const online = members.filter((m) => m.online).length;
+  // user_id -> name of the voice channel they stand in.
+  const inVoice = new Map<string, string>();
+  for (const v of snapshot.voice) {
+    const ch = snapshot.channels.find((c) => c.id === v.channel_id);
+    if (ch) inVoice.set(v.user_id, ch.name);
+  }
   return (
     <div className="sg-members">
       <div className="hsec">
@@ -61,6 +68,11 @@ export function MemberList({ snapshot, me }: { snapshot: Snapshot; me: string })
             <bdi>{m.name}</bdi>
             {m.user_id === me && <span className="me"> (ich)</span>}
           </span>
+          {inVoice.has(m.user_id) && (
+            <span className="badge sg-vc">
+              FUNK <bdi>{inVoice.get(m.user_id)}</bdi>
+            </span>
+          )}
           {m.roles.includes("owner") && <span className="badge sg-role">BESITZER</span>}
           <span className="sg-mfp">{fps.get(keyOf(m)) || "…"}</span>
         </div>

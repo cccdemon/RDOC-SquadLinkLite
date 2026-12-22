@@ -22,6 +22,43 @@ export interface Channel {
   kind: ChannelKind;
   name: string;
   position: number;
+  e2e: boolean;
+}
+
+export interface VoiceStateInfo {
+  user_id: string;
+  channel_id: string;
+  muted: boolean;
+  deafened: boolean;
+}
+
+export interface VoicePeerInfo {
+  user_id: string;
+  index: number;
+  sid: string;
+  kem_pub: string;
+  kem_sig: string;
+}
+
+export interface VoiceSession {
+  sid: string;
+  key_c2s: string;
+  key_s2c: string;
+  udp_port: number;
+  index: number;
+}
+
+export interface VoiceSecretInfo {
+  epoch: number;
+  secret: string;
+}
+
+export interface VoiceKeyOut {
+  to: string;
+  epoch: number;
+  kem: string | null;
+  wrapped: string;
+  sig: string;
 }
 
 export interface Role {
@@ -59,6 +96,7 @@ export interface Snapshot {
   channels: Channel[];
   roles: Role[];
   members: Member[];
+  voice: VoiceStateInfo[];
 }
 
 /** Server -> client, tagged by "t". */
@@ -77,7 +115,17 @@ export type ServerMsg =
   | { t: "channel_deleted"; id: string }
   | { t: "member_upserted"; member: Member }
   | { t: "member_left"; user_id: string }
-  | { t: "presence"; user_id: string; online: boolean };
+  | { t: "presence"; user_id: string; online: boolean }
+  | { t: "voice_joined"; req: number; channel_id: string; session: VoiceSession; peers: VoicePeerInfo[]; secret: VoiceSecretInfo | null }
+  /** `state: null` = left voice. */
+  | { t: "voice_state"; user_id: string; state: VoiceStateInfo | null }
+  | { t: "voice_peer_joined"; peer: VoicePeerInfo }
+  | { t: "voice_peer_left"; user_id: string }
+  | { t: "voice_secret"; secret: VoiceSecretInfo }
+  | { t: "voice_key"; from: string; epoch: number; kem: string | null; wrapped: string; sig: string }
+  | { t: "voice_key_requested"; by: string }
+  | { t: "voice_mode_changed"; channel_id: string; e2e: boolean; by: string }
+  | { t: "voice_ended"; reason: string };
 
 /** Client -> server, tagged by "t" (the shell adds `req`). */
 export type ClientMsg =
@@ -99,7 +147,13 @@ export type ClientMsg =
   | { t: "list_invites" }
   | { t: "revoke_invite"; id: string }
   | { t: "leave" }
-  | { t: "ping" };
+  | { t: "ping" }
+  | { t: "voice_join"; channel_id: string; sid: string; kem_pub: string; kem_sig: string }
+  | { t: "voice_leave" }
+  | { t: "voice_set_state"; muted: boolean; deafened: boolean }
+  | { t: "set_voice_encryption"; channel_id: string; on: boolean }
+  | { t: "voice_keys"; keys: VoiceKeyOut[] }
+  | { t: "voice_key_request"; from: string };
 
 // --------------------------------------------------------------- client types
 
@@ -146,17 +200,29 @@ export interface ImportReport {
   conflicts: string[];
 }
 
+/** Events of my own voice session (mirrors the engine's voice event enum). */
+export type VoiceEvent =
+  | { t: "joined"; channel_id: string }
+  | { t: "left"; reason: string }
+  | { t: "transport"; udp: boolean }
+  | { t: "speaking"; user_id: string; on: boolean }
+  | { t: "key_missing"; user_id: string; missing: boolean }
+  | { t: "loss"; bad: boolean }
+  | { t: "mode_changed"; channel_id: string; e2e: boolean; by: string }
+  | { t: "interrupted" };
+
 export type ClientEvent =
   | { t: "vault"; status: VaultStatus }
   | { t: "view"; view: ServerView }
   | { t: "delta"; server_id: string; msg: ServerMsg }
-  | { t: "removed"; server_id: string };
+  | { t: "removed"; server_id: string }
+  | { t: "voice"; server_id: string; ev: VoiceEvent };
 
 // ------------------------------------------------------------------- constants
 
 /** Permission bitfield. Persisted on the server — never renumber.
  *  Note: Rust holds these in a u64; JS `|` works on 32-bit ints, so combining
- *  with `|` is only safe below bit 31 (today the highest bit is 14). */
+ *  with `|` is only safe below bit 31 (today the highest bit is 15). */
 export const PERM = {
   SEE_CHANNEL: 1,
   JOIN: 2,
@@ -173,6 +239,7 @@ export const PERM = {
   CHANNEL_COMMANDER: 4096,
   MANAGE_INVITES: 8192,
   MANAGE_SERVER: 16384,
+  MANAGE_VOICE_ENCRYPTION: 32768,
 } as const;
 
 export const NAME_MAX = 64;
@@ -202,11 +269,16 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "channel_upserted":
       return { ...s, channels: upsert(s.channels, msg.channel, (c) => c.id) };
     case "channel_deleted":
-      return { ...s, channels: s.channels.filter((c) => c.id !== msg.id) };
+      return { ...s, channels: s.channels.filter((c) => c.id !== msg.id), voice: s.voice.filter((v) => v.channel_id !== msg.id) };
     case "member_upserted":
       return { ...s, members: upsert(s.members, msg.member, (m) => m.user_id) };
     case "member_left":
-      return { ...s, members: s.members.filter((m) => m.user_id !== msg.user_id) };
+      return { ...s, members: s.members.filter((m) => m.user_id !== msg.user_id), voice: s.voice.filter((v) => v.user_id !== msg.user_id) };
+    case "voice_state":
+      return {
+        ...s,
+        voice: msg.state ? upsert(s.voice, msg.state, (v) => v.user_id) : s.voice.filter((v) => v.user_id !== msg.user_id),
+      };
     case "presence":
       if (!s.members.some((m) => m.user_id === msg.user_id)) return s;
       return { ...s, members: s.members.map((m) => (m.user_id === msg.user_id ? { ...m, online: msg.online } : m)) };
@@ -217,6 +289,14 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "invite_created":
     case "invites":
     case "pong":
+    case "voice_joined":
+    case "voice_peer_joined":
+    case "voice_peer_left":
+    case "voice_secret":
+    case "voice_key":
+    case "voice_key_requested":
+    case "voice_mode_changed":
+    case "voice_ended":
       return s;
     default: {
       const _never: never = msg;
@@ -243,6 +323,8 @@ export function reduce(views: Views, ev: ClientEvent): Views {
       if (snapshot === v.snapshot && server_name === v.server_name) return views;
       return { ...views, [ev.server_id]: { ...v, snapshot, server_name } };
     }
+    case "voice":
+      return views;
     case "removed": {
       if (!(ev.server_id in views)) return views;
       const { [ev.server_id]: _gone, ...rest } = views;
@@ -279,7 +361,7 @@ export interface TreeCategory {
 /** Categories by position, channels by position inside them. Channels of an
  *  unknown category are dropped. Sorting is stable, so equal positions keep
  *  arrival order. */
-export function buildTree(s: Snapshot): TreeCategory[] {
+export function buildTree(s: Pick<Snapshot, "categories" | "channels">): TreeCategory[] {
   const cats = [...s.categories].sort((a, b) => a.position - b.position);
   return cats.map((category) => ({
     category,
@@ -408,6 +490,14 @@ const ERROR_TEXTS: Record<string, string> = {
   "invalid-name": "Der Name ist ungültig (1 bis 64 Zeichen, keine Steuerzeichen).",
   "invalid-server-id": "Die Server-ID ist ungültig.",
   "invalid-request": "Die Anfrage ist ungültig.",
+  // voice
+  "channel-full": "Der Kanal ist voll.",
+  "not-in-voice": "Du bist in keinem Funk-Kanal.",
+  "mesh-active": "Du bist noch in einem Mesh-Raum.",
+  "funk-active": "Du bist noch in einem Funk-Kanal auf einem Server.",
+  audio: "Mikrofon oder Lautsprecher konnten nicht geöffnet werden.",
+  "voice-busy": "Auf einem anderen Server läuft noch Funk.",
+  "bad-kem-signature": "Der Server hat den Funk-Schlüssel dieses Geräts abgelehnt.",
   // prefixed forms: matched by the part before the first ":"
   "cert-untrusted": "Das Zertifikat des Servers ist nicht vertrauenswürdig. Du kannst den Fingerabdruck prüfen und ihm vertrauen.",
   "cert-changed": "Das Zertifikat des Servers hat sich geändert. Prüfe den Fingerabdruck, bevor du ihm vertraust.",
@@ -536,4 +626,196 @@ export function inviteLink(url: string, code: string, certSha256: string | null)
   const back = parseServerLink(link);
   if (!back || back.url !== url || back.invite !== code || back.certSha256 !== fp) return null;
   return link;
+}
+
+// ------------------------------------------------------------------------ funk
+
+/** Members in a voice channel, sorted by name. */
+export function occupantsOf(s: Snapshot, channelId: string): { member: Member; state: VoiceStateInfo }[] {
+  const out: { member: Member; state: VoiceStateInfo }[] = [];
+  for (const state of s.voice) {
+    if (state.channel_id !== channelId) continue;
+    const member = s.members.find((m) => m.user_id === state.user_id);
+    if (member) out.push({ member, state });
+  }
+  return out.sort((a, b) => a.member.name.localeCompare(b.member.name));
+}
+
+export function modeNotice(e2e: boolean, byName: string): string {
+  return e2e
+    ? `${byName} hat den verschlüsselten Modus eingeschaltet. Der Server kann diesen Kanal nicht mehr mithören.`
+    : `${byName} hat den verschlüsselten Modus ausgeschaltet. Der Server kann diesen Kanal jetzt mithören.`;
+}
+
+/** Why my voice session ended; null for "left" (my own action). */
+export function voiceLeftText(reason: string): string | null {
+  switch (reason) {
+    case "left":
+      return null;
+    case "channel-deleted":
+      return "Der Kanal wurde gelöscht.";
+    case "superseded":
+      return "Du hast dich an einem anderen Gerät angemeldet.";
+    case "reset":
+      return "Der Kanal wurde neu gestartet. Bitte erneut betreten.";
+    default:
+      return errorText(reason);
+  }
+}
+
+/** UI state of my own voice session. */
+export interface Funk {
+  serverId: string;
+  channelId: string;
+  state: "joining" | "in" | "interrupted";
+  udp: boolean | null;
+  speaking: Record<string, true>;
+  keyMissing: Record<string, true>;
+  lossBad: boolean;
+  /** Newest last, at most NOTICES_MAX. */
+  notices: string[];
+}
+
+export type FunkAction =
+  | { t: "join"; serverId: string; channelId: string }
+  | { t: "join_failed" }
+  /** `sg_voice_join` for this channel resolved: I am in, whatever the state
+   *  was meanwhile. */
+  | { t: "commit"; serverId: string; channelId: string }
+  | { t: "voice"; serverId: string; ev: VoiceEvent }
+  | { t: "removed"; serverId: string }
+  /** The user closed the notice at `index` of `notices`. */
+  | { t: "dismiss_notice"; index: number };
+
+const NOTICES_MAX = 5;
+
+function withFlag(rec: Record<string, true>, id: string, on: boolean): Record<string, true> {
+  if (on === (id in rec)) return rec;
+  if (on) return { ...rec, [id]: true };
+  const { [id]: _gone, ...rest } = rec;
+  return rest;
+}
+
+export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: string) => string): Funk | null {
+  switch (a.t) {
+    case "join":
+      return {
+        serverId: a.serverId, channelId: a.channelId, state: "joining", udp: null,
+        speaking: {}, keyMissing: {}, lossBad: false, notices: [],
+      };
+    case "join_failed":
+      return null;
+    case "commit":
+      return {
+        serverId: a.serverId, channelId: a.channelId, state: "in", udp: null,
+        speaking: {}, keyMissing: {}, lossBad: false, notices: [],
+      };
+    case "removed":
+      return f && f.serverId === a.serverId ? null : f;
+    case "dismiss_notice":
+      if (!f || a.index < 0 || a.index >= f.notices.length) return f;
+      return { ...f, notices: f.notices.filter((_, i) => i !== a.index) };
+    case "voice": {
+      if (!f || f.serverId !== a.serverId) return f;
+      // Events carry no session identity: while a join is on its way they may
+      // still belong to the session being left, so all are dropped; "commit"
+      // starts the new session from a clean state.
+      if (f.state === "joining") return f;
+      const ev = a.ev;
+      switch (ev.t) {
+        case "joined":
+          return { ...f, state: "in", channelId: ev.channel_id, speaking: {}, keyMissing: {} };
+        case "left":
+          return null;
+        case "interrupted":
+          return { ...f, state: "interrupted", speaking: {} };
+        case "transport":
+          return { ...f, udp: ev.udp };
+        case "speaking":
+          return { ...f, speaking: withFlag(f.speaking, ev.user_id, ev.on) };
+        case "key_missing":
+          return { ...f, keyMissing: withFlag(f.keyMissing, ev.user_id, ev.missing) };
+        case "loss":
+          return { ...f, lossBad: ev.bad };
+        case "mode_changed":
+          if (ev.channel_id !== f.channelId) return f;
+          return { ...f, notices: [...f.notices, modeNotice(ev.e2e, names(ev.by))].slice(-NOTICES_MAX) };
+        default: {
+          const _never: never = ev;
+          return _never;
+        }
+      }
+    }
+    default: {
+      const _never: never = a;
+      return _never;
+    }
+  }
+}
+
+/** Transport word for the "Im Funk" bar. */
+export function funkStatusLabel(f: Funk): "UDP" | "Rückfall" | "Verbinde…" | "Unterbrochen" {
+  if (f.state === "interrupted") return "Unterbrochen";
+  if (f.state === "joining" || f.udp === null) return "Verbinde…";
+  return f.udp ? "UDP" : "Rückfall";
+}
+
+/** The mode toggle in a voice channel's menu; null without
+ *  MANAGE_VOICE_ENCRYPTION or for a text/forum channel. `on` is what the
+ *  request sends, `checked` the current mode. */
+export function encryptionItem(perms: number, ch: Channel): { label: string; on: boolean; checked: boolean } | null {
+  if (ch.kind !== "voice" || (perms & PERM.MANAGE_VOICE_ENCRYPTION) === 0) return null;
+  return ch.e2e
+    ? { label: "Verschlüsselten Modus ausschalten", on: false, checked: true }
+    : { label: "Verschlüsselten Modus einschalten", on: true, checked: false };
+}
+
+/** State words after an occupant's name (the speaking mark is separate). */
+export function occupantTags(state: VoiceStateInfo, keyMissing: boolean): string[] {
+  const out: string[] = [];
+  if (state.muted) out.push("Mikro aus");
+  if (state.deafened) out.push("Ton aus");
+  if (keyMissing) out.push("Schlüssel fehlt");
+  return out;
+}
+
+/** Log line for a failed mesh connect: the shell's `funk-active` refusal is
+ *  explained, every other failure reads as before (`String(e)`). */
+export function meshConnectErrorText(e: unknown): string {
+  return e === "funk-active" ? errorText("funk-active") : String(e);
+}
+
+/** Whether a change of my voice session must stop transmitting: it ended,
+ *  moved to another channel or server, or was interrupted. */
+export function funkEndsTransmit(prev: Funk | null, next: Funk | null): boolean {
+  if (!prev) return false;
+  if (!next) return true;
+  if (next.serverId !== prev.serverId || next.channelId !== prev.channelId) return true;
+  return next.state === "interrupted" && prev.state !== "interrupted";
+}
+
+/** Footer of a server view; `inE2e` = I am in a channel of this server that
+ *  is in the encrypted mode. */
+export function encFooterText(inE2e: boolean): string {
+  return inE2e
+    ? "Funk in diesem Kanal Ende-zu-Ende verschlüsselt · Text für Serverbetreiber lesbar"
+    : "Funk Standard: Server kann mithören · E2E-Kanäle: Server kann nicht mithören · Text für Serverbetreiber lesbar";
+}
+
+/** localStorage key of one person's Funk volume on one server. */
+export function peerVolKey(serverId: string, userId: string): string {
+  return `sa.sgvol.${serverId}.${userId}`;
+}
+
+/** Percent, 0..=200 like the mesh roster slider; 100 for garbage. */
+export function clampPeerVol(v: number): number {
+  if (!Number.isFinite(v)) return 100;
+  return Math.min(200, Math.max(0, Math.round(v)));
+}
+
+/** A stored volume, or null when none (or nothing readable) is stored. */
+export function parsePeerVol(raw: string | null): number | null {
+  if (raw === null) return null;
+  const n = Number(raw);
+  return raw.trim() === "" || !Number.isFinite(n) ? null : clampPeerVol(n);
 }
