@@ -62,10 +62,13 @@ standalone throwaway crates, also excluded — a new spike must either be added 
 (as `spikes/apm-build` does), or cargo refuses to build it.
 
 Local compilates and CI-downloaded installers go in `test-build/<version>/`
-(gitignored) — never loose in the repo root. `screenshots/`, `store-art/`
-(`generate.mjs` renders the Store tiles/promo PNGs) and `docs/superpowers/plans/`
-(implementation plans written by the superpowers skills) are intentionally
-untracked local dirs, not stray files to clean up.
+(gitignored) — never loose in the repo root. `screenshots/` and `store-art/`
+(`generate.mjs` renders the Store tiles/promo PNGs) are intentionally
+untracked local dirs, not stray files to clean up. `docs/superpowers/` **is
+tracked**: `specs/` holds the design documents (German), `plans/` the
+implementation plans written from them. A spec there is not proof of code —
+`2026-12-22-singularity-3-fluestern-design.md` (whisper lists, channel
+commander) is design only so far.
 
 Rust tests live in `#[cfg(test)]` modules inside the source files — there is
 no separate test dir. Every module in companion-core, server/init and
@@ -86,8 +89,13 @@ helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
 ## Build hosts
 
 ### Rust verification — Docker first, LXC 103 as fallback
-Local Windows `cargo` does not work at all (see below). Since 2026-08 the local
-path is **Docker Desktop**: `e2e/Dockerfile` builds the whole workspace on Linux.
+Local Windows `cargo` does not work at all: aws-lc-sys fails its C compile, and
+the MSVC linker can't find `msvcrt.lib`, which kills even a pure-Rust crate's
+build scripts (`cargo test -p protocol` → `LINK : fatal error LNK1104`). The
+macOS dev machine has no Rust toolchain and no pnpm at all (only node and
+Docker). Either way, don't burn a cycle trying locally first. Since 2026-08 the
+local path is **Docker Desktop**: `e2e/Dockerfile` builds the whole workspace on
+Linux.
 
 ```sh
 docker build -q --target build -t subraum-build -f e2e/Dockerfile .
@@ -137,10 +145,7 @@ in Git Bash: `export PATH="$PATH:/c/Program Files/Docker/Docker/resources/bin"`.
 
 ### Linux / Android builds — Proxmox LXC 103
 Verify Tauri sysdep-heavy builds (webkit2gtk etc.) and anything needing the
-deploy box on LXC 103. Two separate breakages: aws-lc-sys fails its C compile, and the MSVC linker
-can't find `msvcrt.lib`, which kills even a pure-Rust crate's build scripts
-(`cargo test -p protocol` → `LINK : fatal error LNK1104`). Don't burn a cycle
-trying locally first. Ubuntu 24.04.4 LTS, x86_64 (container hostname `streamer`).
+deploy box on LXC 103. Ubuntu 24.04.4 LTS, x86_64 (container hostname `streamer`).
 Reached through the Proxmox host `ve.raumdock.org` with the `claude_deploy` key,
 then `pct exec`:
 
@@ -293,8 +298,8 @@ selection and mic gain versus a webview-based client).
     two-`RTCPeerConnection` DataChannel echo proves send/receive, a public STUN
     reflexive candidate proves outbound UDP works, plus a signaling reachability
     probe.
-- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~35 `#[tauri::command]`
-  handlers that validate input at the IPC boundary and drive the engine. Windows-only
+- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~65 `#[tauri::command]`
+  handlers (40 in `lib.rs`, 24 `sg_*` in `singularity.rs`) that validate input at the IPC boundary and drive the engine. Windows-only
   extras live here behind `#[cfg(windows)]` — Raw Input PTT (a `WH_KEYBOARD_LL` hook
   does *not* keep firing under a fullscreen/elevated game) and WASAPI per-session
   audio ducking. `main.rs` is a stub that calls `lib.rs::run()`; `run()` carries
@@ -309,7 +314,7 @@ selection and mic gain versus a webview-based client).
     reports state back via the `control_state` command, so mute/channel state
     has one owner and cannot drift. `e2e/desktop.sh` probes this API to prove
     the app booted.
-- **`apps/companion/src`** — React UI. `App.tsx` is the whole app (~2k lines);
+- **`apps/companion/src`** — React UI. `App.tsx` is the whole mesh app (~2.4k lines);
   `Overlay.tsx` is the separate in-game overlay window.
 - **`server/init`** — InitConnection: axum + tokio-tungstenite, in-memory rooms, no
   DB. Also serves the multilingual marketing site (`i18n.rs`) and the `/j/:code`
@@ -513,7 +518,7 @@ in Discord and on paper:
 
 - **Both deep-link schemes work.** `DEEPLINK_SCHEMES` in `src-tauri/src/lib.rs`,
   `schemes` in `tauri.conf.json`, two `uap:Protocol` entries in
-  `AppxManifest.xml`, and `LINK_SCHEMES` in `App.tsx` — change them together.
+  `AppxManifest.xml`, and `LINK_SCHEMES` in `src/lib/links.ts` — change them together.
 - **`squadlink.raumdock.org` stays in the Tauri CSP.** `baseFromInput()` derives
   the session host from a pasted share link, so an old `/j/<code>` link fetches
   the old host; CSP checks the pre-redirect URL, so removing it breaks old links.
