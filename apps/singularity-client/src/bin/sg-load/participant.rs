@@ -2,7 +2,6 @@
 //! socket (no vault, no `Manager`), a `VoiceDriver`, and the loop that
 //! drives both plus the 20 ms frame clock.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,10 +32,26 @@ pub struct Live {
     pub received: AtomicU64,
 }
 
-/// The run's clock and counters.
+/// The run's clock and counters. `live` is only updated when `progress`
+/// is on, and then in batches, so the hot path stays off a shared cache line.
 pub struct Shared {
     pub epoch: Instant,
     pub live: Live,
+    pub progress: bool,
+}
+
+/// Frames counted locally before they are added to [`Live`].
+const LIVE_BATCH: u64 = 100;
+
+/// Adds to a shared counter every [`LIVE_BATCH`] local counts.
+fn bump(on: bool, local: &mut u64, shared: &AtomicU64) {
+    if on {
+        *local += 1;
+        if *local == LIVE_BATCH {
+            shared.fetch_add(LIVE_BATCH, Ordering::Relaxed);
+            *local = 0;
+        }
+    }
 }
 
 impl Shared {
@@ -46,14 +61,14 @@ impl Shared {
 }
 
 /// When to send: from `start` until `stop`; frames stamped inside
-/// `window` are the measured ones. `ids` maps every participant's number
-/// to its user id (to check who the driver says spoke a frame).
+/// `window` are the measured ones. `ids[n]` is participant `n`'s user id
+/// (index 0 unused), to check who the driver says spoke a frame.
 #[derive(Debug, Clone)]
 pub struct Schedule {
     pub start: Instant,
     pub stop: Instant,
     pub window: Window,
-    pub ids: Arc<HashMap<u32, String>>,
+    pub ids: Arc<Vec<String>>,
 }
 
 /// A registered member, past `Welcome`.
@@ -109,6 +124,8 @@ pub enum Note {
 
 pub struct Plan {
     pub number: u32,
+    /// All participants (sizes the per-sender statistics).
+    pub count: usize,
     pub sends: bool,
     pub no_udp: bool,
     pub url: String,
@@ -157,7 +174,8 @@ pub async fn run(
         // As if UDP were blocked: the WebSocket fallback from the start.
         driver = driver.without_udp();
     }
-    let mut part = Part::new(plan.number);
+    let mut part = Part::new(plan.number, plan.count);
+    let (mut live_sent, mut live_received) = (0u64, 0u64);
     if let Err(e) = sock.send(&ClientFrame { req: JOIN_REQ, msg: join }).await {
         return (part, Some(e.to_string()));
     }
@@ -209,7 +227,7 @@ pub async fn run(
                     // from the driver's play channel: it includes the server's
                     // bundling tick and the client's jitter buffer.
                     if part.on_played(&s.window, &s.ids, &speaker, &opus, shared.us(Instant::now())) {
-                        shared.live.received.fetch_add(1, Ordering::Relaxed);
+                        bump(shared.progress, &mut live_received, &shared.live.received);
                     }
                 } else if opus.is_empty() {
                     part.lost_markers += 1;
@@ -238,7 +256,7 @@ pub async fn run(
                 let t = shared.us(now);
                 seq = seq.wrapping_add(1);
                 part.on_sent(&s.window, t);
-                shared.live.sent.fetch_add(1, Ordering::Relaxed);
+                bump(shared.progress, &mut live_sent, &shared.live.sent);
                 let _ = opus_tx.send(Bytes::from(frame(plan.number, seq, t, &mut rng)));
             },
             _ = keepalive.tick() => {
