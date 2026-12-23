@@ -445,6 +445,12 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 - [ ] **Step 1: Write failing tests** (manager tests against the in-process test server from `test_util.rs`): `rejoin_announces_targets_again`, `only_changed_lists_are_sent`, `a_limit_answer_is_retried_once`, `commander_is_requested_once_after_a_rejoin`, `a_refused_restore_is_reported`, `block_round_trips_into_the_snapshot_and_the_core`, and in the driver `opus_items_carry_their_slot`, `an_item_with_a_bad_slot_is_dropped`.
 - [ ] **Step 2:** Implement. **Step 3:** `cargo test -p singularity-client` and workspace clippy green — from here the whole workspace compiles again. Commit `feat(singularity-client): whisper lists, commander and blocks in the manager`.
 
+**First half done 2026-12-23 (committed, client 262 + 24, src-tauri 112, clippy clean in both):**
+- The driver splits `slot ‖ opus` (`opus_items_carry_their_slot`, `an_item_with_a_bad_slot_is_dropped`) and has `set_list`, `set_view`, `set_blocked`. `sg-load` and the shell's Funk prefix (`funk.rs::prefix`) send slot 0; the shell's real slot is Task 12.
+- The manager briefs every freshly joined session from the snapshot (`brief_voice`: channel list, categories, own block list) and keeps `VoiceTarget`, `VoiceTargetPeer`, `VoiceTargetDropped` and `VoiceSource` away from the UI and the snapshot (`voice_only`, `of_accepted_session`).
+
+**Still to do:** the `Manager` API (`voice_set_lists`, `voice_commander`, `whisper_block`), only-changed-slots and the `limit` retry, lists and commander memory across the rejoin, `VoiceEvent::CommanderLost`, and the manager tests of Step 1. Then `server_cannot_open_a_tapped_whisper` (moved here from Task 7).
+
 ### Task 11: Load generator, smoke client, end-to-end script
 
 **Files:**

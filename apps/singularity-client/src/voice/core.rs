@@ -390,7 +390,6 @@ impl VoiceCore {
     /// (1..=8). It is remembered and announced once the session is joined;
     /// the server answers with the target. Recipients the new list no
     /// longer explains are cut off at once, before the answer.
-    #[allow(dead_code)] // Called by the driver from Task 10 on.
     pub fn set_list(&mut self, identity: &Identity, slot: u8, channels: Vec<Id>, users: Vec<Id>, now: Instant) -> Vec<Out> {
         let mut out = Vec::new();
         if !is_list_slot(slot) || self.phase == Phase::Finished {
@@ -413,7 +412,6 @@ impl VoiceCore {
     /// every channel's category. Later changes arrive through `on_server`.
     /// Until this was called nobody the server names can be explained, so
     /// nobody gets a whisper key.
-    #[allow(dead_code)] // Called by the driver from Task 10 on.
     pub fn set_view(&mut self, identity: &Identity, voice: &[VoiceStateInfo], channels: &[Channel], now: Instant) -> Vec<Out> {
         let mut view = View::default();
         for v in voice {
@@ -582,6 +580,7 @@ impl VoiceCore {
 
     /// One captured Opus frame for the own channel (only while PTT is
     /// held). Nothing is sent without a key.
+    #[cfg(test)]
     pub fn on_opus(&mut self, opus: &[u8], now: Instant) -> Vec<Out> {
         self.on_opus_to(TARGET_CHANNEL, opus, now)
     }

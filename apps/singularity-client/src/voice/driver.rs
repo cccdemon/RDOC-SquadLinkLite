@@ -66,7 +66,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::Bytes;
 use singularity_protocol::voice::{encode_body, open_datagram, parse_body, seal_datagram, Body, ReplayWindow, MAX_DATAGRAM_BYTES};
-use singularity_protocol::{Channel, ClientMsg, Id, ServerMsg};
+use singularity_protocol::{Channel, ClientMsg, Id, ServerMsg, VoiceStateInfo};
 use tokio::net::UdpSocket;
 use zeroize::Zeroizing;
 
@@ -350,6 +350,33 @@ impl VoiceDriver {
         }
     }
 
+    /// Sets, replaces or deletes (both empty) the whisper list in `slot`.
+    /// Remembered by the session and announced once it is joined.
+    pub fn set_list(&mut self, slot: u8, channels: Vec<Id>, users: Vec<Id>) {
+        let now = Instant::now();
+        let Some(core) = self.core.as_mut() else { return };
+        let outs = core.set_list(&self.identity, slot, channels, users, now);
+        self.handle(outs);
+    }
+
+    /// The server's member-visible state from the snapshot (who is in which
+    /// voice channel, who is commander, each channel's category). Must be
+    /// handed in after every join: without it no whisper recipient can be
+    /// explained and none gets a key.
+    pub fn set_view(&mut self, voice: &[VoiceStateInfo], channels: &[Channel]) {
+        let now = Instant::now();
+        let Some(core) = self.core.as_mut() else { return };
+        let outs = core.set_view(&self.identity, voice, channels, now);
+        self.handle(outs);
+    }
+
+    /// Blocks or allows the direct whisper of `user` on this session.
+    pub fn set_blocked(&mut self, user: &str, on: bool) {
+        if let Some(core) = self.core.as_mut() {
+            core.set_blocked(user, on);
+        }
+    }
+
     /// A binary WebSocket message (a voice body without the outer layer).
     pub fn on_ws_body(&mut self, body: &[u8]) {
         let now = Instant::now();
@@ -383,10 +410,13 @@ impl VoiceDriver {
                     }
                 },
                 f = self.io.opus_rx.recv(), if self.opus_open => match f {
-                    Some(opus) => {
+                    // `slot ‖ opus`: the target was fixed when the frame was
+                    // captured. An item without a slot the core knows is
+                    // dropped there (never sent to another target).
+                    Some(item) => {
                         let now = Instant::now();
-                        if let Some(core) = self.core.as_mut() {
-                            let outs = core.on_opus(&opus, now);
+                        if let (Some(core), Some((&slot, opus))) = (self.core.as_mut(), item.split_first()) {
+                            let outs = core.on_opus_to(slot, opus, now);
                             self.handle(outs);
                         }
                     }
@@ -795,8 +825,11 @@ mod tests {
         }
     }
 
+    /// A captured frame for the own channel: `slot 0 ‖ opus`.
     fn opus(i: u8) -> Bytes {
-        Bytes::from(vec![i; 60])
+        let mut v = vec![0u8];
+        v.extend_from_slice(&[i; 60]);
+        Bytes::from(v)
     }
 
     /// `from` sends a frame every 20 ms until `to` played one of it.
@@ -815,6 +848,53 @@ mod tests {
         // Let the stragglers through, then start clean.
         tokio::time::sleep(Duration::from_millis(200)).await;
         while to.played.try_recv().is_ok() {}
+    }
+
+    #[tokio::test]
+    async fn opus_items_carry_their_slot() {
+        let (run, _d) = server(false).await;
+        let hooks = run.voice_hooks();
+        let ch = setup(&run, &[false]).await.remove(0);
+        let a = bare(&run, "A", &ch).await;
+        let mut b = bare(&run, "B", &ch).await;
+        until_heard(&a, &mut b).await;
+        while tokio::time::timeout(Duration::from_millis(200), b.played.recv()).await.is_ok() {}
+        hooks.take_frames();
+        // The byte in front is the slot, not part of the audio.
+        a.opus_tx.send(opus(42)).unwrap();
+        let (user, played) = tokio::time::timeout(Duration::from_secs(5), b.played.recv()).await.expect("played").unwrap();
+        assert_eq!(user, a.user_id);
+        assert_eq!(&played[..], &[42u8; 60][..], "the listener gets the frame without the slot byte");
+        let tapped = hooks.take_frames();
+        assert_eq!(tapped.len(), 1);
+        assert_eq!(tapped[0].slot, 0, "sent to the slot the item named");
+    }
+
+    #[tokio::test]
+    async fn an_item_with_a_bad_slot_is_dropped() {
+        let (run, _d) = server(false).await;
+        let hooks = run.voice_hooks();
+        let ch = setup(&run, &[false]).await.remove(0);
+        let a = bare(&run, "A", &ch).await;
+        let mut b = bare(&run, "B", &ch).await;
+        until_heard(&a, &mut b).await;
+        while tokio::time::timeout(Duration::from_millis(200), b.played.recv()).await.is_ok() {}
+        hooks.take_frames();
+        // A whisper slot without a target, the circle without the status,
+        // a slot that does not exist, and an item without any byte: none
+        // of them is sent, and none of them lands in the channel instead.
+        for slot in [1u8, 8, 9, 10, 255] {
+            let mut item = vec![slot];
+            item.extend_from_slice(&[9u8; 60]);
+            a.opus_tx.send(Bytes::from(item)).unwrap();
+        }
+        a.opus_tx.send(Bytes::new()).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(400), b.played.recv()).await.is_err(), "nothing was played");
+        assert!(hooks.take_frames().is_empty(), "nothing reached the server's router");
+        // The session is unharmed.
+        a.opus_tx.send(opus(7)).unwrap();
+        let (_, played) = tokio::time::timeout(Duration::from_secs(5), b.played.recv()).await.expect("played").unwrap();
+        assert_eq!(&played[..], &[7u8; 60][..]);
     }
 
     #[tokio::test]

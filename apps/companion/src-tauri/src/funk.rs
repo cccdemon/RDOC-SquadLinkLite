@@ -64,11 +64,12 @@ pub(crate) fn busy(state: &crate::AppState) -> Busy {
     busy_of(engine || serverless, funk)
 }
 
-/// Server voice PTT prefix: empty while transmitting (the server routes by
-/// channel, nothing extra rides in the frame), `None` = not transmitting.
+/// Server voice PTT prefix: the target slot while transmitting (one byte in
+/// front of every captured frame, fixed at encode time; 0 = the own
+/// channel), `None` = not transmitting.
 fn prefix(on: bool) -> Option<Bytes> {
     if on {
-        Some(Bytes::new())
+        Some(Bytes::from_static(&[0]))
     } else {
         None
     }
@@ -929,10 +930,10 @@ mod tests {
     }
 
     #[test]
-    fn transmit_uses_an_empty_prefix() {
+    fn transmit_prefixes_the_channel_slot() {
         let tx: audio::TxPrefix = Arc::new(Mutex::new(None));
         apply_transmit(&tx, true);
-        assert_eq!(tx.lock().unwrap().as_ref().map(|b| b.len()), Some(0));
+        assert_eq!(tx.lock().unwrap().as_deref(), Some(&[0u8][..]));
         apply_transmit(&tx, false);
         assert!(tx.lock().unwrap().is_none());
     }
