@@ -258,17 +258,12 @@ fn emit_talk_key(id: &str, down: bool) {
 // key ("F8") or a chord ("Shift+KeyT", "Ctrl+Shift+Mouse:Left"); a chord fires
 // only while its required modifiers are held.
 //
-// The live state and `handle_raw` are fed by the Windows Raw Input thread only,
-// so they are `cfg(windows)`. The pure chord helpers (`Mods`, `parse_binding`,
-// `build_combo`, `mods_ok`, `mod_of_label`) are platform-neutral and
-// unit-tested everywhere; on other targets nothing calls them at runtime.
-#[cfg(windows)]
+// The live state and `handle_raw` are fed by the Windows Raw Input thread
+// (global: works while a game has focus) and, on every other target, by the
+// webview's key events through `key_edge` (only while the window has focus).
 static MOD_SHIFT: AtomicBool = AtomicBool::new(false);
-#[cfg(windows)]
 static MOD_CTRL: AtomicBool = AtomicBool::new(false);
-#[cfg(windows)]
 static MOD_ALT: AtomicBool = AtomicBool::new(false);
-#[cfg(windows)]
 static MOD_META: AtomicBool = AtomicBool::new(false);
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -292,7 +287,6 @@ fn mod_of_label(code: &str) -> Option<&'static str> {
     }
 }
 
-#[cfg(windows)]
 fn held_mods() -> Mods {
     Mods {
         shift: MOD_SHIFT.load(Ordering::SeqCst),
@@ -353,7 +347,6 @@ fn build_combo(base: &str, m: Mods) -> String {
 /// new binding (emitted as `ptt-bound`); otherwise edges on the bound code
 /// toggle transmit via the `ptt` event. De-duped so key auto-repeat (and
 /// duplicate button flags in one packet) don't spam the IPC channel.
-#[cfg(windows)]
 fn handle_raw(code: String, down: bool) {
     // Track modifier state first (chords gate on it). Modifier keys can still be
     // a plain binding on their own.
@@ -476,9 +469,49 @@ fn start_raw_input() {
     std::thread::spawn(|| unsafe { raw_input::run() });
 }
 
-/// Global PTT capture is Windows-only; elsewhere the in-app PTT button still works.
+/// Global key capture is Windows-only; elsewhere the webview feeds `key_edge`.
 #[cfg(not(windows))]
 fn start_raw_input() {}
+
+/// A key label as the webview may send it: a `KeyboardEvent.code` spelling
+/// ("KeyT", "F8", "ShiftLeft") or the shell's own "Alt"/"AltGr".
+fn key_label_ok(code: &str) -> bool {
+    !code.is_empty() && code.len() <= 32 && code.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// One key edge seen by the webview while the window has focus. Off Windows
+/// this is the only key source; on Windows Raw Input already reports every
+/// key, so the edge is ignored there (it would count twice).
+#[tauri::command]
+fn key_edge(code: String, down: bool) {
+    if !key_label_ok(&code) {
+        return;
+    }
+    #[cfg(not(windows))]
+    handle_raw(code, down);
+    #[cfg(windows)]
+    let _ = down;
+}
+
+/// The window lost focus: its key-ups will never arrive, so nothing may stay
+/// held. Ignored on Windows, where Raw Input keeps reporting.
+#[tauri::command]
+fn keys_reset() {
+    #[cfg(not(windows))]
+    {
+        for m in [&MOD_SHIFT, &MOD_CTRL, &MOD_ALT, &MOD_META] {
+            m.store(false, Ordering::SeqCst);
+        }
+        for d in PTT_SLOT_DOWN.iter().chain(CHAN_SLOT_DOWN.iter()) {
+            d.store(false, Ordering::SeqCst);
+        }
+        publish_ptt(Some(false), None);
+        let released = release_all_talk_keys(&mut TALK_KEYS.lock().unwrap());
+        for id in released {
+            emit_talk_key(&id, false);
+        }
+    }
+}
 
 #[cfg(windows)]
 mod raw_input {
@@ -1706,6 +1739,8 @@ pub fn run() {
             set_chan_binding,
             start_chan_capture,
             set_talk_keys,
+            key_edge,
+            keys_reset,
             start_talk_capture,
             cancel_talk_capture,
             set_talk_targets,
@@ -2199,6 +2234,16 @@ mod binding_state_tests {
         assert_eq!(clean_talk_targets(vec!["   ".into()]), Vec::<String>::new(), "blank after trim");
         assert_eq!(clean_talk_targets(vec!["  alpha ".into()]), vec!["alpha".to_string()]);
         assert_eq!(clean_talk_targets(vec![]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn key_labels_from_the_webview_are_bounded_and_plain() {
+        for ok in ["KeyT", "F8", "ShiftLeft", "Alt", "AltGr", "Digit1", "Escape", "NumpadEnter"] {
+            assert!(key_label_ok(ok), "{ok}");
+        }
+        for bad in ["", "Shift+KeyT", "Mouse:Left", "Key T", "Käse", &"A".repeat(33)] {
+            assert!(!key_label_ok(bad), "{bad}");
+        }
     }
 
     #[test]

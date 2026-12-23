@@ -65,6 +65,8 @@ import {
   removeTalkKey,
   stolenNotice,
   talkId,
+  keyLabel,
+  forwardKeyDown,
   talkTarget,
   type Bindings,
   type Slot,
@@ -91,6 +93,8 @@ function pushSlot(s: Slot, code: string) {
   }
 }
 const CAPTURE_HINT = "Drücke Taste / Maus / Gamepad…";
+const CAPTURE_HINT_KEYS = "Drücke eine Taste…";
+const FOCUS_ONLY_HINT = "Auf diesem System wirken Tasten nur, solange das subraum-Fenster im Vordergrund ist. Maus- und Gamepad-Tasten lassen sich hier nicht belegen.";
 
 const REPO = "cccdemon/RDOC-SquadLinkLite";
 
@@ -515,8 +519,9 @@ export default function App() {
     canon: string;
   } | null>(null);
   const talkMenuRef = useRef<HTMLDivElement>(null);
-  // Global hotkeys exist (Windows only) → offer key assignment at all.
-  const [globalHotkeys, setGlobalHotkeys] = useState(false);
+  // null until the shell has answered. Keys can be assigned either way; off
+  // Windows they only work while this window has focus.
+  const [globalHotkeys, setGlobalHotkeys] = useState<boolean | null>(null);
   // Current bindings for the once-registered listeners (no stale closures).
   // Updated on every render AND immediately by applyBindings, so two binding
   // events in a row never see the pre-first-event state.
@@ -1113,8 +1118,40 @@ export default function App() {
 
   // ── Talk keys: talk into another channel / to everyone ──────────────────────
   useEffect(() => {
-    invoke<boolean>("has_global_hotkeys").then(setGlobalHotkeys).catch(() => {});
+    invoke<boolean>("has_global_hotkeys").then(setGlobalHotkeys).catch(() => setGlobalHotkeys(false));
   }, []);
+  // Without global hotkeys (everything but Windows) the window's own key
+  // events are the shell's only key source: keys then work while this
+  // window has focus. On Windows the shell ignores these edges.
+  const capturingAnyRef = useRef(false);
+  capturingAnyRef.current = capturingSlot !== null || capturingChan !== null || capturingTalk !== null;
+  useEffect(() => {
+    if (globalHotkeys !== false) return;
+    const typingIn = (t: EventTarget | null) =>
+      t instanceof HTMLElement && (t.isContentEditable || t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT");
+    const onDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      const code = keyLabel(e.code);
+      if (code === null || !forwardKeyDown(code, typingIn(e.target), capturingAnyRef.current)) return;
+      // The key being bound must not also click the focused button.
+      if (capturingAnyRef.current) e.preventDefault();
+      invoke("key_edge", { code, down: true }).catch(() => {});
+    };
+    const onUp = (e: KeyboardEvent) => {
+      const code = keyLabel(e.code);
+      if (code !== null) invoke("key_edge", { code, down: false }).catch(() => {});
+    };
+    // Key-ups never arrive once the window is in the background.
+    const onBlur = () => invoke("keys_reset").catch(() => {});
+    window.addEventListener("keydown", onDown, true);
+    window.addEventListener("keyup", onUp, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onDown, true);
+      window.removeEventListener("keyup", onUp, true);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [globalHotkeys]);
   // A webview reload keeps the engine running: start from silence so its last
   // transmit state / talk target cannot stay live.
   useEffect(() => {
@@ -1307,7 +1344,6 @@ export default function App() {
     m: { id: string; label: string; deletable: boolean; canon: string }
   ) => {
     e.preventDefault();
-    if (!globalHotkeys) return;
     setTalkMenu({ ...m, x: e.clientX, y: e.clientY });
   };
   // Duck other apps while I transmit or any peer is speaking; restore on silence.
@@ -1601,14 +1637,15 @@ PIN: ${sessionInfo.pin}`);
           </select>
           <label>🎙 Push-to-Talk</label>
           <div className="pttrow">
-            <span className="pttcur">{capturingSlot === 0 ? "Drücke Taste / Maus / Gamepad…" : pttLabel(pttBinding)}</span>
+            <span className="pttcur">{capturingSlot === 0 ? (globalHotkeys === false ? CAPTURE_HINT_KEYS : CAPTURE_HINT) : pttLabel(pttBinding)}</span>
             <button className="btn sm" onClick={() => rebindPtt(0)} disabled={capturingSlot !== null}>Neu belegen</button>
           </div>
           <div className="pttrow">
-            <span className="pttcur">{capturingSlot === 1 ? "Drücke Taste / Maus / Gamepad…" : (pttBinding2 ? pttLabel(pttBinding2) : "— (optionale 2. Taste)")}</span>
+            <span className="pttcur">{capturingSlot === 1 ? (globalHotkeys === false ? CAPTURE_HINT_KEYS : CAPTURE_HINT) : (pttBinding2 ? pttLabel(pttBinding2) : "— (optionale 2. Taste)")}</span>
             <button className="btn sm" onClick={() => rebindPtt(1)} disabled={capturingSlot !== null}>{pttBinding2 ? "Neu belegen" : "2. Taste"}</button>
             {pttBinding2 && <button className="btn sm" onClick={clearPtt2} disabled={capturingSlot !== null} title="Zweite Taste entfernen">✕</button>}
           </div>
+          {globalHotkeys === false && <div className="sub2" style={{ opacity: 0.7 }}>{FOCUS_ONLY_HINT}</div>}
           <div className="sub2" style={{ opacity: 0.7 }}>
             Push-to-Talk: jede Taste, Maustaste, Mausrad, Gamepad-/Joystick-Taste (RAW) oder Modifier-Kombi (z.B. Shift+T) — bis zu zwei, beide senden. Geräteänderung wirkt sofort (auch während eines Gesprächs).
           </div>
@@ -1946,7 +1983,8 @@ PIN: ${sessionInfo.pin}`);
           whisperDown,
           whisperUp,
           keys: {
-            available: globalHotkeys,
+            available: true,
+            focusOnly: globalHotkeys === false,
             bindings: [
               { label: "Sprechtaste", code: pttBinding || null },
               { label: "zweite Sprechtaste", code: pttBinding2 || null },
@@ -2341,7 +2379,7 @@ PIN: ${sessionInfo.pin}`);
                 });
               })()}
             </div>
-            {talkMenu && globalHotkeys && (
+            {talkMenu && (
               <div
                 ref={talkMenuRef}
                 className="chanmenu"
