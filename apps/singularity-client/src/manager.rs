@@ -1082,6 +1082,7 @@ impl Manager {
                 | ClientMsg::MsgEdit { .. }
                 | ClientMsg::MsgDelete { .. }
                 | ClientMsg::MsgHistory { .. }
+                | ClientMsg::MsgSearch { .. }
                 // Files have their own calls (`file_*`).
                 | ClientMsg::FileBegin { .. }
                 | ClientMsg::FileGet { .. }
@@ -1262,6 +1263,19 @@ impl Manager {
     pub async fn whisper_block(&self, server_id: &str, user_id: &str, on: bool) -> Result<(), SgError> {
         self.check_unlocked()?;
         self.send_request(server_id, ClientMsg::SetWhisperBlock { user_id: user_id.to_string(), on }).await.map(|_| ())
+    }
+
+    /// Searches the text of the messages I may read on `server_id`, in
+    /// `channel_id` or in all channels: newest first, at most what the
+    /// server returns per search. `more` in the answer: there are further
+    /// matches, or older messages the server did not look at.
+    pub async fn text_search(&self, server_id: &str, query: &str, channel_id: Option<&str>) -> Result<TextPage, SgError> {
+        self.check_unlocked()?;
+        let query = singularity_protocol::clean_query(query).ok_or_else(|| other("invalid query"))?;
+        match self.send_request(server_id, ClientMsg::MsgSearch { query, channel_id: channel_id.map(String::from) }).await? {
+            ServerMsg::MsgFound { messages, more, .. } => Ok(TextPage { messages, more }),
+            m => Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        }
     }
 
     /// A nonce for `text_send`: 16 random bytes as hex.
@@ -2463,6 +2477,7 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
         | ServerMsg::WhisperBlock { req, .. }
         | ServerMsg::MsgSent { req, .. }
         | ServerMsg::MsgPage { req, .. }
+        | ServerMsg::MsgFound { req, .. }
         | ServerMsg::FileTicket { req, .. } => Some(*req),
         ServerMsg::Error { req, .. } => *req,
         _ => None,
@@ -5259,6 +5274,13 @@ mod tests {
         assert!(matches!(delta_text(&got), Some(ServerMsg::MsgPosted { message }) if *message == answer));
         assert!(matches!(f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "x", Some("nope"), &[]).await, Err(SgError::Server { code, .. }) if code == "not-found"));
         f.b.m.text_delete(&f.id, &ch, &answer.id).await.unwrap();
+        // Search: without case, newest first; local checks first.
+        let found = f.a.m.text_search(&f.id, "LAGE", None).await.unwrap();
+        assert_eq!(found.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![m.id.as_str()]);
+        assert!(!found.more);
+        assert!(f.a.m.text_search(&f.id, "lage", Some(&f.chans[1])).await.unwrap().messages.is_empty());
+        assert!(f.a.m.text_search(&f.id, "x", None).await.is_err());
+        assert!(f.a.m.request(&f.id, ClientMsg::MsgSearch { query: "lage".into(), channel_id: None }).await.is_err());
         // A file: B uploads, attaches it to a message without text, A fetches the same bytes.
         let content = b"\x89PNG\r\n\x1a\n and the rest of a picture".to_vec();
         let file = f.b.m.file_upload(&f.id, &ch, "/home/b/Lage.png", content.clone()).await.unwrap();

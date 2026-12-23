@@ -163,6 +163,7 @@ export function ServerView({
             state={texts[channel.id]}
             dispatch={textDispatch}
             onRead={(seq) => onRead(channel.id, seq)}
+            onOpenChannel={(id) => setSelected(id)}
           />
         )}
       </>

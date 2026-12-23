@@ -247,6 +247,8 @@ pub(crate) struct AppState {
     pub command_burst: f64,
     /// Attached files: storage, limits and the HTTP tickets.
     pub files: Arc<crate::files::Files>,
+    /// Messages whose links wait for a preview; `None` with `LINK_PREVIEW=0`.
+    pub previews: Option<mpsc::UnboundedSender<PreviewJob>>,
     /// Flips to true on shutdown; every socket task watches it.
     pub shutdown: watch::Receiver<bool>,
     /// Dropped with the state; `Running::shutdown` waits for that.
@@ -1023,6 +1025,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         ClientMsg::VoiceCommander { user_id, on } => voice_commander(st, s, req, user_id, on).await,
         ClientMsg::SetWhisperBlock { user_id, on } => set_whisper_block(st, s, req, user_id, on).await,
         ClientMsg::MsgSend { channel_id, nonce, text, reply_to, files } => msg_send(st, s, req, channel_id, nonce, text, reply_to, files).await,
+        ClientMsg::MsgSearch { query, channel_id } => msg_search(st, s, req, query, channel_id).await,
         ClientMsg::FileBegin { channel_id, name, size } => file_begin(st, s, req, channel_id, name, size).await,
         ClientMsg::FileGet { channel_id, file_id } => file_get(st, s, req, channel_id, file_id).await,
         ClientMsg::MsgEdit { channel_id, id, text } => msg_change(st, s, req, channel_id, id, Some(text)).await,
@@ -1143,6 +1146,7 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::MsgEdit { .. }
         | ClientMsg::MsgDelete { .. }
         | ClientMsg::MsgHistory { .. }
+        | ClientMsg::MsgSearch { .. }
         | ClientMsg::FileBegin { .. }
         | ClientMsg::FileGet { .. }
         | ClientMsg::Leave
@@ -1211,6 +1215,7 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::MsgEdit { .. }
         | ClientMsg::MsgDelete { .. }
         | ClientMsg::MsgHistory { .. }
+        | ClientMsg::MsgSearch { .. }
         | ClientMsg::FileBegin { .. }
         | ClientMsg::FileGet { .. }
         | ClientMsg::Leave
@@ -1510,6 +1515,102 @@ pub const MAX_VOICE_KEYS: usize = 24;
 const SIG_LEN: usize = 64;
 
 /// Standard base64 of exactly `len` bytes (length checked before decoding).
+/// A message whose links the server looks up.
+pub(crate) struct PreviewJob {
+    pub channel_id: Id,
+    pub message_id: Id,
+    /// `extract_links` of the text the job was made for.
+    pub urls: Vec<String>,
+}
+
+/// Queues the links of `m` for a preview, if the server makes previews and
+/// the text has any.
+fn queue_previews(st: &AppState, m: &TextMessage) {
+    let (Some(tx), Some(text)) = (&st.previews, &m.text) else { return };
+    let urls = singularity_protocol::extract_links(text);
+    if !urls.is_empty() {
+        let _ = tx.send(PreviewJob { channel_id: m.channel_id.clone(), message_id: m.id.clone(), urls });
+    }
+}
+
+/// Takes the queued jobs until shutdown; each runs on its own, so a slow
+/// page delays nobody else.
+pub(crate) async fn preview_loop(st: Arc<AppState>, mut rx: mpsc::UnboundedReceiver<PreviewJob>, fetcher: Arc<crate::preview::Fetcher>) {
+    let mut stop = st.shutdown.clone();
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            job = rx.recv() => match job {
+                Some(job) => {
+                    tokio::spawn(run_preview(st.clone(), fetcher.clone(), job));
+                }
+                None => break,
+            },
+        }
+    }
+}
+
+/// Fetches the previews of one message, stores them and tells everyone
+/// that may read the channel. The message went out long before: this only
+/// ever adds to it.
+async fn run_preview(st: Arc<AppState>, fetcher: Arc<crate::preview::Fetcher>, job: PreviewJob) {
+    let mut found = Vec::new();
+    for url in &job.urls {
+        let Some(f) = fetcher.preview(url).await else { continue };
+        let image = match f.image {
+            None => None,
+            Some((bytes, kind)) => {
+                let id = store::new_id();
+                let used = st.db.call(|c| Ok(store::files_total(c)?)).await.unwrap_or(u64::MAX);
+                let fits = used.saturating_add(bytes.len() as u64) <= st.files.max_total;
+                if fits && st.files.write(&id, &bytes).await.is_ok() {
+                    Some((id, bytes.len() as u64, kind.to_string()))
+                } else {
+                    None
+                }
+            }
+        };
+        found.push(store::NewPreview { url: url.clone(), site: f.site, title: f.title, description: f.description, image });
+    }
+    if found.is_empty() {
+        return;
+    }
+    let _order = st.mutate.lock().await;
+    let PreviewJob { channel_id, message_id, urls } = job;
+    let stored = store_call(&st, move |c| {
+        let m = store::set_previews(c, &channel_id, &message_id, &urls, found, unix_now())?;
+        let readers = text_readers(c, &m)?;
+        Ok((m, readers))
+    })
+    .await;
+    match stored {
+        Ok((message, readers)) => {
+            for user in &readers {
+                st.hub.send_to(user, ServerMsg::MsgChanged { message: message.clone() });
+            }
+        }
+        // Edited or deleted meanwhile: the pictures written above have no row.
+        Err(_) => st.files.sweep_now.notify_one(),
+    }
+}
+
+/// `MsgSearch`: the messages I may read that contain the query. Counts
+/// against the text rate (a search reads a lot).
+async fn msg_search(st: &AppState, s: &mut Session, req: u32, query: String, channel_id: Option<Id>) {
+    if !s.texts.take(Instant::now()) {
+        return s.reply(error(Some(req), ERR_LIMIT, "too many searches, slow down"));
+    }
+    if query.len() > 1024 || channel_id.as_ref().is_some_and(|c| c.is_empty() || c.len() > MAX_ID_LEN) {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed search"));
+    }
+    let user = s.user_id.clone();
+    let found = store_call(st, move |c| store::search(c, &user, &query, channel_id.as_deref(), singularity_protocol::MAX_SEARCH_RESULTS, store::SEARCH_SCAN)).await;
+    match found {
+        Ok((messages, more)) => s.reply(ServerMsg::MsgFound { req, messages, more }),
+        Err(e) => s.fail(req, e),
+    }
+}
+
 /// A text message into a text channel or a voice channel's chat. The
 /// sender gets `MsgSent`, every other member that may read the channel
 /// `MsgPosted`. Under `mutate`, so everyone sees messages in the order of
@@ -1537,6 +1638,10 @@ async fn msg_send(st: &AppState, s: &mut Session, req: u32, channel_id: Id, nonc
             s.reply(ServerMsg::MsgSent { req, message: message.clone() });
             for user in readers.iter().filter(|u| **u != s.user_id) {
                 st.hub.send_to(user, ServerMsg::MsgPosted { message: message.clone() });
+            }
+            // A repeated nonce has no readers: its previews exist or are on their way.
+            if !readers.is_empty() {
+                queue_previews(st, &message);
             }
         }
         Err(e) => s.fail(req, e),
@@ -1577,10 +1682,10 @@ async fn msg_change(st: &AppState, s: &mut Session, req: u32, channel_id: Id, id
             for user in &readers {
                 st.hub.send_to(user, ServerMsg::MsgChanged { message: message.clone() });
             }
-            // A deleted message's files leave the disk now, not in a minute.
-            if message.text.is_none() {
-                st.files.sweep_now.notify_one();
-            }
+            // A deleted message's files, and an edited one's preview
+            // pictures, leave the disk now, not in a minute.
+            st.files.sweep_now.notify_one();
+            queue_previews(st, &message);
         }
         Err(e) => s.fail(req, e),
     }
@@ -4539,6 +4644,80 @@ pub(crate) mod tests {
             ServerMsg::MsgSent { message, .. } => assert_eq!(message.files[0].image, None),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn the_server_adds_a_preview_to_a_message_with_a_link() {
+        use crate::preview::tests::{html, serve};
+        let page = serve(|path| match path {
+            "/seite" => html(r#"<meta property="og:title" content="Der &lt;Titel&gt;"><meta property="og:description" content="Worum es geht"><meta property="og:image" content="/bild.png">"#),
+            "/bild.png" => (200, vec![("Content-Type", "image/png".into())], PNG.to_vec()),
+            _ => (404, vec![], Vec::new()),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(crate::config::Config { link_preview: true, ..config(&dir, None) }).await.unwrap();
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let link = format!("{page}/seite");
+        // The message is out at once, without a preview.
+        let sent = say(&mut w.m[0].0, &log, 1, &format!("schaut mal: {link}")).await;
+        assert!(sent.previews.is_empty());
+        assert!(posted(w.m[1].0.next().await).previews.is_empty());
+        // Then everyone, the sender included, gets the same message with it.
+        let with = changed(until(&mut w.m[1].0, |m| matches!(m, ServerMsg::MsgChanged { .. })).await);
+        assert_eq!(changed(until(&mut w.m[0].0, |m| matches!(m, ServerMsg::MsgChanged { .. })).await), with);
+        assert_eq!((with.id.as_str(), with.seq, with.text.as_deref(), with.edited_at), (sent.id.as_str(), 1, sent.text.as_deref(), None));
+        assert_eq!(with.previews.len(), 1);
+        let p = &with.previews[0];
+        assert_eq!((p.url.as_str(), p.title.as_deref(), p.description.as_deref(), p.site.as_deref()), (link.as_str(), Some("Der <Titel>"), Some("Worum es geht"), None));
+        // Its picture is a file of the channel: B fetches it with a ticket.
+        let image = p.image.clone().expect("the page names a picture");
+        let token = match ticket(&mut w.m[1].0, &log, &image).await {
+            ServerMsg::FileTicket { token, .. } => token,
+            other => panic!("{other:?}"),
+        };
+        let (status, _, body) = http(&run, "GET", &format!("/files/dl/{token}"), b"").await;
+        assert_eq!((status, body.as_slice()), (200, PNG));
+        // A link that leads nowhere changes nothing; the history has the preview.
+        say(&mut w.m[0].0, &log, 2, &format!("{page}/nichts")).await;
+        posted(w.m[1].0.next().await);
+        assert!(w.m[1].0.quiet(700).await, "no change is announced for a link without a preview");
+        assert_eq!(page_of(&mut w.m[1].0, &log).await[0].previews, with.previews);
+        // The text is edited to another link: the old preview goes with the edit.
+        let req = w.m[0].0.send(ClientMsg::MsgEdit { channel_id: log.clone(), id: sent.id.clone(), text: "doch nicht".into() }).await;
+        assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
+        let edited = changed(until(&mut w.m[1].0, |m| matches!(m, ServerMsg::MsgChanged { .. })).await);
+        assert!(edited.previews.is_empty() && edited.text.as_deref() == Some("doch nicht"));
+        assert_eq!(code(&ticket(&mut w.m[1].0, &log, &image).await), ERR_NOT_FOUND);
+        run.shutdown().await;
+    }
+
+    async fn page_of(c: &mut TestClient, channel: &str) -> Vec<TextMessage> {
+        page(c, channel, None, 50).await.0
+    }
+
+    #[tokio::test]
+    async fn search_over_the_wire() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (log, funk) = (w.text.id.clone(), w.v1.id.clone());
+        say(&mut w.m[0].0, &log, 1, "Wache Nord meldet Ruhe").await;
+        say(&mut w.m[0].0, &funk, 2, "die WACHE Süd auch").await;
+        let find = |query: &str, channel: Option<&str>| ClientMsg::MsgSearch { query: query.into(), channel_id: channel.map(String::from) };
+        let found = |m: ServerMsg| match m {
+            ServerMsg::MsgFound { messages, more, .. } => (messages.into_iter().map(|m| m.text.unwrap()).collect::<Vec<_>>(), more),
+            other => panic!("{other:?}"),
+        };
+        let is_found = |m: &ServerMsg| matches!(m, ServerMsg::MsgFound { .. } | ServerMsg::Error { .. });
+        w.m[1].0.send(find("wache", None)).await;
+        assert_eq!(found(until(&mut w.m[1].0, is_found).await), (vec!["die WACHE Süd auch".to_string(), "Wache Nord meldet Ruhe".to_string()], false));
+        w.m[1].0.send(find("wache", Some(&log))).await;
+        assert_eq!(found(until(&mut w.m[1].0, is_found).await).0, ["Wache Nord meldet Ruhe"]);
+        w.m[1].0.send(find("x", None)).await;
+        assert_eq!(code(&until(&mut w.m[1].0, is_found).await), ERR_INVALID);
+        w.m[1].0.send(find("wache", Some("nope"))).await;
+        assert_eq!(code(&until(&mut w.m[1].0, is_found).await), ERR_NOT_FOUND);
     }
 
     #[test]

@@ -20,6 +20,7 @@ import {
   dayKey,
   dayLabel,
   olderBound,
+  queryOk,
   retryable,
   showsInline,
   sizeLabel,
@@ -28,6 +29,7 @@ import {
   timeLabel,
   type ChannelText,
   type FileInfo,
+  type LinkPreview,
   type PendingText,
   type PickedFile,
   type TextAction,
@@ -138,6 +140,51 @@ function InlineImage(props: { serverId: string; channelId: string; file: FileInf
   );
 }
 
+/** The picture of a link preview: stored by the server, fetched through
+ *  the shell like any picture of the channel. Shown small; absent if it
+ *  does not load. */
+function PreviewImage(props: { serverId: string; channelId: string; fileId: string; call: Call }) {
+  const { serverId, channelId, fileId, call } = props;
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    let made: string | null = null;
+    call<ArrayBuffer>("sg_file_image", { serverId, channelId, fileId })
+      .then((buf) => {
+        if (!alive) return;
+        made = URL.createObjectURL(new Blob([buf]));
+        setUrl(made);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      if (made !== null) URL.revokeObjectURL(made);
+    };
+  }, [serverId, channelId, fileId, call]);
+  return url === null ? null : <img className="sg-previmg" src={url} alt="" onError={() => setUrl(null)} />;
+}
+
+/** What the server read from a linked page. Everything in it is a
+ *  stranger's text and is rendered as plain text. The title opens the
+ *  link the usual way: the address is shown first. */
+function PreviewCard(props: { serverId: string; channelId: string; preview: LinkPreview; call: Call; onLink: OnLink }) {
+  const p = props.preview;
+  return (
+    <div className="sg-prev">
+      <div className="sg-prevtext">
+        {p.site && <bdi className="sg-mono sg-dim">{p.site}</bdi>}
+        {p.title && (
+          <button type="button" className="sg-tlink sg-prevtitle" title={p.url} onClick={() => props.onLink(p.url, p.title ?? "")}>
+            {p.title}
+          </button>
+        )}
+        {p.description && <span className="sg-prevdesc">{p.description}</span>}
+      </div>
+      {p.image && <PreviewImage serverId={props.serverId} channelId={props.channelId} fileId={p.image} call={props.call} />}
+    </div>
+  );
+}
+
 function FileRow(props: { file: FileInfo; onSave(): void; note?: string }) {
   return (
     <div className="sg-tfile">
@@ -166,6 +213,8 @@ export function TextView(props: {
   dispatch(a: TextAction): void;
   /** The newest message on screen: the channel is read up to here. */
   onRead(seq: number): void;
+  /** Opens another channel (a search result from there). */
+  onOpenChannel(channelId: string): void;
 }) {
   const { serverId, channel, call, state, online } = props;
   const channelId = channel.id;
@@ -197,6 +246,21 @@ export function TextView(props: {
   // The message the next one answers.
   const [replyTo, setReplyTo] = useState<TextMessage | null>(null);
   const [flash, setFlash] = useState<number | null>(null);
+  // Search: null = the history is shown.
+  const [query, setQuery] = useState("");
+  const [everywhere, setEverywhere] = useState(false);
+  const [found, setFound] = useState<{ messages: TextMessage[]; more: boolean } | "loading" | null>(null);
+  const runSearch = () => {
+    if (!queryOk(query)) return;
+    setErr(null);
+    setFound("loading");
+    call<{ messages: TextMessage[]; more: boolean }>("sg_text_search", { serverId, query, channelId: everywhere ? null : channelId })
+      .then(setFound)
+      .catch((e: unknown) => {
+        setFound(null);
+        setErr(asCode(e));
+      });
+  };
   // Files picked for the next message.
   const [picked, setPicked] = useState<PickedFile[]>([]);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -353,7 +417,73 @@ export function TextView(props: {
         <span>{TEXT_OPERATOR_NOTICE}</span>
         {voice && channel.e2e && <span>{TEXT_E2E_FUNK_NOTICE}</span>}
       </div>
-      <div className="sg-tlist" ref={listRef} onScroll={onScroll} aria-label="Verlauf" aria-live="polite">
+      <form
+        className="sg-tsearch"
+        role="search"
+        onSubmit={(e) => {
+          e.preventDefault();
+          runSearch();
+        }}
+      >
+        <input
+          className="sg-tinput sg-tsearchin"
+          type="search"
+          value={query}
+          maxLength={200}
+          placeholder="Im Verlauf suchen"
+          aria-label="Im Verlauf suchen"
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        <label className="sg-dim sg-tsearchall">
+          <input type="checkbox" checked={everywhere} onChange={(e) => setEverywhere(e.target.checked)} /> alle Kanäle
+        </label>
+        <button type="submit" className="btn alt sm" disabled={!online || !queryOk(query) || found === "loading"}>
+          Suchen
+        </button>
+        {found !== null && (
+          <button type="button" className="sg-link" onClick={() => setFound(null)}>
+            Zurück zum Verlauf
+          </button>
+        )}
+      </form>
+      {found !== null && (
+        <div className="sg-tlist" aria-label="Suchergebnisse">
+          {found === "loading" ? (
+            <div className="sg-dim">Suche …</div>
+          ) : (
+            <>
+              {found.messages.length === 0 && <div className="sg-dim">Nichts gefunden.</div>}
+              {found.messages.map((m) => {
+                const here = m.channel_id === channelId;
+                const loaded = here && messages.some((x) => x.seq === m.seq);
+                const where = props.snapshot.channels.find((c) => c.id === m.channel_id)?.name ?? "";
+                return (
+                  <button
+                    key={`${m.channel_id}:${m.seq}`}
+                    type="button"
+                    className="sg-msg sg-found"
+                    title={here ? (loaded ? "Im Verlauf zeigen" : "Älter als der geladene Verlauf") : "Diesen Kanal öffnen"}
+                    onClick={() => {
+                      if (!here) return props.onOpenChannel(m.channel_id);
+                      setFound(null);
+                      if (loaded) window.setTimeout(() => jumpTo(m.seq), 50);
+                    }}
+                  >
+                    <span className="sg-msghead">
+                      <bdi className="sg-msgname">{nameOf(m.author) ?? shortId(m.author)}</bdi>
+                      <span className="sg-mono sg-dim">{timeLabel(m.at, now)}</span>
+                      {!here && <bdi className="sg-dim">in {where}</bdi>}
+                    </span>
+                    <span className="sg-replytext">{excerptOf(m.text ?? "")}</span>
+                  </button>
+                );
+              })}
+              {found.more && <div className="sg-dim">Es gibt weitere oder ältere Treffer. Mit einem genaueren Suchwort findest du sie.</div>}
+            </>
+          )}
+        </div>
+      )}
+      <div className="sg-tlist" hidden={found !== null} ref={listRef} onScroll={onScroll} aria-label="Verlauf" aria-live="polite">
         {state?.more === true && (
           <button type="button" className="sg-link sg-tmore" disabled={state.loading} onClick={() => load(olderBound(state))}>
             {state.loading ? "Lade …" : "Ältere Nachrichten laden"}
@@ -448,6 +578,9 @@ export function TextView(props: {
                 ) : (
                   m.text !== "" && <Markdown text={m.text ?? ""} onLink={onLink} />
                 )}
+                {m.previews.map((p, i) => (
+                  <PreviewCard key={`${i}:${p.url}`} serverId={serverId} channelId={channelId} preview={p} call={call} onLink={onLink} />
+                ))}
                 {m.files.map((f) =>
                   showsInline(f) ? (
                     <InlineImage key={f.id} serverId={serverId} channelId={channelId} file={f} call={call} onSave={() => saveFile(f)} />

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   EXCERPT_MAX_CHARS,
+  QUERY_MAX_CHARS,
+  queryOk,
   INLINE_IMAGE_MAX_BYTES,
   MESSAGE_FILES_MAX,
   canSend,
@@ -38,6 +40,7 @@ const msg = (seq: number, text: string | null = `m${seq}`, channel = "c1"): Text
   text,
   reply: null,
   files: [],
+  previews: [],
 });
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i));
 const seqs = (s: TextState, c = "c1") => s[c].messages.map((m) => m.seq);
@@ -194,6 +197,23 @@ describe("files", () => {
     expect(textErrorText("file-read")).toContain("lesen");
     expect(retryable("transfer")).toBe(true);
     expect(retryable("file-read")).toBe(false);
+  });
+});
+
+describe("search", () => {
+  it("a query needs two to a hundred characters", () => {
+    expect(queryOk("ab")).toBe(true);
+    expect(queryOk("  ä😀 ")).toBe(true);
+    expect(queryOk(" a ")).toBe(false);
+    expect(queryOk("")).toBe(false);
+    expect(queryOk("x".repeat(QUERY_MAX_CHARS))).toBe(true);
+    expect(queryOk("x".repeat(QUERY_MAX_CHARS + 1))).toBe(false);
+  });
+  it("a preview arrives as a change of its message", () => {
+    let s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: [msg(1)], more: false });
+    const preview = { url: "https://a.example/", site: null, title: "T", description: null, image: "f1" };
+    s = textReducer(s, { t: "message", message: { ...msg(1), previews: [preview] } });
+    expect(s.c1.messages[0].previews).toEqual([preview]);
   });
 });
 

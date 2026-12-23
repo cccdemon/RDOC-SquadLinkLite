@@ -237,6 +237,7 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // Text goes through `sg_text_*`: the manager makes the nonce and
         // keeps the history.
         MsgSend { .. } | MsgEdit { .. } | MsgDelete { .. } | MsgHistory { .. } => false,
+        MsgSearch { .. } => false,
         // Files go through `sg_file_*` (a ticket is of no use to the webview).
         FileBegin { .. } | FileGet { .. } => false,
         SetVoiceEncryption { channel_id, .. } => valid_id(channel_id),
@@ -931,6 +932,18 @@ pub async fn sg_text_send(
         return Err("invalid".into());
     }
     mgr(&app).await?.text_send(&server_id, &channel_id, &nonce, &text, reply_to.as_deref(), &files).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: searches the messages I may read on `server_id`, in
+/// `channel_id` or (`null`) in all channels: `{ messages, more }`, newest
+/// first. `"invalid"` for a query below two or above 100 characters.
+#[tauri::command]
+pub async fn sg_text_search(app: AppHandle, server_id: String, query: String, channel_id: Option<String>) -> Result<singularity_client::manager::TextPage, String> {
+    state(&app)?;
+    if !valid_server_id(&server_id) || query.len() > 1024 || singularity_protocol::clean_query(&query).is_none() || channel_id.as_deref().is_some_and(|c| !valid_id(c)) {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_search(&server_id, &query, channel_id.as_deref()).await.map_err(|e| err_string(&e))
 }
 
 /// At most ten file ids, each well-formed and named once.

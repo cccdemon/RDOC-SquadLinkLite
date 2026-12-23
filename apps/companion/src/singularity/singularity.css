@@ -336,3 +336,16 @@
 .sg-timgbtn.big .sg-timg { max-width: 100%; max-height: 80vh; }
 .sg-tfilemeta { display: flex; align-items: baseline; gap: 8px; font-size: 11px; flex-wrap: wrap; }
 .sg-tcomposerow .sg-btnrow { align-items: center; }
+/* Search above the history, and link previews under a message. */
+.sg-tsearch { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sg-tsearchin { flex: 1; min-width: 140px; width: auto; }
+.sg-tsearchall { display: flex; align-items: center; gap: 4px; }
+.sg-tsearch .btn.sm { margin-top: 0; }
+.sg-tlist[hidden] { display: none; }
+.sg-msg.sg-found { background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.sg-msg.sg-found:hover { border-color: var(--steel); }
+.sg-prev { display: flex; gap: 10px; align-items: flex-start; border-left: 2px solid var(--steel); padding-left: 8px; min-width: 0; }
+.sg-prevtext { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; font-size: 12px; }
+.sg-prevtitle { font-weight: 600; }
+.sg-prevdesc { color: var(--dim); overflow-wrap: anywhere; }
+.sg-previmg { max-width: 120px; max-height: 90px; object-fit: contain; border: 1px solid var(--line); flex: none; }

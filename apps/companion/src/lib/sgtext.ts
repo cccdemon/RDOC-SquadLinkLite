@@ -20,6 +20,29 @@ export interface TextMessage {
   reply: ReplyInfo | null;
   /** The files attached to it; empty once it is deleted. */
   files: FileInfo[];
+  /** What the server read from the pages the text links to. It arrives a
+   *  moment after the message, as a change of it. */
+  previews: LinkPreview[];
+}
+
+/** What the server found behind a link. All of it is text from a
+ *  stranger's page: shown as plain text, never as markup. */
+export interface LinkPreview {
+  url: string;
+  site: string | null;
+  title: string | null;
+  description: string | null;
+  /** A picture of the page, stored by the server: a file id of the channel. */
+  image: string | null;
+}
+
+export const QUERY_MIN_CHARS = 2;
+export const QUERY_MAX_CHARS = 100;
+
+/** Whether a search query can be sent (the server's `clean_query`). */
+export function queryOk(q: string): boolean {
+  const n = [...q.trim()].length;
+  return n >= QUERY_MIN_CHARS && n <= QUERY_MAX_CHARS;
 }
 
 /** A file attached to a message. The server can read it, like the text. */

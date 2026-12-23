@@ -414,6 +414,7 @@ mod tests {
             voice_stats_secs: 0,
             file_max_bytes: 25 << 20,
             files_max_bytes: 10 << 30,
+            link_preview: false,
             tls: TlsMode::Plain,
             server_password: None,
             data_key: Some("0123456789abcdef".into()),

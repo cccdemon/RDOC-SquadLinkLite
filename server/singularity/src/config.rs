@@ -30,6 +30,8 @@ pub struct Config {
     /// Bytes one attached file may have, and all stored files together.
     pub file_max_bytes: u64,
     pub files_max_bytes: u64,
+    /// The server fetches the pages messages link to (`LINK_PREVIEW`).
+    pub link_preview: bool,
     pub tls: TlsMode,
     pub server_password: Option<String>,
     pub data_key: Option<String>,
@@ -49,6 +51,7 @@ pub struct RawEnv<'a> {
     pub voice_stats_secs: Option<&'a str>,
     pub file_max_mb: Option<&'a str>,
     pub files_max_gb: Option<&'a str>,
+    pub link_preview: Option<&'a str>,
     pub tls_cert: Option<&'a str>,
     pub tls_key: Option<&'a str>,
     pub tls_san: Option<&'a str>,
@@ -150,6 +153,7 @@ impl Config {
         let trusted_proxies = get("TRUSTED_PROXIES");
         let (voice_send_batch, voice_stats_secs) = (get("VOICE_SEND_BATCH"), get("VOICE_STATS_SECS"));
         let (file_max_mb, files_max_gb) = (get("FILE_MAX_MB"), get("FILES_MAX_GB"));
+        let link_preview = get("LINK_PREVIEW");
         Self::from_values(RawEnv {
             data_dir: data_dir.as_deref(),
             port: port.as_deref(),
@@ -160,6 +164,7 @@ impl Config {
             voice_stats_secs: voice_stats_secs.as_deref(),
             file_max_mb: file_max_mb.as_deref(),
             files_max_gb: files_max_gb.as_deref(),
+            link_preview: link_preview.as_deref(),
             tls_cert: tls_cert.as_deref(),
             tls_key: tls_key.as_deref(),
             tls_san: tls_san.as_deref(),
@@ -226,6 +231,12 @@ Set DATA_KEY=<at least 16 characters>, or ALLOW_PLAINTEXT_DATA=1 for local dev o
             // A whole file is held in memory while it is sealed: 512 MB is the ceiling.
             file_max_bytes: bounded("FILE_MAX_MB", raw.file_max_mb, DEFAULT_FILE_MAX_MB, 1..=512)? * 1024 * 1024,
             files_max_bytes: bounded("FILES_MAX_GB", raw.files_max_gb, DEFAULT_FILES_MAX_GB, 1..=100_000)? * 1024 * 1024 * 1024,
+            // On unless switched off; anything but 0 or 1 is a start error.
+            link_preview: match set(raw.link_preview) {
+                None | Some("1") => true,
+                Some("0") => false,
+                Some(other) => bail!("LINK_PREVIEW must be 0 or 1: {other:?}"),
+            },
             tls,
             server_password: set(raw.server_password).map(String::from),
             data_key,
@@ -249,6 +260,7 @@ mod tests {
             voice_stats_secs: None,
             file_max_mb: None,
             files_max_gb: None,
+            link_preview: None,
             tls_cert: None,
             tls_key: None,
             tls_san: None,
@@ -302,6 +314,17 @@ mod tests {
         for bad in ["3601", "-1", "x"] {
             let e = Config::from_values(RawEnv { voice_stats_secs: Some(bad), ..raw() }).err().unwrap().to_string();
             assert!(e.contains("VOICE_STATS_SECS"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn link_preview_is_on_unless_switched_off() {
+        assert!(Config::from_values(raw()).unwrap().link_preview);
+        assert!(Config::from_values(RawEnv { link_preview: Some("1"), ..raw() }).unwrap().link_preview);
+        assert!(!Config::from_values(RawEnv { link_preview: Some(" 0 "), ..raw() }).unwrap().link_preview);
+        for bad in ["ja", "true", "2"] {
+            let e = Config::from_values(RawEnv { link_preview: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("LINK_PREVIEW"), "{bad}: {e}");
         }
     }
 

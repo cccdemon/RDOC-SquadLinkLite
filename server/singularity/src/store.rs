@@ -7,7 +7,8 @@ use std::fmt;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use singularity_protocol::{
-    clean_file_name, clean_name, clean_text, clean_text_with_files, excerpt_of, perm, valid_text_nonce, FileInfo, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
+    clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, perm, valid_text_nonce, FileInfo,
+    LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
     KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN,
 };
@@ -114,7 +115,7 @@ fn name_of(raw: &str) -> R<String> {
     clean_name(raw).ok_or(StoreError::Invalid)
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
@@ -702,6 +703,7 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         reply,
         // Filled in by `with_files`.
         files: Vec::new(),
+        previews: Vec::new(),
     })
 }
 
@@ -714,9 +716,27 @@ fn files_of(c: &Connection, origin: &str, id: &str) -> R<Vec<FileInfo>> {
     Ok(rows)
 }
 
+fn previews_of(c: &Connection, origin: &str, id: &str) -> R<Vec<LinkPreview>> {
+    let mut s = c.prepare("SELECT url, site, title, description, image_file FROM previews WHERE message_origin = ?1 AND message_id = ?2 ORDER BY position")?;
+    let rows = s
+        .query_map(params![origin, id], |r| Ok(LinkPreview { url: r.get(0)?, site: r.get(1)?, title: r.get(2)?, description: r.get(3)?, image: r.get(4)? }))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Adds what hangs on a message: its files and its link previews.
 fn with_files(c: &Connection, mut m: Message) -> R<Message> {
     m.files = files_of(c, &m.origin, &m.id)?;
+    m.previews = previews_of(c, &m.origin, &m.id)?;
     Ok(m)
+}
+
+/// Removes the link previews of a message and their pictures' rows (the
+/// bytes go with the next sweep).
+fn drop_previews(tx: &Transaction<'_>, origin: &str, id: &str) -> R<()> {
+    tx.execute("DELETE FROM previews WHERE message_origin = ?1 AND message_id = ?2", params![origin, id])?;
+    tx.execute("DELETE FROM files WHERE message_origin = ?1 AND message_id = ?2 AND state = 'preview'", params![origin, id])?;
+    Ok(())
 }
 
 /// The channel if messages can live in it: a text channel, or a voice
@@ -814,7 +834,7 @@ pub fn post_message(
     let attached = files_of(&tx, &origin, &id)?;
     tx.commit()?;
     Ok((
-        Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply, files: attached },
+        Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply, files: attached, previews: Vec::new() },
         true,
     ))
 }
@@ -846,6 +866,9 @@ pub fn edit_message(c: &mut Connection, user: &str, channel_id: &str, id: &str, 
         "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, 'edit', ?3, ?4, ?5)",
         params![m.origin, m.id, at, user, text],
     )?;
+    // The links may have changed: the old previews go, new ones are fetched.
+    drop_previews(&tx, &m.origin, &m.id)?;
+    m.previews.clear();
     tx.commit()?;
     m.text = Some(text);
     m.edited_at = Some(at);
@@ -874,7 +897,9 @@ pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str
     tx.execute("UPDATE message_events SET text = NULL WHERE origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
     // Its files go with it: the rows here, the bytes with the next sweep.
     tx.execute("DELETE FROM files WHERE message_origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
+    tx.execute("DELETE FROM previews WHERE message_origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
     m.files.clear();
+    m.previews.clear();
     tx.execute(
         "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, 'delete', ?3, ?4, NULL)",
         params![m.origin, m.id, at, user],
@@ -946,7 +971,7 @@ pub fn file_begin(c: &mut Connection, user: &str, channel_id: &str, name: &str, 
     if perms_of(&tx, user)? & perm::ATTACH == 0 {
         return Err(StoreError::Forbidden);
     }
-    let open: i64 = tx.query_row("SELECT count(*) FROM files WHERE uploader = ?1 AND state != 'attached'", params![user], |r| r.get(0))?;
+    let open: i64 = tx.query_row("SELECT count(*) FROM files WHERE uploader = ?1 AND state IN ('pending', 'ready')", params![user], |r| r.get(0))?;
     let stored: i64 = tx.query_row("SELECT COALESCE(SUM(size), 0) FROM files", [], |r| r.get(0))?;
     if open >= MAX_OPEN_UPLOADS || (stored as u64).saturating_add(size) > max_total {
         return Err(StoreError::Limit);
@@ -976,7 +1001,7 @@ pub fn file_stored(c: &mut Connection, id: &str, image: Option<&str>) -> R<()> {
 pub fn file_for_download(c: &Connection, user: &str, channel_id: &str, file_id: &str) -> R<()> {
     may_text(c, user, channel_id, false)?;
     let found: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM files WHERE id = ?1 AND channel_id = ?2 AND state = 'attached')",
+        "SELECT EXISTS(SELECT 1 FROM files WHERE id = ?1 AND channel_id = ?2 AND state IN ('attached', 'preview'))",
         params![file_id, channel_id],
         |r| r.get(0),
     )?;
@@ -992,7 +1017,7 @@ pub fn file_for_download(c: &Connection, user: &str, channel_id: &str, file_id: 
 /// that still has a row: what may stay on disk.
 pub fn sweep_files(c: &mut Connection, older_than: i64) -> R<std::collections::HashSet<String>> {
     let tx = begin(c)?;
-    tx.execute("DELETE FROM files WHERE state != 'attached' AND created_at < ?1", params![older_than])?;
+    tx.execute("DELETE FROM files WHERE state IN ('pending', 'ready') AND created_at < ?1", params![older_than])?;
     let keep = {
         let mut s = tx.prepare("SELECT id FROM files")?;
         let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<std::collections::HashSet<_>, _>>()?;
@@ -1000,6 +1025,100 @@ pub fn sweep_files(c: &mut Connection, older_than: i64) -> R<std::collections::H
     };
     tx.commit()?;
     Ok(keep)
+}
+
+// --------------------------------------------------------------- previews
+
+/// One preview as the fetcher found it, ready to store: the picture's
+/// bytes are written to disk by the caller under `image_file`.
+pub struct NewPreview {
+    pub url: String,
+    pub site: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// (file id, size, type) of the picture.
+    pub image: Option<(String, u64, String)>,
+}
+
+/// Stores the previews of a message and returns it as it reads now.
+/// `NotFound` (nothing stored) if the message is gone, deleted, or its
+/// text no longer links to exactly `urls`: it was edited while the server
+/// was fetching, and a newer fetch is on its way.
+pub fn set_previews(c: &mut Connection, channel_id: &str, id: &str, urls: &[String], previews: Vec<NewPreview>, now: i64) -> R<Message> {
+    let tx = begin(c)?;
+    let m = get_message(&tx, channel_id, id)?;
+    match &m.text {
+        Some(text) if extract_links(text) == urls => {}
+        _ => return Err(StoreError::NotFound),
+    }
+    drop_previews(&tx, &m.origin, &m.id)?;
+    for (position, p) in previews.into_iter().enumerate() {
+        let image_file = match &p.image {
+            None => None,
+            Some((file_id, size, kind)) => {
+                tx.execute(
+                    "INSERT INTO files (id, channel_id, uploader, name, size, image, created_at, state, message_origin, message_id, position) \
+                     VALUES (?1, ?2, '', 'vorschau', ?3, ?4, ?5, 'preview', ?6, ?7, ?8)",
+                    params![file_id, channel_id, *size as i64, kind, now, m.origin, m.id, position as i64],
+                )?;
+                Some(file_id.clone())
+            }
+        };
+        tx.execute(
+            "INSERT INTO previews (message_origin, message_id, position, url, site, title, description, image_file) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![m.origin, m.id, position as i64, p.url, p.site, p.title, p.description, image_file],
+        )?;
+    }
+    let out = get_message(&tx, channel_id, id)?;
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Bytes of all stored files, for the storage limit.
+pub fn files_total(c: &Connection) -> R<u64> {
+    Ok(c.query_row("SELECT COALESCE(SUM(size), 0) FROM files", [], |r| r.get::<_, i64>(0))? as u64)
+}
+
+// ----------------------------------------------------------------- search
+
+/// Messages the newest of which are looked at per search; older ones are
+/// not searched (the answer says so with `more`).
+pub const SEARCH_SCAN: usize = 20_000;
+
+/// The messages `user` may read whose text contains `query` (letters
+/// compared without case), newest first, at most `limit`; in `channel` or
+/// in every channel. The flag says whether there may be more: further
+/// matches, or messages older than the newest `scan` that were not looked
+/// at. `Invalid` for a query `clean_query` refuses.
+pub fn search(c: &Connection, user: &str, query: &str, channel: Option<&str>, limit: usize, scan: usize) -> R<(Vec<Message>, bool)> {
+    let needle = clean_query(query).ok_or(StoreError::Invalid)?.to_lowercase();
+    let have = perms_of(c, user)?;
+    let readable: Vec<String> = match channel {
+        Some(id) => vec![may_text(c, user, id, false)?.id],
+        None => {
+            let mut s = c.prepare("SELECT id, COALESCE(category_id, ''), kind, name, position, e2e FROM channels")?;
+            let rows = s.query_map([], channel_row)?.collect::<Result<Vec<_>, _>>()?;
+            let all = rows.into_iter().collect::<R<Vec<Channel>>>()?;
+            all.into_iter().filter(|ch| ch.kind != ChannelKind::Forum && have & text_rights(ch, false) == text_rights(ch, false)).map(|ch| ch.id).collect()
+        }
+    };
+    let mut s = c.prepare(&format!("{MESSAGE_FROM} WHERE m.text IS NOT NULL ORDER BY m.at DESC, m.seq DESC LIMIT ?1"))?;
+    let mut rows = s.query(params![scan as i64])?;
+    let (mut found, mut looked, mut more) = (Vec::new(), 0usize, false);
+    while let Some(r) = rows.next()? {
+        looked += 1;
+        let m = message_row(r)?;
+        if !readable.contains(&m.channel_id) || !m.text.as_ref().is_some_and(|t| t.to_lowercase().contains(&needle)) {
+            continue;
+        }
+        if found.len() == limit {
+            more = true;
+            break;
+        }
+        found.push(m);
+    }
+    let found = found.into_iter().map(|m| with_files(c, m)).collect::<R<Vec<_>>>()?;
+    Ok((found, more || looked == scan))
 }
 
 /// The newest sequence number of every channel that has messages.
@@ -1822,6 +1941,95 @@ mod tests {
         // Later: what was never attached goes; what a message carries stays for good.
         assert_eq!(ids(&mut c, 101), vec![kept.clone()]);
         assert_eq!(ids(&mut c, i64::MAX), vec![kept]);
+    }
+
+    #[test]
+    fn search_finds_text_the_member_may_read() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let say = |c: &mut Connection, ch: &str, n: u32, text: &str| post_message(c, &a.user_id, ch, &nonce(n), text, None, &[], n as i64).unwrap().0;
+        say(&mut c, &log.id, 1, "Die Wache am Nordturm ist ruhig");
+        say(&mut c, &funk.id, 2, "ÄRGER an der wache Süd");
+        let gone = say(&mut c, &log.id, 3, "Wache gelöscht");
+        say(&mut c, &log.id, 4, "nichts dergleichen");
+        delete_message(&mut c, &a.user_id, &log.id, &gone.id, 9).unwrap();
+        let texts = |r: R<(Vec<Message>, bool)>| r.unwrap().0.into_iter().map(|m| m.text.unwrap()).collect::<Vec<_>>();
+        // Case does not matter, also for umlauts; newest first; deleted text is not found.
+        assert_eq!(texts(search(&c, &b.user_id, "wache", None, 50, 1000)), ["ÄRGER an der wache Süd", "Die Wache am Nordturm ist ruhig"]);
+        assert_eq!(texts(search(&c, &b.user_id, " ärger ", None, 50, 1000)), ["ÄRGER an der wache Süd"]);
+        assert_eq!(texts(search(&c, &b.user_id, "wache", Some(&log.id), 50, 1000)), ["Die Wache am Nordturm ist ruhig"]);
+        assert!(texts(search(&c, &b.user_id, "gelöscht", None, 50, 1000)).is_empty());
+        // A wildcard character is a character.
+        assert!(texts(search(&c, &b.user_id, "%%", None, 50, 1000)).is_empty());
+        // Queries that are refused; a channel that does not exist.
+        assert!(matches!(search(&c, &b.user_id, "w", None, 50, 1000), Err(StoreError::Invalid)));
+        assert!(matches!(search(&c, &b.user_id, "wache", Some("nope"), 50, 1000), Err(StoreError::NotFound)));
+        // Rights: without JOIN the voice channel's chat is not searched, without sight nothing is.
+        set_member_perms(&c, perm::SEE_CHANNEL);
+        assert_eq!(texts(search(&c, &b.user_id, "wache", None, 50, 1000)), ["Die Wache am Nordturm ist ruhig"]);
+        assert!(matches!(search(&c, &b.user_id, "wache", Some(&funk.id), 50, 1000), Err(StoreError::Forbidden)));
+        set_member_perms(&c, 0);
+        assert!(texts(search(&c, &b.user_id, "wache", None, 50, 1000)).is_empty());
+    }
+
+    #[test]
+    fn search_says_when_there_is_more() {
+        let (_d, mut c) = db();
+        let (a, _b, log, _funk) = text_world(&mut c);
+        for n in 1..=30u32 {
+            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &format!("treffer {n}"), None, &[], n as i64).unwrap();
+        }
+        let (found, more) = search(&c, &a.user_id, "treffer", None, 10, 1000).unwrap();
+        assert_eq!((found.len(), more), (10, true));
+        assert_eq!(found[0].text.as_deref(), Some("treffer 30"));
+        let (found, more) = search(&c, &a.user_id, "treffer", None, 50, 1000).unwrap();
+        assert_eq!((found.len(), more), (30, false));
+        // Only the newest messages are looked at; the answer says that older ones were not.
+        let (found, more) = search(&c, &a.user_id, "treffer 1", None, 50, 5).unwrap();
+        assert_eq!((found.len(), more), (0, true));
+    }
+
+    #[test]
+    fn previews_are_stored_with_the_message_and_go_with_its_links() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "siehe https://a.example/x und https://b.example", None, &[], 1).unwrap();
+        assert!(m.previews.is_empty());
+        let urls = vec!["https://a.example/x".to_string(), "https://b.example".to_string()];
+        let new = |url: &str, image: Option<&str>| NewPreview {
+            url: url.into(),
+            site: Some("Seite".into()),
+            title: Some("Titel".into()),
+            description: None,
+            image: image.map(|id| (id.to_string(), 900, "image/png".to_string())),
+        };
+        let stored = set_previews(&mut c, &log.id, &m.id, &urls, vec![new(&urls[0], Some("bild-1")), new(&urls[1], None)], 50).unwrap();
+        assert_eq!(stored.previews.len(), 2);
+        assert_eq!(stored.previews[0], LinkPreview { url: urls[0].clone(), site: Some("Seite".into()), title: Some("Titel".into()), description: None, image: Some("bild-1".into()) });
+        assert_eq!(stored.previews[1].image, None);
+        assert!(stored.files.is_empty(), "a preview's picture is no attachment");
+        // The history carries them; the picture is fetched like a file of the channel and counts for storage.
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].previews, stored.previews);
+        assert!(file_for_download(&c, &b.user_id, &log.id, "bild-1").is_ok());
+        assert_eq!(files_total(&c).unwrap(), 900);
+        // It is not swept as an unattached upload.
+        assert!(sweep_files(&mut c, i64::MAX).unwrap().contains("bild-1"));
+        // A fetch for an older text is refused and changes nothing.
+        assert!(matches!(set_previews(&mut c, &log.id, &m.id, &urls[..1], vec![new(&urls[0], Some("bild-2"))], 51), Err(StoreError::NotFound)));
+        assert!(matches!(set_previews(&mut c, &log.id, "nope", &urls, vec![], 51), Err(StoreError::NotFound)));
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].previews.len(), 2);
+        // The text is edited: its previews and their picture are gone at once.
+        let edited = edit_message(&mut c, &a.user_id, &log.id, &m.id, "jetzt nur https://b.example", 2).unwrap();
+        assert!(edited.previews.is_empty());
+        assert!(matches!(file_for_download(&c, &b.user_id, &log.id, "bild-1"), Err(StoreError::NotFound)));
+        assert!(!sweep_files(&mut c, 0).unwrap().contains("bild-1"));
+        // New previews for the new text; then the message is deleted and everything goes.
+        let again = set_previews(&mut c, &log.id, &m.id, &urls[1..], vec![new(&urls[1], Some("bild-3"))], 52).unwrap();
+        assert_eq!(again.previews.len(), 1);
+        let d = delete_message(&mut c, &a.user_id, &log.id, &m.id, 3).unwrap();
+        assert!(d.previews.is_empty());
+        assert_eq!((count(&c, "previews"), count(&c, "files")), (0, 0));
+        assert!(matches!(set_previews(&mut c, &log.id, &m.id, &urls[1..], vec![], 53), Err(StoreError::NotFound)));
     }
 
     #[test]

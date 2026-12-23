@@ -222,6 +222,18 @@ benutzbar und getestet.
   Bedingungen ihn verlangen.
 - Eine Einstellung „GIFs automatisch abspielen“ im Client, Standard an.
 - **Anbieter: KLIPY (Torsten, 2026-12-23).**
+- **Geändert am 2026-12-24 (Torsten: „Suche läuft auf Client, das ist
+  vollkommen okay“):** KLIPYs Bedingungen verlangen, dass Suche und Abruf
+  der GIFs direkt vom Gerät des Nutzers kommen, und verbieten das
+  Durchreichen oder Zwischenspeichern über einen eigenen Server ohne
+  schriftliche Genehmigung. Die Suche läuft deshalb **im Client direkt bei
+  KLIPY**, und ein GIF aus der Suche wird als Verweis auf KLIPYs Adresse
+  gesendet, den jeder Leser direkt bei KLIPY lädt. Das ist eine bewusste
+  Ausnahme vom Grundsatz „der Client ruft keine fremden Adressen ab“:
+  KLIPY sieht Suchbegriffe und die IP-Adresse jedes Mitglieds, das sucht
+  oder ein solches GIF angezeigt bekommt. Ein Schalter je Gerät stellt das
+  Laden ab. Die folgenden Punkte zum Weg über den eigenen Server sind damit
+  überholt.
 - **Vor dem Bauen zu prüfen:** KLIPYs Schnittstelle und Bedingungen
   anhand der aktuellen Dokumentation, nicht aus dem Gedächtnis (Verfügbarkeit seiner
   Schnittstelle, Bedingungen für das Zwischenspeichern und für

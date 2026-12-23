@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 6;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 7;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -29,6 +29,11 @@ pub const MAX_TEXT_CHARS: usize = 4000;
 pub const MAX_PAGE_MESSAGES: usize = 50;
 /// Serialized size a history page stays below (a WebSocket frame holds 64 KiB).
 pub const MAX_PAGE_BYTES: usize = 48 * 1024;
+/// Links of one message the server makes a preview for.
+pub const MAX_MESSAGE_PREVIEWS: usize = 3;
+/// Characters of a search query, and messages one search returns.
+pub const MAX_QUERY_CHARS: usize = 100;
+pub const MAX_SEARCH_RESULTS: usize = 50;
 /// Files one message may carry.
 pub const MAX_MESSAGE_FILES: usize = 10;
 /// Characters of a file name as it is stored and shown.
@@ -270,6 +275,24 @@ pub struct Message {
     /// The files attached to it, in the order they were named. Empty once
     /// the message is deleted (the server deletes them).
     pub files: Vec<FileInfo>,
+    /// What the server found behind the first links of the text. Empty at
+    /// first: the server fetches after the message is out and announces
+    /// the result with `MsgChanged`. Empty again once it is deleted.
+    pub previews: Vec<LinkPreview>,
+}
+
+/// What the server read from a linked page. Everything in it comes from a
+/// stranger's web page: plain text to show as text, never markup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPreview {
+    /// The link as it stands in the message.
+    pub url: String,
+    pub site: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// A picture the page names, fetched and stored by the server: the id
+    /// of a file of the message's channel (`FileGet`).
+    pub image: Option<Id>,
 }
 
 /// A file attached to a message. The server can read it, like the text.
@@ -365,6 +388,9 @@ pub enum ClientMsg {
     /// `files`: ids of files I uploaded into this channel and attached to
     /// nothing yet; with at least one the text may be empty.
     MsgSend { channel_id: Id, nonce: String, text: String, reply_to: Option<Id>, files: Vec<Id> },
+    /// Searches the text of the messages I may read, in `channel_id` or
+    /// (`None`) in all channels. Answered with `MsgFound`.
+    MsgSearch { query: String, channel_id: Option<Id> },
     /// Announces an upload into `channel_id` (needs `ATTACH`). Answered
     /// with `FileTicket`: the bytes go by `PUT /files/up/<token>` within a
     /// few minutes, exactly `size` of them.
@@ -444,6 +470,10 @@ pub enum ServerMsg {
     MsgPosted { message: Message },
     /// A message was edited or deleted (`text: None`).
     MsgChanged { message: Message },
+    /// Answer to `MsgSearch`: at most `MAX_SEARCH_RESULTS` messages, newest
+    /// first. `more`: there are further matches, or the server stopped
+    /// looking before the oldest message.
+    MsgFound { req: u32, messages: Vec<Message>, more: bool },
     /// Answer to `FileBegin` and `FileGet`: a one-time token for the HTTP
     /// path of the same server. It names one file and one direction.
     FileTicket { req: u32, file_id: Id, token: String },
@@ -547,6 +577,51 @@ pub fn clean_text(raw: &str) -> Option<String> {
         return None;
     }
     Some(t.to_string())
+}
+
+/// A search query as it is used: trimmed, 2..=`MAX_QUERY_CHARS`
+/// characters, no control characters. `None` otherwise.
+pub fn clean_query(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let n = t.chars().count();
+    if !(2..=MAX_QUERY_CHARS).contains(&n) || t.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// The first `MAX_MESSAGE_PREVIEWS` different `http://` or `https://`
+/// addresses in `text`, as they stand there: each runs to the next
+/// whitespace, angle bracket, quote or closing bracket of a Markdown link,
+/// minus trailing sentence punctuation. Nothing inside a code span or a
+/// code block (backticks) is taken.
+pub fn extract_links(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_code = false;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && out.len() < MAX_MESSAGE_PREVIEWS {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        let rest = &text[i..];
+        let starts = !in_code && (rest.starts_with("http://") || rest.starts_with("https://"));
+        // Only at the start, after whitespace or after an opening bracket.
+        let boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\n' | b'\t' | b'(' | b'<' | b'[');
+        if !(starts && boundary) {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | ')')).unwrap_or(rest.len());
+        let url = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', ']']);
+        if url.len() > "https://".len() && url.len() <= 2000 && !out.iter().any(|u| u == url) {
+            out.push(url.to_string());
+        }
+        i += end.max(1);
+    }
+    out
 }
 
 /// The text of a message that carries files: like `clean_text`, but it may
@@ -892,7 +967,7 @@ mod tests {
     }
 
     fn message(seq: u64, text: Option<&str>) -> Message {
-        Message { origin: "srv".into(), id: format!("m{seq}"), channel_id: "ch1".into(), seq, author: "a".into(), at: 1_700_000_000_000, edited_at: None, text: text.map(String::from), reply: None, files: vec![] }
+        Message { origin: "srv".into(), id: format!("m{seq}"), channel_id: "ch1".into(), seq, author: "a".into(), at: 1_700_000_000_000, edited_at: None, text: text.map(String::from), reply: None, files: vec![], previews: vec![] }
     }
 
     #[test]
@@ -909,11 +984,11 @@ mod tests {
         }
         assert_eq!(
             serde_json::to_string(&ServerMsg::MsgPosted { message: message(3, Some("x")) }).unwrap(),
-            r#"{"t":"msg_posted","message":{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1700000000000,"edited_at":null,"text":"x","reply":null,"files":[]}}"#
+            r#"{"t":"msg_posted","message":{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1700000000000,"edited_at":null,"text":"x","reply":null,"files":[],"previews":[]}}"#
         );
         let answer = Message { reply: Some(ReplyInfo { id: "m3".into(), seq: 3, author: "a".into(), excerpt: Some("x".into()) }), ..message(4, Some("y")) };
         let s = serde_json::to_string(&ServerMsg::MsgPosted { message: answer.clone() }).unwrap();
-        assert!(s.ends_with(r#""reply":{"id":"m3","seq":3,"author":"a","excerpt":"x"},"files":[]}}"#), "{s}");
+        assert!(s.ends_with(r#""reply":{"id":"m3","seq":3,"author":"a","excerpt":"x"},"files":[],"previews":[]}}"#), "{s}");
         assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), ServerMsg::MsgPosted { message: answer });
         let f = ClientFrame { req: 3, msg: ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".into(), text: "x".into(), reply_to: Some("m3".into()), files: vec!["f1".into()] } };
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":3,"t":"msg_send","channel_id":"c","nonce":"00","text":"x","reply_to":"m3","files":["f1"]}"#);
@@ -931,8 +1006,18 @@ mod tests {
         assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"t":"file_ticket","req":2,"file_id":"f1","token":"tok"}"#);
         let with_file = Message { files: vec![FileInfo { id: "f1".into(), name: "bild.png".into(), size: 9, image: Some("image/png".into()) }], ..message(5, Some("")) };
         let s = serde_json::to_string(&with_file).unwrap();
-        assert!(s.ends_with(r#""files":[{"id":"f1","name":"bild.png","size":9,"image":"image/png"}]}"#), "{s}");
-        assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
+        assert!(s.ends_with(r#""files":[{"id":"f1","name":"bild.png","size":9,"image":"image/png"}],"previews":[]}"#), "{s}");
+assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
+        let p = LinkPreview { url: "https://subraum.cc/".into(), site: Some("subraum".into()), title: Some("Titel".into()), description: None, image: Some("f9".into()) };
+        let with_preview = Message { previews: vec![p], ..message(6, Some("https://subraum.cc/")) };
+        let s = serde_json::to_string(&with_preview).unwrap();
+        assert!(s.ends_with(r#""previews":[{"url":"https://subraum.cc/","site":"subraum","title":"Titel","description":null,"image":"f9"}]}"#), "{s}");
+        assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_preview);
+        let f = ClientFrame { req: 8, msg: ClientMsg::MsgSearch { query: "wache".into(), channel_id: None } };
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":8,"t":"msg_search","query":"wache","channel_id":null}"#);
+        let found = ServerMsg::MsgFound { req: 8, messages: vec![message(1, Some("Wache"))], more: false };
+        let s = serde_json::to_string(&found).unwrap();
+        assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), found);
         let f = ClientFrame { req: 2, msg: ClientMsg::MsgHistory { channel_id: "c".into(), before: None, limit: 50 } };
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":2,"t":"msg_history","channel_id":"c","before":null,"limit":50}"#);
         // No shims: a message without its nonce does not parse.
@@ -1000,6 +1085,33 @@ mod tests {
     }
 
     #[test]
+    fn links_are_taken_from_the_text_as_they_stand() {
+        assert_eq!(extract_links("siehe https://subraum.cc/get. Und (http://a.example/x), fertig"), ["https://subraum.cc/get", "http://a.example/x"]);
+        assert_eq!(extract_links("[die Seite](https://subraum.cc/a?b=c#d) und <https://b.example>"), ["https://subraum.cc/a?b=c#d", "https://b.example"]);
+        // The first three different ones, in order.
+        assert_eq!(
+            extract_links("https://1.example https://2.example https://1.example https://3.example https://4.example"),
+            ["https://1.example", "https://2.example", "https://3.example"]
+        );
+        // Not inside a word, not in code, not other schemes, not a bare scheme.
+        for none in ["xhttps://a.example", "`https://a.example`", "```\nhttps://a.example\n```", "ftp://a.example javascript:alert(1)", "https://", "kein Link", ""] {
+            assert!(extract_links(none).is_empty(), "{none:?}");
+        }
+        assert_eq!(extract_links("ä https://ä.example/ö ü"), ["https://ä.example/ö"]);
+        assert!(extract_links(&format!("https://a.example/{}", "x".repeat(2000))).is_empty());
+    }
+
+    #[test]
+    fn search_queries_are_bounded() {
+        assert_eq!(clean_query("  Wache Nord ").as_deref(), Some("Wache Nord"));
+        assert_eq!(clean_query("äö").as_deref(), Some("äö"));
+        for bad in ["", " ", "a", " a ", "a\u{0}b", &"x".repeat(MAX_QUERY_CHARS + 1)] {
+            assert_eq!(clean_query(bad), None, "{bad:?}");
+        }
+        assert!(clean_query(&"x".repeat(MAX_QUERY_CHARS)).is_some());
+    }
+
+    #[test]
     fn excerpts_are_one_short_line() {
         assert_eq!(excerpt_of("  Lage\n\n ruhig\t hier "), "Lage ruhig hier");
         assert_eq!(excerpt_of(""), "");
@@ -1037,7 +1149,7 @@ mod tests {
 
     #[test]
     fn version_and_perm_bits_part_4() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 6);
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 7);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
         assert_eq!(perm::MANAGE_MESSAGES, 131072);

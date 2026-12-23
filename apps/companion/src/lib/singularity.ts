@@ -165,7 +165,9 @@ export type ServerMsg =
   | { t: "msg_sent"; req: number; message: TextMessage }
   | { t: "msg_posted"; message: TextMessage }
   | { t: "msg_changed"; message: TextMessage }
-  | { t: "msg_page"; req: number; channel_id: string; messages: TextMessage[]; more: boolean };
+  | { t: "msg_page"; req: number; channel_id: string; messages: TextMessage[]; more: boolean }
+  | { t: "msg_found"; req: number; messages: TextMessage[]; more: boolean }
+  | { t: "file_ticket"; req: number; file_id: string; token: string };
 
 /** Client -> server, tagged by "t" (the shell adds `req`). */
 export type ClientMsg =
@@ -391,6 +393,8 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "voice_source":
     case "msg_changed":
     case "msg_page":
+    case "msg_found":
+    case "file_ticket":
       return s;
     default: {
       const _never: never = msg;

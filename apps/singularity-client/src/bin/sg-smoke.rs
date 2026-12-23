@@ -36,6 +36,9 @@ commands:
                   message {origin,id,channel_id,seq,author,at,edited_at,text,reply}
   fetch           --channel <name> --file <file id> --out <path>
                   download a file of a message; prints {\"bytes\":n}
+  search          --query <text> [--channel <name>]
+                  print {messages,more}: the messages I may read that contain
+                  the text, newest first
   history         --channel <name> [--limit <n>]
                   print {messages,more}: the newest messages, oldest first
   edit            --channel <name> --id <message id> --text <text>
@@ -125,6 +128,7 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "voice" => &["channel", "secs", "send", "send-after", "commander", "appoint", "block", "unblock", "echo"],
         "say" => &["channel", "text", "reply", "file"],
         "fetch" => &["channel", "file", "out"],
+        "search" => &["query", "channel"],
         "history" => &["channel", "limit"],
         "edit" => &["channel", "id", "text"],
         "unsay" => &["channel", "id"],
@@ -591,6 +595,16 @@ async fn run(args: Args) -> Result<(), Failure> {
                 v.snapshot.as_ref().is_some_and(|s| s.channels.iter().any(|c| c.id == id && c.e2e == on))
             })
             .await?;
+        }
+        "search" => {
+            let channel = match args.opt("channel") {
+                None => None,
+                Some(name) => match snap(&v).channels.iter().find(|c| c.kind != ChannelKind::Forum && c.name == name) {
+                    Some(c) => Some(c.id.clone()),
+                    None => return run_err(format!("no text or voice channel named {name:?}")),
+                },
+            };
+            print_json(&m.text_search(&sid, args.need("query")?, channel.as_deref()).await.map_err(server_err)?)?;
         }
         "say" | "history" | "edit" | "unsay" | "fetch" => {
             let name = args.need("channel")?.to_string();

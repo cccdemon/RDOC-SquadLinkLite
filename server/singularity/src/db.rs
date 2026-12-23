@@ -13,7 +13,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use singularity_protocol::server_id_of;
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const DB_FILE: &str = "singularity.db";
 /// How long a connection waits for another writer (the CLI opens a second
@@ -30,6 +30,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("migrations/0004_text.sql")),
     (5, include_str!("migrations/0005_reply.sql")),
     (6, include_str!("migrations/0006_files.sql")),
+    (7, include_str!("migrations/0007_previews.sql")),
 ];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
