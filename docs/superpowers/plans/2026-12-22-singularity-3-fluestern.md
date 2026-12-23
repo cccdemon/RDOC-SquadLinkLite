@@ -494,12 +494,19 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 - `lib.rs`: `valid_talk_id` also accepts `cmd` and `w:1`..`w:8`. Nothing else changes in the Raw Input path; the webview owns the meaning of a held key.
 - `sg_voice_transmit_slot` never takes `AppState.audio_owner` (same rule as the other transmit commands).
 
-- [ ] **Step 1: Write failing tests** in `funk.rs` (`prefix_carries_the_slot`, `leaving_clears_the_transmit_slot`, `an_interrupted_session_cannot_open_any_slot`, `only_slot_0_latches`) and in `singularity.rs`/`lib.rs` (validators, `talk_ids_for_whisper_and_commander_are_valid`, `sg_request_still_refuses_voice_messages`).
-- [ ] **Step 2:** Implement; register the commands in the invoke handler. **Step 3:** `cargo test` and clippy in `apps/companion/src-tauri` green (Docker, tauri volume). Commit `feat(app): whisper and commander commands, transmit slot`.
+- [x] **Step 1: Write failing tests** in `funk.rs` (`prefix_carries_the_slot`, `leaving_clears_the_transmit_slot`, `an_interrupted_session_cannot_open_any_slot`, `only_slot_0_latches`) and in `singularity.rs`/`lib.rs` (validators, `talk_ids_for_whisper_and_commander_are_valid`, `sg_request_still_refuses_voice_messages`).
+- [x] **Step 2:** Implement; register the commands in the invoke handler. **Step 3:** `cargo test` and clippy in `apps/companion/src-tauri` green (Docker, tauri volume). Commit `feat(app): whisper and commander commands, transmit slot`.
 
 **Added by the security review:** `src-tauri/src/control.rs` was hardened for SUB-03/SUB-08 and checked in a scratch crate only. Run its tests in the real crate here (`cargo test control::`), and `streamdeck-plugin/test-harness.mjs` against a restarted app (old token refused, plugin reconnects).
 
 **Before Task 12 (done 2026-12-23):** the shell compiles against protocol 3 again: `valid_request` refuses `VoiceTargetSet`, `VoiceCommander` and `SetWhisperBlock` as plain requests (they get their own commands in this task). Native macOS: `cargo test` 112 green, clippy clean; frontend build and 208 vitest green.
+
+**Done 2026-12-23 (before Task 11, so the app can be tried).** Native macOS: `cargo test` in `src-tauri` 120 green, clippy clean. For Tasks 13 and 14:
+- Commands: `sg_voice_set_lists({ lists: [{ slot, channels, users }] })` (replaces all lists; no-op without a session), `sg_voice_transmit_slot({ slot })` (`null` stops, 0 own channel, 1..=8 lists, 9 circle; takes `AppHandle`, not `State`, and no `audio_owner`), `sg_voice_commander({ userId, on })` (errors: server codes, `not-in-voice` without a session), `sg_whisper_block({ serverId, userId, on })`. All answer `"invalid"` for bad input and `"unavailable"` without the Singularity state.
+- The click plays when transmit starts **and** when it is redirected to another slot; `toggle_transmit` only ever latches slot 0 and closes whatever is open.
+- Talk ids `cmd` and `w:1`..`w:8` pass `valid_talk_id` and `clean_talk_keys`.
+- The voice events `target`, `whisper`, `whisper_key_missing` and `commander_lost` reach the webview through the existing voice event forwarding (they serialize like the others); the frontend types are Task 13.
+- Not done here: the Stream Deck harness run against a restarted app (needs the app running with a deck or the harness; do it with Task 14's manual check).
 
 ### Task 13: Frontend logic — types, reducers, transmit intent
 

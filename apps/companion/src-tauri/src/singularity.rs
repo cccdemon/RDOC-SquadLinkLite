@@ -670,6 +670,92 @@ pub async fn sg_voice_set_state(app: AppHandle, muted: bool, deafened: bool) -> 
     mgr(&app).await?.voice_set_state(&server, muted, deafened).await.map_err(|e| err_string(&e))
 }
 
+/// One whisper list as the webview sends it.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct WhisperListIn {
+    pub slot: u8,
+    pub channels: Vec<String>,
+    pub users: Vec<String>,
+}
+
+/// At most one list per slot 1..=8, each with at most 32 channels and 64
+/// persons, every id well-formed and named once.
+fn valid_whisper_lists(lists: &[WhisperListIn]) -> bool {
+    let ids_ok = |ids: &[String], max: usize| {
+        let mut seen = std::collections::HashSet::new();
+        ids.len() <= max && ids.iter().all(|id| valid_id(id) && seen.insert(id))
+    };
+    let mut slots = std::collections::HashSet::new();
+    lists.len() <= singularity_protocol::MAX_WHISPER_LISTS
+        && lists.iter().all(|l| {
+            (1..=8).contains(&l.slot)
+                && slots.insert(l.slot)
+                && ids_ok(&l.channels, singularity_protocol::MAX_LIST_CHANNELS)
+                && ids_ok(&l.users, singularity_protocol::MAX_LIST_USERS)
+        })
+}
+
+/// `None` (stop), 0 (own channel), 1..=8 (whisper list), 9 (command circle).
+fn valid_transmit_slot(slot: Option<u8>) -> bool {
+    slot.is_none_or(|s| s <= 9)
+}
+
+/// Async worker: replaces all whisper lists of the running voice session
+/// (a slot that is not named is deleted). Nothing to do without a session.
+#[tauri::command]
+pub async fn sg_voice_set_lists(app: AppHandle, lists: Vec<WhisperListIn>) -> Result<(), String> {
+    state(&app)?;
+    if !valid_whisper_lists(&lists) {
+        return Err("invalid".into());
+    }
+    let st = app_state(&app)?;
+    let Some((server, _)) = crate::funk::current(&st) else { return Ok(()) };
+    let lists = lists.into_iter().map(|l| singularity_client::manager::WhisperList { slot: l.slot, channels: l.channels, users: l.users }).collect();
+    mgr(&app).await?.voice_set_lists(&server, lists).await.map_err(|e| err_string(&e))
+}
+
+/// Sync, no lock but the session's own: which target the captured voice
+/// goes to in the running Funk session, or stop. Never takes
+/// `AppState.audio_owner`, like every transmit command. Nothing to do
+/// without a session.
+#[tauri::command]
+pub fn sg_voice_transmit_slot(app: AppHandle, slot: Option<u8>) -> Result<(), String> {
+    state(&app)?;
+    if !valid_transmit_slot(slot) {
+        return Err("invalid".into());
+    }
+    let st = app_state(&app)?;
+    if let Some(f) = st.funk.lock().unwrap().as_ref() {
+        f.set_transmit_slot(slot);
+    }
+    Ok(())
+}
+
+/// Async worker: take or give up the commander status of my voice channel
+/// (my own id), or appoint or remove another member. The server's refusal
+/// comes back as its code (`not-in-voice`, `commander-taken`, `forbidden`).
+#[tauri::command]
+pub async fn sg_voice_commander(app: AppHandle, user_id: String, on: bool) -> Result<(), String> {
+    state(&app)?;
+    if !valid_id(&user_id) {
+        return Err("invalid".into());
+    }
+    let st = app_state(&app)?;
+    let Some((server, _)) = crate::funk::current(&st) else { return Err("not-in-voice".into()) };
+    mgr(&app).await?.voice_commander(&server, &user_id, on).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: block or allow `user_id`'s direct whisper to me on
+/// `server_id`. Works without a voice session (the server stores it).
+#[tauri::command]
+pub async fn sg_whisper_block(app: AppHandle, server_id: String, user_id: String, on: bool) -> Result<(), String> {
+    state(&app)?;
+    if !valid_id(&server_id) || !valid_id(&user_id) {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.whisper_block(&server_id, &user_id, on).await.map_err(|e| err_string(&e))
+}
+
 /// The running Funk session (the shell's truth, not the manager's):
 /// `{ server_id, channel_id, e2e, udp }`, where `e2e` / `udp` are the mode
 /// and path its events last reported (`null` = not yet, or interrupted).
@@ -980,6 +1066,47 @@ mod tests {
         assert!(!valid_request(&ClientMsg::VoiceTargetSet { slot: 1, channels: vec![], users: vec!["u".into()] }));
         assert!(!valid_request(&ClientMsg::VoiceCommander { user_id: "u".into(), on: true }));
         assert!(!valid_request(&ClientMsg::SetWhisperBlock { user_id: "u".into(), on: true }));
+    }
+
+    fn wl(slot: u8, channels: usize, users: usize) -> WhisperListIn {
+        WhisperListIn { slot, channels: (0..channels).map(|i| format!("c{i}")).collect(), users: (0..users).map(|i| format!("u{i}")).collect() }
+    }
+
+    #[test]
+    fn whisper_lists_are_validated() {
+        assert!(valid_whisper_lists(&[]), "no lists deletes them all");
+        assert!(valid_whisper_lists(&[wl(1, 0, 1), wl(8, 32, 64)]));
+        assert!(valid_whisper_lists(&(1..=8).map(|s| wl(s, 1, 1)).collect::<Vec<_>>()));
+        assert!(valid_whisper_lists(&[wl(3, 0, 0)]), "an empty list deletes its slot");
+        // Slots.
+        for bad in [0u8, 9, 10, 255] {
+            assert!(!valid_whisper_lists(&[wl(bad, 0, 1)]), "slot {bad}");
+        }
+        assert!(!valid_whisper_lists(&[wl(2, 0, 1), wl(2, 1, 0)]), "a slot twice");
+        assert!(!valid_whisper_lists(&(1..=9).map(|s| wl(s.min(8), 0, 1)).collect::<Vec<_>>()), "nine lists");
+        // Sizes.
+        assert!(!valid_whisper_lists(&[wl(1, 33, 0)]));
+        assert!(!valid_whisper_lists(&[wl(1, 0, 65)]));
+        // Ids.
+        let with = |channels: Vec<&str>, users: Vec<&str>| {
+            vec![WhisperListIn { slot: 1, channels: channels.into_iter().map(String::from).collect(), users: users.into_iter().map(String::from).collect() }]
+        };
+        assert!(!valid_whisper_lists(&with(vec![""], vec![])));
+        assert!(!valid_whisper_lists(&with(vec![], vec![&"x".repeat(MAX_ID + 1)])));
+        assert!(!valid_whisper_lists(&with(vec!["c", "c"], vec![])), "a channel twice");
+        assert!(!valid_whisper_lists(&with(vec![], vec!["u", "u"])), "a person twice");
+        assert!(valid_whisper_lists(&with(vec!["x"], vec!["x"])), "a channel and a person may share an id string");
+    }
+
+    #[test]
+    fn transmit_slots_are_validated() {
+        assert!(valid_transmit_slot(None));
+        for s in 0..=9 {
+            assert!(valid_transmit_slot(Some(s)));
+        }
+        for s in [10u8, 11, 200, 255] {
+            assert!(!valid_transmit_slot(Some(s)));
+        }
     }
 
     #[test]
