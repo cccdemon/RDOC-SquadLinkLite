@@ -1,0 +1,191 @@
+import { describe, expect, it } from "vitest";
+import {
+  TEXT_E2E_FUNK_NOTICE,
+  TEXT_KEEP,
+  TEXT_OPERATOR_NOTICE,
+  composerKey,
+  dayKey,
+  dayLabel,
+  lastReadKey,
+  loadLastRead,
+  markRead,
+  olderBound,
+  retryable,
+  textCount,
+  textErrorText,
+  textReducer,
+  timeLabel,
+  unreadChannels,
+  type TextMessage,
+  type TextState,
+} from "./sgtext";
+
+const msg = (seq: number, text: string | null = `m${seq}`, channel = "c1"): TextMessage => ({
+  origin: "srv",
+  id: `id${channel}${seq}`,
+  channel_id: channel,
+  seq,
+  author: "a",
+  at: 1_700_000_000_000 + seq,
+  edited_at: null,
+  text,
+});
+const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i));
+const seqs = (s: TextState, c = "c1") => s[c].messages.map((m) => m.seq);
+
+describe("history", () => {
+  it("opening a channel loads the newest page", () => {
+    let s = textReducer({}, { t: "loading", channelId: "c1" });
+    expect(s.c1).toEqual({ messages: [], more: null, loading: true, error: null });
+    s = textReducer(s, { t: "page", channelId: "c1", before: null, messages: range(71, 120), more: true });
+    expect(seqs(s)).toEqual(range(71, 120).map((m) => m.seq));
+    expect(s.c1).toMatchObject({ more: true, loading: false });
+    expect(olderBound(s.c1)).toBe(71);
+    expect(olderBound(undefined)).toBeNull();
+  });
+  it("older pages go in front, and the last one says there is no more", () => {
+    let s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: range(51, 60), more: true });
+    s = textReducer(s, { t: "page", channelId: "c1", before: 51, messages: range(1, 50), more: false });
+    expect(seqs(s)).toEqual(range(1, 60).map((m) => m.seq));
+    expect(s.c1.more).toBe(false);
+  });
+  it("a failed request is kept apart from what is loaded", () => {
+    let s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: range(1, 3), more: false });
+    s = textReducer(textReducer(s, { t: "loading", channelId: "c1" }), { t: "failed", channelId: "c1", code: "offline" });
+    expect(s.c1).toMatchObject({ loading: false, error: "offline" });
+    expect(seqs(s)).toEqual([1, 2, 3]);
+    expect(textReducer(s, { t: "loading", channelId: "c1" }).c1.error).toBeNull();
+  });
+  it("new messages append, changes replace", () => {
+    let s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: range(1, 3), more: false });
+    s = textReducer(s, { t: "message", message: msg(4) });
+    expect(seqs(s)).toEqual([1, 2, 3, 4]);
+    // The same message again (my own answer and a late event) is one message.
+    s = textReducer(s, { t: "message", message: msg(4) });
+    expect(seqs(s)).toEqual([1, 2, 3, 4]);
+    s = textReducer(s, { t: "message", message: { ...msg(2, "geändert"), edited_at: 5 } });
+    expect(s.c1.messages[1]).toMatchObject({ seq: 2, text: "geändert", edited_at: 5 });
+    s = textReducer(s, { t: "message", message: msg(3, null) });
+    expect(s.c1.messages[2].text).toBeNull();
+    expect(seqs(s)).toEqual([1, 2, 3, 4]);
+  });
+  it("the first message of an empty, loaded channel is kept", () => {
+    let s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: [], more: false });
+    s = textReducer(s, { t: "message", message: msg(1) });
+    expect(seqs(s)).toEqual([1]);
+  });
+  it("a message for a channel that is not open, or still loading its first page, is not kept", () => {
+    expect(textReducer({}, { t: "message", message: msg(1) })).toEqual({});
+    const loading = textReducer({}, { t: "loading", channelId: "c1" });
+    expect(textReducer(loading, { t: "message", message: msg(9) })).toBe(loading);
+  });
+  it("a message that would leave a hole is not kept, nor a change to one that is not loaded", () => {
+    const s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: range(10, 12), more: true });
+    expect(textReducer(s, { t: "message", message: msg(14) })).toBe(s);
+    expect(textReducer(s, { t: "message", message: msg(3, "alt") })).toBe(s);
+  });
+  it("the newest page after an outage closes a small gap and replaces across a big one", () => {
+    const s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: range(1, 10), more: false });
+    // Touching: merged, and what was known about older messages stays.
+    const touching = textReducer(s, { t: "page", channelId: "c1", before: null, messages: range(8, 14), more: true });
+    expect(seqs(touching)).toEqual(range(1, 14).map((m) => m.seq));
+    expect(touching.c1.more).toBe(false);
+    // Not touching: 11..39 are unknown, so the old part goes.
+    const apart = textReducer(s, { t: "page", channelId: "c1", before: null, messages: range(40, 60), more: true });
+    expect(seqs(apart)).toEqual(range(40, 60).map((m) => m.seq));
+    expect(apart.c1.more).toBe(true);
+  });
+  it("a page never takes another channel's messages", () => {
+    const s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: [msg(1), msg(1, "fremd", "c2")], more: false });
+    expect(s.c1.messages).toEqual([msg(1)]);
+  });
+  it("at most TEXT_KEEP messages stay; the oldest go and can be loaded again", () => {
+    let s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: range(1, TEXT_KEEP), more: false });
+    s = textReducer(s, { t: "message", message: msg(TEXT_KEEP + 1) });
+    expect(s.c1.messages.length).toBe(TEXT_KEEP);
+    expect(s.c1.messages[0].seq).toBe(2);
+    expect(s.c1.more).toBe(true);
+  });
+  it("drop and reset", () => {
+    let s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: range(1, 2), more: false });
+    s = textReducer(s, { t: "page", channelId: "c2", before: null, messages: [msg(1, "x", "c2")], more: false });
+    expect(Object.keys(textReducer(s, { t: "drop", channelId: "c1" }))).toEqual(["c2"]);
+    expect(textReducer(s, { t: "drop", channelId: "nope" })).toBe(s);
+    expect(textReducer(s, { t: "reset" })).toEqual({});
+  });
+});
+
+describe("unread", () => {
+  it("a channel is unread while its head is beyond what was read", () => {
+    const heads = [
+      { channel_id: "a", last_seq: 5 },
+      { channel_id: "b", last_seq: 2 },
+      { channel_id: "c", last_seq: 1 },
+    ];
+    expect([...unreadChannels(heads, { a: 5, b: 1 })].sort()).toEqual(["b", "c"]);
+    expect(unreadChannels([], { a: 1 }).size).toBe(0);
+  });
+  it("marking read never goes backwards and forgets deleted channels", () => {
+    const read = { a: 5, gone: 9 };
+    expect(markRead(read, "a", 3)).toBe(read);
+    expect(markRead(read, "a", 7)).toEqual({ a: 7, gone: 9 });
+    expect(markRead(read, "b", 1, ["a", "b"])).toEqual({ a: 5, b: 1 });
+    // Nothing newer, but a stale entry: cleaned.
+    expect(markRead(read, "a", 5, ["a"])).toEqual({ a: 5 });
+  });
+  it("the stored map is validated", () => {
+    expect(lastReadKey("S")).toBe("sa.sg.read.S");
+    expect(loadLastRead(null)).toEqual({});
+    expect(loadLastRead("kaputt")).toEqual({});
+    expect(loadLastRead("[1,2]")).toEqual({});
+    expect(loadLastRead(JSON.stringify({ a: 3, b: -1, c: "4", d: 1.5, "": 2, e: 0 }))).toEqual({ a: 3, e: 0 });
+  });
+});
+
+describe("composer", () => {
+  it("Enter sends, Shift+Enter breaks, composing is left alone", () => {
+    expect(composerKey({ key: "Enter", shiftKey: false })).toBe("send");
+    expect(composerKey({ key: "Enter", shiftKey: true })).toBe("newline");
+    expect(composerKey({ key: "Enter", shiftKey: false, isComposing: true })).toBeNull();
+    expect(composerKey({ key: "a", shiftKey: false })).toBeNull();
+  });
+  it("counts like the server and refuses what it would refuse", () => {
+    expect(textCount("  hallo \n")).toEqual({ chars: 5, ok: true });
+    expect(textCount("a\r\nb")).toEqual({ chars: 3, ok: true });
+    expect(textCount("😀ä")).toEqual({ chars: 2, ok: true });
+    expect(textCount("   ")).toEqual({ chars: 0, ok: false });
+    expect(textCount("x".repeat(4000)).ok).toBe(true);
+    expect(textCount("x".repeat(4001))).toEqual({ chars: 4001, ok: false });
+    expect(textCount("a\u0000b").ok).toBe(false);
+    expect(textCount("a‮b").ok).toBe(false);
+    expect(textCount("a\tb\nc").ok).toBe(true);
+  });
+  it("only an unconfirmed send is tried again", () => {
+    expect(["offline", "timeout", "limit"].every(retryable)).toBe(true);
+    expect(["forbidden", "invalid", "not-found"].some(retryable)).toBe(false);
+    expect(textErrorText("forbidden")).toContain("nicht schreiben");
+    expect(textErrorText("offline")).toContain("nicht bestätigt");
+    expect(textErrorText("unbekannt")).toBe("Das hat nicht geklappt.");
+  });
+  it("the notices say who can read", () => {
+    expect(TEXT_OPERATOR_NOTICE).toBe("Text und Dateien kann der Betreiber dieses Servers lesen.");
+    expect(TEXT_E2E_FUNK_NOTICE).toBe("Der Funk in diesem Kanal ist Ende-zu-Ende verschlüsselt, dieser Chat nicht.");
+  });
+});
+
+describe("time", () => {
+  const at = (y: number, mo: number, d: number, h: number, mi: number) => new Date(y, mo - 1, d, h, mi).getTime();
+  it("labels by distance", () => {
+    const now = at(2026, 12, 23, 20, 0);
+    expect(timeLabel(at(2026, 12, 23, 9, 5), now)).toBe("09:05");
+    expect(timeLabel(at(2026, 12, 22, 23, 59), now)).toBe("22.12. 23:59");
+    expect(timeLabel(at(2025, 1, 2, 3, 4), now)).toBe("02.01.2025 03:04");
+  });
+  it("day separators", () => {
+    const now = at(2026, 12, 23, 0, 30);
+    expect(dayLabel(at(2026, 12, 23, 0, 1), now)).toBe("Heute");
+    expect(dayLabel(at(2026, 12, 22, 23, 59), now)).toBe("Gestern");
+    expect(dayLabel(at(2026, 12, 21, 12, 0), now)).toBe("21.12.2026");
+    expect(dayKey(at(2026, 1, 5, 12, 0))).toBe("2026-01-05");
+  });
+});

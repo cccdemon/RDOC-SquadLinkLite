@@ -1,0 +1,266 @@
+// Pure logic of text channels and the chat of voice channels: the loaded
+// history per channel, what is unread, the composer's rules and the time
+// labels. No React, no IPC. The server is the truth; this is only what the
+// view has loaded of it.
+
+/** One message as the server sends it (`Message` in the protocol crate). */
+export interface TextMessage {
+  origin: string;
+  id: string;
+  channel_id: string;
+  /** Position in the channel, from 1, without gaps. */
+  seq: number;
+  author: string;
+  /** Server time, unix milliseconds. */
+  at: number;
+  edited_at: number | null;
+  /** null: deleted. */
+  text: string | null;
+}
+
+export interface TextHead {
+  channel_id: string;
+  last_seq: number;
+}
+
+export const TEXT_MAX_CHARS = 4000;
+export const TEXT_PAGE = 50;
+/** Messages kept per channel; older ones are dropped and loaded again on
+ *  demand. */
+export const TEXT_KEEP = 400;
+
+/** What is loaded of one channel. */
+export interface ChannelText {
+  /** Ascending by `seq`, no duplicates. */
+  messages: TextMessage[];
+  /** Older messages exist on the server; null before the first page. */
+  more: boolean | null;
+  loading: boolean;
+  /** The last request for a page failed (error code). */
+  error: string | null;
+}
+
+/** Loaded history by channel id. A channel is in it once it was opened. */
+export type TextState = Record<string, ChannelText>;
+
+export type TextAction =
+  /** The view opened a channel or asks for more: a request is on its way. */
+  | { t: "loading"; channelId: string }
+  /** A page arrived. `before`: the request's bound; null = the newest page. */
+  | { t: "page"; channelId: string; before: number | null; messages: TextMessage[]; more: boolean }
+  | { t: "failed"; channelId: string; code: string }
+  /** A new, edited or deleted message (`msg_posted`, `msg_sent`, `msg_changed`). */
+  | { t: "message"; message: TextMessage }
+  | { t: "drop"; channelId: string }
+  /** Another server or a reconnect: everything is asked again. */
+  | { t: "reset" };
+
+const EMPTY: ChannelText = { messages: [], more: null, loading: false, error: null };
+
+/** Merges two ascending lists; on the same `seq` the one from `b` wins. */
+function merge(a: TextMessage[], b: TextMessage[]): TextMessage[] {
+  const bySeq = new Map<number, TextMessage>();
+  for (const m of a) bySeq.set(m.seq, m);
+  for (const m of b) bySeq.set(m.seq, m);
+  return [...bySeq.values()].sort((x, y) => x.seq - y.seq);
+}
+
+export function textReducer(state: TextState, a: TextAction): TextState {
+  switch (a.t) {
+    case "reset":
+      return {};
+    case "drop": {
+      if (!(a.channelId in state)) return state;
+      const { [a.channelId]: _gone, ...rest } = state;
+      return rest;
+    }
+    case "loading":
+      return { ...state, [a.channelId]: { ...(state[a.channelId] ?? EMPTY), loading: true, error: null } };
+    case "failed":
+      return { ...state, [a.channelId]: { ...(state[a.channelId] ?? EMPTY), loading: false, error: a.code } };
+    case "page": {
+      const cur = state[a.channelId] ?? EMPTY;
+      const mine = a.messages.filter((m) => m.channel_id === a.channelId);
+      if (a.before !== null) {
+        // Older messages, put in front; `more` is about what lies before them.
+        return { ...state, [a.channelId]: { messages: merge(mine, cur.messages), more: a.more, loading: false, error: null } };
+      }
+      // The newest page. If it does not touch what is loaded (messages were
+      // missed while the connection was away), what is loaded is dropped:
+      // a history with a hidden hole would be worse than a shorter one.
+      const last = cur.messages[cur.messages.length - 1];
+      const touches = !last || mine.length === 0 || mine[0].seq <= last.seq + 1;
+      if (!touches) return { ...state, [a.channelId]: { messages: mine, more: a.more, loading: false, error: null } };
+      const merged = merge(cur.messages, mine);
+      // What was loaded before reaches further back than this page: keep
+      // what is known about older messages.
+      const more = cur.messages.length > 0 && mine.length > 0 && cur.messages[0].seq < mine[0].seq ? cur.more : a.more;
+      return { ...state, [a.channelId]: { messages: merged, more, loading: false, error: null } };
+    }
+    case "message": {
+      const cur = state[a.message.channel_id];
+      // A channel that was never opened holds nothing; its unread mark
+      // comes from the heads.
+      if (!cur) return state;
+      const known = cur.messages.some((m) => m.seq === a.message.seq);
+      const last = cur.messages[cur.messages.length - 1];
+      // A change to a message that is not loaded, or a new one that would
+      // leave a hole: not kept.
+      if (!known && last && a.message.seq !== last.seq + 1) return state;
+      if (!known && !last && cur.more === null) return state;
+      let messages = merge(cur.messages, [a.message]);
+      let more = cur.more;
+      if (messages.length > TEXT_KEEP) {
+        messages = messages.slice(messages.length - TEXT_KEEP);
+        more = true;
+      }
+      return { ...state, [a.message.channel_id]: { ...cur, messages, more } };
+    }
+    default: {
+      const _never: never = a;
+      return _never;
+    }
+  }
+}
+
+/** The bound for the next older page: the oldest loaded sequence, or null
+ *  for the newest page. */
+export function olderBound(c: ChannelText | undefined): number | null {
+  return c && c.messages.length > 0 ? c.messages[0].seq : null;
+}
+
+// ------------------------------------------------------------------ unread
+
+/** localStorage key of "read up to" per channel, per server, on this device. */
+export function lastReadKey(serverId: string): string {
+  return `sa.sg.read.${serverId}`;
+}
+
+/** Parses the stored map; anything malformed is dropped. */
+export function loadLastRead(raw: string | null): Record<string, number> {
+  if (!raw) return {};
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (typeof v !== "object" || v === null || Array.isArray(v)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, n] of Object.entries(v)) {
+      if (k.length > 0 && k.length <= 128 && typeof n === "number" && Number.isSafeInteger(n) && n >= 0) out[k] = n;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Marks `channelId` read up to `seq`; never moves backwards. Returns the
+ *  same object if nothing changed. Entries of channels that no longer exist
+ *  are dropped when `channels` is given. */
+export function markRead(read: Record<string, number>, channelId: string, seq: number, channels?: string[]): Record<string, number> {
+  const cur = read[channelId] ?? 0;
+  const stale = channels ? Object.keys(read).some((k) => !channels.includes(k)) : false;
+  if (seq <= cur && !stale) return read;
+  const out: Record<string, number> = {};
+  for (const [k, n] of Object.entries(read)) {
+    if (!channels || channels.includes(k)) out[k] = n;
+  }
+  out[channelId] = Math.max(cur, seq);
+  return out;
+}
+
+/** The channels whose newest message is beyond what was read here. */
+export function unreadChannels(heads: TextHead[], read: Record<string, number>): Set<string> {
+  const out = new Set<string>();
+  for (const h of heads) {
+    if (h.last_seq > (read[h.channel_id] ?? 0)) out.add(h.channel_id);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- composer
+
+/** What a key press in the composer does. Enter sends, Shift+Enter breaks
+ *  the line; while an input method is composing, Enter belongs to it. */
+export function composerKey(e: { key: string; shiftKey: boolean; isComposing?: boolean }): "send" | "newline" | null {
+  if (e.key !== "Enter" || e.isComposing) return null;
+  return e.shiftKey ? "newline" : "send";
+}
+
+/** Characters of `text` as the server counts them (after trimming, line
+ *  endings as one character), and whether it can be sent. */
+export function textCount(text: string): { chars: number; ok: boolean } {
+  const t = text.replace(/\r\n?/g, "\n").trim();
+  const chars = [...t].length;
+  // Control characters other than line break and tab, and bidi overrides,
+  // are refused by the server; say so before sending.
+  const clean = !/[\u0000-\u0008\u000B-\u001F\u007F-\u009F‪-‮⁦-⁩]/.test(t);
+  return { chars, ok: chars > 0 && chars <= TEXT_MAX_CHARS && clean };
+}
+
+/** A message the user sent that the server has not confirmed yet. The
+ *  nonce stays with it: a retry sends the same one, so it cannot double. */
+export interface PendingText {
+  nonce: string;
+  channelId: string;
+  text: string;
+  state: "sending" | "failed";
+  /** Error code of the last attempt. */
+  code: string | null;
+}
+
+/** Whether a failed send may be tried again with the same nonce (the
+ *  server may or may not have stored it) or is refused for good. */
+export function retryable(code: string): boolean {
+  return code === "offline" || code === "timeout" || code === "limit";
+}
+
+export function textErrorText(code: string): string {
+  switch (code) {
+    case "forbidden":
+      return "Du darfst hier nicht schreiben.";
+    case "limit":
+      return "Zu viele Nachrichten in kurzer Zeit. Gleich noch einmal versuchen.";
+    case "offline":
+    case "timeout":
+      return "Der Server ist nicht erreichbar. Die Nachricht wurde nicht bestätigt.";
+    case "not-found":
+      return "Diesen Kanal oder diese Nachricht gibt es nicht mehr.";
+    case "invalid":
+      return "Diese Nachricht nimmt der Server nicht an (leer, zu lang oder mit unzulässigen Zeichen).";
+    default:
+      return "Das hat nicht geklappt.";
+  }
+}
+
+/** Shown above every history. */
+export const TEXT_OPERATOR_NOTICE = "Text und Dateien kann der Betreiber dieses Servers lesen.";
+/** Shown in the chat of a voice channel that runs end-to-end. */
+export const TEXT_E2E_FUNK_NOTICE = "Der Funk in diesem Kanal ist Ende-zu-Ende verschlüsselt, dieser Chat nicht.";
+
+// -------------------------------------------------------------------- time
+
+const two = (n: number) => String(n).padStart(2, "0");
+
+/** Local calendar day of a time, for the separators between days. */
+export function dayKey(at: number): string {
+  const d = new Date(at);
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
+
+/** "14:05" today, "23.12. 14:05" this year, "23.12.2025 14:05" otherwise. */
+export function timeLabel(at: number, now: number): string {
+  const d = new Date(at);
+  const n = new Date(now);
+  const time = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  if (dayKey(at) === dayKey(now)) return time;
+  const day = `${two(d.getDate())}.${two(d.getMonth() + 1)}.`;
+  return d.getFullYear() === n.getFullYear() ? `${day} ${time}` : `${day}${d.getFullYear()} ${time}`;
+}
+
+/** "Heute", "Gestern", or the date, for a day separator. */
+export function dayLabel(at: number, now: number): string {
+  const key = dayKey(at);
+  if (key === dayKey(now)) return "Heute";
+  if (key === dayKey(now - 24 * 3600 * 1000)) return "Gestern";
+  const d = new Date(at);
+  return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()}`;
+}

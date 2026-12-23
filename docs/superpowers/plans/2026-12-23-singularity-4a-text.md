@@ -102,9 +102,11 @@ pub text_heads: Vec<TextHead>,                  // only channels with messages
 > Tasks 4 and 5 done 2026-12-23: client 279 + 30, src-tauri 123, clippy clean. Deviations: **no cache in the manager.** `MsgPosted`/`MsgChanged` already reach the UI as `Delta` events, and the sender's own `MsgSent` is applied like them; the UI holds the loaded history and asks again after a reload. The nonce is made by the caller (`Manager::new_text_nonce`, `sg_text_nonce`) and kept with the pending message, so the retry lives where the pending message is shown. `sg-smoke` has `say`, `history`, `edit`, `unsay`; they have no test of their own until `e2e/text.sh` (Task 8).
 
 ### Task 6: Frontend logic
-- [ ] `src/lib/sgtext.ts`: reducer for the per-channel history (insert by `seq`, replace on change, merge pages, gaps), unread (`lastRead` per channel in localStorage, head from the snapshot and from events), the composer rules (Enter sends, Shift+Enter breaks, limit counter), time labels.
-- [ ] `src/lib/markdown.ts`: a small parser to a tree (paragraphs, line breaks, bold, italic, inline code, code blocks, quotes, lists, links `http`/`https` only, autolinks). No HTML node type exists. Tests with hostile input: tags, `javascript:` and `data:` links, nested emphasis bombs, 4000 characters of `*`, unterminated code blocks.
-- [ ] Commit `feat(companion): text history and markdown logic`.
+- [x] `src/lib/sgtext.ts`: reducer for the per-channel history (insert by `seq`, replace on change, merge pages, gaps), unread (`lastRead` per channel in localStorage, head from the snapshot and from events), the composer rules (Enter sends, Shift+Enter breaks, limit counter), time labels.
+- [x] `src/lib/markdown.ts`: a small parser to a tree (paragraphs, line breaks, bold, italic, inline code, code blocks, quotes, lists, links `http`/`https` only, autolinks). No HTML node type exists. Tests with hostile input: tags, `javascript:` and `data:` links, nested emphasis bombs, 4000 characters of `*`, unterminated code blocks.
+- [x] Commit `feat(companion): text history and markdown logic`.
+
+> Task 6 done 2026-12-23: vitest 299 (36 new: 16 Markdown, 20 history/unread/composer/time), `pnpm build` clean. The Markdown tree has no HTML and no image node; only absolute `http`/`https` addresses without credentials become links. Deviation: the history reducer keeps at most 400 messages per channel instead of the plan's 200, and a channel holds messages only once it was opened. Not done here: the snapshot type and `applyDelta` do not know `text_heads` and the three message deltas yet; that comes with the view in Task 7.
 
 ### Task 7: Frontend UI
 - [ ] `TextView.tsx`: the history (outlined rows, name and time in mono), the notice lines, load-more on scroll to the top, stick to the bottom unless the user scrolled up, the composer, edit in place, delete with a second click, "bearbeitet".
