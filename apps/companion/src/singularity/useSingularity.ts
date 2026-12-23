@@ -43,6 +43,7 @@ export interface Singularity {
   joinFunk(serverId: string, channelId: string): Promise<void>;
   leaveFunk(): Promise<void>;
   dismissFunkNotice(index: number): void;
+  dismissCommanderLost(): void;
   /** Why the last voice session ended without my doing (`voiceLeftText`). */
   funkEnded: string | null;
   clearFunkEnded(): void;
@@ -212,6 +213,7 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
   }, [call, commitFunk]);
 
   const dismissFunkNotice = useCallback((index: number) => dispatchFunk({ t: "dismiss_notice", index }), [dispatchFunk]);
+  const dismissCommanderLost = useCallback(() => dispatchFunk({ t: "dismiss_commander_lost" }), [dispatchFunk]);
   const clearFunkEnded = useCallback(() => setFunkEnded(null), []);
 
   useEffect(() => {
@@ -274,6 +276,7 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
     joinFunk,
     leaveFunk,
     dismissFunkNotice,
+    dismissCommanderLost,
     funkEnded,
     clearFunkEnded,
   };

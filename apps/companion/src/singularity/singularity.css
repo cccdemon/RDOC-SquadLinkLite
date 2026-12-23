@@ -262,3 +262,20 @@
 .sg-ibtn.sg-occmore { margin-left: auto; padding: 0 5px; font-size: 11px; }
 .sg-volrow { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
 .sg-volrow input[type="range"] { flex: 1; accent-color: var(--patina); }
+
+/* Whisper lists and the command circle in the Funk bar. */
+.sg-whisperrow { margin-top: 8px; }
+.sg-whisperlabel { color: var(--dim); font-size: 11px; }
+.sg-whisperhint { color: var(--dim); font-size: 11px; flex: 1 1 240px; }
+.sg-holdgroup { display: inline-flex; align-items: center; gap: 4px; }
+.btn.sg-hold { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg-whisperline { margin-top: 6px; font-family: var(--mono); font-size: 12px; color: var(--patina); }
+.sg-whisperline.warn { color: var(--warn); }
+/* The list editor. */
+.sg-wl-pick { max-height: 150px; overflow-y: auto; border: 1px solid var(--line, var(--dim)); padding: 6px 8px; }
+.sg-dlg .sg-wl-pick label.sg-ck { margin: 2px 0; }
+.sg-wl-dim { color: var(--dim); font-size: 11px; }
+.sg-wl-held { color: var(--warn); font-size: 11px; margin-left: 6px; }
+.sg-wl-rcpt { margin-top: 10px; font-size: 12px; }
+.sg-wl-rcpt summary { cursor: pointer; color: var(--dim); }
+.sg-wl-r { margin-top: 4px; }
