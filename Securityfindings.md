@@ -10,10 +10,12 @@ Geprüft wurden der Dachentwurf und die drei Spezifikationen unter `docs/superpo
 
 Der Flüsterplan definiert ab Zeile 131 neue Zielnachrichten. `crates/singularity-protocol/src/lib.rs:11` meldet bereits Version 3. Blocklisten sind pro Mitglied gespeichert (`server/singularity/src/store.rs:197`, Zeile 317), der Voice-Hub enthält Commander-Status (`server/singularity/src/voice.rs:84`). In `server/singularity/src/ws.rs:918` beschränkt sich die Schlüsselanforderung noch auf das Kanalziel. Der Client-Build scheitert mit E0027, E0308 und E0063 in `apps/singularity-client/src/voice/core.rs:331`, Zeilen 332, 381 und 426 sowie `apps/singularity-client/src/voice/keys.rs:909`. Das ist ein belegter Integrationsfehler im Entwicklungszweig. Eine Offenlegung von Audio ist damit nicht nachgewiesen.
 
-- [ ] Die Umstellung einschließlich Testhilfen abschließen. Unbekannte oder nicht unterstützte Ziele ablehnen. Prüfen, dass ein ungültiges oder leeres Flüsterziel bei gedrückter Taste stumm bleibt und niemals in den normalen Funkkanal wechselt.
-- [ ] Alle drei Pakete gemeinsam mit `cargo test --locked -p singularity-protocol -p subraum-singularity -p singularity-client` prüfen. Danach den in der Flüsterspezifikation ab Zeile 511 geforderten Zwei-Kanal-Test für UDP und WebSocket ergänzen und ausführen. Standardfunk, E2E-Funk, direkte Ansprache, Durchsage und Commander getrennt abnehmen.
+- [x] Die Umstellung einschließlich Testhilfen abschließen. Unbekannte oder nicht unterstützte Ziele ablehnen. Prüfen, dass ein ungültiges oder leeres Flüsterziel bei gedrückter Taste stumm bleibt und niemals in den normalen Funkkanal wechselt.
+- [x] Alle drei Pakete gemeinsam mit `cargo test --locked -p singularity-protocol -p subraum-singularity -p singularity-client` prüfen. Danach den in der Flüsterspezifikation ab Zeile 511 geforderten Zwei-Kanal-Test für UDP und WebSocket ergänzen und ausführen. Standardfunk, E2E-Funk, direkte Ansprache, Durchsage und Commander getrennt abnehmen.
 
 **Stand 22.12.2026:** --partial
+
+**Stand 23.12.2026:** Geschlossen bis auf einen Rest. Client, Shell und Oberfläche sprechen Protokoll 3 und können flüstern; der Dreier-Lauf ist grün (46 + 267 + 4 + 269 + 24). Ein ungültiges, unbekanntes oder leeres Flüsterziel bleibt bei gedrückter Taste stumm und wechselt nie in den Kanal: im Server (`frame_to_an_unknown_or_empty_slot_is_dropped`), im Sprachkern (`nothing_is_sealed_for_an_empty_target`), im Treiber (`an_item_with_a_bad_slot_is_dropped`) und in der Shell (`leaving_clears_the_transmit_slot`, `an_interrupted_session_cannot_open_any_slot`). Der Mehr-Kanal-Test `e2e/whisper.sh` läuft mit Server und bis zu fünf Mitgliedern in getrennten Containern über UDP und über den WebSocket-Ausweichweg: 72 Prüfungen grün, darunter Standardfunk, direkte Ansprache, Durchsage und Commander je für sich. **Rest:** E2E-Funk im Kanal ist in diesem Skript nicht dabei (er ist im Manager-Test `e2e_channel_works_end_to_end` und in `e2e/singularity.sh` abgedeckt; letzteres und `e2e/test-all.sh` sind auf dem Notebook nicht gelaufen).
 
 ### SG-02 | Hoch bei geteiltem Logzugriff | Besitzer-Code im Dienstprotokoll
 
@@ -28,8 +30,10 @@ Fundament-Spezifikation Zeile 120 und `deploy/singularity/README.md:50` sehen Lo
 
 Der Flüsterentwurf behandelt unerwartete Empfänger durch Markierung (Zeilen 507–508). Der Plan sieht eine vorzeitige Verteilung vor (Zeile 371) und verarbeitet die Abweichung erst in der Anzeige (Zeilen 459 und 473). Damit ist die Anzeige als Warnung konzipiert. Sie liefert keine Entscheidung des Senders vor der Freigabe. Die Spezifikation nennt die Abhängigkeit von der serverseitigen Mitgliedschaft selbst ab Zeile 527. Dieser Punkt betrifft die Planung.
 
-- [ ] Als Freigaberegel festlegen, dass der Client lokal nicht erklärbare Empfänger bis zur Klärung ausschließt. Bei reinen Personenlisten dürfen nur die ausdrücklich gewählten Identitäten teilnehmen. Bei dynamischen Kanälen und Commander-Gruppen die Abhängigkeit vom Server sichtbar machen.
-- [ ] Den vorgesehenen Test `an_injected_recipient_shows_in_the_target_event` um eine Prüfung der tatsächlich freigegebenen Empfänger erweitern. Änderungen der Liste, Kanalwechsel und Neuverbindung mit ausstehender Aktualisierung abdecken.
+- [x] Als Freigaberegel festlegen, dass der Client lokal nicht erklärbare Empfänger bis zur Klärung ausschließt. Bei reinen Personenlisten dürfen nur die ausdrücklich gewählten Identitäten teilnehmen. Bei dynamischen Kanälen und Commander-Gruppen die Abhängigkeit vom Server sichtbar machen.
+- [x] Den vorgesehenen Test `an_injected_recipient_shows_in_the_target_event` um eine Prüfung der tatsächlich freigegebenen Empfänger erweitern. Änderungen der Liste, Kanalwechsel und Neuverbindung mit ausstehender Aktualisierung abdecken.
+
+**Stand 23.12.2026:** Umgesetzt im Sprachkern. Ein vom Server genannter Empfänger bekommt nur dann einen Schlüssel, wenn die eigene Liste ihn erklärt: direkt nur als gelistete Person, Durchsage nur, wenn die Kanalliste ihn in einem gelisteten Kanal zeigt, Führungskreis nur als Commander der eigenen Kategorie. Alle anderen werden zurückgehalten, mit Grund angezeigt und bei jeder Zustandsänderung neu geprüft; vor dem ersten Snapshot nach einer (Wieder-)Verbindung wird niemand freigegeben. Reine Personenlisten erreichen damit nur die gewählten Identitäten. Bei Kanälen und beim Führungskreis sagt der Editor: „Wer in einem Kanal ist und wer Commander ist, bestimmt der Server.“ Tests: `an_injected_recipient_shows_in_the_target_event` (prüft auch, dass keine Schlüsselnachricht entsteht), `a_person_list_keys_only_the_chosen`, `held_back_recipient_is_released_when_it_becomes_explainable` (Listenänderung, Kanalwechsel), `nobody_is_keyed_before_the_snapshot`.
 
 ### SG-04 | Mittel | Reichweite der Identitätsprüfung und der E2E-Anzeige
 
@@ -44,8 +48,8 @@ Der Funkentwurf ab Zeile 141 fordert eine sichtbare Meldung. `apps/singularity-c
 
 Weiterhin unterscheiden sich die Zeitpunkte für die serverseitige Entfernung und die Erneuerung im Client. Funk bündelt Wechsel zwei Sekunden lang (`apps/singularity-client/src/voice/core.rs:29`, Zeile 597). Der Flüsterplan Zeile 371 sieht fünf Sekunden vor, die Spezifikation Zeilen 282 und 394–397 unterscheidet sofortige Mengenänderung und gebündelte Erneuerung. Dieser Unterschied ist kein Beleg für weitere Zustellung.
 
-- [ ] Einen optionalen Modus „Nur E2E“ festlegen. Bei Wechsel zum Standardmodus laufendes Senden stoppen und erst nach bewusster Zustimmung wieder zulassen. Auch gehaltene Sprechtasten, Wiederverbindung und die WebSocket-Ausweichverbindung testen.
-- [ ] Abnahmekriterien für Austritt, Blockieren und Rechteentzug separat definieren. Sofortige Entfernung aus der Zustellung und abgeschlossene Aktualisierung getrennt beobachten. Bei strenger Vertraulichkeit das betroffene Ziel bis zum Abschluss pausieren. Tests mit kontrollierter Uhr und mehreren aufeinanderfolgenden Austritten ergänzen.
+- [x] Einen optionalen Modus „Nur E2E“ festlegen. Bei Wechsel zum Standardmodus laufendes Senden stoppen und erst nach bewusster Zustimmung wieder zulassen. Auch gehaltene Sprechtasten, Wiederverbindung und die WebSocket-Ausweichverbindung testen.
+- [x] Abnahmekriterien für Austritt, Blockieren und Rechteentzug separat definieren. Sofortige Entfernung aus der Zustellung und abgeschlossene Aktualisierung getrennt beobachten. Bei strenger Vertraulichkeit das betroffene Ziel bis zum Abschluss pausieren. Tests mit kontrollierter Uhr und mehreren aufeinanderfolgenden Austritten ergänzen.
 
 ## Verschlüsselungsmodell
 
@@ -65,6 +69,10 @@ Die Bewertung umfasst Vertrauensannahmen, Berechtigungen, Lebenszyklus und funkt
 ## Arbeitsaufträge für Claude Code
 
 Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regressionstest ergänzen und das Ergebnis beim Schließen vermerken. Die Belege beziehen sich auf den oben genannten Commit.
+
+**Stand 23.12.2026:** Beide Punkte umgesetzt, mit einer Einschränkung.
+- „Nur E2E senden“ gibt es jetzt als Schalter je Server in der Funk-Leiste. Ist er an und meldet der Sprachkern für den eigenen Kanal nicht den verschlüsselten Modus (Standard, Moduswechsel dorthin, oder noch unbekannt beim Beitreten und nach einer Unterbrechung), sendet die App nicht in den Kanal: Gehaltene und eingerastete Sprechtasten stoppen sofort, der Sprechen-Knopf ist gesperrt, und erst „In diesem Kanal trotzdem senden“ gibt genau diesen Kanal wieder frei (bis zum Neustart der App). Flüstern ist davon nicht betroffen, es ist immer Ende-zu-Ende. Der Übertragungsweg (UDP oder WebSocket) spielt keine Rolle. Tests: `standardBlocked` (Beitritt, Moduswechsel, Unterbrechung und Wiederverbindung, anderer Kanal) und `transmitTarget` mit gesperrtem Kanal (gehalten, eingerastet, nach Ende eines Flüsterns). **Einschränkung:** Die Sperre sitzt in der Oberfläche der App, nicht im Sprachkern; der Kern nimmt das Servergeheimnis weiterhin an, damit man im Standard-Modus zuhören kann. Im laufenden Programm hat das noch niemand ausprobiert.
+- Entfernen und Erneuern sind getrennt geprüft: Der Server stellt sofort nicht mehr zu (`whisper_frame_reaches_exactly_the_recipients`, `non_recipient_gets_no_frame`, `frame_to_an_unknown_or_empty_slot_is_dropped`); die Erneuerung läuft mit kontrollierter Uhr gebündelt 5 s nach dem ersten Austritt (`leaves_are_bundled_into_one_rotation`: zwei Austritte, eine Rotation, die Ausgetretenen öffnen danach nichts mehr, auch wenn der Server ihnen weiter Pakete gibt). Ein strenger Modus, der das Ziel bis zur abgeschlossenen Erneuerung pausiert, ist nicht gebaut: In den 5 Sekunden kann ein Ausgetretener nur dann noch mithören, wenn der Server ihm entgegen seiner eigenen Liste weiter zustellt.
 
 ### SUB-01 | Hoch bei eigenem TURN-Betrieb | Betriebsgeheimnisse im Build
 

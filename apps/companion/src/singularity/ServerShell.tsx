@@ -12,6 +12,7 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
   CMD_KEY_STORAGE,
+  e2eOnlyKey,
   errorText,
   freeSlot,
   funkEndsTransmit,
@@ -22,6 +23,8 @@ import {
   longHidden,
   nextHiddenDue,
   shortId,
+  standardBlocked,
+  standardConsentKey,
   tabMark,
   trackSince,
   unlistedPeers,
@@ -113,7 +116,24 @@ export interface ShellAudio {
    *  it; `leave` ends Funk. `talkKeys`: the whisper and commander keys the
    *  shell must watch while in Funk; `whispers`: who whispers to me, as
    *  ready-made lines. */
-  onFunkChange(f: { channel: string; leave(): Promise<void>; talkKeys: { id: string; code: string }[]; whispers: string[] } | null): void;
+  onFunkChange(
+    f: {
+      channel: string;
+      leave(): Promise<void>;
+      talkKeys: { id: string; code: string }[];
+      whispers: string[];
+      /** "Nur E2E senden": the own channel must not be sent into right now. */
+      channelBlocked: boolean;
+    } | null,
+  ): void;
+}
+
+function readE2eOnly(serverId: string): boolean {
+  try {
+    return localStorage.getItem(e2eOnlyKey(serverId)) === "1";
+  } catch {
+    return false;
+  }
 }
 
 function readLists(serverId: string): WhisperList[] {
@@ -309,6 +329,29 @@ export function ServerShell(props: {
     setLists(funkServer === null ? [] : readLists(funkServer));
   }, [funkServer]);
   const [cmdKey] = useState<string | null>(readCmdKey);
+  // "Nur E2E senden", per server; the agreement to send into one standard
+  // channel anyway lasts until the app restarts.
+  const [e2eOnly, setE2eOnly] = useState(false);
+  useEffect(() => {
+    setE2eOnly(funkServer !== null && readE2eOnly(funkServer));
+  }, [funkServer]);
+  const [standardOk, setStandardOk] = useState<string | null>(null);
+  const channelBlocked = standardBlocked(funk, e2eOnly, standardOk);
+  const toggleE2eOnly = () => {
+    if (funkServer === null) return;
+    const next = !e2eOnly;
+    setE2eOnly(next);
+    try {
+      if (next) localStorage.setItem(e2eOnlyKey(funkServer), "1");
+      else localStorage.removeItem(e2eOnlyKey(funkServer));
+    } catch {
+      /* ignore */
+    }
+  };
+  // Blocked from now on: whatever is held or latched stops at once.
+  useEffect(() => {
+    if (channelBlocked) audioRef.current.stopTransmit();
+  }, [channelBlocked]);
   const [editing, setEditing] = useState<{ list: WhisperList; isNew: boolean } | null>(null);
   // Announced after every join (also the rejoin after an interruption) and
   // after every save. The shell sends only the slots that changed.
@@ -347,9 +390,9 @@ export function ServerShell(props: {
     audioRef.current.onFunkChange(
       funkChannelName === null
         ? null
-        : { channel: funkChannelName, leave: sg.leaveFunk, talkKeys: JSON.parse(talkKeysJson), whispers: JSON.parse(whisperLinesJson) },
+        : { channel: funkChannelName, leave: sg.leaveFunk, talkKeys: JSON.parse(talkKeysJson), whispers: JSON.parse(whisperLinesJson), channelBlocked },
     );
-  }, [funkChannelName, sg.leaveFunk, talkKeysJson, whisperLinesJson]);
+  }, [funkChannelName, sg.leaveFunk, talkKeysJson, whisperLinesJson, channelBlocked]);
   // Unmounted (server mode off): no Funk, and nothing keeps sending.
   useEffect(
     () => () => {
@@ -486,6 +529,10 @@ export function ServerShell(props: {
           onLeave={() => void sg.leaveFunk()}
           onDismissNotice={sg.dismissFunkNotice}
           onDismissCommanderLost={sg.dismissCommanderLost}
+          e2eOnly={e2eOnly}
+          onToggleE2eOnly={toggleE2eOnly}
+          channelBlocked={channelBlocked}
+          onAllowStandard={() => setStandardOk(standardConsentKey(funk))}
         />
       )}
       {funk && funkSnapshot && editing && (

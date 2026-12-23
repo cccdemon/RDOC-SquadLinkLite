@@ -11,6 +11,7 @@ import {
   COMMAND_CIRCLE,
   COMMAND_SLOT,
   NOBODY_REACHABLE,
+  STANDARD_BLOCKED_TEXT,
   WHISPER_FOOTER,
   WHISPER_LISTS_MAX,
   clampPeerVol,
@@ -101,6 +102,12 @@ export function FunkBar(props: {
   onLeave(): void;
   onDismissNotice(index: number): void;
   onDismissCommanderLost(): void;
+  /** The per-server switch "Nur E2E senden". */
+  e2eOnly: boolean;
+  onToggleE2eOnly(): void;
+  /** Sending into the channel is blocked by that switch until I agree. */
+  channelBlocked: boolean;
+  onAllowStandard(): void;
 }) {
   const { funk, audio } = props;
   const status = funkStatusLabel(funk);
@@ -134,7 +141,7 @@ export function FunkBar(props: {
             className={`btn sm sg-talk${live ? " live" : ""}${latched ? " latched" : ""}`}
             aria-pressed={live}
             title={latched ? "Klicken oder Taste drücken zum Beenden" : "Halten zum Sprechen · lang drücken = Dauersenden"}
-            disabled={audio.micMuted || funk.state !== "in"}
+            disabled={audio.micMuted || funk.state !== "in" || props.channelBlocked}
             onPointerDown={audio.pttDown}
             onPointerUp={audio.pttUp}
             onPointerCancel={audio.pttUp}
@@ -142,6 +149,15 @@ export function FunkBar(props: {
             onContextMenu={(e) => e.preventDefault()}
           >
             {latched ? "DAUERSENDEN" : live ? "SENDET" : "Sprechen"}
+          </button>
+          <button
+            type="button"
+            className={`btn sm sg-tog${props.e2eOnly ? " on" : ""}`}
+            aria-pressed={props.e2eOnly}
+            title="In einen Kanal im Standard-Modus sendest du erst nach ausdrücklicher Bestätigung"
+            onClick={props.onToggleE2eOnly}
+          >
+            Nur E2E senden <i>{props.e2eOnly ? "AN" : "AUS"}</i>
           </button>
           <button type="button" className="btn sm" onClick={props.onLeave}>
             Verlassen
@@ -192,6 +208,14 @@ export function FunkBar(props: {
           <span>{commanderLostText(funk.commanderLost)}</span>
           <button type="button" className="sg-link" onClick={props.onDismissCommanderLost}>
             Schließen
+          </button>
+        </div>
+      )}
+      {props.channelBlocked && funk.state === "in" && funk.e2e === false && (
+        <div className="sg-notice sg-notice-row warn" role="alert">
+          <span>{STANDARD_BLOCKED_TEXT}</span>
+          <button type="button" className="btn sm" onClick={props.onAllowStandard}>
+            In diesem Kanal trotzdem senden
           </button>
         </div>
       )}
