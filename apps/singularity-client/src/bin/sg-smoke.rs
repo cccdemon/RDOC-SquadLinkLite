@@ -274,7 +274,7 @@ fn server_err(e: SgError) -> Failure {
 /// the `Manager`, as in the app; only the audio device is missing.
 async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<ClientEvent>, sid: &str, args: &Args) -> Result<(), Failure> {
     let channel = args.need("channel")?.to_string();
-    let secs: u64 = args.need("secs")?.parse().ok().filter(|s| (2..=600).contains(s)).ok_or_else(|| Failure::Usage("--secs must be 2..=600".into()))?;
+    let secs: u64 = args.need("secs")?.parse().ok().filter(|s| (2..=7200).contains(s)).ok_or_else(|| Failure::Usage("--secs must be 2..=7200".into()))?;
     let send_after: u64 = match args.opt("send-after") {
         None => 4,
         Some(v) => v.parse().map_err(|_| Failure::Usage("--send-after must be a number of seconds".into()))?,
