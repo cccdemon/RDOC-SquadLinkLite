@@ -578,7 +578,9 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 - `CHANGELOG.md` under `## Unveröffentlicht`: `### Breaking` — "Singularity-Protokoll 3: Server und Client gemeinsam aktualisieren."; `### Neu` — Flüster-Listen, Channel Commander, Blocken.
 - `CLAUDE.md`: protocol version 3, the new module `voice_targets.rs`, the part-3 rules under "Singularity voice (Funk) rules" (whisper always E2E and its refusal rules, one target at a time, per-slot wrap key, key relay only to current recipients, `VoiceTargetSet` bucket, recipient limits, unchunked `VoiceTarget`), updated test counts, and the removal of "design only" from the `docs/superpowers` note.
 
-- [ ] **Step 1:** Write the texts. **Step 2:** `bash e2e/test-all.sh` green as the final local gate. Commit `docs(singularity): whispering and channel commander`.
+- [x] **Step 1:** Write the texts. **Step 2:** `bash e2e/test-all.sh` green as the final local gate. Commit `docs(singularity): whispering and channel commander`.
+
+**Done 2026-12-23:** `CHANGELOG.md` (Breaking, Neu, Geändert, a new section Sicherheit), `README.md`, `deploy/singularity/README.md` (update note for protocol and schema 3, a section on whispering, commander and what the operator sees), `CLAUDE.md` (state, counts, `e2e/whisper.sh`). The wording "Flüstern kann der Server nicht mithören. Er sieht, wer wem flüstert." is used as fixed; nowhere is Funk as a whole called end-to-end encrypted.
 
 ### Task 16: Deployment to LXC 115, load measurement, manual check (controller, not a subagent)
 

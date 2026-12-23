@@ -6,10 +6,17 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
-- **Singularity-Protokoll 2: Server und Client gemeinsam aktualisieren.**
+- **Singularity-Protokoll 3: Server und Client gemeinsam aktualisieren.**
   Ein Singularity-Server und ein Client mit unterschiedlicher Version
   verstehen sich nicht mehr; der ältere Teil wird beim Verbinden abgewiesen.
-  Das Mesh-Protokoll (Generation 3, unten) ist davon unberührt.
+  Der Server stellt seine Datenbank beim ersten Start auf Schema 3 um, und
+  zwar nur in eine Richtung: vorher das Daten-Volume sichern
+  (`deploy/singularity/README.md`). Das Mesh-Protokoll (Generation 3, unten)
+  ist davon unberührt.
+- **Singularity: Der Besitzer-Code steht nicht mehr im Server-Log.** Wer
+  Besitzer werden will, holt den einmaligen Code auf dem Host mit
+  `subraum-singularity owner-code` ab. Ein abgeholter Code bleibt jetzt auch
+  über einen Neustart gültig.
 - **Neues Protokoll (Generation 3): alle Teilnehmer müssen aktualisieren,
   der Server wird gemeinsam mit dem Client-Release ausgerollt.** Jedes
   Audiopaket trägt jetzt einen kleinen Zieleintrag; ein Client oder Server
@@ -18,6 +25,27 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Server-Modus: Flüstern.** Im Funk lassen sich bis zu acht Flüsterlisten
+  anlegen, jede mit Kanälen und Personen. Solange der Halte-Knopf (oder unter
+  Windows die Taste) der Liste gedrückt ist, hören dich genau ihre Empfänger,
+  und dein eigener Kanal hört dich nicht. Personen direkt anflüstern darf
+  jedes Mitglied, in ganze Kanäle flüstern (Durchsage) nur, wer das Recht dazu
+  hat. Wer angeflüstert wird, sieht, von wem und auf welche Art („direkt“,
+  „Durchsage“, „Führungskreis“). Flüstern kann der Server nicht mithören. Er
+  sieht, wer wem flüstert.
+- **Server-Modus: Commander und Führungskreis.** Jeder Funk-Kanal kann einen
+  Commander haben (◆ im Kanalbaum). Die Commander der Kanäle einer Kategorie
+  bilden den Führungskreis und sprechen über einen eigenen Halte-Knopf
+  miteinander. Den Status nimmt man sich mit dem passenden Recht selbst oder
+  bekommt ihn von jemandem, der Commander ernennen darf.
+- **Server-Modus: Flüstern blockieren.** Rechtsklick auf eine Person →
+  „Flüstern blockieren“. Die Sperre gilt für direktes Flüstern dieser Person
+  und bleibt auf dem Server gespeichert; Durchsagen und der Führungskreis sind
+  davon nicht betroffen.
+- **Die App gibt Flüster-Schlüssel nur an Empfänger, die deine Liste erklärt.**
+  Nennt der Server jemanden, der weder als Person in deiner Liste steht noch
+  laut Kanalliste in einem deiner gelisteten Kanäle ist, wird er im Editor als
+  „nicht freigegeben“ angezeigt und hört nichts.
 - **Sprechtasten für Kanäle.** Rechtsklick auf einen Kanal in der Kanalleiste
   → „Sprechtaste zuweisen…“ (globale Tasten nur unter Windows). Solange die
   Taste gehalten wird, hört dieser Kanal dich — du bleibst in deinem
@@ -90,6 +118,13 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   Details: `deploy/singularity/README.md`.
 
 ### Geändert
+- **Hinweis zum verschlüsselten Modus im Server-Funk genauer.** Statt „Der
+  Server kann diesen Kanal nicht mehr mithören“ heißt es jetzt: „E2E für die
+  angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht
+  Verbindungsdaten.“
+- **Einladungen:** Neben der PIN steht jetzt, was abläuft: Link und PIN gelten,
+  solange jemand im Raum ist, höchstens 24 Stunden. Wer seine Zugangsdaten
+  schon hat, kann dem Raum auch danach wieder beitreten.
 - **Stummschalten bricht einen laufenden langen Tastendruck ab.** Wer die
   Sprechtaste gedrückt hält und dabei das Mikro stumm schaltet, rastet nicht
   mehr nachträglich ins Dauersenden ein.
@@ -97,6 +132,24 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   nächste Sitzung mitgenommen zu werden.
 - **Ein zweiter Verbindungsaufbau zum Mesh wartet**, bis der erste fertig
   ist, statt gleichzeitig ein zweites Mal Mikrofon und Lautsprecher zu öffnen.
+
+### Sicherheit
+- **Signalisierungsserver hinter einem Proxy:** Mit `TRUSTED_PROXIES` bekommt
+  jeder Nutzer wieder sein eigenes Limit für Erstellen und Beitreten. Vorher
+  teilten sich hinter einem Docker-Port alle ein gemeinsames.
+- **Singularity-Server:** Die Warteschlange je Verbindung ist begrenzt; ein
+  Client, der nicht mehr liest, wird getrennt statt den Server Speicher zu
+  kosten.
+- **Lokale Steuer-Schnittstelle (Stream Deck):** `control.json` ist nur noch
+  für den eigenen Benutzer lesbar; Verbindungen ohne Anmeldung werden nach
+  fünf Sekunden geschlossen, zu große Nachrichten und zu viele Verbindungen
+  abgelehnt.
+- **Download-Spiegel:** Ein Installer wird nur noch veröffentlicht, wenn für
+  genau diese Datei eine passende Prüfsumme vorliegt; fehlt die Prüfsummen-
+  liste oder ist sie nicht abrufbar, bricht der Abgleich ab.
+- **Deployment:** Das TURN-Secret steht nicht mehr in einer versionierten
+  Datei; Zertifikate und Schlüssel gelangen nicht mehr in den Build-Kontext.
+  Platzhalter-Secrets (`change-me…`) verhindern den Start.
 
 ### Intern
 - **Abhängigkeiten mit Sicherheitshinweisen aktualisiert** (Dependabot-Fund

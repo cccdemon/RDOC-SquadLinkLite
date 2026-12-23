@@ -112,6 +112,12 @@ bash e2e/run.sh   # REAL 3-client mesh + server in containers: reproduces the
 bash e2e/desktop.sh   # REAL Linux desktop app (webkit2gtk) under Xvfb; probes
                       # the control API from inside (e2e/probe-control.py) —
                       # proves boot + webview
+bash e2e/whisper.sh       # whisper lists, blocks and the command circle: a
+                          # Singularity server and up to five headless
+                          # members (`sg-smoke voice`), each in its own
+                          # container, over UDP and over the WS fallback.
+                          # Not part of test-all.sh. Without the test image:
+                          # IMG=subraum-rust-local bash e2e/whisper.sh
 bash e2e/singularity.sh   # Singularity server + sg-smoke client in containers:
                           # pinned-cert join, owner claim, structure, restart
                           # survives, wrong DATA_KEY refuses to start; voice
