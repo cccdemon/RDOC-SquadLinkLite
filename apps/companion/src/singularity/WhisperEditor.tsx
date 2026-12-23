@@ -28,6 +28,11 @@ import {
   type Snapshot,
   type WhisperKind,
   type WhisperList,
+  type WhisperMode,
+  WHISPER_MODE_HINT,
+  WHISPER_MODE_LABEL,
+  modeEntries,
+  whisperMode,
 } from "../lib/singularity";
 import { Modal } from "./common";
 
@@ -66,6 +71,7 @@ export function WhisperEditor(props: {
   const [name, setName] = useState(props.list.name);
   const [channels, setChannels] = useState<string[]>(props.list.channels);
   const [users, setUsers] = useState<string[]>(props.list.users);
+  const [mode, setMode] = useState<WhisperMode>(whisperMode(props.list));
   const [key, setKey] = useState<string | null>(props.list.key);
   const [capturing, setCapturing] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -102,13 +108,13 @@ export function WhisperEditor(props: {
   };
 
   const save = () => {
-    const cleaned = cleanWhisperList({ slot: props.list.slot, name, channels, users, key });
+    const cleaned = cleanWhisperList({ slot: props.list.slot, name, ...modeEntries(mode, channels, users), key });
     if (!cleaned) {
       setErr("Gib der Liste einen Namen.");
       return;
     }
     if (cleaned.channels.length === 0 && cleaned.users.length === 0) {
-      setErr("Wähle mindestens einen Kanal oder eine Person.");
+      setErr(mode === "room" ? "Wähle mindestens einen Kanal." : "Wähle mindestens eine Person.");
       return;
     }
     props.onSave(cleaned);
@@ -126,47 +132,70 @@ export function WhisperEditor(props: {
       <label htmlFor="sg-wl-name">Name</label>
       <input id="sg-wl-name" value={name} maxLength={WHISPER_NAME_MAX} autoFocus onChange={(e) => setName(e.target.value)} />
 
-      <label>
-        Kanäle <span className="sg-mono">{channels.length}/{LIST_CHANNELS_MAX}</span>
-      </label>
-      <div className="sg-wl-pick">
-        {tree.map((cat) =>
-          cat.channels
-            .filter((c) => c.kind === "voice")
-            .map((c) => (
-              <label key={c.id} className="sg-ck">
-                <input type="checkbox" checked={channels.includes(c.id)} onChange={() => toggle(channels, setChannels, c.id, LIST_CHANNELS_MAX)} />
-                <bdi>{c.name}</bdi> <span className="sg-wl-dim"><bdi>{cat.category.name}</bdi></span>
-              </label>
-            )),
-        )}
-        {goneChannels.map((e) => (
-          <label key={e.id} className="sg-ck">
-            <input type="checkbox" checked onChange={() => setChannels(channels.filter((x) => x !== e.id))} />
-            <span className="sg-mono">{e.name}</span> <span className="sg-wl-dim">{GONE_TAG}</span>
-          </label>
+      <label>Modus</label>
+      <div className="settabs" role="radiogroup" aria-label="Modus">
+        {(["group", "room"] as const).map((m) => (
+          <button key={m} type="button" role="radio" aria-checked={mode === m} className={mode === m ? "on" : ""} onClick={() => setMode(m)}>
+            {WHISPER_MODE_LABEL[m]}
+          </button>
         ))}
       </div>
-      {channels.length > 0 && <div className="sg-s">{SERVER_DECIDES} In Kanäle flüstern darf nur, wer das Recht dazu hat.</div>}
+      <div className="sg-s sg-s0">{WHISPER_MODE_HINT[mode]}</div>
+      {modeEntries(mode, channels, users).channels.length + modeEntries(mode, channels, users).users.length < channels.length + users.length && (
+        <div className="sg-s sg-s0">
+          {mode === "room" ? "Die gewählten Personen" : "Die gewählten Kanäle"} gehören zum anderen Modus und werden beim Speichern entfernt.
+        </div>
+      )}
 
-      <label>
-        Personen <span className="sg-mono">{users.length}/{LIST_USERS_MAX}</span>
-      </label>
-      <div className="sg-wl-pick">
-        {members.map((m) => (
-          <label key={m.user_id} className="sg-ck">
-            <input type="checkbox" checked={users.includes(m.user_id)} onChange={() => toggle(users, setUsers, m.user_id, LIST_USERS_MAX)} />
-            <bdi>{m.name}</bdi>
+      {mode === "room" && (
+        <>
+          <label>
+            Kanäle <span className="sg-mono">{channels.length}/{LIST_CHANNELS_MAX}</span>
           </label>
-        ))}
-        {goneUsers.map((e) => (
-          <label key={e.id} className="sg-ck">
-            <input type="checkbox" checked onChange={() => setUsers(users.filter((x) => x !== e.id))} />
-            <span className="sg-mono">{e.name}</span> <span className="sg-wl-dim">{GONE_TAG}</span>
+          <div className="sg-wl-pick">
+            {tree.map((cat) =>
+              cat.channels
+                .filter((c) => c.kind === "voice")
+                .map((c) => (
+                  <label key={c.id} className="sg-ck">
+                    <input type="checkbox" checked={channels.includes(c.id)} onChange={() => toggle(channels, setChannels, c.id, LIST_CHANNELS_MAX)} />
+                    <bdi>{c.name}</bdi> <span className="sg-wl-dim"><bdi>{cat.category.name}</bdi></span>
+                  </label>
+                )),
+            )}
+            {goneChannels.map((e) => (
+              <label key={e.id} className="sg-ck">
+                <input type="checkbox" checked onChange={() => setChannels(channels.filter((x) => x !== e.id))} />
+                <span className="sg-mono">{e.name}</span> <span className="sg-wl-dim">{GONE_TAG}</span>
+              </label>
+            ))}
+          </div>
+          {channels.length > 0 && <div className="sg-s">{SERVER_DECIDES} In Kanäle flüstern darf nur, wer das Recht dazu hat.</div>}
+
+        </>
+      )}
+      {mode === "group" && (
+        <>
+          <label>
+            Personen <span className="sg-mono">{users.length}/{LIST_USERS_MAX}</span>
           </label>
-        ))}
-        {members.length === 0 && goneUsers.length === 0 && <div className="sg-s sg-s0">Noch keine anderen Mitglieder.</div>}
-      </div>
+          <div className="sg-wl-pick">
+            {members.map((m) => (
+              <label key={m.user_id} className="sg-ck">
+                <input type="checkbox" checked={users.includes(m.user_id)} onChange={() => toggle(users, setUsers, m.user_id, LIST_USERS_MAX)} />
+                <bdi>{m.name}</bdi>
+              </label>
+            ))}
+            {goneUsers.map((e) => (
+              <label key={e.id} className="sg-ck">
+                <input type="checkbox" checked onChange={() => setUsers(users.filter((x) => x !== e.id))} />
+                <span className="sg-mono">{e.name}</span> <span className="sg-wl-dim">{GONE_TAG}</span>
+              </label>
+            ))}
+            {members.length === 0 && goneUsers.length === 0 && <div className="sg-s sg-s0">Noch keine anderen Mitglieder.</div>}
+          </div>
+        </>
+      )}
 
       <label>Taste</label>
       {props.keys.available ? (
