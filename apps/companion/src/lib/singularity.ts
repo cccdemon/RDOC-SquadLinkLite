@@ -30,6 +30,26 @@ export interface VoiceStateInfo {
   channel_id: string;
   muted: boolean;
   deafened: boolean;
+  /** Commander of its channel (at most one per channel). */
+  commander: boolean;
+}
+
+/** How a whisper reaches its recipient: only the person is listed, its
+ *  channel is listed (wins over a person entry), or the command circle. */
+export type WhisperKind = "direct" | "announce" | "command";
+
+export interface VoiceRemote {
+  index: number;
+  channel_id: string;
+  kem_pub: string;
+  kem_sig: string;
+}
+
+export interface VoiceTargetMember {
+  user_id: string;
+  sid: string;
+  kind: WhisperKind;
+  remote: VoiceRemote | null;
 }
 
 export interface VoicePeerInfo {
@@ -55,6 +75,8 @@ export interface VoiceSecretInfo {
 
 export interface VoiceKeyOut {
   to: string;
+  /** 0 = the channel, 1..=8 a whisper list, 9 the command circle. */
+  slot: number;
   epoch: number;
   kem: string | null;
   wrapped: string;
@@ -97,6 +119,8 @@ export interface Snapshot {
   roles: Role[];
   members: Member[];
   voice: VoiceStateInfo[];
+  /** The members whose direct whisper I have blocked (mine only). */
+  whisper_blocks: string[];
 }
 
 /** Server -> client, tagged by "t". */
@@ -122,10 +146,16 @@ export type ServerMsg =
   | { t: "voice_peer_joined"; peer: VoicePeerInfo }
   | { t: "voice_peer_left"; user_id: string }
   | { t: "voice_secret"; secret: VoiceSecretInfo }
-  | { t: "voice_key"; from: string; epoch: number; kem: string | null; wrapped: string; sig: string }
-  | { t: "voice_key_requested"; by: string }
+  | { t: "voice_key"; from: string; slot: number; epoch: number; kem: string | null; wrapped: string; sig: string }
+  | { t: "voice_key_requested"; by: string; slot: number }
   | { t: "voice_mode_changed"; channel_id: string; e2e: boolean; by: string }
-  | { t: "voice_ended"; reason: string };
+  | { t: "voice_ended"; reason: string }
+  | { t: "voice_target"; req: number | null; slot: number; members: VoiceTargetMember[]; dropped: string[] }
+  | { t: "voice_target_peer"; slot: number; member: VoiceTargetMember; on: boolean }
+  | { t: "voice_target_dropped"; slot: number; dropped: string[] }
+  | { t: "voice_source"; slot: number; from: VoiceTargetMember; on: boolean }
+  /** Answer to `set_whisper_block`, only to the blocking member. */
+  | { t: "whisper_block"; req: number; user_id: string; on: boolean };
 
 /** Client -> server, tagged by "t" (the shell adds `req`). */
 export type ClientMsg =
@@ -153,7 +183,10 @@ export type ClientMsg =
   | { t: "voice_set_state"; muted: boolean; deafened: boolean }
   | { t: "set_voice_encryption"; channel_id: string; on: boolean }
   | { t: "voice_keys"; keys: VoiceKeyOut[] }
-  | { t: "voice_key_request"; from: string };
+  | { t: "voice_key_request"; from: string; slot: number }
+  | { t: "voice_target_set"; slot: number; channels: string[]; users: string[] }
+  | { t: "voice_commander"; user_id: string; on: boolean }
+  | { t: "set_whisper_block"; user_id: string; on: boolean };
 
 // --------------------------------------------------------------- client types
 
@@ -213,7 +246,17 @@ export type VoiceEvent =
   /** My client's own peer set for this session changed: `user_id` is (`on`)
    *  or is no longer treated as in my channel; in the encrypted mode these
    *  are the people my sender key goes to. */
-  | { t: "peer"; user_id: string; on: boolean };
+  | { t: "peer"; user_id: string; on: boolean }
+  /** One of my whisper targets (slot 1..=8 a list, 9 the command circle)
+   *  after every change. Everyone the server names is listed; only those
+   *  with `held: null` get my keys and hear me. */
+  | { t: "target"; slot: number; recipients: { user_id: string; kind: WhisperKind; held: string | null }[]; dropped: string[] }
+  /** `user_id` is (not) whispering to me right now. */
+  | { t: "whisper"; user_id: string; kind: WhisperKind; on: boolean }
+  | { t: "whisper_key_missing"; user_id: string; kind: WhisperKind; missing: boolean }
+  /** I was commander when the connection dropped and could not take the
+   *  status again; `taken`: the channel has another commander. */
+  | { t: "commander_lost"; taken: boolean };
 
 export type ClientEvent =
   | { t: "vault"; status: VaultStatus }
@@ -226,7 +269,7 @@ export type ClientEvent =
 
 /** Permission bitfield. Persisted on the server — never renumber.
  *  Note: Rust holds these in a u64; JS `|` works on 32-bit ints, so combining
- *  with `|` is only safe below bit 31 (today the highest bit is 15). */
+ *  with `|` is only safe below bit 31 (today the highest bit is 16). */
 export const PERM = {
   SEE_CHANNEL: 1,
   JOIN: 2,
@@ -244,6 +287,7 @@ export const PERM = {
   MANAGE_INVITES: 8192,
   MANAGE_SERVER: 16384,
   MANAGE_VOICE_ENCRYPTION: 32768,
+  MANAGE_COMMANDERS: 65536,
 } as const;
 
 export const NAME_MAX = 64;
@@ -277,7 +321,16 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "member_upserted":
       return { ...s, members: upsert(s.members, msg.member, (m) => m.user_id) };
     case "member_left":
-      return { ...s, members: s.members.filter((m) => m.user_id !== msg.user_id), voice: s.voice.filter((v) => v.user_id !== msg.user_id) };
+      return {
+        ...s,
+        members: s.members.filter((m) => m.user_id !== msg.user_id),
+        voice: s.voice.filter((v) => v.user_id !== msg.user_id),
+        whisper_blocks: s.whisper_blocks.filter((b) => b !== msg.user_id),
+      };
+    case "whisper_block": {
+      const rest = s.whisper_blocks.filter((b) => b !== msg.user_id);
+      return { ...s, whisper_blocks: msg.on ? [...rest, msg.user_id] : rest };
+    }
     case "voice_state":
       return {
         ...s,
@@ -301,6 +354,10 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "voice_key_requested":
     case "voice_mode_changed":
     case "voice_ended":
+    case "voice_target":
+    case "voice_target_peer":
+    case "voice_target_dropped":
+    case "voice_source":
       return s;
     default: {
       const _never: never = msg;
@@ -497,6 +554,7 @@ const ERROR_TEXTS: Record<string, string> = {
   // voice
   "channel-full": "Der Kanal ist voll.",
   "not-in-voice": "Du bist in keinem Funk-Kanal.",
+  "commander-taken": "Dieser Kanal hat schon einen Commander.",
   "mesh-active": "Du bist noch in einem Mesh-Raum.",
   "funk-active": "Du bist noch in einem Funk-Kanal auf einem Server.",
   audio: "Mikrofon oder Lautsprecher konnten nicht geöffnet werden.",
@@ -650,14 +708,18 @@ export function occupantsOf(s: Snapshot, channelId: string): { member: Member; s
   return out.sort((a, b) => a.member.name.localeCompare(b.member.name));
 }
 
+/** What the encrypted mode promises, and what it does not: the keys go to
+ *  the people this client shows; who that is, the server decides. */
+export const E2E_SCOPE = "E2E für die angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht Verbindungsdaten.";
+
 export function modeNotice(e2e: boolean, byName: string): string {
   if (byName === "") {
     return e2e
-      ? "Der verschlüsselte Modus wurde eingeschaltet. Der Server kann diesen Kanal nicht mehr mithören."
+      ? `Der verschlüsselte Modus wurde eingeschaltet. ${E2E_SCOPE}`
       : "Der verschlüsselte Modus wurde ausgeschaltet. Der Server kann diesen Kanal jetzt mithören.";
   }
   return e2e
-    ? `${byName} hat den verschlüsselten Modus eingeschaltet. Der Server kann diesen Kanal nicht mehr mithören.`
+    ? `${byName} hat den verschlüsselten Modus eingeschaltet. ${E2E_SCOPE}`
     : `${byName} hat den verschlüsselten Modus ausgeschaltet. Der Server kann diesen Kanal jetzt mithören.`;
 }
 
@@ -695,6 +757,34 @@ export interface Funk {
   /** Who my client treats as in my channel (`peer` events); in the
    *  encrypted mode the recipients of my sender key. Never myself. */
   peers: Record<string, true>;
+  /** My whisper targets by slot (1..=8 lists, 9 the command circle), as
+   *  the voice core reports them. `held: null` = gets my keys; otherwise
+   *  the server named it but it is held back, with the reason code. */
+  targets: Record<number, FunkTarget>;
+  /** Who whispers to me right now, or would if I had the key. */
+  whispers: FunkWhisper[];
+  /** The commander status could not be taken again after a reconnect. */
+  commanderLost: "taken" | "refused" | null;
+}
+
+export interface FunkRecipient {
+  userId: string;
+  kind: WhisperKind;
+  held: string | null;
+}
+
+export interface FunkTarget {
+  recipients: FunkRecipient[];
+  /** Listed channels left out whole because of a recipient limit. */
+  dropped: string[];
+}
+
+export interface FunkWhisper {
+  userId: string;
+  kind: WhisperKind;
+  /** A frame of it opened recently. */
+  active: boolean;
+  keyMissing: boolean;
 }
 
 export type FunkAction =
@@ -709,7 +799,8 @@ export type FunkAction =
   | { t: "voice"; serverId: string; ev: VoiceEvent }
   | { t: "removed"; serverId: string }
   /** The user closed the notice at `index` of `notices`. */
-  | { t: "dismiss_notice"; index: number };
+  | { t: "dismiss_notice"; index: number }
+  | { t: "dismiss_commander_lost" };
 
 const NOTICES_MAX = 5;
 
@@ -726,6 +817,7 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       return {
         serverId: a.serverId, channelId: a.channelId, state: "joining", udp: null,
         speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [], peers: {},
+        ...NO_WHISPER,
       };
     case "join_failed":
       return null;
@@ -737,18 +829,22 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
         serverId: a.serverId, channelId: a.channelId, state: "in", udp: null,
         speaking: {}, keyMissing: {}, lossBad: false, e2e: kept ? kept.e2e : null, notices: kept ? kept.notices : [],
         peers: kept ? kept.peers : {},
+        targets: kept ? kept.targets : {}, whispers: kept ? kept.whispers : [], commanderLost: kept ? kept.commanderLost : null,
       };
     }
     case "restore":
       return {
         serverId: a.serverId, channelId: a.channelId, state: "in", udp: a.udp,
         speaking: {}, keyMissing: {}, lossBad: false, e2e: a.e2e, notices: [], peers: {},
+        ...NO_WHISPER,
       };
     case "removed":
       return f && f.serverId === a.serverId ? null : f;
     case "dismiss_notice":
       if (!f || a.index < 0 || a.index >= f.notices.length) return f;
       return { ...f, notices: f.notices.filter((_, i) => i !== a.index) };
+    case "dismiss_commander_lost":
+      return f && f.commanderLost !== null ? { ...f, commanderLost: null } : f;
     case "voice": {
       if (!f || f.serverId !== a.serverId) return f;
       // Events carry no session identity: while a join is on its way they may
@@ -760,8 +856,12 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
         // emits them only after `joined`; earlier ones belong to an older
         // session). All else drops.
         const e = a.ev;
-        if (e.t === "joined" && e.channel_id === f.channelId) return { ...f, e2e: e.e2e, peers: {} };
+        if (e.t === "joined" && e.channel_id === f.channelId) return { ...f, e2e: e.e2e, peers: {}, ...NO_WHISPER };
         if (e.t === "peer" && f.e2e !== null) return { ...f, peers: withFlag(f.peers, e.user_id, e.on) };
+        // The new session's whisper events come after its `joined` too.
+        if ((e.t === "target" || e.t === "whisper" || e.t === "whisper_key_missing" || e.t === "commander_lost") && f.e2e !== null) {
+          return whisperEvent(f, e);
+        }
         if (e.t === "mode_changed" && e.channel_id === f.channelId && f.e2e !== null) {
           return {
             ...f,
@@ -775,11 +875,19 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       switch (ev.t) {
         case "joined":
           // A new core: its `peer` events follow and rebuild the set.
-          return { ...f, state: "in", channelId: ev.channel_id, speaking: {}, keyMissing: {}, e2e: ev.e2e, peers: {} };
+          // The lists are announced again by the new session; its `target`
+          // events rebuild what they reach. A `commander_lost` belongs to
+          // the rejoin and arrives after this.
+          return { ...f, state: "in", channelId: ev.channel_id, speaking: {}, keyMissing: {}, e2e: ev.e2e, peers: {}, targets: {}, whispers: [] };
         case "left":
           return null;
         case "interrupted":
-          return { ...f, state: "interrupted", speaking: {}, e2e: null, udp: null, lossBad: false, peers: {} };
+          return { ...f, state: "interrupted", speaking: {}, e2e: null, udp: null, lossBad: false, peers: {}, targets: {}, whispers: [] };
+        case "target":
+        case "whisper":
+        case "whisper_key_missing":
+        case "commander_lost":
+          return whisperEvent(f, ev);
         case "transport":
           return { ...f, udp: ev.udp };
         case "speaking":
@@ -808,6 +916,286 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       return _never;
     }
   }
+}
+
+const NO_WHISPER: Pick<Funk, "targets" | "whispers" | "commanderLost"> = { targets: {}, whispers: [], commanderLost: null };
+
+type WhisperEvent = Extract<VoiceEvent, { t: "target" | "whisper" | "whisper_key_missing" | "commander_lost" }>;
+
+function whisperEvent(f: Funk, ev: WhisperEvent): Funk {
+  switch (ev.t) {
+    case "target": {
+      const recipients = ev.recipients.map((r) => ({ userId: r.user_id, kind: r.kind, held: r.held }));
+      return { ...f, targets: { ...f.targets, [ev.slot]: { recipients, dropped: ev.dropped } } };
+    }
+    case "whisper":
+    case "whisper_key_missing": {
+      const old = f.whispers.find((w) => w.userId === ev.user_id && w.kind === ev.kind);
+      const next: FunkWhisper = {
+        userId: ev.user_id,
+        kind: ev.kind,
+        active: ev.t === "whisper" ? ev.on : (old?.active ?? false),
+        keyMissing: ev.t === "whisper_key_missing" ? ev.missing : (old?.keyMissing ?? false),
+      };
+      // A frame that opens means the key is there.
+      if (ev.t === "whisper" && ev.on) next.keyMissing = false;
+      const rest = f.whispers.filter((w) => w !== old);
+      return { ...f, whispers: next.active || next.keyMissing ? [...rest, next] : rest };
+    }
+    case "commander_lost":
+      return { ...f, commanderLost: ev.taken ? "taken" : "refused" };
+  }
+}
+
+// ------------------------------------------------------------ whisper lists
+
+export const WHISPER_LISTS_MAX = 8;
+export const LIST_CHANNELS_MAX = 32;
+export const LIST_USERS_MAX = 64;
+export const WHISPER_NAME_MAX = 32;
+/** Slot of the command circle (lists are 1..=8). */
+export const COMMAND_SLOT = 9;
+/** localStorage key of the commander key code (one for all servers). */
+export const CMD_KEY_STORAGE = "sa.sg.cmdkey";
+
+/** localStorage key of a server's whisper lists. */
+export function whisperListsKey(serverId: string): string {
+  return `sa.sg.whisper.${serverId}`;
+}
+
+/** A whisper list as the user made it. Stored locally; the server only ever
+ *  sees slot, channels and persons. */
+export interface WhisperList {
+  /** 1..=8, unique. */
+  slot: number;
+  name: string;
+  channels: string[];
+  users: string[];
+  /** Key code of its talk key, or null. */
+  key: string | null;
+}
+
+function cleanIds(raw: unknown, max: number): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  for (const x of raw) {
+    if (typeof x !== "string" || x === "" || x.length > 64) return null;
+    if (!out.includes(x)) out.push(x);
+  }
+  return out.length <= max ? out : null;
+}
+
+/** A well-formed list from stored or edited data, or null. The name is
+ *  trimmed and capped; ids are deduplicated. */
+export function cleanWhisperList(raw: unknown): WhisperList | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  const slot = r.slot;
+  if (typeof slot !== "number" || !Number.isInteger(slot) || slot < 1 || slot > WHISPER_LISTS_MAX) return null;
+  if (typeof r.name !== "string") return null;
+  const name = r.name.trim().slice(0, WHISPER_NAME_MAX).trim();
+  if (name === "") return null;
+  const channels = cleanIds(r.channels, LIST_CHANNELS_MAX);
+  const users = cleanIds(r.users, LIST_USERS_MAX);
+  if (!channels || !users) return null;
+  const key = typeof r.key === "string" && r.key !== "" && r.key.length <= 64 ? r.key : null;
+  return { slot, name, channels, users, key };
+}
+
+/** The lists stored under `whisperListsKey`: malformed entries are dropped,
+ *  the first list of a slot wins, sorted by slot. */
+export function loadWhisperLists(raw: string | null): WhisperList[] {
+  if (raw === null) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const out: WhisperList[] = [];
+  for (const x of parsed) {
+    const l = cleanWhisperList(x);
+    if (l && !out.some((o) => o.slot === l.slot)) out.push(l);
+  }
+  return out.sort((a, b) => a.slot - b.slot).slice(0, WHISPER_LISTS_MAX);
+}
+
+/** The lowest free slot, or null when all eight are taken. */
+export function freeSlot(lists: WhisperList[]): number | null {
+  for (let s = 1; s <= WHISPER_LISTS_MAX; s++) {
+    if (!lists.some((l) => l.slot === s)) return s;
+  }
+  return null;
+}
+
+/** What `sg_voice_set_lists` takes: every list, without the local parts. */
+export function listsForShell(lists: WhisperList[]): { slot: number; channels: string[]; users: string[] }[] {
+  return lists.map((l) => ({ slot: l.slot, channels: l.channels, users: l.users }));
+}
+
+export interface ListEntry {
+  id: string;
+  name: string;
+  /** The channel or member no longer exists on this server. */
+  gone: boolean;
+}
+
+export const GONE_TAG = "gibt es nicht mehr";
+
+/** A list's entries with their current names; what no longer exists is
+ *  kept and marked, so the user sees why it reaches nobody. */
+export function listEntries(s: Pick<Snapshot, "channels" | "members">, list: WhisperList): { channels: ListEntry[]; users: ListEntry[] } {
+  const channels = list.channels.map((id) => {
+    const c = s.channels.find((x) => x.id === id && x.kind === "voice");
+    return { id, name: c ? c.name : shortId(id), gone: !c };
+  });
+  const users = list.users.map((id) => {
+    const m = s.members.find((x) => x.user_id === id);
+    return { id, name: m ? m.name : shortId(id), gone: !m };
+  });
+  return { channels, users };
+}
+
+/** The label of what already uses key `code`, or null if it is free:
+ *  another list, the commander key, or one of the app's other bindings.
+ *  `exceptSlot` is the list being edited; pass `COMMAND_SLOT` while
+ *  choosing the commander key. */
+export function whisperKeyClash(
+  lists: WhisperList[],
+  cmdKey: string | null,
+  bindings: { label: string; code: string | null }[],
+  code: string,
+  exceptSlot: number | null,
+): string | null {
+  const other = lists.find((l) => l.key === code && l.slot !== exceptSlot);
+  if (other) return `Flüsterliste „${other.name}“`;
+  if (cmdKey === code && exceptSlot !== COMMAND_SLOT) return "Führungskreis";
+  const b = bindings.find((x) => x.code === code);
+  return b ? b.label : null;
+}
+
+/** The talk keys the shell watches for server voice: one per list with a
+ *  key, and the commander key while I am commander. */
+export function funkTalkKeys(lists: WhisperList[], cmdKey: string | null, isCommander: boolean): { id: string; code: string }[] {
+  const out: { id: string; code: string }[] = [];
+  for (const l of lists) {
+    if (l.key !== null) out.push({ id: `w:${l.slot}`, code: l.key });
+  }
+  if (isCommander && cmdKey !== null && cmdKey !== "") out.push({ id: "cmd", code: cmdKey });
+  return out;
+}
+
+/** The slot a server-voice talk id names (`w:3` → 3, `cmd` → 9), or null. */
+export function talkIdSlot(id: string): number | null {
+  if (id === "cmd") return COMMAND_SLOT;
+  const m = /^w:([1-8])$/.exec(id);
+  return m ? Number(m[1]) : null;
+}
+
+// ------------------------------------------------- whisper targets and texts
+
+/** How many people a target reaches right now (held-back ones do not count). */
+export function targetCount(f: Funk | null, slot: number): number {
+  return f?.targets[slot]?.recipients.filter((r) => r.held === null).length ?? 0;
+}
+
+/** Whether the channel list shows `userId` as a commander. */
+export function isCommander(s: Pick<Snapshot, "voice">, userId: string): boolean {
+  return s.voice.some((v) => v.user_id === userId && v.commander);
+}
+
+/** Recipients the server named that my own list does not explain: neither
+ *  a listed person nor, per the channel list, in a listed channel. They are
+ *  shown with `UNLISTED_TAG`. (The voice core holds them back as well.) */
+export function unexpectedRecipients(s: Pick<Snapshot, "voice">, list: Pick<WhisperList, "channels" | "users">, recipients: FunkRecipient[]): string[] {
+  return recipients
+    .filter((r) => {
+      if (list.users.includes(r.userId)) return false;
+      const st = s.voice.find((v) => v.user_id === r.userId);
+      return !(st && list.channels.includes(st.channel_id));
+    })
+    .map((r) => r.userId);
+}
+
+/** Why a recipient is held back, for the editor's recipient list. */
+export function heldText(code: string): string {
+  switch (code) {
+    case "unusable":
+      return "nicht freigegeben: Schlüssel nicht prüfbar";
+    case "no-view":
+      return "nicht freigegeben: Kanalliste noch nicht geladen";
+    case "not-commander":
+      return "nicht freigegeben: laut Kanalliste kein Commander deiner Kategorie";
+    default:
+      return "nicht freigegeben: vom Server genannt, aber nicht in deiner Liste";
+  }
+}
+
+/** Shown where a list has channels, and for the command circle. */
+export const SERVER_DECIDES = "Wer in einem Kanal ist und wer Commander ist, bestimmt der Server.";
+
+export const WHISPER_FOOTER = "Flüstern kann der Server nicht mithören. Er sieht, wer wem flüstert.";
+
+export const NOBODY_REACHABLE = "niemand erreichbar";
+
+export const COMMAND_CIRCLE = "Führungskreis";
+
+function kindWord(kind: WhisperKind): string {
+  return kind === "direct" ? "direkt" : kind === "announce" ? "Durchsage" : COMMAND_CIRCLE;
+}
+
+/** One line per person whispering to me: `◂ Anna · direkt`. */
+export function whisperLine(name: string, kind: WhisperKind, keyMissing: boolean): string {
+  return `◂ ${name} · ${keyMissing ? "Schlüssel fehlt" : kindWord(kind)}`;
+}
+
+/** What the bar says while I send. `target` 0 = my own channel. */
+export function sendingLabel(target: number, lists: Pick<WhisperList, "slot" | "name">[]): string {
+  if (target === 0) return "SENDET";
+  if (target === COMMAND_SLOT) return `SENDET an ${COMMAND_CIRCLE}`;
+  const l = lists.find((x) => x.slot === target);
+  return l ? `SENDET an ${l.name}` : "SENDET";
+}
+
+export function droppedNotice(channelName: string): string {
+  return `Kanal ${channelName} zu groß, nicht erreicht`;
+}
+
+/** What the bar says once when the commander status could not be restored. */
+export function commanderLostText(why: "taken" | "refused"): string {
+  return why === "taken"
+    ? "Du bist nicht mehr Commander: Der Kanal hat inzwischen einen anderen."
+    : "Du bist nicht mehr Commander: Nach der Unterbrechung ließ sich der Status nicht wieder übernehmen.";
+}
+
+export interface CommanderItem {
+  label: "Commander werden" | "Commander abgeben" | "Zum Commander machen" | "Commander entziehen";
+  userId: string;
+  on: boolean;
+}
+
+/** The commander entries of `target`'s context menu that apply to me:
+ *  for myself take (with `CHANNEL_COMMANDER`, in voice) or give up (always,
+ *  while I hold it); for others appoint or remove (with
+ *  `MANAGE_COMMANDERS`, while they are in voice). */
+export function commanderItems(perms: number, me: string, target: string, s: Pick<Snapshot, "voice">): CommanderItem[] {
+  const st = s.voice.find((v) => v.user_id === target);
+  if (!st) return [];
+  if (target === me) {
+    if (st.commander) return [{ label: "Commander abgeben", userId: me, on: false }];
+    return perms & PERM.CHANNEL_COMMANDER ? [{ label: "Commander werden", userId: me, on: true }] : [];
+  }
+  if (!(perms & PERM.MANAGE_COMMANDERS)) return [];
+  return st.commander
+    ? [{ label: "Commander entziehen", userId: target, on: false }]
+    : [{ label: "Zum Commander machen", userId: target, on: true }];
+}
+
+/** The block entry of a person's context menu; null for myself. */
+export function blockItem(blocks: string[], me: string, userId: string): { label: string; on: boolean } | null {
+  if (userId === me) return null;
+  return blocks.includes(userId) ? { label: "Flüstern wieder erlauben", on: false } : { label: "Flüstern blockieren", on: true };
 }
 
 /** Transport word for the "Im Funk" bar. */
@@ -964,7 +1352,7 @@ export function modeMismatchText(funkE2e: boolean | null, channelE2e: boolean | 
  *  runs in the encrypted mode (`funk.e2e === true`). */
 export function encFooterText(inE2e: boolean): string {
   return inE2e
-    ? "Funk in diesem Kanal Ende-zu-Ende verschlüsselt · Text für Serverbetreiber lesbar"
+    ? `Funk in diesem Kanal: ${E2E_SCOPE} · Text für Serverbetreiber lesbar`
     : "Funk Standard: Server kann mithören · E2E-Kanäle: Server kann nicht mithören · Text für Serverbetreiber lesbar";
 }
 
