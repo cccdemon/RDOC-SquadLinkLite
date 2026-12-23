@@ -1,8 +1,9 @@
 # SubraumSingularity Teil 4 — Text, Dateien, Funkkanal-Chat
 
-Stand: 2026-12-23 · Status: **Entwurf, wartet auf Torstens Entscheidungen**
-(Abschnitt „Entscheidungen für Torsten“ am Ende). Gebaut wird erst danach,
-aus einem eigenen Plan.
+Stand: 2026-12-23 · Status: **Entscheidungen 1, 4, 6 und 8 von Torsten
+getroffen (2026-12-23)**, siehe Abschnitt „Entscheidungen“ am Ende. Die
+übrigen vier gelten bis auf Widerspruch als Vorschlag. Gebaut wird aus
+einem eigenen Plan je Lieferung.
 
 Dach-Entwurf: `2026-12-21-singularity-overview-design.md`. Was dort
 entschieden ist, gilt hier und wird nicht neu aufgemacht.
@@ -22,9 +23,9 @@ einen Chat an jedem Funkkanal, Dateien, GIFs und Linkvorschau.
 3. **Dateien teilen** (Torsten, 2026-12-23): an eine Nachricht anhängen, in
    Textkanälen und im Funkkanal-Chat.
 4. **GIFs im Chat** (Torsten, 2026-12-23): ein GIF wird im Verlauf
-   angezeigt und läuft.
-5. **Linkvorschau im Chat** (Torsten, 2026-12-23): Titel und Beschreibung
-   einer verlinkten Seite unter der Nachricht.
+   angezeigt und läuft; dazu eine GIF-Suche bei einem Anbieter.
+5. **Linkvorschau im Chat** (Torsten, 2026-12-23): Titel, Beschreibung und
+   Vorschaubild einer verlinkten Seite unter der Nachricht.
 6. **Suche** im Verlauf der Kanäle, die ich sehen darf.
 7. Der Textspeicher ist so gebaut, dass Teil 7 (Föderation) ihn nicht
    umbauen muss.
@@ -38,7 +39,6 @@ einen Chat an jedem Funkkanal, Dateien, GIFs und Linkvorschau.
 - Keine Direktnachrichten zwischen zwei Mitgliedern.
 - Keine Reaktionen, keine Erwähnungen mit Benachrichtigung, keine Threads,
   keine Sprachnachrichten.
-- Keine GIF-Suche bei einem fremden Anbieter (Vorschlag, siehe Entscheidung 4).
 - Kein Text im Mesh-Modus über das hinaus, was er heute hat.
 
 ## Anti-Ziele
@@ -81,7 +81,7 @@ benutzbar und getestet.
 | --- | --- |
 | 4a | Nachrichten: Textkanäle, Funkkanal-Chat, Verlauf, Bearbeiten, Löschen, Markdown, Ungelesen-Marke, Rechte |
 | 4b | Dateien: Hochladen, Herunterladen, Bilder und GIFs im Verlauf, Grenzen und Aufräumen |
-| 4c | Linkvorschau und Suche |
+| 4c | Linkvorschau mit Bild, GIF-Suche, Suche im Verlauf |
 
 ## Entwurf
 
@@ -104,7 +104,10 @@ benutzbar und getestet.
   Klick zeigt es groß. Jede andere Datei erscheint als Zeile mit Name,
   Größe und „Herunterladen“.
 - Unter einer Nachricht mit Link steht, sofern der Server sie liefert, eine
-  Vorschau: Name der Seite, Titel, Beschreibung. Kein Bild von außen.
+  Vorschau: Name der Seite, Titel, Beschreibung und ein kleines Bild. Das
+  Bild kommt vom eigenen Server, nie direkt von der fremden Seite.
+- Neben der Büroklammer öffnet „GIF“ eine Suche, sofern der Betreiber sie
+  eingerichtet hat. Ein Klick auf einen Treffer sendet das GIF.
 
 ### Nachrichten
 
@@ -138,11 +141,9 @@ benutzbar und getestet.
 
 - Technisch derselbe Speicher wie ein Textkanal, am Funkkanal hängend. Kein
   eigener Kanal-Typ.
-- Vorschlag (Entscheidung 1): Lesen und schreiben darf, wer den Funkkanal
-  betreten darf und `WRITE` hat, auch ohne gerade drin zu sein. Der Verlauf
-  bleibt, wie in einem Textkanal. Begründung: Das ist das Verhalten, das
-  Leute von Discord kennen, und es braucht keine Sonderregeln beim Betreten
-  und Verlassen.
+- **Entschieden (Torsten, 2026-12-23):** Lesen und schreiben darf, wer den
+  Funkkanal betreten darf und `WRITE` hat, auch ohne gerade drin zu sein.
+  Der Verlauf bleibt, wie in einem Textkanal.
 
 ### Rechte
 
@@ -183,13 +184,31 @@ benutzbar und getestet.
 
 ### GIFs
 
-- Ein GIF ist eine hochgeladene Datei wie jede andere und läuft im Verlauf.
-- Vorschlag (Entscheidung 4): keine Suche bei Tenor, Giphy oder ähnlichen.
-  Die sähen Suchbegriffe und IP-Adressen, bräuchten einen Schlüssel beim
-  Anbieter und einen Eintrag in der Datenschutzerklärung und in der CSP.
-  Wer ein GIF teilen will, zieht die Datei hinein oder fügt sie aus der
-  Zwischenablage ein.
+- Ein GIF ist eine Datei wie jede andere und läuft im Verlauf.
+- **GIF-Suche bei einem Anbieter (Torsten, 2026-12-23).** Damit der
+  Grundsatz hält, dass der Client keine fremden Adressen abruft, läuft die
+  Suche **über den eigenen Server**:
+  - Der Client schickt den Suchbegriff über den WebSocket. Der Server fragt
+    den Anbieter mit dem Schlüssel des Betreibers und gibt die Treffer
+    zurück (kleine Vorschauen als Bytes, wie Bilder sonst auch).
+  - Wählt jemand einen Treffer, holt der Server das GIF beim Anbieter und
+    legt es als Datei der Nachricht ab. Leser laden es vom eigenen Server.
+  - Der Anbieter sieht so die Suchbegriffe und die Adresse des Servers,
+    aber kein Mitglied und keine Adresse eines Mitglieds.
+- Betreiber-Einstellung `GIF_API_KEY` (und der Anbieter). Ohne Schlüssel
+  gibt es keine Suche, und der Knopf „GIF“ fehlt im Client.
+- Es gelten die Grenzen für Dateien und eine eigene Grenze für Suchen je
+  Mitglied und Minute. Für die Abrufe beim Anbieter gelten dieselben
+  Schutzregeln wie bei der Linkvorschau (nur dessen feste Adressen, Größe,
+  Zeit).
+- Im Verlauf steht am GIF der Hinweis auf den Anbieter, soweit dessen
+  Bedingungen ihn verlangen.
 - Eine Einstellung „GIFs automatisch abspielen“ im Client, Standard an.
+- **Vor dem Bauen zu prüfen:** welcher Anbieter (Verfügbarkeit seiner
+  Schnittstelle, Bedingungen für das Zwischenspeichern und für
+  nicht-kommerzielle Nutzung, Pflicht zur Namensnennung) und der Text der
+  Datenschutzerklärung: Suchbegriffe gehen an den Betreiber des Servers und
+  von dort an den Anbieter.
 
 ### Linkvorschau
 
@@ -198,17 +217,25 @@ benutzbar und getestet.
   die Adresse des Servers, nicht die der Leser.
 - Abgerufen wird beim Senden, höchstens die ersten 3 Links einer
   Nachricht. Gelesen werden Titel, Beschreibung und Name der Seite
-  (OpenGraph, sonst `<title>`). Kein Vorschaubild in Teil 4.
+  (OpenGraph, sonst `<title>`).
+- **Mit Vorschaubild (Torsten, 2026-12-23).** Nennt die Seite ein Bild,
+  holt der Server es unter denselben Schutzregeln (höchstens 2 MB, nur
+  PNG, JPEG, WebP, GIF nach den ersten Bytes), verkleinert es auf höchstens
+  320 Pixel Kantenlänge und legt nur diese Verkleinerung ab. Das Original
+  wird nie an Clients gegeben. Bilder mit unplausiblen Maßen werden
+  verworfen, bevor sie entpackt werden; das Entpacken läuft mit festen
+  Grenzen für Speicher und Zeit.
 - Schutz des Servers: nur `http`/`https`, nur Standardports; der Name wird
   aufgelöst und die Adresse geprüft (keine internen, lokalen oder
   reservierten Bereiche), verbunden wird mit genau dieser geprüften
   Adresse; Weiterleitungen höchstens 3, jede wird genauso geprüft;
-  höchstens 512 KiB und 5 Sekunden; nur `text/html`. Ergebnis 24 Stunden
-  zwischengespeichert, begrenzte Zahl von Abrufen je Mitglied und Minute.
+  höchstens 512 KiB und 5 Sekunden für die Seite; nur `text/html`.
+  Ergebnis 24 Stunden zwischengespeichert, begrenzte Zahl von Abrufen je
+  Mitglied und Minute.
 - Was die Seite liefert, wird als reiner Text angezeigt, gekürzt, ohne
   Markdown und ohne HTML.
-- Betreiber-Schalter `LINK_PREVIEW` (Vorschlag, Entscheidung 6: Standard
-  an). Aus heißt: keine Abrufe, keine Vorschau.
+- Betreiber-Schalter `LINK_PREVIEW`, **ab Werk an** (Torsten, 2026-12-23).
+  Aus heißt: keine Abrufe, keine Vorschau.
 
 ### Suche
 
@@ -253,7 +280,8 @@ benutzbar und getestet.
 ### Betrieb und Doku
 
 - Neue Einstellungen in `deploy/singularity/README.md`: `FILE_MAX_MB`,
-  `FILES_MAX_GB`, `LINK_PREVIEW`, und was das Volume jetzt enthält.
+  `FILES_MAX_GB`, `LINK_PREVIEW`, `GIF_API_KEY`, und was das Volume jetzt
+  enthält.
 - Die Sicherung des Volumes umfasst jetzt Dateien; die Größe wächst.
 - Datenschutzerklärung und Store-Text prüfen: Der Client zeigt jetzt
   Inhalte und Dateien fremder Server (offener Prüfpunkt im Dach-Entwurf).
@@ -266,30 +294,33 @@ benutzbar und getestet.
   sie schon geladen haben.
 - Die Linkvorschau verrät der verlinkten Seite, dass jemand auf diesem
   Server den Link geteilt hat, und die Adresse des Servers.
+- Die GIF-Suche gibt Suchbegriffe an den Betreiber und an den Anbieter.
+- Der Server entpackt für Vorschaubilder fremde Bilddaten. Das ist die
+  größte neue Angriffsfläche dieses Teils; deshalb die festen Grenzen und
+  der Schalter.
 - Der Server prüft Dateien nicht auf Schadsoftware.
 
-## Entscheidungen für Torsten
+## Entscheidungen
 
-Jeweils mit meinem Vorschlag. Alles andere oben würde ich so bauen.
+Getroffen von Torsten am 2026-12-23:
 
-1. **Funkkanal-Chat:** Wer liest und schreibt, und bleibt der Verlauf?
-   Vorschlag: jeder, der den Kanal betreten darf; der Verlauf bleibt.
-   Alternative: nur wer gerade im Kanal ist, und der Verlauf wird geleert,
-   wenn der Kanal leer ist.
-2. **Schreibrecht für alle Mitglieder ab Werk?** Vorschlag: ja, `WRITE`
-   und `ATTACH` für die Rolle „Mitglied“.
-3. **Dateigrenzen ab Werk:** Vorschlag 25 MB je Datei, 10 GB je Server,
-   beides vom Betreiber einstellbar.
-4. **GIFs:** Vorschlag nur hochgeladene GIFs, keine Suche bei einem
-   fremden Anbieter.
-5. **Dateien abrufen:** Vorschlag nur Mitglieder mit Sicht auf den Kanal,
-   kein dauerhaft gültiger Link.
-6. **Linkvorschau:** Vorschlag der Server ruft ab, ohne Bild, ab Werk an,
-   vom Betreiber abschaltbar.
-7. **Aufbewahrung:** Vorschlag Verlauf und Dateien bleiben, bis jemand sie
-   löscht. Alternative: eine Einstellung „älter als n Tage löschen“.
-8. **Reihenfolge:** Vorschlag 4a, 4b, 4c wie oben. Die Bildschirmfreigabe
-   (Teil 8) käme danach und braucht einen eigenen Entwurf.
+1. **Funkkanal-Chat:** dauerhaft. Lesen und schreiben darf jeder, der den
+   Kanal betreten darf; der Verlauf bleibt.
+4. **GIFs:** mit GIF-Suche bei einem Anbieter. Umgesetzt über den eigenen
+   Server, damit kein Mitglied den Anbieter direkt anspricht (Claude).
+6. **Linkvorschau:** Der Server ruft ab, mit Vorschaubild, ab Werk an.
+8. **Reihenfolge:** 4a, 4b, 4c. Die Bildschirmfreigabe (Teil 8) kommt
+   danach und braucht einen eigenen Entwurf.
+
+Noch nicht ausdrücklich entschieden; gebaut wird nach dem Vorschlag, bis
+Torsten etwas anderes sagt:
+
+2. **Schreibrecht ab Werk:** `WRITE` und `ATTACH` für die Rolle „Mitglied“.
+3. **Dateigrenzen ab Werk:** 25 MB je Datei, 10 GB je Server, beides vom
+   Betreiber einstellbar.
+5. **Dateien abrufen:** nur Mitglieder mit Sicht auf den Kanal, kein
+   dauerhaft gültiger Link.
+7. **Aufbewahrung:** Verlauf und Dateien bleiben, bis jemand sie löscht.
 
 ## Dem Erbauer überlassen
 
