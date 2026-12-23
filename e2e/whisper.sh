@@ -212,6 +212,16 @@ scenarios() {
   check "the sender's circle is Bert alone"            "released('Anna',9) == ['Bert']"
   scene "$srv" circle-none "Bert=--channel Hangar" "Anna=--channel Bruecke --send circle"
   check "without the status the circle is silent"      "heard('Bert','Anna') == 0 and not r['Anna']['commander']"
+
+  echo "-- $srv: an end-to-end channel, and a whisper out of it"
+  sg "$srv" Anna set-e2e --channel Deck --on true >/dev/null
+  scene "$srv" e2e-channel "Bert=--channel Deck" "Cem=--channel Hangar" "Anna=--channel Deck --send channel"
+  check "the encrypted channel hears PTT"              "heard('Bert','Anna') >= $n and r['Bert']['whispers'] == []"
+  check "another channel does not"                     "heard('Cem','Anna') == 0"
+  scene "$srv" e2e-whisper "Bert=--channel Deck" "Cem=--channel Hangar" "Anna=--channel Deck --send direct:Cem"
+  check "a whisper leaves the encrypted channel"       "heard('Cem','Anna') >= $n and kinds('Cem','Anna') == ['direct']"
+  check "and the encrypted channel does not hear it"   "heard('Bert','Anna') == 0"
+  sg "$srv" Anna set-e2e --channel Deck --on false >/dev/null
 }
 
 echo "== server with UDP =="

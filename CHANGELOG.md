@@ -46,6 +46,16 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   Nennt der Server jemanden, der weder als Person in deiner Liste steht noch
   laut Kanalliste in einem deiner gelisteten Kanäle ist, wird er im Editor als
   „nicht freigegeben“ angezeigt und hört nichts.
+- **Server-Modus: „Nur E2E senden“.** Ein Schalter je Server in der
+  Funk-Leiste. Ist er an, sendest du in einen Kanal im Standard-Modus erst
+  nach ausdrücklicher Bestätigung; wechselt ein Kanal in den Standard-Modus,
+  stoppt eine gehaltene oder eingerastete Sprechtaste sofort. Flüstern ist
+  davon nicht betroffen.
+- **Server-Modus: Fingerabdruck bestätigen.** Rechtsklick auf ein Mitglied →
+  „Fingerabdruck bestätigen“ merkt sich den verglichenen Fingerabdruck auf
+  diesem Gerät. Zeigt der Server später andere Schlüssel für dieses Mitglied,
+  steht dort „GEÄNDERT“, und es bekommt keine Flüster-Schlüssel mehr, bis du
+  den neuen Fingerabdruck bestätigst.
 - **Sprechtasten für Kanäle.** Rechtsklick auf einen Kanal in der Kanalleiste
   → „Sprechtaste zuweisen…“ (globale Tasten nur unter Windows). Solange die
   Taste gehalten wird, hört dieser Kanal dich — du bleibst in deinem
