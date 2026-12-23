@@ -6,15 +6,16 @@ Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
 mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
 Teil 4) ist für den Betreiber lesbar.
 
-**Update:** Das Singularity-Protokoll ist jetzt Version 2. Server und Clients
-müssen gemeinsam aktualisiert werden; eine ältere Gegenstelle wird beim
-Verbinden abgewiesen.
+**Update (Teil 3, Flüstern und Commander):** Das Singularity-Protokoll ist
+jetzt Version 3. Server und Clients müssen gemeinsam aktualisiert werden; eine
+ältere Gegenstelle wird beim Verbinden abgewiesen.
 
-**Das Update stellt die Datenbank auf Schema 2 um, und zwar nur in eine
+**Das Update stellt die Datenbank auf Schema 3 um, und zwar nur in eine
 Richtung.** Vorher das Volume sichern (siehe [Sicherung](#sicherung)). Ein
 älterer Server startet mit der umgestellten Datenbank nicht mehr; zurück geht
 es nur, indem man diese Sicherung zurückspielt (Änderungen seit dem Update
-sind dann weg).
+sind dann weg). Neu in Schema 3: die Blockliste fürs Flüstern, und Besitzer
+bekommen das Recht, Commander zu ernennen.
 
 ## Starten
 
