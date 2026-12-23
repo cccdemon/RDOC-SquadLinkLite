@@ -165,12 +165,49 @@ pub(crate) async fn open_with(url: &str, pin: Option<&str>, budget: Duration) ->
     }
 }
 
+/// How long one resolved address may take to accept the TCP connection
+/// before the next one is tried.
+const PER_ADDRESS: Duration = Duration::from_secs(2);
+
+/// Resolves the host of `url` and connects to the first address that answers.
+///
+/// A host may resolve to an address that silently drops packets (an AAAA
+/// record with no IPv6 route behind it). The OS connect timeout on such an
+/// address is far longer than [`CONNECT_TIMEOUT`], so each address gets
+/// [`PER_ADDRESS`] and the next one is tried.
+async fn dial(url: &str) -> Result<TcpStream, String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let req = url.into_client_request().map_err(|e| e.to_string())?;
+    let uri = req.uri();
+    let host = uri.host().ok_or("server address has no host")?;
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.trim_start_matches('[').trim_end_matches(']'), port)).await.map_err(|e| e.to_string())?.collect();
+    connect_any(&addrs, PER_ADDRESS).await
+}
+
+/// Tries `addrs` in order, each for at most `per`; the last error is reported.
+async fn connect_any(addrs: &[std::net::SocketAddr], per: Duration) -> Result<TcpStream, String> {
+    let mut last = "server address did not resolve".to_string();
+    for addr in addrs {
+        match tokio::time::timeout(per, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
+            Ok(Err(e)) => last = e.to_string(),
+            Err(_) => last = format!("{addr} did not answer"),
+        }
+    }
+    Err(last)
+}
+
 async fn open_inner(url: &str, pin: Option<Pin>) -> Result<(Socket, Challenge), ConnectError> {
+    let tcp = dial(url).await.map_err(ConnectError::Io)?;
     let ws = match &pin {
-        None => tokio_tungstenite::connect_async(url).await.map_err(|e| ConnectError::Io(e.to_string()))?.0,
+        None => tokio_tungstenite::client_async_tls_with_config(url, tcp, None, None).await.map_err(|e| ConnectError::Io(e.to_string()))?.0,
         Some(p) => {
             let (conn, seen) = connector(p).map_err(ConnectError::Io)?;
-            match tokio_tungstenite::connect_async_tls_with_config(url, None, false, Some(conn)).await {
+            match tokio_tungstenite::client_async_tls_with_config(url, tcp, None, Some(conn)).await {
                 Ok((ws, _)) => ws,
                 Err(e) => {
                     let refused = seen.lock().ok().and_then(|g| g.clone());
@@ -213,6 +250,24 @@ pub(crate) fn msg_kind(m: &ServerMsg) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn connect_any_moves_on_from_an_address_that_does_not_answer() {
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = live.local_addr().unwrap();
+        // A closed port: refused at once.
+        let closed = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        // TEST-NET-1 is never routed: the connect hangs or fails, never succeeds.
+        let dead: std::net::SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let per = Duration::from_millis(300);
+        let s = tokio::time::timeout(Duration::from_secs(3), connect_any(&[dead, closed, good], per)).await.expect("bounded").expect("reaches the live address");
+        assert_eq!(s.peer_addr().unwrap(), good);
+        assert!(connect_any(&[dead, closed], per).await.is_err());
+        assert!(connect_any(&[], per).await.is_err());
+    }
     use crate::test_util::{server, wait_unauth};
 
     #[test]
