@@ -20,6 +20,7 @@ import {
   type ServerMsg,
   type ServerView as View,
   type VaultStatus,
+  type Confirmed,
 } from "../lib/singularity";
 import { ChannelTree } from "./ChannelTree";
 import { ConnNotice, UnsavedNotice } from "./ConnNotice";
@@ -45,6 +46,8 @@ export function ServerView({
   unlisted,
   onVoice,
   onPeerVolume,
+  confirmed,
+  onConfirm,
 }: {
   view: View;
   vault: VaultStatus | null;
@@ -55,6 +58,9 @@ export function ServerView({
   unlisted: string[];
   onVoice(channelId: string): void;
   onPeerVolume(userId: string, percent: number): void;
+  /** The fingerprints I confirmed on this server. */
+  confirmed: Confirmed;
+  onConfirm(userId: string, fingerprint: string | null): void;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
@@ -98,11 +104,11 @@ export function ServerView({
           </span>
         </div>
         {channel.kind !== "voice" && <div className="sg-notice">{COMING[channel.kind]}</div>}
-        <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} />
+        <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} confirmed={confirmed} onConfirm={onConfirm} />
       </>
     );
   } else {
-    right = <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} />;
+    right = <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} confirmed={confirmed} onConfirm={onConfirm} />;
   }
 
   return (

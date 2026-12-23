@@ -2,6 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   CMD_KEY_STORAGE,
   COMMAND_SLOT,
+  TRUST_BADGE,
+  confirmedKey,
+  distrustedUsers,
+  loadConfirmed,
+  trustItem,
+  trustOf,
   STANDARD_BLOCKED_TEXT,
   e2eOnlyKey,
   standardBlocked,
@@ -1208,5 +1214,42 @@ describe("Nur E2E senden", () => {
     // Another channel of the same server needs its own agreement.
     f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "joined", channel_id: "h2", e2e: false } }, nameOf);
     expect(standardBlocked(f, true, "S/h1")).toBe(true);
+  });
+});
+
+describe("confirmed contacts", () => {
+  it("storage", () => {
+    expect(confirmedKey("S1")).toBe("sa.sg.confirmed.S1");
+    expect(loadConfirmed(null)).toEqual({});
+    expect(loadConfirmed("x")).toEqual({});
+    expect(loadConfirmed("[1]")).toEqual({});
+    expect(loadConfirmed(JSON.stringify({ a: "FP-A", b: 7, "": "x", c: "" }))).toEqual({ a: "FP-A" });
+  });
+  it("unknown, confirmed and changed are told apart", () => {
+    const c = { b: "FP-B" };
+    expect(trustOf(c, "a", "FP-A")).toBe("unknown");
+    expect(trustOf(c, "b", "FP-B")).toBe("confirmed");
+    expect(trustOf(c, "b", "FP-X")).toBe("changed");
+    // Confirmed once, current fingerprint not computed yet: not trusted yet.
+    expect(trustOf(c, "b", null)).toBe("checking");
+    expect(trustOf(c, "toString", "x")).toBe("unknown");
+    expect(TRUST_BADGE.confirmed).toBe("BESTÄTIGT");
+    expect(TRUST_BADGE.changed).toBe("GEÄNDERT");
+    expect(TRUST_BADGE.unknown).toBeNull();
+  });
+  it("a changed or unchecked contact gets no whisper key; a never confirmed one is not affected", () => {
+    const c = { b: "FP-B", c: "FP-C", d: "FP-D" };
+    const fps: Record<string, string | null> = { a: "FP-A", b: "FP-B", c: "FP-NEU", d: null };
+    expect(distrustedUsers(c, (id) => fps[id] ?? null)).toEqual(["c", "d"]);
+    expect(distrustedUsers({}, () => null)).toEqual([]);
+    // A member that left and came back with other keys (same id) shows as changed.
+    expect(distrustedUsers({ b: "FP-B" }, () => "FP-ANDERS")).toEqual(["b"]);
+    expect(heldText("changed")).toContain("Fingerabdruck");
+  });
+  it("menu entries per state", () => {
+    expect(trustItem("unknown")).toEqual([{ label: "Fingerabdruck bestätigen", confirm: true }]);
+    expect(trustItem("confirmed")).toEqual([{ label: "Bestätigung aufheben", confirm: false }]);
+    expect(trustItem("changed").map((i) => i.label)).toEqual(["Neuen Fingerabdruck bestätigen", "Bestätigung aufheben"]);
+    expect(trustItem("checking")).toEqual([]);
   });
 });
