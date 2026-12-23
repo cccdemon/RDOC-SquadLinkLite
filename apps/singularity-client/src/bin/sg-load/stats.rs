@@ -244,6 +244,13 @@ pub struct Part {
     pub fallbacks: u64,
     /// The last transport reported.
     last_udp: Option<bool>,
+    /// Every frame the driver played here, whoever sent it and whenever
+    /// (lost-frame markers excluded). In a whisper run nobody talks into a
+    /// channel, so at a participant outside the target this must stay 0.
+    pub heard: u64,
+    /// Whisper run, sender only: who its own client last released its keys
+    /// to on the whisper slot (user ids, sorted).
+    pub target: Option<Vec<String>>,
     /// On UDP when the run ended.
     pub udp: bool,
     /// The run reached its end with the voice session still live.
@@ -676,5 +683,46 @@ mod tests {
     fn expected_frames_follow_the_window() {
         assert_eq!(Window { from_us: 3_000_000, to_us: 8_000_000 }.expected_frames(), 250);
         assert_eq!(Window { from_us: 0, to_us: 1_000_000 }.expected_frames(), 50);
+    }
+}
+
+/// Whisper run: the frames played at participants that are no recipient.
+pub fn stray_frames(parts: &[Part], recipients: &[u32], sender: u32) -> u64 {
+    parts.iter().filter(|p| p.number != sender && !recipients.contains(&p.number)).map(|p| p.heard).sum()
+}
+
+#[cfg(test)]
+mod whisper_tests {
+    use super::*;
+
+    fn part(number: u32, heard: u64, got_from_1: u64) -> Part {
+        let mut p = Part::new(number, 4);
+        p.heard = heard;
+        p.got[1] = got_from_1;
+        p
+    }
+
+    #[test]
+    fn a_frame_at_a_non_recipient_fails_the_run() {
+        let parts = vec![part(1, 0, 0), part(2, 100, 100), part(3, 0, 0), part(4, 1, 0)];
+        assert_eq!(stray_frames(&parts, &[2], 1), 1);
+        assert_eq!(stray_frames(&parts, &[2, 4], 1), 0);
+        // What the sender itself played does not count.
+        let parts = vec![part(1, 7, 0), part(2, 100, 100)];
+        assert_eq!(stray_frames(&parts, &[2], 1), 0);
+    }
+
+    #[test]
+    fn every_recipient_is_measured() {
+        let mut sender = part(1, 0, 0);
+        sender.sent = 100;
+        // Recipient 3 got nothing: the worst pair decides, not the average.
+        let parts = [sender, part(2, 100, 100), part(3, 0, 0)];
+        let recipients: Vec<Part> = parts.iter().filter(|p| [2, 3].contains(&p.number)).cloned().collect();
+        let mut measured = vec![parts[0].clone()];
+        measured.extend(recipients);
+        let s = summarize(&measured, &[1]);
+        assert_eq!(s.delivery_min, 0.0);
+        assert_eq!(s.delivery_avg, 50.0);
     }
 }

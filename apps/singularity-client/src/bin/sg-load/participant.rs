@@ -71,6 +71,20 @@ pub struct Schedule {
     pub stop: Instant,
     pub window: Window,
     pub ids: Arc<Vec<String>>,
+    /// Whisper run: what the sender sets up and where it sends.
+    pub job: Option<Arc<Job>>,
+}
+
+/// The sender's part of a whisper run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Job {
+    /// The slot the frames go to (a list slot, or 9 for the command circle).
+    pub slot: u8,
+    /// The whisper list (both empty for the command circle).
+    pub channels: Vec<String>,
+    pub users: Vec<String>,
+    /// Members to make commanders first, in this order.
+    pub appoint: Vec<String>,
 }
 
 /// A registered member, past `Welcome`.
@@ -134,6 +148,12 @@ pub struct Plan {
     pub channel: Channel,
     /// Leave the server (remove the member) at the end.
     pub leave: bool,
+    /// Whisper run: the voice core gets the member-visible state after
+    /// every message (without it no whisper recipient gets a key).
+    pub whisper: bool,
+    /// Claim ownership with this code right after joining (the sender of
+    /// an announcement or a circle run needs the rights).
+    pub owner_code: Option<String>,
 }
 
 fn sign_pub_of(snap: &Snapshot, user: &str) -> Option<[u8; 32]> {
@@ -185,6 +205,18 @@ pub async fn run(
     }
 
     let mut req = JOIN_REQ;
+    // Requests of the whisper setup: a refusal of one ends the run.
+    let mut setup_reqs: Vec<u32> = Vec::new();
+    if let Some(code) = plan.owner_code.clone() {
+        req += 1;
+        setup_reqs.push(req);
+        if let Err(e) = sock.send(&ClientFrame { req, msg: ClientMsg::ClaimOwner { code } }).await {
+            return (part, Some(e.to_string()));
+        }
+    }
+    if plan.whisper {
+        driver.set_view(&snapshot.voice, &snapshot.channels);
+    }
     let mut schedule: Option<Schedule> = None;
     let mut frames: Option<tokio::time::Interval> = None;
     let mut keepalive = tokio::time::interval_at((Instant::now() + KEEPALIVE).into(), KEEPALIVE);
@@ -200,9 +232,17 @@ pub async fn run(
                     if let ServerMsg::Error { req: Some(JOIN_REQ), code, text } = &m {
                         break Err(format!("voice join refused: {code} ({text})"));
                     }
+                    if let ServerMsg::Error { req: Some(r), code, text } = &m {
+                        if setup_reqs.contains(r) {
+                            break Err(format!("whisper setup refused: {code} ({text})"));
+                        }
+                    }
                     snapshot.apply(&m);
                     let snap = &snapshot;
                     driver.on_server(&m, &|u: &str| sign_pub_of(snap, u));
+                    if plan.whisper {
+                        driver.set_view(&snapshot.voice, &snapshot.channels);
+                    }
                 }
             },
             out = driver.next() => match out {
@@ -223,10 +263,18 @@ pub async fn run(
                     part.on_transport(udp, measuring);
                 }
                 DriverOut::Event(VoiceEvent::Left { reason }) => break Err(format!("voice session ended: {reason}")),
+                DriverOut::Event(VoiceEvent::Target { slot, recipients, .. }) if plan.sends && schedule.as_ref().and_then(|s| s.job.as_ref()).is_some_and(|j| j.slot == slot) => {
+                    let mut released: Vec<String> = recipients.into_iter().filter(|r| r.held.is_none()).map(|r| r.user_id).collect();
+                    released.sort();
+                    part.target = Some(released);
+                }
                 DriverOut::Event(_) => {}
             },
             p = play_rx.recv() => {
                 let Some((speaker, opus)) = p else { break Err("player closed".into()) };
+                if !opus.is_empty() {
+                    part.heard += 1;
+                }
                 if let Some(s) = &schedule {
                     // Latency is stamped here, when this loop takes the frame
                     // from the driver's play channel: it includes the server's
@@ -244,6 +292,24 @@ pub async fn run(
                 }
                 let s = start_rx.borrow_and_update().clone();
                 if let Some(s) = s {
+                    if let (true, Some(job)) = (plan.sends, s.job.clone()) {
+                        let mut failed = None;
+                        for user_id in &job.appoint {
+                            req += 1;
+                            setup_reqs.push(req);
+                            if let Err(e) = sock.send(&ClientFrame { req, msg: ClientMsg::VoiceCommander { user_id: user_id.clone(), on: true } }).await {
+                                failed = Some(e.to_string());
+                                break;
+                            }
+                        }
+                        if let Some(e) = failed {
+                            break Err(e);
+                        }
+                        if !job.channels.is_empty() || !job.users.is_empty() {
+                            // The driver announces the list itself.
+                            driver.set_list(job.slot, job.channels.clone(), job.users.clone());
+                        }
+                    }
                     if plan.sends {
                         let mut t = tokio::time::interval_at(s.start.into(), FRAME_EVERY);
                         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -262,8 +328,9 @@ pub async fn run(
                 seq = seq.wrapping_add(1);
                 part.on_sent(&s.window, t);
                 bump(shared.progress, &mut live_sent, &shared.live.sent);
-                // `slot ‖ opus`: the load goes into the own channel.
-                let mut item = vec![singularity_protocol::voice::TARGET_CHANNEL];
+                // `slot ‖ opus`: the load goes into the own channel, or to
+                // the whisper run's slot.
+                let mut item = vec![s.job.as_ref().map_or(singularity_protocol::voice::TARGET_CHANNEL, |j| j.slot)];
                 item.extend_from_slice(&frame(plan.number, seq, t, &mut rng));
                 let _ = opus_tx.send(Bytes::from(item));
             },
