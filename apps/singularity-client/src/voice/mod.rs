@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use serde::Serialize;
-use singularity_protocol::Id;
+use singularity_protocol::{Id, WhisperKind};
 use tokio::sync::mpsc;
 
 /// The audio side, supplied by the application. The client crate never
@@ -44,4 +44,24 @@ pub enum VoiceEvent {
     /// are the sessions our keys go to. After `Joined` every initial peer is
     /// reported once; a session that ends needs no `on: false` (`Left`).
     Peer { user_id: Id, on: bool },
+    /// The full state of one of my whisper targets (slot 1..=8: a list,
+    /// 9: the command circle) after every change. Everyone the server
+    /// names is listed; only those without `held` get my keys and hear me.
+    Target { slot: u8, recipients: Vec<TargetRecipient>, dropped: Vec<Id> },
+    /// `user_id` is (not) whispering to me right now.
+    Whisper { user_id: Id, kind: WhisperKind, on: bool },
+    /// A whisper of `user_id` arrives but cannot be opened (yet).
+    WhisperKeyMissing { user_id: Id, kind: WhisperKind, missing: bool },
+}
+
+/// One recipient of a whisper target as the server named it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TargetRecipient {
+    pub user_id: Id,
+    pub kind: WhisperKind,
+    /// `None`: released, it gets my keys. Otherwise why it is held back
+    /// (one of the `HELD_*` codes in `voice::core`): the server named it,
+    /// but what I chose and what the channel list shows does not explain
+    /// it, or its session keys do not verify. It hears nothing from me.
+    pub held: Option<String>,
 }
