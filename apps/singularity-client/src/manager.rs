@@ -1275,14 +1275,15 @@ impl Manager {
     /// connection the caller sends again **with the same nonce**, and the
     /// server answers with the message it stored the first time instead of
     /// a second one. The others get the message as a `Delta` (`MsgPosted`);
-    /// the sender's own `Delta` is the `MsgSent` answer.
-    pub async fn text_send(&self, server_id: &str, channel_id: &str, nonce: &str, text: &str) -> Result<Message, SgError> {
+    /// the sender's own `Delta` is the `MsgSent` answer. `reply_to`: the id
+    /// of a message of the same channel that this one answers.
+    pub async fn text_send(&self, server_id: &str, channel_id: &str, nonce: &str, text: &str, reply_to: Option<&str>) -> Result<Message, SgError> {
         self.check_unlocked()?;
         let text = clean_text(text).ok_or_else(|| other("invalid text"))?;
         if !valid_text_nonce(nonce) {
             return Err(other("invalid nonce"));
         }
-        let msg = ClientMsg::MsgSend { channel_id: channel_id.to_string(), nonce: nonce.to_string(), text };
+        let msg = ClientMsg::MsgSend { channel_id: channel_id.to_string(), nonce: nonce.to_string(), text, reply_to: reply_to.map(String::from) };
         match self.send_request(server_id, msg).await? {
             ServerMsg::MsgSent { message, .. } => Ok(message),
             m => Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
@@ -5190,7 +5191,8 @@ mod tests {
         let ch = f.chans[0].clone();
         let nonce = Manager::new_text_nonce();
         assert!(valid_text_nonce(&nonce) && nonce != Manager::new_text_nonce());
-        let m = f.a.m.text_send(&f.id, &ch, &nonce, "  Lage ruhig  ").await.unwrap();
+        let m = f.a.m.text_send(&f.id, &ch, &nonce, "  Lage ruhig  ", None).await.unwrap();
+        assert_eq!(m.reply, None);
         assert_eq!((m.seq, m.text.as_deref(), m.author.as_str()), (1, Some("Lage ruhig"), f.a_id.as_str()));
         // B is told, A gets its own answer as the delta, and both snapshots know the head.
         let got = wait_for(&mut f.b.rx, 5, |e| delta_text(e).is_some()).await;
@@ -5202,18 +5204,28 @@ mod tests {
             assert_eq!(heads, vec![singularity_protocol::TextHead { channel_id: ch.clone(), last_seq: 1 }]);
         }
         // The same nonce again is the same message.
-        assert_eq!(f.a.m.text_send(&f.id, &ch, &nonce, "noch mal").await.unwrap(), m);
-        assert_eq!(f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap(), TextPage { messages: vec![m.clone()], more: false });
+        assert_eq!(f.a.m.text_send(&f.id, &ch, &nonce, "noch mal", None).await.unwrap(), m);
+        // B answers that message: everyone gets the answer with what it answers.
+        let answer = f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "verstanden", Some(&m.id)).await.unwrap();
+        let reply = answer.reply.clone().unwrap();
+        assert_eq!((reply.id.as_str(), reply.seq, reply.author.as_str(), reply.excerpt.as_deref()), (m.id.as_str(), 1, f.a_id.as_str(), Some("Lage ruhig")));
+        let got = wait_for(&mut f.a.rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgPosted { .. }))).await;
+        assert!(matches!(delta_text(&got), Some(ServerMsg::MsgPosted { message }) if *message == answer));
+        assert!(matches!(f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "x", Some("nope")).await, Err(SgError::Server { code, .. }) if code == "not-found"));
+        f.b.m.text_delete(&f.id, &ch, &answer.id).await.unwrap();
+        let page = f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap();
+        assert_eq!((page.messages[0].clone(), page.messages.len(), page.more), (m.clone(), 2, false));
         // Local checks answer before anything is sent.
-        assert!(f.a.m.text_send(&f.id, &ch, &nonce, "   ").await.is_err());
-        assert!(f.a.m.text_send(&f.id, &ch, "kurz", "x").await.is_err());
+        assert!(f.a.m.text_send(&f.id, &ch, &nonce, "   ", None).await.is_err());
+        assert!(f.a.m.text_send(&f.id, &ch, "kurz", "x", None).await.is_err());
         assert!(f.a.m.text_edit(&f.id, &ch, &m.id, "").await.is_err());
         // The plain request path does not carry text.
         assert!(f.a.m.request(&f.id, ClientMsg::MsgHistory { channel_id: ch.clone(), before: None, limit: 1 }).await.is_err());
         // Edit: everyone gets the change, the author too.
         f.a.m.text_edit(&f.id, &ch, &m.id, "Lage unruhig").await.unwrap();
         for rx in [&mut f.a.rx, &mut f.b.rx] {
-            let ev = wait_for(rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgChanged { .. }))).await;
+            // (The deletion of B's answer is announced before it.)
+            let ev = wait_for(rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgChanged { message }) if message.id == m.id)).await;
             assert!(matches!(delta_text(&ev), Some(ServerMsg::MsgChanged { message }) if message.text.as_deref() == Some("Lage unruhig") && message.edited_at.is_some()));
         }
         assert!(matches!(f.b.m.text_edit(&f.id, &ch, &m.id, "x").await, Err(SgError::Server { code, .. }) if code == "forbidden"));
@@ -5222,11 +5234,11 @@ mod tests {
         f.run = server_at(sd.path(), port, false).await;
         wait_for(&mut f.b.rx, 20, |_| f.b.m.state()[0].conn == ConnState::Online).await;
         let page = f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap();
-        assert_eq!(page.messages.iter().map(|m| m.text.as_deref()).collect::<Vec<_>>(), vec![Some("Lage unruhig")]);
+        assert_eq!(page.messages.iter().map(|m| m.text.as_deref()).collect::<Vec<_>>(), vec![Some("Lage unruhig"), None]);
         // Delete: the text is gone for everyone.
         wait_for(&mut f.a.rx, 20, |_| f.a.m.state()[0].conn == ConnState::Online).await;
         f.a.m.text_delete(&f.id, &ch, &m.id).await.unwrap();
-        let ev = wait_for(&mut f.b.rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgChanged { .. }))).await;
+        let ev = wait_for(&mut f.b.rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgChanged { message }) if message.id == m.id)).await;
         assert!(matches!(delta_text(&ev), Some(ServerMsg::MsgChanged { message }) if message.text.is_none()));
         assert_eq!(f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap().messages[0].text, None);
         f.run.shutdown().await;

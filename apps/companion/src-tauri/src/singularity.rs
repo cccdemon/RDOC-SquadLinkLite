@@ -901,14 +901,26 @@ pub fn sg_text_nonce() -> String {
 /// `"invalid"` for a text, nonce or id that does not validate; otherwise
 /// the manager's code (`"forbidden"`, `"limit"`, `"not-found"`,
 /// `"offline"`, `"timeout"`). After `"offline"` or `"timeout"` the UI
-/// retries with the same nonce.
+/// retries with the same nonce. `reply_to`: the id of the message of the
+/// same channel this one answers (`"not-found"` if it is gone).
 #[tauri::command]
-pub async fn sg_text_send(app: AppHandle, server_id: String, channel_id: String, nonce: String, text: String) -> Result<singularity_protocol::Message, String> {
+pub async fn sg_text_send(
+    app: AppHandle,
+    server_id: String,
+    channel_id: String,
+    nonce: String,
+    text: String,
+    reply_to: Option<String>,
+) -> Result<singularity_protocol::Message, String> {
     state(&app)?;
-    if !valid_text_target(&server_id, &channel_id) || !singularity_protocol::valid_text_nonce(&nonce) || !valid_text(&text) {
+    if !valid_text_target(&server_id, &channel_id)
+        || !singularity_protocol::valid_text_nonce(&nonce)
+        || !valid_text(&text)
+        || reply_to.as_deref().is_some_and(|r| !valid_id(r))
+    {
         return Err("invalid".into());
     }
-    mgr(&app).await?.text_send(&server_id, &channel_id, &nonce, &text).await.map_err(|e| err_string(&e))
+    mgr(&app).await?.text_send(&server_id, &channel_id, &nonce, &text, reply_to.as_deref()).await.map_err(|e| err_string(&e))
 }
 
 /// Async worker: replaces the text of my own message.

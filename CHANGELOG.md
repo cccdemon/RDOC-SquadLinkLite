@@ -6,11 +6,11 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
-- **Singularity-Protokoll 4 (Text): Server und Client gemeinsam
-  aktualisieren.** Mit den Textkanälen ändert sich das Protokoll erneut; ein
-  Server oder Client mit Protokoll 3 wird beim Verbinden abgewiesen. Die
-  Datenbank geht beim ersten Start auf Schema 4, wieder nur in eine
-  Richtung: vorher das Daten-Volume sichern.
+- **Singularity-Protokoll 5 (Text und Antworten): Server und Client
+  gemeinsam aktualisieren.** Mit den Textkanälen ändert sich das Protokoll
+  erneut; ein Server oder Client mit einem älteren Protokoll wird beim
+  Verbinden abgewiesen. Die Datenbank geht beim ersten Start auf Schema 5,
+  wieder nur in eine Richtung: vorher das Daten-Volume sichern.
 - **Singularity-Protokoll 3: Server und Client gemeinsam aktualisieren.**
   Ein Singularity-Server und ein Client mit unterschiedlicher Version
   verstehen sich nicht mehr; der ältere Teil wird beim Verbinden abgewiesen.
@@ -39,6 +39,11 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   als die Adresse, zeigt subraum die Adresse vorher an. Kanäle mit
   Ungelesenem sind markiert. **Text kann der Betreiber des Servers lesen**;
   das steht über jedem Verlauf.
+- **Server-Modus: Auf eine Nachricht antworten.** „Antworten“ an einer
+  Nachricht hängt deine nächste Nachricht an sie: Über der Antwort steht,
+  wem und worauf du antwortest, und ein Klick springt dorthin. Wird die
+  beantwortete Nachricht bearbeitet oder gelöscht, zeigen das auch die
+  Antworten.
 - **Server-Modus: Chat am Funkkanal.** Jeder Funkkanal hat einen eigenen
   Textverlauf („Chat“ an der Kanalzeile). Lesen und schreiben kann, wer den
   Kanal betreten darf, auch ohne gerade drin zu sein. In einem
@@ -156,6 +161,11 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 - **Server-Verbindung trotz totem IPv6-Eintrag.** Hat ein Server eine IPv6-Adresse im DNS, die nicht erreichbar ist, probiert die App nach 2 Sekunden die nächste Adresse, statt nach 10 Sekunden mit „no answer“ aufzugeben.
 
 ### Geändert
+- **Webseite: Entwicklungsstand und Zielbild.** Die Startseite zeigt jetzt,
+  was veröffentlicht ist, was im Test läuft und was geplant ist, und
+  beschreibt das Zielbild: das Mesh für die spontane Session, daneben
+  Singularity als dauerhafter Server zum Selbsthosten. Dort steht auch, was
+  der Betreiber eines Servers sehen kann und was nicht.
 - **Hinweis zum verschlüsselten Modus im Server-Funk genauer.** Statt „Der
   Server kann diesen Kanal nicht mehr mithören“ heißt es jetzt: „E2E für die
   angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht

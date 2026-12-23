@@ -6,8 +6,9 @@ Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
 mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
 Teil 4) ist für den Betreiber lesbar.
 
-**Update (Teil 4a, Text):** Das Singularity-Protokoll ist jetzt Version 4,
-die Datenbank Schema 4. Auch dieser Schritt geht nur in eine Richtung: vorher
+**Update (Teil 4a, Text):** Das Singularity-Protokoll ist jetzt Version 5,
+die Datenbank Schema 5 (Schema 4 brachte die Nachrichten, Schema 5 die
+Antworten auf eine Nachricht). Auch dieser Schritt geht nur in eine Richtung: vorher
 das Volume sichern. Neu in Schema 4: Nachrichten der Textkanäle und der Chats
 der Funkkanäle. Mitglieder dürfen ab Werk schreiben, Besitzer dürfen fremde
 Nachrichten löschen. **Der Betreiber kann alle Nachrichten lesen**: Sie

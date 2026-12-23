@@ -16,6 +16,41 @@ export interface TextMessage {
   edited_at: number | null;
   /** null: deleted. */
   text: string | null;
+  /** The message this one answers (same channel); null: no reply. */
+  reply: ReplyInfo | null;
+}
+
+/** What a reply carries of the message it answers. */
+export interface ReplyInfo {
+  id: string;
+  seq: number;
+  author: string;
+  /** The beginning of the answered text; null: that message was deleted. */
+  excerpt: string | null;
+}
+
+export const EXCERPT_MAX_CHARS = 140;
+
+/** The beginning of a text as one short line, as the server cuts it
+ *  (`excerpt_of` in the protocol crate). */
+export function excerptOf(text: string): string {
+  const flat = text.split(/\s+/).filter((w) => w !== "").join(" ");
+  const chars = [...flat];
+  if (chars.length <= EXCERPT_MAX_CHARS) return flat;
+  return `${chars.slice(0, EXCERPT_MAX_CHARS - 1).join("")}…`;
+}
+
+/** After `changed` was edited or deleted: the loaded answers to it quote
+ *  its new text, or nothing. Returns the same array if no answer is loaded. */
+function requote(messages: TextMessage[], changed: TextMessage): TextMessage[] {
+  const excerpt = changed.text === null ? null : excerptOf(changed.text);
+  let touched = false;
+  const out = messages.map((m) => {
+    if (m.reply === null || m.reply.id !== changed.id || m.reply.excerpt === excerpt) return m;
+    touched = true;
+    return { ...m, reply: { ...m.reply, excerpt } };
+  });
+  return touched ? out : messages;
 }
 
 export interface TextHead {
@@ -104,11 +139,15 @@ export function textReducer(state: TextState, a: TextAction): TextState {
       if (!cur) return state;
       const known = cur.messages.some((m) => m.seq === a.message.seq);
       const last = cur.messages[cur.messages.length - 1];
+      // Loaded answers to this message follow its text, also when the
+      // message itself is not loaded.
+      const quoted = requote(cur.messages, a.message);
+      const fresh = quoted === cur.messages ? state : { ...state, [a.message.channel_id]: { ...cur, messages: quoted } };
       // A change to a message that is not loaded, or a new one that would
       // leave a hole: not kept.
-      if (!known && last && a.message.seq !== last.seq + 1) return state;
-      if (!known && !last && cur.more === null) return state;
-      let messages = merge(cur.messages, [a.message]);
+      if (!known && last && a.message.seq !== last.seq + 1) return fresh;
+      if (!known && !last && cur.more === null) return fresh;
+      let messages = merge(quoted, [a.message]);
       let more = cur.more;
       if (messages.length > TEXT_KEEP) {
         messages = messages.slice(messages.length - TEXT_KEEP);
@@ -202,6 +241,8 @@ export interface PendingText {
   nonce: string;
   channelId: string;
   text: string;
+  /** The id of the message it answers. */
+  replyTo: string | null;
   state: "sending" | "failed";
   /** Error code of the last attempt. */
   code: string | null;

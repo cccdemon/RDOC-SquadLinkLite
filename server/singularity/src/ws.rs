@@ -1014,7 +1014,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         ClientMsg::VoiceTargetSet { slot, channels, users } => voice_target_set(st, s, req, slot, channels, users).await,
         ClientMsg::VoiceCommander { user_id, on } => voice_commander(st, s, req, user_id, on).await,
         ClientMsg::SetWhisperBlock { user_id, on } => set_whisper_block(st, s, req, user_id, on).await,
-        ClientMsg::MsgSend { channel_id, nonce, text } => msg_send(st, s, req, channel_id, nonce, text).await,
+        ClientMsg::MsgSend { channel_id, nonce, text, reply_to } => msg_send(st, s, req, channel_id, nonce, text, reply_to).await,
         ClientMsg::MsgEdit { channel_id, id, text } => msg_change(st, s, req, channel_id, id, Some(text)).await,
         ClientMsg::MsgDelete { channel_id, id } => msg_change(st, s, req, channel_id, id, None).await,
         ClientMsg::MsgHistory { channel_id, before, limit } => msg_history(st, s, req, channel_id, before, limit).await,
@@ -1500,17 +1500,17 @@ const SIG_LEN: usize = 64;
 /// sender gets `MsgSent`, every other member that may read the channel
 /// `MsgPosted`. Under `mutate`, so everyone sees messages in the order of
 /// their sequence numbers.
-async fn msg_send(st: &AppState, s: &mut Session, req: u32, channel_id: Id, nonce: String, text: String) {
+async fn msg_send(st: &AppState, s: &mut Session, req: u32, channel_id: Id, nonce: String, text: String, reply_to: Option<Id>) {
     if !s.texts.take(Instant::now()) {
         return s.reply(error(Some(req), ERR_LIMIT, "too many messages, slow down"));
     }
-    if channel_id.is_empty() || channel_id.len() > MAX_ID_LEN {
-        return s.reply(error(Some(req), ERR_INVALID, "malformed channel id"));
+    if channel_id.is_empty() || channel_id.len() > MAX_ID_LEN || reply_to.as_ref().is_some_and(|r| r.is_empty() || r.len() > MAX_ID_LEN) {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed id"));
     }
     let _order = st.mutate.lock().await;
     let author = s.user_id.clone();
     let stored = store_call(st, move |c| {
-        let (m, new) = store::post_message(c, &author, &channel_id, &nonce, &text, unix_now_ms())?;
+        let (m, new) = store::post_message(c, &author, &channel_id, &nonce, &text, reply_to.as_deref(), unix_now_ms())?;
         // A repeated nonce answers the sender only: the others have it.
         let readers = if new { text_readers(c, &m)? } else { Vec::new() };
         Ok((m, readers))
@@ -4161,7 +4161,7 @@ pub(crate) mod tests {
 
     /// Sends a text and returns the stored message from `MsgSent`.
     async fn say(c: &mut TestClient, channel: &str, n: u32, text: &str) -> TextMessage {
-        let req = c.send(ClientMsg::MsgSend { channel_id: channel.into(), nonce: nonce(n), text: text.into() }).await;
+        let req = c.send(ClientMsg::MsgSend { channel_id: channel.into(), nonce: nonce(n), text: text.into(), reply_to: None }).await;
         match until(c, |m| matches!(m, ServerMsg::MsgSent { req: r, .. } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await {
             ServerMsg::MsgSent { message, .. } => message,
             other => panic!("{other:?}"),
@@ -4225,6 +4225,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_reply_reaches_everyone_with_what_it_answers() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let a_id = w.m[0].1.clone();
+        let first = say(&mut w.m[0].0, &log, 1, "Wer übernimmt die Wache?").await;
+        posted(w.m[1].0.next().await);
+        posted(w.o.next().await);
+        let send = |reply: &str, n: u32| ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(n), text: "ich".into(), reply_to: Some(reply.into()) };
+        let req = w.m[1].0.send(send(&first.id, 1)).await;
+        let answer = match w.m[1].0.next().await {
+            ServerMsg::MsgSent { req: r, message } if r == req => message,
+            other => panic!("{other:?}"),
+        };
+        let reply = answer.reply.clone().expect("the answer names what it answers");
+        assert_eq!((reply.id.as_str(), reply.seq, reply.author.as_str(), reply.excerpt.as_deref()), (first.id.as_str(), 1, a_id.as_str(), Some("Wer übernimmt die Wache?")));
+        assert_eq!(posted(w.m[0].0.next().await), answer);
+        assert_eq!(posted(w.o.next().await), answer);
+        assert_eq!(page(&mut w.o, &log, None, 50).await.0, vec![first.clone(), answer]);
+        // Nothing can be answered that is not a message of this channel.
+        assert_eq!(code(&ask(&mut w.m[1].0, send("nope", 2)).await), ERR_NOT_FOUND);
+        assert_eq!(code(&ask(&mut w.m[1].0, send("", 3)).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[1].0, send(&"x".repeat(200), 4)).await), ERR_INVALID);
+    }
+
+    #[tokio::test]
     async fn the_chat_of_a_voice_channel_needs_no_voice_session() {
         let (run, _d) = spawn(None).await;
         let mut w = world(&run, &["A", "B"]).await;
@@ -4270,7 +4296,7 @@ pub(crate) mod tests {
         let (run, _d) = spawn(None).await;
         let mut w = world(&run, &["A"]).await;
         let log = w.text.id.clone();
-        let send = |channel: &str, n: &str, text: &str| ClientMsg::MsgSend { channel_id: channel.into(), nonce: n.into(), text: text.into() };
+        let send = |channel: &str, n: &str, text: &str| ClientMsg::MsgSend { channel_id: channel.into(), nonce: n.into(), text: text.into(), reply_to: None };
         assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(1), "   ")).await), ERR_INVALID);
         assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(1), &"x".repeat(4001))).await), ERR_INVALID);
         assert_eq!(code(&ask(&mut w.m[0].0, send(&log, "kurz", "x")).await), ERR_INVALID);
@@ -4301,7 +4327,7 @@ pub(crate) mod tests {
         let mut w = world(&run, &["A", "B"]).await;
         let log = w.text.id.clone();
         run.db().call(|c| Ok(c.execute("UPDATE roles SET perms = ?1 WHERE id = 'member'", [(perm::SEE_CHANNEL | perm::JOIN) as i64])?)).await.unwrap();
-        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: "x".into() }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: "x".into(), reply_to: None }).await), ERR_FORBIDDEN);
         // The owner writes; members that may see the channel read it.
         let m = say(&mut w.o, &log, 1, "nur lesen").await;
         assert_eq!(posted(w.m[0].0.next().await), m);

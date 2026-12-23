@@ -7,7 +7,7 @@ use std::fmt;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use singularity_protocol::{
-    clean_name, clean_text, perm, valid_text_nonce, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
+    clean_name, clean_text, excerpt_of, perm, valid_text_nonce, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
     KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_PAGE_BYTES, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN,
 };
@@ -674,9 +674,22 @@ pub fn delete_channel(c: &mut Connection, id: &str) -> R<Vec<Channel>> {
 
 // --------------------------------------------------------------- messages
 
-const MESSAGE_COLS: &str = "origin, id, channel_id, seq, author, at, edited_at, text";
+/// A message with the message it answers joined in (same origin, same
+/// channel): columns 8.. are the answered one's id, seq, author and text.
+const MESSAGE_FROM: &str = "SELECT m.origin, m.id, m.channel_id, m.seq, m.author, m.at, m.edited_at, m.text, p.id, p.seq, p.author, p.text \
+     FROM messages m LEFT JOIN messages p ON p.origin = m.origin AND p.id = m.reply_id AND p.channel_id = m.channel_id";
 
 fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+    let reply = match r.get::<_, Option<String>>(8)? {
+        None => None,
+        Some(id) => Some(ReplyInfo {
+            id,
+            seq: r.get::<_, i64>(9)? as u64,
+            author: r.get(10)?,
+            // A deleted message has no text, so nothing of it is quoted.
+            excerpt: r.get::<_, Option<String>>(11)?.map(|t| excerpt_of(&t)),
+        }),
+    };
     Ok(Message {
         origin: r.get(0)?,
         id: r.get(1)?,
@@ -686,6 +699,7 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         at: r.get(5)?,
         edited_at: r.get(6)?,
         text: r.get(7)?,
+        reply,
     })
 }
 
@@ -722,32 +736,40 @@ pub fn may_text(c: &Connection, user: &str, channel_id: &str, write: bool) -> R<
 /// unix milliseconds. True if it is new: the same `nonce` of the same
 /// author again returns the message stored the first time (also when that
 /// one was edited since), and `Invalid` if it names another channel.
-pub fn post_message(c: &mut Connection, author: &str, channel_id: &str, nonce: &str, text: &str, at: i64) -> R<(Message, bool)> {
+/// `reply_to`: the id of a message of the same channel that this one
+/// answers; `NotFound` if there is none or it was deleted.
+pub fn post_message(c: &mut Connection, author: &str, channel_id: &str, nonce: &str, text: &str, reply_to: Option<&str>, at: i64) -> R<(Message, bool)> {
     let text = clean_text(text).ok_or(StoreError::Invalid)?;
     if !valid_text_nonce(nonce) {
         return Err(StoreError::Invalid);
     }
     let tx = begin(c)?;
     may_text(&tx, author, channel_id, true)?;
-    let before = tx
-        .query_row(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE author = ?1 AND nonce = ?2"), params![author, nonce], message_row)
-        .optional()?;
+    let before = tx.query_row(&format!("{MESSAGE_FROM} WHERE m.author = ?1 AND m.nonce = ?2"), params![author, nonce], message_row).optional()?;
     if let Some(m) = before {
         return if m.channel_id == channel_id { Ok((m, false)) } else { Err(StoreError::Invalid) };
     }
     let origin = meta_get(&tx, "server_id")?.ok_or_else(|| bad_value("no server id"))?;
     let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE channel_id = ?1", params![channel_id], |r| r.get(0))?;
+    let reply = match reply_to {
+        None => None,
+        Some(parent) => {
+            let p = get_message(&tx, channel_id, parent)?;
+            let Some(parent_text) = &p.text else { return Err(StoreError::NotFound) };
+            Some(ReplyInfo { id: p.id, seq: p.seq, author: p.author, excerpt: Some(excerpt_of(parent_text)) })
+        }
+    };
     let id = new_id();
     tx.execute(
-        "INSERT INTO messages (origin, id, channel_id, seq, author, at, text, nonce) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![origin, id, channel_id, seq, author, at, text, nonce],
+        "INSERT INTO messages (origin, id, channel_id, seq, author, at, text, nonce, reply_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![origin, id, channel_id, seq, author, at, text, nonce, reply.as_ref().map(|r| r.id.as_str())],
     )?;
     tx.commit()?;
-    Ok((Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text) }, true))
+    Ok((Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply }, true))
 }
 
 fn get_message(c: &Connection, channel_id: &str, id: &str) -> R<Message> {
-    c.query_row(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE channel_id = ?1 AND id = ?2"), params![channel_id, id], message_row)
+    c.query_row(&format!("{MESSAGE_FROM} WHERE m.channel_id = ?1 AND m.id = ?2"), params![channel_id, id], message_row)
         .optional()?
         .ok_or(StoreError::NotFound)
 }
@@ -813,7 +835,7 @@ pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str
 pub fn history(c: &Connection, user: &str, channel_id: &str, before: Option<u64>, limit: usize) -> R<(Vec<Message>, bool)> {
     may_text(c, user, channel_id, false)?;
     let before = before.map_or(i64::MAX, |b| b.min(i64::MAX as u64) as i64);
-    let mut s = c.prepare(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE channel_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3"))?;
+    let mut s = c.prepare(&format!("{MESSAGE_FROM} WHERE m.channel_id = ?1 AND m.seq < ?2 ORDER BY m.seq DESC LIMIT ?3"))?;
     let newest_first = s.query_map(params![channel_id, before, limit as i64], message_row)?.collect::<Result<Vec<_>, _>>()?;
     let mut page = cut_page(newest_first, MAX_PAGE_BYTES);
     page.reverse();
@@ -831,7 +853,8 @@ fn cut_page(messages: Vec<Message>, max_bytes: usize) -> Vec<Message> {
     let mut out = Vec::new();
     for m in messages {
         // Field names and punctuation: a generous fixed share per message.
-        used += 200 + m.text.as_ref().map_or(0, |t| serde_json::to_string(t).map_or(t.len() * 6, |s| s.len()));
+        let json_len = |t: &String| serde_json::to_string(t).map_or(t.len() * 6, |s| s.len());
+        used += 300 + m.text.as_ref().map_or(0, json_len) + m.reply.as_ref().and_then(|r| r.excerpt.as_ref()).map_or(0, json_len);
         if used > max_bytes && !out.is_empty() {
             break;
         }
@@ -1340,13 +1363,13 @@ mod tests {
         let origin = server_meta(&c).unwrap().server_id;
         for n in 1..=5u32 {
             let who = if n % 2 == 0 { &a } else { &b };
-            let (m, new) = post_message(&mut c, &who.user_id, &log.id, &nonce(n), &format!(" Nr {n} "), 1000 + n as i64).unwrap();
+            let (m, new) = post_message(&mut c, &who.user_id, &log.id, &nonce(n), &format!(" Nr {n} "), None, 1000 + n as i64).unwrap();
             assert!(new);
             assert_eq!((m.seq, m.text.as_deref(), m.at, m.edited_at), (n as u64, Some(format!("Nr {n}").as_str()), 1000 + n as i64, None));
             assert_eq!((m.origin.as_str(), m.channel_id.as_str(), m.author.as_str()), (origin.as_str(), log.id.as_str(), who.user_id.as_str()));
         }
         // The chat of a voice channel counts on its own.
-        let (m, _) = post_message(&mut c, &a.user_id, &funk.id, &nonce(100), "im Funk", 1).unwrap();
+        let (m, _) = post_message(&mut c, &a.user_id, &funk.id, &nonce(100), "im Funk", None, 1).unwrap();
         assert_eq!(m.seq, 1);
         assert_eq!(text_heads(&c).unwrap().iter().map(|h| h.last_seq).sum::<u64>(), 6);
         let ids: std::collections::HashSet<String> = history(&c, &a.user_id, &log.id, None, 50).unwrap().0.into_iter().map(|m| m.id).collect();
@@ -1357,15 +1380,15 @@ mod tests {
     fn a_repeated_nonce_returns_the_first_message() {
         let (_d, mut c) = db();
         let (a, b, log, funk) = text_world(&mut c);
-        let (first, new) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "eins", 1).unwrap();
+        let (first, new) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "eins", None, 1).unwrap();
         assert!(new);
-        let (again, new) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "anderer Text", 2).unwrap();
+        let (again, new) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "anderer Text", None, 2).unwrap();
         assert!(!new);
         assert_eq!(again, first);
         assert_eq!(count(&c, "messages"), 1);
         // Another author may use the same nonce; the same author not in another channel.
-        assert!(post_message(&mut c, &b.user_id, &log.id, &nonce(1), "zwei", 3).unwrap().1);
-        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(1), "x", 4), Err(StoreError::Invalid)));
+        assert!(post_message(&mut c, &b.user_id, &log.id, &nonce(1), "zwei", None, 3).unwrap().1);
+        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(1), "x", None, 4), Err(StoreError::Invalid)));
     }
 
     #[test]
@@ -1375,16 +1398,16 @@ mod tests {
         let cat = create_category(&mut c, "F").unwrap();
         let forum = create_channel(&mut c, &cat.id, ChannelKind::Forum, "Forum").unwrap();
         for text in ["", "   ", &"x".repeat(4001), "a\u{0}b"] {
-            assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), text, 1), Err(StoreError::Invalid)), "{text:?}");
+            assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), text, None, 1), Err(StoreError::Invalid)), "{text:?}");
         }
         for bad in ["", "abc", &"G".repeat(32)] {
-            assert!(matches!(post_message(&mut c, &a.user_id, &log.id, bad, "x", 1), Err(StoreError::Invalid)), "{bad:?}");
+            assert!(matches!(post_message(&mut c, &a.user_id, &log.id, bad, "x", None, 1), Err(StoreError::Invalid)), "{bad:?}");
         }
-        assert!(matches!(post_message(&mut c, &a.user_id, &forum.id, &nonce(1), "x", 1), Err(StoreError::Invalid)));
-        assert!(matches!(post_message(&mut c, &a.user_id, "nope", &nonce(1), "x", 1), Err(StoreError::NotFound)));
-        assert!(matches!(post_message(&mut c, "ghost", &log.id, &nonce(1), "x", 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &forum.id, &nonce(1), "x", None, 1), Err(StoreError::Invalid)));
+        assert!(matches!(post_message(&mut c, &a.user_id, "nope", &nonce(1), "x", None, 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, "ghost", &log.id, &nonce(1), "x", None, 1), Err(StoreError::NotFound)));
         leave(&mut c, &a.user_id, 5).unwrap();
-        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", 1), Err(StoreError::Left)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, 1), Err(StoreError::Left)));
         assert_eq!(count(&c, "messages"), 0);
     }
 
@@ -1395,12 +1418,12 @@ mod tests {
         use singularity_protocol::perm::*;
         // Without WRITE: reading yes, writing no.
         set_member_perms(&c, SEE_CHANNEL | JOIN);
-        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", 1), Err(StoreError::Forbidden)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, 1), Err(StoreError::Forbidden)));
         assert!(history(&c, &a.user_id, &log.id, None, 50).is_ok());
         // The chat of a voice channel belongs to who may enter it.
         set_member_perms(&c, SEE_CHANNEL | WRITE);
-        assert!(post_message(&mut c, &a.user_id, &log.id, &nonce(2), "x", 1).is_ok());
-        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(3), "x", 1), Err(StoreError::Forbidden)));
+        assert!(post_message(&mut c, &a.user_id, &log.id, &nonce(2), "x", None, 1).is_ok());
+        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(3), "x", None, 1), Err(StoreError::Forbidden)));
         assert!(matches!(history(&c, &a.user_id, &funk.id, None, 50), Err(StoreError::Forbidden)));
         // Without SEE_CHANNEL nothing, and no heads in the snapshot.
         set_member_perms(&c, WRITE | JOIN);
@@ -1417,7 +1440,7 @@ mod tests {
     fn only_the_author_edits_and_a_deletion_erases_the_text() {
         let (_d, mut c) = db();
         let (a, b, log, _funk) = text_world(&mut c);
-        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "geheim eins", 10).unwrap();
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "geheim eins", None, 10).unwrap();
         assert!(matches!(edit_message(&mut c, &b.user_id, &log.id, &m.id, "x", 11), Err(StoreError::Forbidden)));
         assert!(matches!(edit_message(&mut c, &a.user_id, &log.id, "nope", "x", 11), Err(StoreError::NotFound)));
         assert!(matches!(edit_message(&mut c, &a.user_id, &log.id, &m.id, "  ", 11), Err(StoreError::Invalid)));
@@ -1437,7 +1460,7 @@ mod tests {
         let kinds: Vec<String> = c.prepare("SELECT kind FROM message_events ORDER BY n").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(kinds, ["edit", "delete"]);
         // The entry stays: the next message is number 2, and the page shows the hole.
-        assert_eq!(post_message(&mut c, &b.user_id, &log.id, &nonce(2), "weiter", 20).unwrap().0.seq, 2);
+        assert_eq!(post_message(&mut c, &b.user_id, &log.id, &nonce(2), "weiter", None, 20).unwrap().0.seq, 2);
         let (page, more) = history(&c, &b.user_id, &log.id, None, 50).unwrap();
         assert_eq!(page.iter().map(|m| (m.seq, m.text.is_some())).collect::<Vec<_>>(), vec![(1, false), (2, true)]);
         assert!(!more);
@@ -1448,7 +1471,7 @@ mod tests {
         let (_d, mut c) = db();
         let (a, b, log, _funk) = text_world(&mut c);
         claim_owner_for_test(&mut c, &b.user_id);
-        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "weg damit", 1).unwrap();
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "weg damit", None, 1).unwrap();
         assert!(matches!(edit_message(&mut c, &b.user_id, &log.id, &m.id, "x", 2), Err(StoreError::Forbidden)), "editing stays the author's");
         assert_eq!(delete_message(&mut c, &b.user_id, &log.id, &m.id, 3).unwrap().text, None);
     }
@@ -1462,7 +1485,7 @@ mod tests {
         let (_d, mut c) = db();
         let (a, _b, log, _funk) = text_world(&mut c);
         for n in 1..=120u32 {
-            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &format!("m{n}"), n as i64).unwrap();
+            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &format!("m{n}"), None, n as i64).unwrap();
         }
         let seqs = |p: &[Message]| p.iter().map(|m| m.seq).collect::<Vec<_>>();
         let (p1, more) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
@@ -1483,7 +1506,7 @@ mod tests {
         // 4000 backslashes: two bytes each as JSON.
         let long = "\\".repeat(4000);
         for n in 1..=20u32 {
-            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &long, n as i64).unwrap();
+            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &long, None, n as i64).unwrap();
         }
         let (page, more) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
         assert!(more);
@@ -1497,12 +1520,49 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_names_the_message_it_answers_and_follows_its_changes() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let (first, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "Wer übernimmt\n die Wache?", None, 1).unwrap();
+        assert_eq!(first.reply, None);
+        let (answer, new) = post_message(&mut c, &b.user_id, &log.id, &nonce(2), "ich", Some(&first.id), 2).unwrap();
+        assert!(new);
+        let want = ReplyInfo { id: first.id.clone(), seq: 1, author: a.user_id.clone(), excerpt: Some("Wer übernimmt die Wache?".into()) };
+        assert_eq!(answer.reply, Some(want.clone()));
+        // A reply to a reply is a reply like any other.
+        let (third, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(3), "danke", Some(&answer.id), 3).unwrap();
+        assert_eq!(third.reply.as_ref().map(|r| (r.seq, r.excerpt.as_deref())), Some((2, Some("ich"))));
+        // The history carries the same, and a repeated nonce returns it too.
+        let (page, _) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
+        assert_eq!(page.iter().map(|m| m.reply.as_ref().map(|r| r.seq)).collect::<Vec<_>>(), vec![None, Some(1), Some(2)]);
+        assert_eq!(post_message(&mut c, &b.user_id, &log.id, &nonce(2), "ich", Some(&first.id), 9).unwrap().0, answer);
+        // The answered message is edited: every later read quotes the new text.
+        edit_message(&mut c, &a.user_id, &log.id, &first.id, "Wer übernimmt den Nordturm?", 4).unwrap();
+        let (page, _) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
+        assert_eq!(page[1].reply.as_ref().unwrap().excerpt.as_deref(), Some("Wer übernimmt den Nordturm?"));
+        // It is deleted: the reply stays, and quotes nothing of it any more.
+        delete_message(&mut c, &a.user_id, &log.id, &first.id, 5).unwrap();
+        let (page, _) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
+        assert_eq!(page[1].reply, Some(ReplyInfo { excerpt: None, ..want }));
+        assert_eq!(page[1].text.as_deref(), Some("ich"));
+        // What cannot be answered: a deleted message, an unknown one, one of another channel.
+        assert!(matches!(post_message(&mut c, &b.user_id, &log.id, &nonce(4), "x", Some(&first.id), 6), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &b.user_id, &log.id, &nonce(5), "x", Some("nope"), 6), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &b.user_id, &funk.id, &nonce(6), "x", Some(&answer.id), 6), Err(StoreError::NotFound)));
+        // A long text is quoted as one short line.
+        let (long, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(7), &"wort ".repeat(100), None, 7).unwrap();
+        let (r, _) = post_message(&mut c, &b.user_id, &log.id, &nonce(8), "ok", Some(&long.id), 8).unwrap();
+        let ex = r.reply.unwrap().excerpt.unwrap();
+        assert!(ex.chars().count() == singularity_protocol::MAX_EXCERPT_CHARS && ex.ends_with('…'));
+    }
+
+    #[test]
     fn deleting_a_channel_deletes_its_messages() {
         let (_d, mut c) = db();
         let (a, _b, log, funk) = text_world(&mut c);
-        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", 1).unwrap();
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, 1).unwrap();
         edit_message(&mut c, &a.user_id, &log.id, &m.id, "y", 2).unwrap();
-        post_message(&mut c, &a.user_id, &funk.id, &nonce(2), "z", 3).unwrap();
+        post_message(&mut c, &a.user_id, &funk.id, &nonce(2), "z", None, 3).unwrap();
         delete_channel(&mut c, &log.id).unwrap();
         assert_eq!((count(&c, "messages"), count(&c, "message_events")), (1, 0));
         assert_eq!(text_heads(&c).unwrap(), vec![TextHead { channel_id: funk.id, last_seq: 1 }]);

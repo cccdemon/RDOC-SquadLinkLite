@@ -80,7 +80,7 @@ no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-23): init 144,
-singularity-protocol 50, subraum-singularity 296 + 4 (with `test-hooks`, as
+singularity-protocol 51, subraum-singularity 298 + 4 (with `test-hooks`, as
 `test-all.sh` runs it), singularity-client 279 + 30 (sg-load),
 src-tauri 124; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
@@ -88,7 +88,7 @@ tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 301). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 304). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -372,10 +372,12 @@ selection and mic gain versus a webview-based client).
   `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (4 on branch `feat/singularity-fluestern`
-  and, since 2026-12-23, on the test server LXC 115; 2 on `main`. App
-  builds named `0.4.0-fluestern-*` in `test-build/` speak protocol 3 and no
-  longer connect there), matched exactly via
+  `SINGULARITY_PROTOCOL_VERSION` (5 on branch `feat/singularity-fluestern`
+  since replies were added on 2026-12-23; 2 on `main`; what the test
+  server LXC 115 runs is in the newest rollout note of
+  `docs/superpowers/plans/2026-12-23-singularity-4a-text.md`. An app build
+  in `test-build/` only connects to a server of exactly its protocol),
+  matched exactly via
   `Hello { proto }` and independent of the mesh `PROTOCOL_VERSION` in
   `crates/protocol` — bumping one never implies the other. Same no-shims rule:
   no `#[serde(default)]` on wire types.

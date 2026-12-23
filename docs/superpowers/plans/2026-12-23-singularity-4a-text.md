@@ -131,3 +131,15 @@ pub text_heads: Vec<TextHead>,                  // only channels with messages
 > **Rolled out 2026-12-23, 22:12 UTC, on the user's word ("ausrollen und die app neu bauen").** LXC 115 runs `subraum-singularity:text-a212824` (also `latest`), built on LXC 103 from `git archive a212824` with the repo's Dockerfile and handed over inside the Proxmox host. Before the switch the server was stopped and the volume saved to `/root/backups/singularity-data-20261223-221236.tgz` on LXC 115; the image it ran is tagged `before-text-20261223-221236` (= `fluestern-eb8711e`). Schema 4 is one-way: going back means that image **and** that backup.
 > Checked: same server id `ee4f2d30…`, `healthz` 200 through Caddy, a headless test member logged in with protocol 4 over the internet (4 members, 3 categories, 10 channels intact) and read an empty history of a voice channel's chat. **Not checked:** writing on that server (nothing was written into the user's channels), voice after the switch, and the app's UI. The server image has `VOICE_SEND_BATCH` at its default 1. The build left about 23 GB of reclaimable Docker build cache on LXC 103 (70 % disk used); not pruned, it is shared with other projects there.
 > The manual check (last box) is the user's.
+
+## Addendum 2026-12-23: replies (user requirement after the rollout)
+
+"Reply muss gehen, so dass man auf eine spezielle Nachricht antwortet (Threading)." Built as flat replies inside the channel (spec section "Antworten"); a separate thread view is not built.
+
+- [x] Protocol **5**: `Message.reply: Option<ReplyInfo { id, seq, author, excerpt }>`, `MsgSend.reply_to: Option<Id>`, `excerpt_of` (one line, 140 characters). Note: serde reads a missing `Option` field as `None`, so `reply_to` may be absent on the wire; nothing depends on that.
+- [x] Schema **5**: `messages.reply_id`. The excerpt is never stored: every read joins the answered message, so its edit shows and its deletion leaves no quote.
+- [x] Server: a reply names an existing, not deleted message of the same channel (`not-found` otherwise). Client core, `sg-smoke say --reply`, shell `sg_text_send(replyTo)`.
+- [x] UI: "Antworten" on every message, the quote line above an answer with a jump to the answered message when it is loaded, "Antwort an …" above the composer; the reducer re-quotes loaded answers when the answered message changes.
+- [x] Checks: protocol 51, server 298 + 4, client 279 + 30, src-tauri 124, vitest 304, clippy clean, `e2e/text.sh` 11 checks.
+- [ ] Rollout of protocol 5 to LXC 115 (it runs protocol 4, image `text-a212824`): needs the user's word again; the app build `0.4.0-text-b22b29f` stops connecting with it.
+- Not seen by anyone: the UI.

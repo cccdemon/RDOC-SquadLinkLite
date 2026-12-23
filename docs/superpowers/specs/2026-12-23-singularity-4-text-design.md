@@ -37,8 +37,10 @@ einen Chat an jedem Funkkanal, Dateien, GIFs und Linkvorschau.
 - Kein Forum (Teil 5), keine Moderationswerkzeuge über „Nachricht löschen“
   hinaus (Teil 6).
 - Keine Direktnachrichten zwischen zwei Mitgliedern.
-- Keine Reaktionen, keine Erwähnungen mit Benachrichtigung, keine Threads,
-  keine Sprachnachrichten.
+- Keine Reaktionen, keine Erwähnungen mit Benachrichtigung, keine
+  Sprachnachrichten. Keine eigenen Unterhaltungen neben dem Kanal
+  („Thread-Ansicht“): Antworten bleiben im Verlauf des Kanals, siehe
+  „Antworten“ unten.
 - Kein Text im Mesh-Modus über das hinaus, was er heute hat.
 
 ## Anti-Ziele
@@ -136,6 +138,21 @@ benutzbar und getestet.
 - Ungelesen: Der Schnappschuss nennt je Kanal die letzte Nummer. Der
   Client merkt sich je Kanal, bis wohin gelesen wurde (auf dem Gerät, wie
   Flüsterlisten). Kein Lesestand auf dem Server, keine „gelesen von“-Anzeige.
+
+### Antworten (Torsten, 2026-12-23)
+
+- Auf eine bestimmte Nachricht kann geantwortet werden. Die Antwort steht
+  im normalen Verlauf des Kanals und trägt über ihrem Text eine Zeile mit
+  dem Namen und dem Anfang der beantworteten Nachricht. Ein Klick darauf
+  springt dorthin, sofern sie geladen ist.
+- Gespeichert wird nur der Verweis. Was die Antwort zitiert, liest der
+  Server aus der beantworteten Nachricht: Wird die bearbeitet, zitieren die
+  Antworten den neuen Text; wird sie gelöscht, bleibt die Antwort stehen
+  und zitiert nichts mehr („gelöschte Nachricht“).
+- Beantworten lässt sich nur eine vorhandene, nicht gelöschte Nachricht
+  desselben Kanals. Eine Antwort auf eine Antwort ist erlaubt und bleibt
+  flach: Es gibt keine Verschachtelung in der Anzeige.
+- Protokoll 5, Schema 5 (eine Spalte mehr).
 
 ### Funkkanal-Chat
 

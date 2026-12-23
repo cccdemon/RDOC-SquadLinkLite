@@ -15,6 +15,7 @@ import {
   TEXT_OPERATOR_NOTICE,
   TEXT_PAGE,
   composerKey,
+  excerptOf,
   dayKey,
   dayLabel,
   olderBound,
@@ -127,6 +128,10 @@ export function TextView(props: {
   const [pending, setPending] = useState<PendingText[]>([]);
   const [draft, setDraft] = useState("");
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+  // The message the next one answers.
+  const [replyTo, setReplyTo] = useState<TextMessage | null>(null);
+  const [flash, setFlash] = useState<number | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const [deleteAsk, setDeleteAsk] = useState<string | null>(null);
   const [linkAsk, setLinkAsk] = useState<{ href: string; shown: string } | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -154,7 +159,7 @@ export function TextView(props: {
   }, [lastSeq]);
 
   const attempt = (p: PendingText) => {
-    call<TextMessage>("sg_text_send", { serverId, channelId: p.channelId, nonce: p.nonce, text: p.text })
+    call<TextMessage>("sg_text_send", { serverId, channelId: p.channelId, nonce: p.nonce, text: p.text, replyTo: p.replyTo })
       .then((m) => {
         setPending((ps) => ps.filter((x) => x.nonce !== p.nonce));
         dispatchRef.current({ t: "message", message: m });
@@ -167,18 +172,21 @@ export function TextView(props: {
   const send = () => {
     if (!textCount(draft).ok) return;
     const text = draft;
+    const answering = replyTo;
     setDraft("");
+    setReplyTo(null);
     setErr(null);
     stick.current = true;
     call<string>("sg_text_nonce")
       .then((nonce) => {
-        const p: PendingText = { nonce, channelId, text, state: "sending", code: null };
+        const p: PendingText = { nonce, channelId, text, replyTo: answering ? answering.id : null, state: "sending", code: null };
         setPending((ps) => [...ps, p]);
         attempt(p);
       })
       .catch((e: unknown) => {
         // Nothing was sent: the text goes back into the field.
         setDraft(text);
+        setReplyTo(answering);
         setErr(asCode(e));
       });
   };
@@ -219,6 +227,20 @@ export function TextView(props: {
     call<void>("open_link", { url: href }).catch((e: unknown) => setErr(asCode(e)));
   };
 
+  // Jumps to the answered message if it is loaded, and marks it briefly.
+  const jumpTo = (seq: number) => {
+    const el = listRef.current?.querySelector(`[data-seq="${seq}"]`);
+    if (!el) return;
+    el.scrollIntoView({ block: "center" });
+    setFlash(seq);
+    window.setTimeout(() => setFlash((f) => (f === seq ? null : f)), 1500);
+  };
+  const startReply = (m: TextMessage) => {
+    setReplyTo(m);
+    setEditing(null);
+    inputRef.current?.focus();
+  };
+
   const voice = channel.kind === "voice";
   const need = PERM.SEE_CHANNEL | PERM.WRITE | (voice ? PERM.JOIN : 0);
   const canWrite = (props.perms & need) === need;
@@ -252,15 +274,20 @@ export function TextView(props: {
           const mine = m.author === props.me;
           const isEditing = editing?.id === m.id;
           return (
-            <div key={m.seq}>
+            <div key={m.seq} data-seq={m.seq}>
               {sep && <div className="sg-tday">{dayLabel(m.at, now)}</div>}
-              <div className={`sg-msg${mine ? " mine" : ""}`}>
+              <div className={`sg-msg${mine ? " mine" : ""}${flash === m.seq ? " flash" : ""}`}>
                 <div className="sg-msghead">
                   <bdi className="sg-msgname">{name ?? shortId(m.author)}</bdi>
                   {name === null && <span className="sg-dim">nicht mehr Mitglied</span>}
                   <span className="sg-mono sg-dim">{timeLabel(m.at, now)}</span>
                   {m.edited_at !== null && <span className="sg-dim">bearbeitet</span>}
                   <span className="sg-msgacts">
+                    {canWrite && (
+                      <button type="button" className="sg-link" onClick={() => startReply(m)}>
+                        Antworten
+                      </button>
+                    )}
                     {mine && canWrite && !isEditing && (
                       <button type="button" className="sg-link" onClick={() => setEditing({ id: m.id, text: m.text ?? "" })}>
                         Bearbeiten
@@ -283,6 +310,19 @@ export function TextView(props: {
                       ))}
                   </span>
                 </div>
+                {m.reply && (
+                  <button
+                    type="button"
+                    className="sg-reply"
+                    disabled={!messages.some((x) => x.seq === m.reply?.seq && x.text !== null)}
+                    title={m.reply.excerpt === null ? "Diese Nachricht wurde gelöscht" : "Zur beantworteten Nachricht springen"}
+                    onClick={() => m.reply && jumpTo(m.reply.seq)}
+                  >
+                    <span className="sg-mono">↳ </span>
+                    <bdi className="sg-msgname">{nameOf(m.reply.author) ?? shortId(m.reply.author)}</bdi>
+                    <span className="sg-replytext">{m.reply.excerpt === null ? "gelöschte Nachricht" : m.reply.excerpt}</span>
+                  </button>
+                )}
                 {isEditing && editing ? (
                   <div className="sg-tedit">
                     <textarea
@@ -380,7 +420,18 @@ export function TextView(props: {
       )}
       {canWrite ? (
         <div className="sg-tcompose">
+          {replyTo && (
+            <div className="sg-replying" role="status">
+              <span className="sg-replytext">
+                Antwort an <bdi className="sg-msgname">{nameOf(replyTo.author) ?? shortId(replyTo.author)}</bdi>: {excerptOf(replyTo.text ?? "")}
+              </span>
+              <button type="button" className="sg-link" onClick={() => setReplyTo(null)}>
+                Abbrechen
+              </button>
+            </div>
+          )}
           <textarea
+            ref={inputRef}
             className="sg-tinput"
             value={draft}
             rows={Math.min(6, Math.max(1, draft.split("\n").length))}

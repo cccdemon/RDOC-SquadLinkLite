@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 4;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 5;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -29,6 +29,8 @@ pub const MAX_TEXT_CHARS: usize = 4000;
 pub const MAX_PAGE_MESSAGES: usize = 50;
 /// Serialized size a history page stays below (a WebSocket frame holds 64 KiB).
 pub const MAX_PAGE_BYTES: usize = 48 * 1024;
+/// Characters of the excerpt a reply carries of the message it answers.
+pub const MAX_EXCERPT_CHARS: usize = 140;
 /// Hex characters of the nonce a client sends with a message (16 bytes).
 pub const TEXT_NONCE_HEX: usize = 32;
 pub const ROLE_OWNER: &str = "owner";
@@ -256,6 +258,20 @@ pub struct Message {
     pub edited_at: Option<i64>,
     /// `None`: deleted. The entry stays so the sequence has no hole.
     pub text: Option<String>,
+    /// The message this one answers, in the same channel; `None`: no reply.
+    pub reply: Option<ReplyInfo>,
+}
+
+/// What a reply carries of the message it answers, as that message was
+/// when this one was sent or read from the server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplyInfo {
+    pub id: Id,
+    pub seq: u64,
+    pub author: Id,
+    /// The beginning of the answered text (`excerpt_of`); `None`: that
+    /// message was deleted.
+    pub excerpt: Option<String>,
 }
 
 /// The newest sequence number of a channel that has messages.
@@ -322,7 +338,8 @@ pub enum ClientMsg {
     /// Writes into a text channel or a voice channel's chat. `nonce`: 16
     /// random bytes as hex; the same nonce of the same author again returns
     /// the stored message instead of a second one. Answered with `MsgSent`.
-    MsgSend { channel_id: Id, nonce: String, text: String },
+    /// `reply_to`: the id of a message of the same channel this one answers.
+    MsgSend { channel_id: Id, nonce: String, text: String, reply_to: Option<Id> },
     /// Replaces the text of my own message. Answered with `Ok`.
     MsgEdit { channel_id: Id, id: Id, text: String },
     /// Deletes my own message, or anyone's with `MANAGE_MESSAGES`.
@@ -497,6 +514,19 @@ pub fn clean_text(raw: &str) -> Option<String> {
     Some(t.to_string())
 }
 
+/// The beginning of `text` for a reply's quote line: whitespace runs
+/// (line breaks included) as one space, at most `MAX_EXCERPT_CHARS`
+/// characters, with `…` when something was cut.
+pub fn excerpt_of(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= MAX_EXCERPT_CHARS {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(MAX_EXCERPT_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
 /// A message nonce: exactly `TEXT_NONCE_HEX` lower-case hex characters.
 pub fn valid_text_nonce(s: &str) -> bool {
     s.len() == TEXT_NONCE_HEX && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -640,7 +670,8 @@ mod tests {
             ClientMsg::VoiceTargetSet { slot: 8, channels: vec![], users: vec![] },
             ClientMsg::VoiceCommander { user_id: "u".into(), on: true },
             ClientMsg::SetWhisperBlock { user_id: "u".into(), on: false },
-            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into() },
+            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into(), reply_to: None },
+            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into(), reply_to: Some("m1".into()) },
             ClientMsg::MsgEdit { channel_id: "c".into(), id: "m".into(), text: "neu".into() },
             ClientMsg::MsgDelete { channel_id: "c".into(), id: "m".into() },
             ClientMsg::MsgHistory { channel_id: "c".into(), before: Some(7), limit: 50 },
@@ -773,7 +804,7 @@ mod tests {
     }
 
     fn message(seq: u64, text: Option<&str>) -> Message {
-        Message { origin: "srv".into(), id: format!("m{seq}"), channel_id: "ch1".into(), seq, author: "a".into(), at: 1_700_000_000_000, edited_at: None, text: text.map(String::from) }
+        Message { origin: "srv".into(), id: format!("m{seq}"), channel_id: "ch1".into(), seq, author: "a".into(), at: 1_700_000_000_000, edited_at: None, text: text.map(String::from), reply: None }
     }
 
     #[test]
@@ -790,8 +821,14 @@ mod tests {
         }
         assert_eq!(
             serde_json::to_string(&ServerMsg::MsgPosted { message: message(3, Some("x")) }).unwrap(),
-            r#"{"t":"msg_posted","message":{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1700000000000,"edited_at":null,"text":"x"}}"#
+            r#"{"t":"msg_posted","message":{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1700000000000,"edited_at":null,"text":"x","reply":null}}"#
         );
+        let answer = Message { reply: Some(ReplyInfo { id: "m3".into(), seq: 3, author: "a".into(), excerpt: Some("x".into()) }), ..message(4, Some("y")) };
+        let s = serde_json::to_string(&ServerMsg::MsgPosted { message: answer.clone() }).unwrap();
+        assert!(s.ends_with(r#""reply":{"id":"m3","seq":3,"author":"a","excerpt":"x"}}}"#), "{s}");
+        assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), ServerMsg::MsgPosted { message: answer });
+        let f = ClientFrame { req: 3, msg: ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".into(), text: "x".into(), reply_to: Some("m3".into()) } };
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":3,"t":"msg_send","channel_id":"c","nonce":"00","text":"x","reply_to":"m3"}"#);
         let f = ClientFrame { req: 2, msg: ClientMsg::MsgHistory { channel_id: "c".into(), before: None, limit: 50 } };
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":2,"t":"msg_history","channel_id":"c","before":null,"limit":50}"#);
         // No shims: a message without its nonce does not parse.
@@ -810,6 +847,17 @@ mod tests {
         assert!(clean_text(&"ä".repeat(MAX_TEXT_CHARS)).is_some());
         assert!(clean_text(&"ä".repeat(MAX_TEXT_CHARS + 1)).is_none());
         assert!(clean_text(&format!("  {}  ", "x".repeat(MAX_TEXT_CHARS))).is_some());
+    }
+
+    #[test]
+    fn excerpts_are_one_short_line() {
+        assert_eq!(excerpt_of("  Lage\n\n ruhig\t hier "), "Lage ruhig hier");
+        assert_eq!(excerpt_of(""), "");
+        let exact = "ä".repeat(MAX_EXCERPT_CHARS);
+        assert_eq!(excerpt_of(&exact), exact);
+        let long = excerpt_of(&"ä".repeat(MAX_EXCERPT_CHARS + 1));
+        assert_eq!(long.chars().count(), MAX_EXCERPT_CHARS);
+        assert!(long.ends_with('…'));
     }
 
     #[test]
@@ -839,7 +887,7 @@ mod tests {
 
     #[test]
     fn version_and_perm_bits_part_4() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 4);
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 5);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
         assert_eq!(perm::MANAGE_MESSAGES, 131072);

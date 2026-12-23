@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  EXCERPT_MAX_CHARS,
   TEXT_E2E_FUNK_NOTICE,
   TEXT_KEEP,
+  excerptOf,
   TEXT_OPERATOR_NOTICE,
   composerKey,
   dayKey,
@@ -29,6 +31,7 @@ const msg = (seq: number, text: string | null = `m${seq}`, channel = "c1"): Text
   at: 1_700_000_000_000 + seq,
   edited_at: null,
   text,
+  reply: null,
 });
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i));
 const seqs = (s: TextState, c = "c1") => s[c].messages.map((m) => m.seq);
@@ -112,6 +115,41 @@ describe("history", () => {
     expect(Object.keys(textReducer(s, { t: "drop", channelId: "c1" }))).toEqual(["c2"]);
     expect(textReducer(s, { t: "drop", channelId: "nope" })).toBe(s);
     expect(textReducer(s, { t: "reset" })).toEqual({});
+  });
+});
+
+describe("replies", () => {
+  const answer = (seq: number, to: TextMessage): TextMessage => ({
+    ...msg(seq),
+    reply: { id: to.id, seq: to.seq, author: to.author, excerpt: to.text === null ? null : excerptOf(to.text) },
+  });
+  it("the excerpt is one short line, cut like the server cuts it", () => {
+    expect(excerptOf("  Lage\n\n ruhig\t hier ")).toBe("Lage ruhig hier");
+    expect(excerptOf("")).toBe("");
+    expect(excerptOf("ä".repeat(EXCERPT_MAX_CHARS))).toBe("ä".repeat(EXCERPT_MAX_CHARS));
+    const cut = excerptOf("😀".repeat(EXCERPT_MAX_CHARS + 5));
+    expect([...cut].length).toBe(EXCERPT_MAX_CHARS);
+    expect(cut.endsWith("…")).toBe(true);
+  });
+  it("an answer keeps what it answers; an edit or a deletion there shows in the loaded answers", () => {
+    let s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: [msg(1), msg(2)], more: false });
+    s = textReducer(s, { t: "message", message: answer(3, msg(1)) });
+    expect(s.c1.messages[2].reply).toEqual({ id: "idc11", seq: 1, author: "a", excerpt: "m1" });
+    s = textReducer(s, { t: "message", message: { ...msg(1, "neu  und\nlang"), edited_at: 9 } });
+    expect(s.c1.messages[2].reply?.excerpt).toBe("neu und lang");
+    expect(s.c1.messages[1].reply).toBeNull();
+    s = textReducer(s, { t: "message", message: msg(1, null) });
+    expect(s.c1.messages[2].reply).toEqual({ id: "idc11", seq: 1, author: "a", excerpt: null });
+    expect(s.c1.messages[2].text).toBe("m3");
+  });
+  it("also when the answered message itself is not loaded", () => {
+    const old = msg(3);
+    let s = textReducer({}, { t: "page", channelId: "c1", before: null, messages: [msg(10), answer(11, old)], more: true });
+    s = textReducer(s, { t: "message", message: msg(3, null) });
+    expect(s.c1.messages.map((m) => m.seq)).toEqual([10, 11]);
+    expect(s.c1.messages[1].reply?.excerpt).toBeNull();
+    // A change that touches nothing loaded changes nothing.
+    expect(textReducer(s, { t: "message", message: msg(4, "x") })).toBe(s);
   });
 });
 
