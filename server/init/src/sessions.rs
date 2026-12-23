@@ -100,6 +100,15 @@ impl Sessions {
         (code, pin, room, token)
     }
 
+    /// Test only: makes every session older than the hard cap, so the next
+    /// `reap` removes it (as it would 24 h after it was created).
+    #[cfg(test)]
+    pub(crate) fn age_all_past_the_cap(&self) {
+        for s in self.inner.lock().unwrap().values_mut() {
+            s.created = now().saturating_sub(MAX_AGE_SECS + 1);
+        }
+    }
+
     /// Resolve a code with a PIN. Rate-limited per code.
     pub fn join(&self, code: &str, pin: &str) -> Result<(String, Option<String>), JoinError> {
         self.join_at(code, pin, now())

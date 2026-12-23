@@ -1358,9 +1358,13 @@ mod ws_tests {
     type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
     async fn spawn_server(ws_idle: Duration) -> (String, Arc<AppState>) {
+        spawn_server_with(ws_idle, AuthConfig::Open).await
+    }
+
+    async fn spawn_server_with(ws_idle: Duration, auth: AuthConfig) -> (String, Arc<AppState>) {
         let state = Arc::new(AppState {
             rooms: Mutex::new(HashMap::new()),
-            auth: AuthConfig::Open,
+            auth,
             turn: None,
             sessions: Sessions::default(),
             rate: RateLimiter::default(),
@@ -1423,6 +1427,53 @@ mod ws_tests {
         c.send(WsMsg::Text(frame.into())).await.unwrap();
         let first = next_msg(&mut c).await;
         (c, first)
+    }
+
+    /// A join frame with a room token.
+    fn join_frame(room: &str, user_id: &str, token: Option<&str>) -> String {
+        let mut m = join_msg(room, user_id, &format!("secret-{user_id}"));
+        if let ClientMsg::Join { token: t, .. } = &mut m {
+            *t = token.map(str::to_string);
+        }
+        serde_json::to_string(&m).unwrap()
+    }
+
+    // SUB-05, decided 2026-12-22: what expires is resolving link and PIN.
+    // The room token is the room's capability and does not expire; whoever
+    // holds room and token joins again, also after a restart. Only another
+    // ROOM_AUTH_SECRET ends that.
+    #[tokio::test]
+    async fn a_held_room_token_outlives_the_invite_and_a_restart() {
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let (url, state) = spawn_server_with(WS_IDLE_TIMEOUT, AuthConfig::Hmac(secret.clone())).await;
+        let (code, pin, room, token) = state.sessions.create(|r| state.auth.token_for(r));
+        let token = token.expect("hmac mode mints a token");
+        // While the invite lives: PIN resolves, the token joins.
+        assert!(state.sessions.join(&code, &pin).is_ok());
+        let (_a, first) = send_raw(&url, &join_frame(&room, "a", Some(&token))).await;
+        assert!(matches!(first, Some(ServerMsg::Roster { .. })), "{first:?}");
+        // The invite expires (24 h cap) and is swept.
+        state.sessions.age_all_past_the_cap();
+        state.sessions.reap(|_| false);
+        assert!(matches!(state.sessions.join(&code, &pin), Err(sessions::JoinError::NotFound)), "link and PIN no longer resolve");
+        // The token someone already holds still joins the room.
+        let (_b, first) = send_raw(&url, &join_frame(&room, "b", Some(&token))).await;
+        assert!(matches!(first, Some(ServerMsg::Roster { .. })), "{first:?}");
+        // Without it, or with another room's token, nobody gets in.
+        for bad in [None, Some("00"), state.auth.token_for("squad-other").as_deref()] {
+            let (_c, first) = send_raw(&url, &join_frame(&room, "c", bad)).await;
+            assert!(matches!(&first, Some(ServerMsg::Error { code, .. }) if code == "bad_token"), "{first:?}");
+        }
+        // A restarted server with the same secret has no sessions at all
+        // and still takes the token.
+        let (url2, state2) = spawn_server_with(WS_IDLE_TIMEOUT, AuthConfig::Hmac(secret)).await;
+        assert!(matches!(state2.sessions.join(&code, &pin), Err(sessions::JoinError::NotFound)));
+        let (_d, first) = send_raw(&url2, &join_frame(&room, "d", Some(&token))).await;
+        assert!(matches!(first, Some(ServerMsg::Roster { .. })), "{first:?}");
+        // Another secret ends the access.
+        let (url3, _s3) = spawn_server_with(WS_IDLE_TIMEOUT, AuthConfig::Hmac(b"another-secret-another-secret-0000".to_vec())).await;
+        let (_e, first) = send_raw(&url3, &join_frame(&room, "e", Some(&token))).await;
+        assert!(matches!(&first, Some(ServerMsg::Error { code, .. }) if code == "bad_token"), "{first:?}");
     }
 
     fn member_present(state: &AppState, room: &str, user_id: &str) -> bool {
