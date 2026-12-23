@@ -66,17 +66,19 @@ pub(crate) fn busy(state: &crate::AppState) -> Busy {
 
 /// Server voice PTT prefix: the target slot while transmitting (one byte in
 /// front of every captured frame, fixed at encode time; 0 = the own
-/// channel), `None` = not transmitting.
-fn prefix(on: bool) -> Option<Bytes> {
-    if on {
-        Some(Bytes::from_static(&[0]))
-    } else {
-        None
-    }
+/// channel, 1..=8 a whisper list, 9 the command circle), `None` = not
+/// transmitting. One target at a time: there is one prefix.
+fn prefix(slot: Option<u8>) -> Option<Bytes> {
+    slot.map(|s| Bytes::copy_from_slice(&[s]))
+}
+
+/// The slot a prefix transmits to, `None` = not transmitting.
+fn slot_of(tx: &Option<Bytes>) -> Option<u8> {
+    tx.as_ref().and_then(|b| b.first().copied())
 }
 
 pub(crate) fn apply_transmit(tx: &audio::TxPrefix, on: bool) {
-    *tx.lock().unwrap() = prefix(on);
+    *tx.lock().unwrap() = prefix(on.then_some(0));
 }
 
 /// The transport ends of the rig, handed out once per Funk session.
@@ -156,23 +158,33 @@ impl Funk {
     /// PTT: an onset plays the local click, as the mesh does for its own
     /// transmit; a release is silent.
     pub(crate) fn set_transmit(&self, on: bool) {
-        self.update_transmit(|_| on);
+        self.update_transmit(|_| on.then_some(0));
     }
 
+    /// Transmit to `slot` (0 the own channel, 1..=8 a whisper list, 9 the
+    /// command circle) or stop (`None`). While a whisper or commander key is
+    /// held the voice goes to that target only. The click plays when
+    /// transmit starts and when it is redirected to another target.
+    pub(crate) fn set_transmit_slot(&self, slot: Option<u8>) {
+        self.update_transmit(|_| slot);
+    }
+
+    /// The latch: only the own channel can be latched; toggling while any
+    /// target is open closes it.
     pub(crate) fn toggle_transmit(&self) {
-        self.update_transmit(|was| !was);
+        self.update_transmit(|was| if was.is_some() { None } else { Some(0) });
     }
 
     /// Read the old state and write the new one under one lock, so two
     /// concurrent onsets cannot both click. The click itself runs unlocked.
-    fn update_transmit(&self, next: impl FnOnce(bool) -> bool) {
+    fn update_transmit(&self, next: impl FnOnce(Option<u8>) -> Option<u8>) {
         let onset = {
             let mut tx = self.tx.lock().unwrap();
-            let was = tx.is_some();
+            let was = slot_of(&tx);
             // Interrupted: nothing may be captured into a dead session.
-            let on = next(was) && !self.interrupted.load(Ordering::SeqCst);
-            *tx = prefix(on);
-            on && !was
+            let now = next(was).filter(|_| !self.interrupted.load(Ordering::SeqCst));
+            *tx = prefix(now);
+            now.is_some() && now != was
         };
         if onset {
             self.earcon.click();
@@ -927,6 +939,89 @@ mod tests {
         assert!(tx.lock().unwrap().is_some());
         // Nothing open at all: both sides stay untouched.
         crate::route_audio(&app_state(None), |_| panic!("no engine"), |_| panic!("no funk"));
+    }
+
+    fn slot(f: &Funk) -> Option<u8> {
+        slot_of(&f.tx.lock().unwrap())
+    }
+
+    #[test]
+    fn prefix_carries_the_slot() {
+        assert_eq!(prefix(None), None);
+        for s in [0u8, 1, 8, 9] {
+            let p = prefix(Some(s)).unwrap();
+            assert_eq!(&p[..], &[s], "one byte, the slot");
+            assert_eq!(slot_of(&Some(p)), Some(s));
+        }
+        let (f, _io, mix, _dev) = funk();
+        f.set_transmit_slot(Some(3));
+        assert_eq!(slot(&f), Some(3));
+        assert!(earcon_len(&mix) > 0, "starting clicks");
+        mix.lock().unwrap().clear();
+        // The same slot again (a held key repeats): no edge.
+        f.set_transmit_slot(Some(3));
+        assert_eq!(earcon_len(&mix), 0);
+        // Another target: the voice goes there only, and that is audible.
+        f.set_transmit_slot(Some(9));
+        assert_eq!(slot(&f), Some(9));
+        assert!(earcon_len(&mix) > 0, "a redirect clicks");
+        mix.lock().unwrap().clear();
+        // Plain PTT is slot 0, its release is off.
+        f.set_transmit(true);
+        assert_eq!(slot(&f), Some(0));
+        f.set_transmit(false);
+        assert_eq!(slot(&f), None);
+        mix.lock().unwrap().clear();
+        f.set_transmit_slot(None);
+        assert_eq!(earcon_len(&mix), 0, "stopping is silent");
+    }
+
+    #[test]
+    fn leaving_clears_the_transmit_slot() {
+        let (f, _io, _mix, _dev) = funk();
+        let tx = f.tx.clone();
+        f.set_transmit_slot(Some(4));
+        assert_eq!(slot_of(&tx.lock().unwrap()), Some(4));
+        // Leaving, switching and a lost connection all drop the session.
+        drop(f);
+        assert_eq!(slot_of(&tx.lock().unwrap()), None, "nothing is captured for a target of a session that is gone");
+    }
+
+    #[test]
+    fn an_interrupted_session_cannot_open_any_slot() {
+        let (f, _io, mix, _dev) = funk();
+        f.set_transmit_slot(Some(2));
+        f.interrupt();
+        assert_eq!(slot(&f), None, "the interruption closes a held whisper key");
+        mix.lock().unwrap().clear();
+        for s in [0u8, 2, 9] {
+            f.set_transmit_slot(Some(s));
+            assert_eq!(slot(&f), None, "slot {s} stays closed while interrupted");
+        }
+        f.set_transmit(true);
+        f.toggle_transmit();
+        assert_eq!(slot(&f), None);
+        assert_eq!(earcon_len(&mix), 0, "and nothing clicks");
+        // After the rejoin a key press works again; nothing reopened by itself.
+        f.resume();
+        assert_eq!(slot(&f), None);
+        f.set_transmit_slot(Some(2));
+        assert_eq!(slot(&f), Some(2));
+    }
+
+    #[test]
+    fn only_slot_0_latches() {
+        let (f, _io, _mix, _dev) = funk();
+        f.toggle_transmit();
+        assert_eq!(slot(&f), Some(0), "the latch opens the own channel");
+        f.toggle_transmit();
+        assert_eq!(slot(&f), None);
+        // With a whisper key held, the latch key closes; it never latches the whisper.
+        f.set_transmit_slot(Some(5));
+        f.toggle_transmit();
+        assert_eq!(slot(&f), None);
+        f.toggle_transmit();
+        assert_eq!(slot(&f), Some(0));
     }
 
     #[test]

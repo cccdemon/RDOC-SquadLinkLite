@@ -146,9 +146,14 @@ static TALK_CAPTURE: Mutex<Option<String>> = Mutex::new(None);
 // True while a capture is armed; `handle_raw` only locks `TALK_CAPTURE` then.
 static TALK_CAPTURE_ARMED: AtomicBool = AtomicBool::new(false);
 
-/// "all" or "c:<1..=MAX_CHANNEL_LEN chars, no control chars>".
+/// "all" or "c:<1..=MAX_CHANNEL_LEN chars, no control chars>" (mesh), and
+/// for server voice "cmd" (command circle) or "w:1" .. "w:8" (whisper
+/// lists). The webview owns what a held key means; this only names it.
 fn valid_talk_id(id: &str) -> bool {
-    id == "all" || id.strip_prefix("c:").is_some_and(valid_channel)
+    id == "all"
+        || id == "cmd"
+        || id.strip_prefix("c:").is_some_and(valid_channel)
+        || id.strip_prefix("w:").is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"))
 }
 
 /// Validate + cap the list from the webview: invalid ids / codes are dropped,
@@ -1733,6 +1738,10 @@ pub fn run() {
             singularity::sg_voice_join,
             singularity::sg_voice_leave,
             singularity::sg_voice_set_state,
+            singularity::sg_voice_set_lists,
+            singularity::sg_voice_transmit_slot,
+            singularity::sg_voice_commander,
+            singularity::sg_whisper_block,
             singularity::sg_voice_current
         ])
         .run(tauri::generate_context!())
@@ -2072,6 +2081,29 @@ mod binding_state_tests {
         for bad in ["", "alpha", "c:", "ALL", "c:\u{7}x"] {
             assert!(!valid_talk_id(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn talk_ids_for_whisper_and_commander_are_valid() {
+        assert!(valid_talk_id("cmd"));
+        for n in 1..=8 {
+            assert!(valid_talk_id(&format!("w:{n}")));
+        }
+        for bad in ["w:0", "w:9", "w:", "w:01", "w:1 ", "w:10", "W:1", "CMD", "cmd:1", "w:a"] {
+            assert!(!valid_talk_id(bad), "{bad}");
+        }
+        // They pass the list cleaning like the mesh ids, first of a kind wins.
+        let keys = clean_talk_keys(vec![
+            TalkKeyIn { id: "w:3".into(), code: "KeyF".into() },
+            TalkKeyIn { id: "cmd".into(), code: "KeyG".into() },
+            TalkKeyIn { id: "w:9".into(), code: "KeyH".into() },
+            TalkKeyIn { id: "w:3".into(), code: "KeyJ".into() },
+        ]);
+        assert_eq!(keys.iter().map(|k| (k.id.as_str(), k.code.as_str())).collect::<Vec<_>>(), vec![("w:3", "KeyF"), ("cmd", "KeyG")]);
+    }
+
+    #[test]
+    fn talk_id_lengths() {
         assert!(!valid_talk_id(&format!("c:{}", "x".repeat(companion_core::MAX_CHANNEL_LEN + 1))));
         assert!(valid_talk_id(&format!("c:{}", "x".repeat(companion_core::MAX_CHANNEL_LEN))));
     }
