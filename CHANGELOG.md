@@ -126,6 +126,8 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   Overlay und Stream Deck folgen dem Funk-Kanal; „Trennen“ verlässt dort den
   Funk, und die Sende-Anzeige stimmt auch im Funk.
   Details: `deploy/singularity/README.md`.
+- **Tasten auf macOS und Linux.** Sprechtaste, Kanalwechsel, Kanal- und Flüstertasten lassen sich jetzt auch dort belegen. Sie wirken, solange das subraum-Fenster im Vordergrund ist; Maus- und Gamepad-Tasten und Tasten bei laufendem Spiel im Vordergrund gibt es weiterhin nur unter Windows. Bisher wartete „Neu belegen“ dort endlos auf einen Tastendruck.
+- **Server-Verbindung trotz totem IPv6-Eintrag.** Hat ein Server eine IPv6-Adresse im DNS, die nicht erreichbar ist, probiert die App nach 2 Sekunden die nächste Adresse, statt nach 10 Sekunden mit „no answer“ aufzugeben.
 
 ### Geändert
 - **Hinweis zum verschlüsselten Modus im Server-Funk genauer.** Statt „Der

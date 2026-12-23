@@ -31,9 +31,11 @@ import {
 } from "../lib/singularity";
 import { Modal } from "./common";
 
-/** Key assignment as App offers it (global talk keys exist on Windows only). */
+/** Key assignment as App offers it. */
 export interface WhisperKeys {
   available: boolean;
+  /** Keys work only while the app's window has focus (everything but Windows). */
+  focusOnly: boolean;
   /** The app's other bindings, for the clash check. */
   bindings: { label: string; code: string | null }[];
   /** Arms a capture for talk id `id`; `done` gets the key code. */
@@ -182,6 +184,7 @@ export function WhisperEditor(props: {
       ) : (
         <div className="sg-s sg-s0">Globale Tasten gibt es auf diesem System nicht. Die Liste hat ihren Halte-Knopf in der Funk-Leiste.</div>
       )}
+      {props.keys.focusOnly && <div className="sg-s sg-s0">Die Taste wirkt hier nur, solange das subraum-Fenster im Vordergrund ist.</div>}
 
       {!props.isNew && (
         <details className="sg-wl-rcpt">
@@ -276,6 +279,7 @@ export function CommanderKeyDialog(props: {
       ) : (
         <div className="sg-s">Globale Tasten gibt es auf diesem System nicht. Der Führungskreis hat seinen Halte-Knopf in der Funk-Leiste.</div>
       )}
+      {props.keys.focusOnly && <div className="sg-s sg-s0">Die Taste wirkt hier nur, solange das subraum-Fenster im Vordergrund ist.</div>}
       {err && <div className="err sg-err" role="alert">{err}</div>}
       <div className="sg-row">
         <button type="button" className="btn sm" onClick={() => props.onSave(key)}>

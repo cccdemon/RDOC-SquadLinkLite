@@ -1,6 +1,8 @@
 import { describe, expect, test } from "vitest";
 import {
   assignBinding,
+  forwardKeyDown,
+  keyLabel,
   baseOf,
   dropCollidingTalkKeys,
   holdReducer,
@@ -191,5 +193,25 @@ describe("isWheelCode", () => {
     for (const c of ["Mouse:Left", "Mouse:X1", "Ctrl+Mouse:Right", "F8", "Pad:12", "KeyW", ""]) {
       expect(isWheelCode(c)).toBe(false);
     }
+  });
+});
+
+describe("keys seen by the window (off Windows)", () => {
+  test("keyLabel keeps web codes and renames Alt", () => {
+    expect(keyLabel("KeyT")).toBe("KeyT");
+    expect(keyLabel("F8")).toBe("F8");
+    expect(keyLabel("ShiftLeft")).toBe("ShiftLeft");
+    expect(keyLabel("AltLeft")).toBe("Alt");
+    expect(keyLabel("AltRight")).toBe("AltGr");
+  });
+  test("keyLabel refuses what the shell would refuse", () => {
+    for (const c of ["", "Unidentified key", "Shift+KeyT", "Mouse:Left", "A".repeat(33)]) expect(keyLabel(c)).toBeNull();
+  });
+  test("a press while typing is text, unless a capture waits or it is a modifier", () => {
+    expect(forwardKeyDown("KeyT", false, false)).toBe(true);
+    expect(forwardKeyDown("KeyT", true, false)).toBe(false);
+    expect(forwardKeyDown("KeyT", true, true)).toBe(true);
+    expect(forwardKeyDown("ShiftLeft", true, false)).toBe(true);
+    expect(forwardKeyDown("Alt", true, false)).toBe(true);
   });
 });

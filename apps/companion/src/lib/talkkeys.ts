@@ -192,3 +192,22 @@ export function pointerOutside(
 ): boolean {
   return x < rect.left - slack || x > rect.right + slack || y < rect.top - slack || y > rect.bottom + slack;
 }
+
+/** The shell's label for a `KeyboardEvent.code`, or null for a code it would
+ *  refuse. Only Alt is spelled differently there ("Alt" / "AltGr"). Used off
+ *  Windows, where the window's own key events are the only key source. */
+export function keyLabel(code: string): string | null {
+  if (code === "AltLeft") return "Alt";
+  if (code === "AltRight") return "AltGr";
+  return /^[A-Za-z0-9]{1,32}$/.test(code) ? code : null;
+}
+
+const MOD_LABELS = new Set(["ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "Alt", "AltGr", "MetaLeft", "MetaRight"]);
+
+/** Whether a key press seen by the window is passed on to the shell. A
+ *  press while typing in a field is text, not a talk key, unless a capture
+ *  is waiting for it; modifiers always pass (chords track them). Releases
+ *  are not asked here: they always pass. */
+export function forwardKeyDown(label: string, typing: boolean, capturing: boolean): boolean {
+  return capturing || !typing || MOD_LABELS.has(label);
+}
