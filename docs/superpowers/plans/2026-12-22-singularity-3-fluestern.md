@@ -20,6 +20,7 @@
 - **One target at a time:** while a whisper or commander key is held the voice goes only to that target, not into the own channel. Whisper and commander keys are hold-only; latching exists for slot 0 only.
 - UI and docs never claim Funk as a whole is end-to-end encrypted. Exact wording for whispering: "Flüstern kann der Server nicht mithören. Er sieht, wer wem flüstert."
 - Code, comments, commit messages English; user-facing strings German. Must not look like Discord (`sg-` CSS prefix, existing rules in `style.css`).
+- **Since 2026-12-23 the macOS notebook has native Rust (rustup 1.100.1, `export PATH="$HOME/.cargo/bin:$PATH"`) and pnpm 10:** `src-tauri` (`cargo test`, `cargo clippy --all-targets -- -D warnings` in its directory), the frontend (`pnpm build`, `pnpm test` in `apps/companion`) and `pnpm tauri build` run there natively. The workspace crates keep their warm cache in the Docker image below. What follows describes the situation before that.
 - No local `cargo` (Windows: broken toolchain; macOS dev machine: none installed). On the notebook the full `subraum-test` image is not built; a local image `subraum-rust-local` (rustc 1.100.1 + clippy on `python:3.13.15`, made with rustup inside a container) stands in for the workspace crates: `docker run --rm -v "$PWD:/work" -v subraum-target:/target -v subraum-cargo:/usr/local/cargo/registry -w /work subraum-rust-local cargo …`. It has no webkit2gtk, node or pnpm, so the Tauri and frontend stages still need the full image. Workspace: `docker run --rm -v "$PWD:/work" -v subraum-target:/target -w /work subraum-test cargo …`; src-tauri: same with `-v subraum-target-tauri:/target -w /work/apps/companion/src-tauri`. Frontend and Stream Deck stages run through `ONLY=frontend bash e2e/test-all.sh` on a machine without pnpm. In Git Bash, **unset** `MSYS_NO_PATHCONV` for `bash e2e/*.sh`.
 - `cargo clippy --all-targets -- -D warnings` clean in both cargo roots. Full gate: `bash e2e/test-all.sh`, then `bash e2e/singularity.sh`.
 - Desktop only: everything Singularity in src-tauri stays behind the existing `cfg(desktop)` install; commands answer `"unavailable"` on mobile.
@@ -485,6 +486,8 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 - [ ] **Step 2:** Implement; register the commands in the invoke handler. **Step 3:** `cargo test` and clippy in `apps/companion/src-tauri` green (Docker, tauri volume). Commit `feat(app): whisper and commander commands, transmit slot`.
 
 **Added by the security review:** `src-tauri/src/control.rs` was hardened for SUB-03/SUB-08 and checked in a scratch crate only. Run its tests in the real crate here (`cargo test control::`), and `streamdeck-plugin/test-harness.mjs` against a restarted app (old token refused, plugin reconnects).
+
+**Before Task 12 (done 2026-12-23):** the shell compiles against protocol 3 again: `valid_request` refuses `VoiceTargetSet`, `VoiceCommander` and `SetWhisperBlock` as plain requests (they get their own commands in this task). Native macOS: `cargo test` 112 green, clippy clean; frontend build and 208 vitest green.
 
 ### Task 13: Frontend logic — types, reducers, transmit intent
 

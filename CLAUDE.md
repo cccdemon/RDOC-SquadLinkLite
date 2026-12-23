@@ -91,9 +91,12 @@ helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
 ### Rust verification — Docker first, LXC 103 as fallback
 Local Windows `cargo` does not work at all: aws-lc-sys fails its C compile, and
 the MSVC linker can't find `msvcrt.lib`, which kills even a pure-Rust crate's
-build scripts (`cargo test -p protocol` → `LINK : fatal error LNK1104`). The
-macOS dev machine has no Rust toolchain and no pnpm at all (only node and
-Docker). Either way, don't burn a cycle trying locally first. Since 2026-08 the
+build scripts (`cargo test -p protocol` → `LINK : fatal error LNK1104`). On Windows,
+don't burn a cycle trying locally first. The macOS dev machine (Apple
+Silicon) builds natively since 2026-12: rustup toolchain in `~/.cargo/bin`
+(put it on `PATH`), pnpm 10, plus `autoconf automake libtool` from Homebrew
+for the bundled Opus. There `cargo test`/`clippy` in `src-tauri`, `pnpm build`,
+`pnpm test` and `pnpm tauri build` work without Docker. Since 2026-08 the
 local path is **Docker Desktop**: `e2e/Dockerfile` builds the whole workspace on
 Linux.
 

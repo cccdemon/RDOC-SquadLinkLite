@@ -56,7 +56,7 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 - [x] `control.rs::write_discovery`: temp file created `0600` (`OpenOptionsExt::mode`), then rename; an existing too-open file is replaced, not rewritten in place.
 - [x] `serve_conn`: one deadline for handshake plus auth, a cap on concurrent connections, `WebSocketConfig` message and frame limits, bounded outbound queue (a client that does not read is dropped).
 - [x] Tests: new file and replaced open file have `0600`; old token refused after restart; silent connection and late auth are closed; oversized message is refused by the decoder; connection cap.
-- [x] `src-tauri` does not compile on this branch before Task 12. The module is checked in a scratch crate that includes `control.rs` by path; the real `cargo test` in `src-tauri` follows with Task 12.
+- [x] Run in the real crate too (2026-12-23, native macOS: `cargo test` in `src-tauri` 112 green, clippy clean). Before that: `src-tauri` does not compile on this branch before Task 12. The module is checked in a scratch crate that includes `control.rs` by path; the real `cargo test` in `src-tauri` follows with Task 12.
 
 ### R7: SG-03 — the client releases keys only to explainable recipients (amends whisper plan Tasks 8, 9, 13)
 - Rule in `VoiceCore`: a recipient named by the server gets a key for a slot only if the client can explain it from what the user chose:
@@ -83,7 +83,7 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 The user decided: the room token (`HMAC(secret, room)`) stays valid; only resolving link and PIN expires (while the room has members, 5 minutes after, 24 hours at most). The link code expires **with** the PIN — "the link stays valid" would be wrong; what stays is the access of whoever already holds room and token.
 - [x] UI text next to the PIN (`App.tsx`), decision recorded at `auth::check`, test `a_room_token_does_not_expire_and_is_bound_to_room_and_secret`.
 - [ ] A socket test: rejoin with a held token after the session was reaped, and after a restart.
-- [ ] `pnpm build` (not run on the notebook).
+- [x] `pnpm build` and `pnpm test` (208) green, 2026-12-23, natively on the notebook.
 
 ### Planned, needs a release run: SUB-07 — workflow permissions
 Build jobs with `contents: read` that upload artifacts; one `release` job (tags only, `contents: write`) that creates the Release and attaches everything; `notify-pull` depends on it. Actions pinned to commit ids. Verified by a main run, a manual run and a test tag.
