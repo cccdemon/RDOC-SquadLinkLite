@@ -56,6 +56,10 @@ pub enum VoiceEvent {
     Whisper { user_id: Id, kind: WhisperKind, on: bool },
     /// A whisper of `user_id` arrives but cannot be opened (yet).
     WhisperKeyMissing { user_id: Id, kind: WhisperKind, missing: bool },
+    /// I was commander when the connection dropped, and the one attempt to
+    /// take the status again after the rejoin was refused. `taken`: the
+    /// channel has another commander now.
+    CommanderLost { taken: bool },
 }
 
 /// One recipient of a whisper target as the server named it.
