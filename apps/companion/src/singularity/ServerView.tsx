@@ -25,7 +25,7 @@ import { ChannelTree } from "./ChannelTree";
 import { ConnNotice, UnsavedNotice } from "./ConnNotice";
 import { MemberList } from "./MemberList";
 import { ExportDialog, ServerMenu } from "./ServerMenu";
-import { ErrorLine, type Call } from "./common";
+import { ErrorLine, type Call, asCode } from "./common";
 
 const COMING: Record<Exclude<ChannelKind, "voice">, string> = {
   text: "Text folgt in einem späteren Ausbauschritt.",
@@ -74,6 +74,8 @@ export function ServerView({
   );
   const online = view.conn.state === "online";
   const request = (msg: ClientMsg) => call<ServerMsg>("sg_request", { serverId: view.server_id, msg });
+  const onBlock = (userId: string, on: boolean) =>
+    call<void>("sg_whisper_block", { serverId: view.server_id, userId, on }).catch((e) => setMenuErr(asCode(e)));
 
   // A selection whose channel was deleted falls back to the member list.
   const channel = snap?.channels.find((c) => c.id === selected) ?? null;
@@ -96,11 +98,11 @@ export function ServerView({
           </span>
         </div>
         {channel.kind !== "voice" && <div className="sg-notice">{COMING[channel.kind]}</div>}
-        <MemberList snapshot={snap} me={view.user_id} />
+        <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} />
       </>
     );
   } else {
-    right = <MemberList snapshot={snap} me={view.user_id} />;
+    right = <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} />;
   }
 
   return (
@@ -157,6 +159,9 @@ export function ServerView({
           }}
           me={view.user_id}
           onPeerVolume={onPeerVolume}
+          onCommander={(userId, on) => call<void>("sg_voice_commander", { serverId: view.server_id, userId, on })}
+          onBlock={(userId, on) => call<void>("sg_whisper_block", { serverId: view.server_id, userId, on })}
+
           request={request}
         />
         <div className="sg-right">{right}</div>

@@ -553,7 +553,15 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 - Overlay: the receive lines (`whisperLine`) are part of the overlay payload.
 - With `sa.servermode` off, App renders exactly as before.
 
-- [ ] **Step 1:** Extend `overlay.test.ts` and `singularity.test.ts` for the pure parts the components need (overlay payload with whisper lines; talk-key list builder `funkTalkKeys(lists, cmdKey, isCommander)`). **Step 2:** Implement the components. **Step 3:** `ONLY=frontend bash e2e/test-all.sh` green (`tsc` with `noUnusedLocals` is the static check). **Step 4:** `bash e2e/desktop.sh` still green. Commit `feat(app): whisper lists, commander and receive lines in the server view`.
+- [x] **Step 1:** Extend `overlay.test.ts` and `singularity.test.ts` for the pure parts the components need (overlay payload with whisper lines; talk-key list builder `funkTalkKeys(lists, cmdKey, isCommander)`). **Step 2:** Implement the components. **Step 3:** `ONLY=frontend bash e2e/test-all.sh` green (`tsc` with `noUnusedLocals` is the static check). **Step 4:** `bash e2e/desktop.sh` still green. Commit `feat(app): whisper lists, commander and receive lines in the server view`.
+
+**Implemented 2026-12-23, not yet seen running.** `pnpm build` and `pnpm test` (238) green, src-tauri 120 green, clippy clean. Steps 2 and 3 are done; **Step 4 (`bash e2e/desktop.sh`) and a look at the running app are open** — nobody has clicked through this UI yet. What exists:
+- `WhisperEditor.tsx` (name, channels, persons, key on Windows, recipients with released and held-back apart, dropped channels, "Speichern" announces). Lists are stored under `sa.sg.whisper.<serverId>` and pushed with `sg_voice_set_lists` after every join and save (`ServerShell`).
+- `FunkBar`: a "Flüstern" row with one hold button per list (name and count, or "niemand erreichbar" and disabled), "◆ Führungskreis" while the channel list shows me as commander, "+" for a new list, "…" to edit; receive lines; the commander-lost notice. The main "Sprechen" button is live only for slot 0.
+- `App.tsx`: in Funk the shell's transmit is driven by one effect from `transmitTarget` (`sg_voice_transmit_slot`); the PTT call sites go through `shellTransmit`, which does nothing in Funk; whisper and commander talk keys are added to `set_talk_keys` while in Funk and their `talk-key` events dispatch `whisper_down`/`whisper_up`; a captured key for `w:<n>` goes back to the editor.
+- `ChannelTree`: `◆` after a commander, per-person menu with volume, the commander entries the rights allow and "Flüstern blockieren / wieder erlauben"; `MemberList`: the block entry on right click and a "FLÜSTERN BLOCKIERT" badge.
+- Overlay: a whisper line takes the place of the channel name while someone whispers to me (`overlayText`).
+- Differences to the plan: `sg_voice_commander` takes `serverId` (appointing needs no voice session of one's own, and the server shown may not be the Funk server); there is no UI yet to **set the commander key** (`sa.sg.cmdkey` is read, nothing writes it), so the circle has its hold button only.
 
 ### Task 15: Documentation
 

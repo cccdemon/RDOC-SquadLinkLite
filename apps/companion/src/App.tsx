@@ -987,8 +987,11 @@ export default function App() {
   // window asks for the current channel/size once its listener is ready).
   // While in Funk the overlay shows the Funk channel instead.
   const overlayChannel = funkChannel ?? myChannel;
-  const overlayStateRef = useRef<{ channel: string; size: OverlaySize }>({ channel: overlayChannel, size: overlaySize });
-  overlayStateRef.current = { channel: overlayChannel, size: overlaySize };
+  // Who whispers to me right now (server voice), as ready-made lines.
+  const overlayWhispersJson = JSON.stringify(funkInfo?.whispers ?? []);
+  const overlayWhispers: string[] = JSON.parse(overlayWhispersJson);
+  const overlayStateRef = useRef<{ channel: string; size: OverlaySize; whispers: string[] }>({ channel: overlayChannel, size: overlaySize, whispers: overlayWhispers });
+  overlayStateRef.current = { channel: overlayChannel, size: overlaySize, whispers: overlayWhispers };
 
   // Apply the overlay window (show/size/position or hide) + persist the choice.
   useEffect(() => {
@@ -998,14 +1001,14 @@ export default function App() {
       localStorage.setItem("sa.ovlpos", overlayPos);
       localStorage.setItem("sa.ovlsize", overlaySize);
     } catch { /* ignore */ }
-    if (overlayOn) emitTo("overlay", "overlay-update", { channel: overlayChannel, size: overlaySize }).catch(() => {});
+    if (overlayOn) emitTo("overlay", "overlay-update", { channel: overlayChannel, size: overlaySize, whispers: overlayWhispers }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [overlayOn, overlayPos, overlaySize]);
   // Push the current channel to the overlay whenever it changes.
   useEffect(() => {
-    if (overlayOn) emitTo("overlay", "overlay-update", { channel: overlayChannel, size: overlaySize }).catch(() => {});
+    if (overlayOn) emitTo("overlay", "overlay-update", { channel: overlayChannel, size: overlaySize, whispers: overlayWhispers }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [overlayChannel]);
+  }, [overlayChannel, overlayWhispersJson]);
 
   // Channel-cycle hotkeys: push saved bindings + listen for global press edges.
   useEffect(() => {

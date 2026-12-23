@@ -731,18 +731,17 @@ pub fn sg_voice_transmit_slot(app: AppHandle, slot: Option<u8>) -> Result<(), St
     Ok(())
 }
 
-/// Async worker: take or give up the commander status of my voice channel
-/// (my own id), or appoint or remove another member. The server's refusal
+/// Async worker: on `server_id`, take or give up the commander status of
+/// my voice channel (my own id), or appoint or remove another member (that
+/// needs no voice session of my own, only the right). The server's refusal
 /// comes back as its code (`not-in-voice`, `commander-taken`, `forbidden`).
 #[tauri::command]
-pub async fn sg_voice_commander(app: AppHandle, user_id: String, on: bool) -> Result<(), String> {
+pub async fn sg_voice_commander(app: AppHandle, server_id: String, user_id: String, on: bool) -> Result<(), String> {
     state(&app)?;
-    if !valid_id(&user_id) {
+    if !valid_id(&server_id) || !valid_id(&user_id) {
         return Err("invalid".into());
     }
-    let st = app_state(&app)?;
-    let Some((server, _)) = crate::funk::current(&st) else { return Err("not-in-voice".into()) };
-    mgr(&app).await?.voice_commander(&server, &user_id, on).await.map_err(|e| err_string(&e))
+    mgr(&app).await?.voice_commander(&server_id, &user_id, on).await.map_err(|e| err_string(&e))
 }
 
 /// Async worker: block or allow `user_id`'s direct whisper to me on
