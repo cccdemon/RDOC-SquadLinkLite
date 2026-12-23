@@ -971,6 +971,10 @@ export interface WhisperList {
   name: string;
   channels: string[];
   users: string[];
+  /** user id -> the member's fingerprint when it was chosen for this list.
+   *  The display name only helps choosing; who a list means is fixed by
+   *  this fingerprint. A list from before the pins has none for a user. */
+  pins: Record<string, string>;
   /** Key code of its talk key, or null. */
   key: string | null;
 }
@@ -999,7 +1003,14 @@ export function cleanWhisperList(raw: unknown): WhisperList | null {
   const users = cleanIds(r.users, LIST_USERS_MAX);
   if (!channels || !users) return null;
   const key = typeof r.key === "string" && r.key !== "" && r.key.length <= 64 ? r.key : null;
-  return { slot, name, channels, users, key };
+  const pins: Record<string, string> = {};
+  if (typeof r.pins === "object" && r.pins !== null && !Array.isArray(r.pins)) {
+    for (const id of users) {
+      const fp = (r.pins as Record<string, unknown>)[id];
+      if (typeof fp === "string" && fp !== "" && fp.length <= 64) pins[id] = fp;
+    }
+  }
+  return { slot, name, channels, users, pins, key };
 }
 
 /** The lists stored under `whisperListsKey`: malformed entries are dropped,
@@ -1510,4 +1521,31 @@ export function whisperMode(l: Pick<WhisperList, "channels" | "users">): Whisper
 /** What a list of `mode` keeps: persons or channels, never both. */
 export function modeEntries(mode: WhisperMode, channels: string[], users: string[]): { channels: string[]; users: string[] } {
   return mode === "room" ? { channels, users: [] } : { channels: [], users };
+}
+
+// ------------------------------------------------------ whisper list pins
+
+/** The pins a saved list carries: a person keeps the fingerprint it was
+ *  chosen with; a newly chosen one gets its current fingerprint (`current`
+ *  yields null while that is not known, then the person stays unpinned). */
+export function pinUsers(users: string[], old: Record<string, string>, current: (userId: string) => string | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const id of users) {
+    const fp = old[id] ?? current(id);
+    if (fp) out[id] = fp;
+  }
+  return out;
+}
+
+/** Persons of my lists that do not show the fingerprint they were chosen
+ *  with (or none at all right now): they get no whisper key. */
+export function pinMismatches(lists: Pick<WhisperList, "users" | "pins">[], current: (userId: string) => string | null): string[] {
+  const out = new Set<string>();
+  for (const l of lists) {
+    for (const id of l.users) {
+      const pin = l.pins[id];
+      if (pin !== undefined && current(id) !== pin) out.add(id);
+    }
+  }
+  return [...out].sort();
 }

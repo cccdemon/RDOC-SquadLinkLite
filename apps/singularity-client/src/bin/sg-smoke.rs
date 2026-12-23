@@ -44,8 +44,9 @@ commands:
                   --commander takes the commander status of the channel,
                   --appoint makes other members (already in voice) commanders,
                   --block / --unblock sets my block of that member's direct
-                  whisper. Members and channels named here are waited for up
-                  to 15 s. Prints {name,channel,udp,sent,heard,whispers,
+                  whisper. A member is named by display name or, when that
+                  is not unique, as fp:<fingerprint prefix>. Members and
+                  channels named here are waited for up to 15 s. Prints {name,channel,udp,sent,heard,whispers,
                   key_missing,targets,commander,left}: heard = frames played
                   per speaker name, whispers = who whispered to me and how,
                   targets = per slot everyone my whisper reached at some
@@ -218,9 +219,37 @@ const NAME_WAIT: Duration = Duration::from_secs(15);
 const SMOKE_SLOT: u8 = 1;
 const CIRCLE_SLOT: u8 = 9;
 
-async fn member_id(m: &Manager, name: &str) -> Result<String, Failure> {
-    let v = wait_view(m, NAME_WAIT, &format!("member {name:?}"), |v| v.snapshot.as_ref().is_some_and(|s| s.members.iter().any(|x| x.name == name))).await?;
-    Ok(snap(&v).members.iter().find(|x| x.name == name).map(|x| x.user_id.clone()).unwrap_or_default())
+/// The fingerprint of a snapshot member, as the app shows it.
+fn fingerprint_of(x: &singularity_protocol::Member) -> Option<String> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    Some(singularity_protocol::member_fingerprint(&b64.decode(&x.sign_pub).ok()?, &b64.decode(&x.kem_pub).ok()?))
+}
+
+/// Which members `who` selects. `fp:<hex>` selects by fingerprint (a
+/// prefix, spaces and case ignored); anything else is a display name.
+fn members_matching(s: &Snapshot, who: &str) -> Vec<String> {
+    match who.strip_prefix("fp:") {
+        Some(hex) => {
+            let want: String = hex.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
+            s.members.iter().filter(|x| !want.is_empty() && fingerprint_of(x).is_some_and(|f| f.replace(' ', "").starts_with(&want))).map(|x| x.user_id.clone()).collect()
+        }
+        None => s.members.iter().filter(|x| x.name == who).map(|x| x.user_id.clone()).collect(),
+    }
+}
+
+/// A display name does not identify a member: two members may carry the
+/// same one. A selector that matches more than one member is refused, with
+/// the fingerprints to choose from.
+async fn member_id(m: &Manager, who: &str) -> Result<String, Failure> {
+    let v = wait_view(m, NAME_WAIT, &format!("member {who:?}"), |v| v.snapshot.as_ref().is_some_and(|s| !members_matching(s, who).is_empty())).await?;
+    let s = snap(&v);
+    let ids = members_matching(s, who);
+    if ids.len() > 1 {
+        let fps: Vec<String> = s.members.iter().filter(|x| ids.contains(&x.user_id)).map(|x| fingerprint_of(x).unwrap_or_else(|| "?".into())).collect();
+        return Err(Failure::Run(format!("{who:?} matches {} members; select one with fp:<fingerprint> ({})", ids.len(), fps.join(" | "))));
+    }
+    Ok(ids.into_iter().next().unwrap_or_default())
 }
 
 async fn voice_channel_id(m: &Manager, name: &str) -> Result<String, Failure> {

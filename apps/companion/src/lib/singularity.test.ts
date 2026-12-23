@@ -935,7 +935,7 @@ describe("final review (C items)", () => {
 // ------------------------------------------------------------------ whispers
 
 const wl = (slot: number, name: string, channels: string[] = [], users: string[] = [], key: string | null = null): WhisperList => ({
-  slot, name, channels, users, key,
+  slot, name, channels, users, pins: {}, key,
 });
 
 describe("whisper lists", () => {
@@ -1267,5 +1267,28 @@ describe("whisper modes", () => {
   it("a mode keeps its own kind of entry only", () => {
     expect(_modeEntries("group", ["c"], ["u"])).toEqual({ channels: [], users: ["u"] });
     expect(_modeEntries("room", ["c"], ["u"])).toEqual({ channels: ["c"], users: [] });
+  });
+});
+
+import { pinMismatches as _pinMismatches, pinUsers as _pinUsers } from "./singularity";
+
+describe("whisper list pins", () => {
+  const cur = (m: Record<string, string>) => (id: string) => m[id] ?? null;
+  it("a chosen person keeps its first fingerprint, a new one gets the current", () => {
+    expect(_pinUsers(["a", "b", "c"], { a: "OLD" }, cur({ a: "NEW", b: "B1" }))).toEqual({ a: "OLD", b: "B1" });
+  });
+  it("a person removed from the list loses its pin", () => {
+    expect(_pinUsers(["b"], { a: "A1", b: "B1" }, cur({}))).toEqual({ b: "B1" });
+  });
+  it("a pinned person with another or no fingerprint is a mismatch; an unpinned one is not", () => {
+    const lists: { users: string[]; pins: Record<string, string> }[] = [
+      { users: ["a", "b", "c"], pins: { a: "A1", b: "B1" } },
+      { users: ["d"], pins: { d: "D1" } },
+    ];
+    expect(_pinMismatches(lists, cur({ a: "A1", b: "B2", c: "C9" }))).toEqual(["b", "d"]);
+  });
+  it("stored pins survive cleaning only for listed users", () => {
+    expect(cleanWhisperList({ slot: 1, name: "x", channels: [], users: ["a"], pins: { a: "A1", z: "Z1", b: 3 } })?.pins).toEqual({ a: "A1" });
+    expect(cleanWhisperList({ slot: 1, name: "x", channels: [], users: ["a"] })?.pins).toEqual({});
   });
 });
