@@ -279,3 +279,4 @@
 .sg-wl-rcpt { margin-top: 10px; font-size: 12px; }
 .sg-wl-rcpt summary { cursor: pointer; color: var(--dim); }
 .sg-wl-r { margin-top: 4px; }
+.sg-cmd { color: var(--copper); margin-left: 4px; font-size: 11px; }

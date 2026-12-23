@@ -50,3 +50,20 @@ export function overlayPosition(mon: MonitorLike, pos: OverlayPos, size: Overlay
   const [x, y] = map[pos];
   return { x: Math.round(x), y: Math.round(y) };
 }
+
+/** What the main window sends the overlay. `whispers`: one ready-made line
+ *  per person whispering to me right now (server voice), e.g. "◂ Anna · direkt". */
+export interface OverlayUpdate {
+  channel: string;
+  size: OverlaySize;
+  whispers: string[];
+}
+
+/** The one line the overlay pill shows: while somebody whispers to me, that
+ *  takes the place of the channel name (the first line, and how many more);
+ *  otherwise the channel. `whisper` switches the pill to its bright state. */
+export function overlayText(channel: string, whispers: string[]): { text: string; whisper: boolean } {
+  if (whispers.length === 0) return { text: channel || "—", whisper: false };
+  const more = whispers.length - 1;
+  return { text: more > 0 ? `${whispers[0]} +${more}` : whispers[0], whisper: true };
+}

@@ -1,10 +1,12 @@
 // Member list of a server: one bordered row per member with a presence lamp,
 // the name, a role tag for owners and the identity fingerprint (the same one
 // the member saw when joining, so two people can compare it out of band).
-// Members standing in a voice channel carry its name.
+// Members standing in a voice channel carry its name. A right click on
+// anyone but myself offers to block or allow that member's direct whisper.
 
 import { useEffect, useRef, useState } from "react";
-import { fingerprintOf, type Member, type Snapshot } from "../lib/singularity";
+import { blockItem, fingerprintOf, type Member, type Snapshot } from "../lib/singularity";
+import { Menu, type MenuItem } from "./common";
 
 const NO_FP = "—";
 
@@ -44,8 +46,10 @@ function useFingerprints(members: Member[]): Map<string, string> {
   return cache.current;
 }
 
-export function MemberList({ snapshot, me }: { snapshot: Snapshot; me: string }) {
+export function MemberList({ snapshot, me, onBlock }: { snapshot: Snapshot; me: string; onBlock(userId: string, on: boolean): void }) {
   const fps = useFingerprints(snapshot.members);
+  const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[]; label: string } | null>(null);
+  const blocks = snapshot.whisper_blocks;
   const members = [...snapshot.members].sort(
     (a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name) || (a.user_id < b.user_id ? -1 : 1),
   );
@@ -62,7 +66,16 @@ export function MemberList({ snapshot, me }: { snapshot: Snapshot; me: string })
         Mitglieder <span className="sg-dim">{online} online · {members.length} gesamt</span>
       </div>
       {members.map((m) => (
-        <div key={m.user_id} className={`peer sg-member${m.online ? "" : " off"}`}>
+        <div
+          key={m.user_id}
+          className={`peer sg-member${m.online ? "" : " off"}`}
+          onContextMenu={(e) => {
+            const b = blockItem(blocks, me, m.user_id);
+            if (!b) return;
+            e.preventDefault();
+            setMenu({ at: { x: e.clientX, y: e.clientY }, label: m.name, items: [{ label: b.label, onSelect: () => onBlock(m.user_id, b.on) }] });
+          }}
+        >
           <span className={`talk${m.online ? " on" : ""}`} title={m.online ? "Online" : "Offline"} aria-label={m.online ? "Online" : "Offline"} />
           <span className="pname sg-mname">
             <bdi>{m.name}</bdi>
@@ -74,9 +87,11 @@ export function MemberList({ snapshot, me }: { snapshot: Snapshot; me: string })
             </span>
           )}
           {m.roles.includes("owner") && <span className="badge sg-role">BESITZER</span>}
+          {blocks.includes(m.user_id) && <span className="badge sg-vc">FLÜSTERN BLOCKIERT</span>}
           <span className="sg-mfp">{fps.get(keyOf(m)) || "…"}</span>
         </div>
       ))}
+      {menu && <Menu at={menu.at} items={menu.items} label={menu.label} onClose={() => setMenu(null)} />}
     </div>
   );
 }

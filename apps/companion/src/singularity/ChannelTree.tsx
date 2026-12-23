@@ -15,7 +15,9 @@
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
   UNLISTED_TAG,
+  blockItem,
   channelOccupants,
+  commanderItems,
   dropTarget,
   encryptionItem,
   kindLabel,
@@ -74,6 +76,11 @@ export function ChannelTree(props: {
   me: string;
   /** Per-person volume in my voice channel, percent 0..=200. */
   onPeerVolume(userId: string, percent: number): void;
+  /** Take / give up / appoint / remove the commander status. Rejects with
+   *  the server's code. */
+  onCommander(userId: string, on: boolean): Promise<void>;
+  /** Block or allow a member's direct whisper to me. */
+  onBlock(userId: string, on: boolean): Promise<void>;
   request: Request;
 }) {
   const { tree, canManage, perms, selected, request, funk } = props;
@@ -429,21 +436,32 @@ export function ChannelTree(props: {
                       const keyMissing = mf !== null && userId in mf.keyMissing;
                       const unlisted = mf !== null && state === null && props.unlisted.includes(userId);
                       const label = member ? member.name : shortId(userId);
-                      const vol =
-                        mf !== null && userId !== props.me
-                          ? (): MenuItem[] => [
-                              {
-                                label: "Lautstärke…",
-                                onSelect: () => setDialog({ k: "volume", serverId: mf.serverId, userId, name: label }),
-                              },
-                            ]
-                          : null;
+                      // What applies to this person: volume (my channel only),
+                      // the commander entries my rights allow, and blocking
+                      // its direct whisper.
+                      const blocks = props.snapshot?.whisper_blocks ?? [];
+                      const personItems = (): MenuItem[] => {
+                        const items: MenuItem[] = [];
+                        if (mf !== null && userId !== props.me) {
+                          items.push({ label: "Lautstärke…", onSelect: () => setDialog({ k: "volume", serverId: mf.serverId, userId, name: label }) });
+                        }
+                        if (props.snapshot) {
+                          for (const c of commanderItems(perms, props.me, userId, props.snapshot)) {
+                            items.push({ label: c.label, onSelect: () => void props.onCommander(c.userId, c.on).catch((e) => setErr(asCode(e))) });
+                          }
+                        }
+                        const b = blockItem(blocks, props.me, userId);
+                        if (b) items.push({ label: b.label, onSelect: () => void props.onBlock(userId, b.on).catch((e) => setErr(asCode(e))) });
+                        return items;
+                      };
+                      const vol = personItems().length > 0 ? personItems : null;
+                      const blocked = blocks.includes(userId);
                       return (
                         <li
                           key={userId}
                           className={`sg-occ${speaking ? " spk" : ""}`}
                           onContextMenu={(e) => {
-                            // My own line and other channels' lines fall through to the row menu.
+                            // A line nothing applies to falls through to the row menu.
                             if (!vol) return;
                             e.stopPropagation();
                             onContext(e, vol, label);
@@ -459,11 +477,17 @@ export function ChannelTree(props: {
                               {shortId(userId)}
                             </span>
                           )}
+                          {state?.commander && (
+                            <span className="sg-cmd" title="Commander" aria-label="Commander">
+                              ◆
+                            </span>
+                          )}
                           {speaking && (
                             <span className="sg-spk" title="spricht" aria-label="spricht">
                               ◉
                             </span>
                           )}
+                          {blocked && <span className="sg-occtag">Flüstern blockiert</span>}
                           {occupantTags(state, keyMissing, unlisted).map((tag) => (
                             <span key={tag} className={`sg-occtag${tag === "Schlüssel fehlt" || tag === UNLISTED_TAG ? " bad" : ""}`}>
                               {tag}

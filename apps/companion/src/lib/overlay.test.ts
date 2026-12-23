@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { OVERLAY_DIMS, OVERLAY_MARGIN, OVERLAY_POSITIONS, overlayPosition } from "./overlay";
+import { OVERLAY_DIMS, OVERLAY_MARGIN, OVERLAY_POSITIONS, overlayPosition, overlayText } from "./overlay";
 
 const FHD = { size: { width: 1920, height: 1080 }, position: { x: 0, y: 0 }, scaleFactor: 1 };
 
@@ -52,5 +52,19 @@ describe("overlay tables", () => {
   it("lists all six anchors exactly once with German titles", () => {
     expect(OVERLAY_POSITIONS.map((p) => p.key)).toEqual(["tl", "tc", "tr", "bl", "bc", "br"]);
     for (const p of OVERLAY_POSITIONS) expect(p.title).toMatch(/^(oben|unten) (links|mitte|rechts)$/);
+  });
+});
+
+describe("overlayText", () => {
+  it("shows the channel while nobody whispers", () => {
+    expect(overlayText("Brücke", [])).toEqual({ text: "Brücke", whisper: false });
+    expect(overlayText("", [])).toEqual({ text: "—", whisper: false });
+  });
+  it("a whisper takes the place of the channel name", () => {
+    expect(overlayText("Brücke", ["◂ Anna · direkt"])).toEqual({ text: "◂ Anna · direkt", whisper: true });
+    expect(overlayText("Brücke", ["◂ Anna · Durchsage", "◂ Bert · Führungskreis", "◂ Cem · direkt"])).toEqual({
+      text: "◂ Anna · Durchsage +2",
+      whisper: true,
+    });
   });
 });
