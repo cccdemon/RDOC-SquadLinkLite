@@ -357,6 +357,9 @@ selection and mic gain versus a webview-based client).
     languages** (EN/DE/IT/ES/FR; `?lang=` > `Accept-Language` > English).
     ~1.5k lines, second only to `main.rs` — adding one page string means
     adding five `match` arms, not one.
+    The home page also carries a dated status table and the target picture
+    (`road_text`, states in `ROAD_STATE`): update both when a part is
+    released, rolled out to the test server, or newly planned.
   - `assets/` — brand assets compiled into the binary (`include_str!`/
     `include_bytes!`) and served at `/assets/logo.svg` + `/assets/og-image.png`,
     so a deploy needs no files copied onto the host. `og-image.png` is rendered
@@ -370,10 +373,9 @@ selection and mic gain versus a webview-based client).
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
   `SINGULARITY_PROTOCOL_VERSION` (4 on branch `feat/singularity-fluestern`
-  since part 4a began on 2026-12-23, **3 on the test server LXC 115**, 2 on
-  `main`: an app built from the branch head does not connect to LXC 115
-  until that is rolled out; the last protocol-3 app build is
-  `test-build/0.4.0-fluestern-661084e`), matched exactly via
+  and, since 2026-12-23, on the test server LXC 115; 2 on `main`. App
+  builds named `0.4.0-fluestern-*` in `test-build/` speak protocol 3 and no
+  longer connect there), matched exactly via
   `Hello { proto }` and independent of the mesh `PROTOCOL_VERSION` in
   `crates/protocol` — bumping one never implies the other. Same no-shims rule:
   no `#[serde(default)]` on wire types.
