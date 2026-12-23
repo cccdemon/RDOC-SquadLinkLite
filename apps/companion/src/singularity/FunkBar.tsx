@@ -179,16 +179,16 @@ export function FunkBar(props: {
                 disabled={holdOff}
                 audio={audio}
               />
-              <button type="button" className="sg-link" aria-label="Taste für den Führungskreis" title="Taste" onClick={props.onEditCommandKey}>
-                …
+              <button type="button" className="sg-link" aria-label="Taste für den Führungskreis" title="Taste für den Führungskreis" onClick={props.onEditCommandKey}>
+                Taste
               </button>
             </span>
           )}
           {props.lists.map((l) => (
             <span key={l.slot} className="sg-holdgroup">
               <HoldButton label={l.name} slot={l.slot} count={targetCount(funk, l.slot)} sending={sendingTo(l.slot)} disabled={holdOff} audio={audio} />
-              <button type="button" className="sg-link" aria-label={`Liste ${l.name} bearbeiten`} title="Bearbeiten" onClick={() => props.onEditList(l.slot)}>
-                …
+              <button type="button" className="sg-link" aria-label={`Liste ${l.name} bearbeiten`} title="Liste bearbeiten oder löschen" onClick={() => props.onEditList(l.slot)}>
+                Bearbeiten
               </button>
             </span>
           ))}

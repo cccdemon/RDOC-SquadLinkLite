@@ -356,6 +356,8 @@ export function ServerShell(props: {
   }, [funkServer]);
   const [cmdKey, setCmdKeyState] = useState<string | null>(readCmdKey);
   const [editingCmdKey, setEditingCmdKey] = useState(false);
+  // Settings: the list whose "Löschen" was pressed once (second press deletes).
+  const [deleteAsk, setDeleteAsk] = useState<number | null>(null);
   const setCmdKey = (code: string | null) => {
     setCmdKeyState(code);
     try {
@@ -635,6 +637,21 @@ export function ServerShell(props: {
                       }}
                     >
                       Bearbeiten
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onBlur={() => setDeleteAsk(null)}
+                      onClick={() => {
+                        if (deleteAsk !== l.slot) {
+                          setDeleteAsk(l.slot);
+                          return;
+                        }
+                        setDeleteAsk(null);
+                        saveLists(lists.filter((x) => x.slot !== l.slot));
+                      }}
+                    >
+                      {deleteAsk === l.slot ? "Wirklich löschen?" : "Löschen"}
                     </button>
                   </div>
                 ))}
