@@ -26,8 +26,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::Serialize;
 use singularity_protocol::{
-    clean_name, is_terminal, login_payload, register_payload, ClientFrame, ClientMsg, ServerMsg, Snapshot, ERR_LEFT, ERR_NOT_FOUND,
-    ERR_TOO_MANY_ATTEMPTS,
+    clean_name, is_terminal, login_payload, register_payload, ClientFrame, ClientMsg, ServerMsg, Snapshot, ERR_COMMANDER_TAKEN, ERR_LEFT,
+    ERR_LIMIT, ERR_NOT_FOUND, ERR_TOO_MANY_ATTEMPTS,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -254,8 +254,22 @@ enum Cmd {
     VoiceJoin { channel_id: String, io: VoiceIo, reply: JoinReply },
     VoiceLeave { reply: oneshot::Sender<Result<(), SgError>> },
     VoiceSetState { muted: bool, deafened: bool, reply: oneshot::Sender<Result<(), SgError>> },
+    VoiceSetLists { lists: Vec<WhisperList>, reply: oneshot::Sender<Result<(), SgError>> },
     Stop,
 }
+
+/// One whisper list of the voice session: slot 1..=8, the channels and the
+/// persons it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhisperList {
+    pub slot: u8,
+    pub channels: Vec<String>,
+    pub users: Vec<String>,
+}
+
+/// A server answers a list change it rate-limited: the newest list of that
+/// slot is sent once more this long after.
+const LIST_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// What the manager and the server's task share.
 struct Shared {
@@ -991,9 +1005,16 @@ impl Manager {
                 | ClientMsg::VoiceSetState { .. }
                 | ClientMsg::VoiceKeys { .. }
                 | ClientMsg::VoiceKeyRequest { .. }
+                | ClientMsg::VoiceTargetSet { .. }
+                | ClientMsg::VoiceCommander { .. }
+                | ClientMsg::SetWhisperBlock { .. }
         ) {
             return Err(other("not allowed"));
         }
+        self.send_request(server_id, msg).await
+    }
+
+    async fn send_request(&self, server_id: &str, msg: ClientMsg) -> Result<ServerMsg, SgError> {
         let tx = self.sender(server_id)?;
         let (reply, rx) = oneshot::channel();
         let call = async {
@@ -1071,6 +1092,47 @@ impl Manager {
             rx.await.unwrap_or(Err(SgError::Offline))
         };
         tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))
+    }
+
+    /// Replaces all whisper lists of the voice session on `server_id`: a
+    /// slot (1..=8) that is not named is deleted. Only the slots that
+    /// changed are sent (the server limits list changes), and the lists are
+    /// kept for the session: announced again after a reconnect, and taken
+    /// over while it is interrupted. What each list reaches arrives as
+    /// `VoiceEvent::Target`. `NotInVoice` without a session, `VoiceBusy` if
+    /// it is on another server.
+    pub async fn voice_set_lists(&self, server_id: &str, lists: Vec<WhisperList>) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        match lock(&self.inner.voice).as_ref() {
+            None => return Err(SgError::NotInVoice),
+            Some((s, _)) if s != server_id => return Err(SgError::VoiceBusy),
+            Some(_) => {}
+        }
+        let tx = self.sender(server_id)?;
+        let (reply, rx) = oneshot::channel();
+        let call = async {
+            tx.send(Cmd::VoiceSetLists { lists, reply }).await.map_err(|_| SgError::Offline)?;
+            rx.await.unwrap_or(Err(SgError::Offline))
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))
+    }
+
+    /// Takes or gives up the commander status of my voice channel (my own
+    /// id), or appoints or removes another member (needs
+    /// `MANAGE_COMMANDERS`). The server's refusal comes back as
+    /// `SgError::Server` (`not-in-voice`, `commander-taken`, `forbidden`).
+    /// Who is commander is in the snapshot's voice states.
+    pub async fn voice_commander(&self, server_id: &str, user_id: &str, on: bool) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        self.send_request(server_id, ClientMsg::VoiceCommander { user_id: user_id.to_string(), on }).await.map(|_| ())
+    }
+
+    /// Blocks or allows the direct whisper of `user_id` to me. Stored by
+    /// the server (`Snapshot.whisper_blocks`) and applied to the running
+    /// voice session at once.
+    pub async fn whisper_block(&self, server_id: &str, user_id: &str, on: bool) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        self.send_request(server_id, ClientMsg::SetWhisperBlock { user_id: user_id.to_string(), on }).await.map(|_| ())
     }
 
     /// (server_id, channel_id) of the voice session, from a successful join
@@ -1534,7 +1596,49 @@ enum Voice {
     Active(Box<ActiveVoice>),
     /// The connection dropped: joined again after the next login. `mode`
     /// is the last mode reported for the session.
-    Interrupted { channel_id: String, io: VoiceIo, state: VoiceState, mode: Option<bool> },
+    Interrupted { channel_id: String, io: VoiceIo, state: VoiceState, mode: Option<bool>, whisper: WhisperMemo },
+}
+
+/// What a voice session keeps across a reconnect about whispering.
+#[derive(Default)]
+struct WhisperMemo {
+    /// The lists as last set, by slot: (channels, persons).
+    lists: BTreeMap<u8, (Vec<String>, Vec<String>)>,
+    /// The server showed me as my channel's commander.
+    commander: bool,
+}
+
+impl WhisperMemo {
+    /// Takes over `lists` and tells `driver` every slot that changed.
+    /// `Err` (nothing changed) for a slot outside 1..=8 or named twice.
+    fn set(&mut self, lists: Vec<WhisperList>, driver: Option<&mut VoiceDriver>) -> Result<Vec<u8>, SgError> {
+        let mut new = BTreeMap::new();
+        for l in lists {
+            if !(1..=8).contains(&l.slot) || new.contains_key(&l.slot) {
+                return Err(other("invalid whisper lists"));
+            }
+            if !l.channels.is_empty() || !l.users.is_empty() {
+                new.insert(l.slot, (l.channels, l.users));
+            }
+        }
+        let changed: Vec<u8> = (1..=8u8).filter(|s| self.lists.get(s) != new.get(s)).collect();
+        if let Some(driver) = driver {
+            for slot in &changed {
+                let (channels, users) = new.get(slot).cloned().unwrap_or_default();
+                driver.set_list(*slot, channels, users);
+            }
+        }
+        self.lists = new;
+        Ok(changed)
+    }
+
+    /// Hands a new session's driver every list (it announces them once the
+    /// server accepted the join).
+    fn brief(&self, driver: &mut VoiceDriver) {
+        for (slot, (channels, users)) in &self.lists {
+            driver.set_list(*slot, channels.clone(), users.clone());
+        }
+    }
 }
 
 struct ActiveVoice {
@@ -1551,6 +1655,7 @@ struct ActiveVoice {
     /// `ModeChanged`), kept across a rejoin: a rejoin in the other mode is
     /// announced.
     mode: Option<bool>,
+    whisper: WhisperMemo,
 }
 
 /// Messages that concern only a voice session: never shown to the UI
@@ -1630,14 +1735,14 @@ fn end_voice(voice: &mut Voice, shared: &Shared, reason: &str) {
 fn interrupt_voice(voice: &mut Voice, shared: &Shared) {
     match std::mem::take(voice) {
         Voice::Active(a) => {
-            let ActiveVoice { driver, channel_id, join, state, mode, .. } = *a;
+            let ActiveVoice { driver, channel_id, join, state, mode, whisper, .. } = *a;
             match join {
                 Some((_, Some(reply))) => {
                     let _ = reply.send(Err(SgError::Offline));
                 }
-                Some((_, None)) => *voice = Voice::Interrupted { channel_id, io: driver.into_io(), state, mode },
+                Some((_, None)) => *voice = Voice::Interrupted { channel_id, io: driver.into_io(), state, mode, whisper },
                 None => {
-                    *voice = Voice::Interrupted { channel_id, io: driver.into_io(), state, mode };
+                    *voice = Voice::Interrupted { channel_id, io: driver.into_io(), state, mode, whisper };
                     shared.emit_voice(VoiceEvent::Interrupted);
                 }
             }
@@ -1742,6 +1847,15 @@ fn voice_message(msg: &ServerMsg, voice: &mut Voice, shared: &Shared, outbox: &m
                 return true;
             }
             brief_voice(&mut a.driver, shared);
+            // An automatic rejoin (the connection had dropped) of someone
+            // the server showed as commander: one attempt to take the
+            // status again. The server's `VoiceState` says how it ended.
+            if matches!(a.join, Some((_, None))) && std::mem::take(&mut a.whisper.commander) {
+                let me = lock(&shared.view).snapshot.as_ref().map(|s| s.me.clone());
+                if let Some(me) = me {
+                    outbox.push(ClientMsg::VoiceCommander { user_id: me, on: true });
+                }
+            }
             // Before the caller's `Ok`: it may use the session at once.
             shared.set_voice(&a.channel_id);
             if let Some((_, Some(reply))) = a.join.take() {
@@ -1830,7 +1944,16 @@ fn idle_cmd(c: Option<Cmd>, voice: &mut Voice, shared: &Shared) -> bool {
             let _ = reply.send(r);
             true
         }
-        Some(Cmd::VoiceJoin { reply, .. }) => {
+        Some(Cmd::VoiceSetLists { lists, reply }) => {
+            // An interrupted session takes them over into the rejoin.
+            let r = match voice {
+                Voice::Interrupted { whisper, .. } => whisper.set(lists, None).map(|_| ()),
+                _ => Err(SgError::Offline),
+            };
+            let _ = reply.send(r);
+            true
+        }
+                Some(Cmd::VoiceJoin { reply, .. }) => {
             let _ = reply.send(Err(SgError::Offline));
             true
         }
@@ -2013,10 +2136,22 @@ async fn run_conn(entry: &ServerEntry, first: Option<(Socket, Snapshot)>, rx: &m
     }
 }
 
+/// Sleeps until the earliest of the instants; forever if there is none.
+async fn sleep_until_first(at: &BTreeMap<u8, Instant>) {
+    match at.values().min() {
+        Some(t) => tokio::time::sleep_until(*t).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The ID of the request a reply answers, if it is a reply.
 fn reply_req(m: &ServerMsg) -> Option<u32> {
     match m {
-        ServerMsg::Ok { req } | ServerMsg::InviteCreated { req, .. } | ServerMsg::Invites { req, .. } | ServerMsg::Pong { req } => Some(*req),
+        ServerMsg::Ok { req }
+        | ServerMsg::InviteCreated { req, .. }
+        | ServerMsg::Invites { req, .. }
+        | ServerMsg::Pong { req }
+        | ServerMsg::WhisperBlock { req, .. } => Some(*req),
         ServerMsg::Error { req, .. } => *req,
         _ => None,
     }
@@ -2031,6 +2166,14 @@ fn next_req(req: &mut u32) -> u32 {
 async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shared, entry: &ServerEntry, voice: &mut Voice) -> End {
     let mut req: u32 = 0;
     let mut waiters: HashMap<u32, Waiter> = HashMap::new();
+    // `VoiceTargetSet` requests of the voice session that wait for their
+    // answer (request id -> slot), the slots to send once more after a
+    // `limit` answer, and the slots that had their one retry.
+    let mut list_reqs: HashMap<u32, u8> = HashMap::new();
+    let mut list_retry: BTreeMap<u8, Instant> = BTreeMap::new();
+    let mut list_retried: HashSet<u8> = HashSet::new();
+    // The `VoiceCommander` that tries to take the status again after a rejoin.
+    let mut restore_req: Option<u32> = None;
     let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
     let mut last_rx = Instant::now();
     #[cfg(test)]
@@ -2046,7 +2189,7 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
     // a fresh session (new sid and keys).
     let mut end = None;
     let mut outbox: Vec<ClientMsg> = Vec::new();
-    if let Voice::Interrupted { channel_id, io, state, mode } = std::mem::take(voice) {
+    if let Voice::Interrupted { channel_id, io, state, mode, whisper } = std::mem::take(voice) {
         match start_voice(shared, entry, &channel_id, io) {
             Err((e, _)) => {
                 let reason = match e {
@@ -2055,9 +2198,11 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                 };
                 shared.emit_voice(VoiceEvent::Left { reason });
             }
-            Ok((driver, join)) => {
+            Ok((mut driver, join)) => {
                 let r = next_req(&mut req);
-                *voice = Voice::Active(Box::new(ActiveVoice { driver, channel_id, join: Some((r, None)), hold: None, state, mode }));
+                // The new session announces the lists again once it is joined.
+                whisper.brief(&mut driver);
+                *voice = Voice::Active(Box::new(ActiveVoice { driver, channel_id, join: Some((r, None)), hold: None, state, mode, whisper }));
                 if sock.send(&ClientFrame { req: r, msg: join }).await.is_err() {
                     end = Some(End::Dropped);
                 }
@@ -2079,10 +2224,47 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                     Ok(Incoming::Msg(msg)) => {
                         let msg = *msg;
                         last_rx = Instant::now();
+                        // Answers to what the voice session sent on its own.
+                        match &msg {
+                            ServerMsg::Error { req: Some(r), code, .. } if list_reqs.contains_key(r) => {
+                                if let Some(slot) = list_reqs.remove(r) {
+                                    if code == ERR_LIMIT && list_retried.insert(slot) {
+                                        list_retry.insert(slot, Instant::now() + LIST_RETRY_AFTER);
+                                    }
+                                }
+                                continue;
+                            }
+                            ServerMsg::VoiceTarget { req: Some(r), slot, .. } => {
+                                list_reqs.remove(r);
+                                list_retried.remove(slot);
+                            }
+                            ServerMsg::Error { req: Some(r), code, .. } if restore_req == Some(*r) => {
+                                restore_req = None;
+                                shared.emit_voice(VoiceEvent::CommanderLost { taken: code == ERR_COMMANDER_TAKEN });
+                                continue;
+                            }
+                            ServerMsg::Ok { req: r } if restore_req == Some(*r) => {
+                                restore_req = None;
+                                continue;
+                            }
+                            // What the server shows for me is what a rejoin restores.
+                            ServerMsg::VoiceState { user_id, state } if *user_id == entry.user_id => {
+                                if let Voice::Active(a) = voice {
+                                    if a.join.is_none() {
+                                        a.whisper.commander = state.as_ref().is_some_and(|s| s.commander);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                         let consumed = voice_message(&msg, voice, shared, &mut outbox);
                         let mut sent = true;
                         for m in outbox.drain(..) {
-                            sent &= sock.send(&ClientFrame { req: next_req(&mut req), msg: m }).await.is_ok();
+                            let r = next_req(&mut req);
+                            if matches!(m, ClientMsg::VoiceCommander { .. }) {
+                                restore_req = Some(r);
+                            }
+                            sent &= sock.send(&ClientFrame { req: r, msg: m }).await.is_ok();
                         }
                         if !sent {
                             break End::Dropped;
@@ -2103,7 +2285,13 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                 },
                 out = voice_next(voice) => {
                     let sent = match out {
-                        DriverOut::Send(msg) => sock.send(&ClientFrame { req: next_req(&mut req), msg }).await.is_ok(),
+                        DriverOut::Send(msg) => {
+                            let r = next_req(&mut req);
+                            if let ClientMsg::VoiceTargetSet { slot, .. } = &msg {
+                                list_reqs.insert(r, *slot);
+                            }
+                            sock.send(&ClientFrame { req: r, msg }).await.is_ok()
+                        }
                         DriverOut::SendBody(body) => sock.send_voice(&body).await.is_ok(),
                         DriverOut::Event(ev) => {
                             if !matches!(ev, VoiceEvent::Left { .. }) {
@@ -2133,6 +2321,18 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                                 Voice::Active(_) => sock.send(&ClientFrame { req: next_req(&mut req), msg: ClientMsg::VoiceLeave }).await.is_ok(),
                                 _ => true,
                             };
+                            // The lists are the user's and go along into the
+                            // next channel of this server; the commander
+                            // status ends with the channel.
+                            let lists = match voice {
+                                Voice::Active(a) => std::mem::take(&mut a.whisper.lists),
+                                Voice::Interrupted { whisper, .. } => std::mem::take(&mut whisper.lists),
+                                Voice::None => BTreeMap::new(),
+                            };
+                            let whisper = WhisperMemo { lists, commander: false };
+                            list_reqs.clear();
+                            list_retry.clear();
+                            list_retried.clear();
                             end_voice(voice, shared, VOICE_LEFT);
                             if !left_ok {
                                 let _ = reply.send(Err(SgError::Offline));
@@ -2142,7 +2342,8 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                                 Err((e, _)) => {
                                     let _ = reply.send(Err(e));
                                 }
-                                Ok((driver, join)) => {
+                                Ok((mut driver, join)) => {
+                                    whisper.brief(&mut driver);
                                     let r = next_req(&mut req);
                                     if sock.send(&ClientFrame { req: r, msg: join }).await.is_err() {
                                         let _ = reply.send(Err(SgError::Offline));
@@ -2155,6 +2356,7 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                                         hold: None,
                                         state: (false, false),
                                         mode: None,
+                                        whisper,
                                     }));
                                 }
                             }
@@ -2170,6 +2372,25 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                             if !ok {
                                 break End::Dropped;
                             }
+                            continue;
+                        }
+                        Some(Cmd::VoiceSetLists { lists, reply }) => {
+                            let res = match voice {
+                                Voice::Active(a) => {
+                                    let ActiveVoice { whisper, driver, .. } = &mut **a;
+                                    whisper.set(lists, Some(driver))
+                                }
+                                // Announced by the session that joins again.
+                                Voice::Interrupted { whisper, .. } => whisper.set(lists, None),
+                                Voice::None => Err(SgError::NotInVoice),
+                            };
+                            // A new spec is a new attempt: it may be retried once again.
+                            let _ = reply.send(res.map(|changed| {
+                                for slot in changed {
+                                    list_retried.remove(&slot);
+                                    list_retry.remove(&slot);
+                                }
+                            }));
                             continue;
                         }
                         Some(Cmd::VoiceSetState { muted, deafened, reply }) => match voice {
@@ -2192,6 +2413,18 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                         break End::Dropped;
                     }
                     waiters.insert(r, waiter);
+                },
+                // A list change the server rate-limited: its newest spec once more.
+                _ = sleep_until_first(&list_retry) => {
+                    let now = Instant::now();
+                    let due: Vec<u8> = list_retry.iter().filter(|(_, at)| **at <= now).map(|(s, _)| *s).collect();
+                    for slot in due {
+                        list_retry.remove(&slot);
+                        if let Voice::Active(a) = voice {
+                            let (channels, users) = a.whisper.lists.get(&slot).cloned().unwrap_or_default();
+                            a.driver.set_list(slot, channels, users);
+                        }
+                    }
                 },
                 _ = ping.tick() => {
                     if last_rx.elapsed() > PING_EVERY * 3 {
@@ -2237,6 +2470,10 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
 
 /// Handles one frame on an authenticated socket; `Some` ends the connection.
 fn on_message(msg: ServerMsg, waiters: &mut HashMap<u32, Waiter>, shared: &Shared) -> Option<End> {
+    // The answer to my own block change is also the change itself.
+    if matches!(msg, ServerMsg::WhisperBlock { .. }) {
+        shared.apply(msg.clone());
+    }
     if let Some(r) = reply_req(&msg) {
         let closing = match &msg {
             ServerMsg::Error { code, .. } if is_terminal(code) => Some(code.clone()),
@@ -4047,7 +4284,7 @@ mod tests {
             index: 1,
         };
         let joined = ServerMsg::VoiceJoined { req: 5, channel_id: "ch".into(), session, peers: vec![], secret: None };
-        let voice = Voice::Active(Box::new(ActiveVoice { driver, channel_id: "ch".into(), join: Some((5, caller)), hold: None, state, mode: None }));
+        let voice = Voice::Active(Box::new(ActiveVoice { driver, channel_id: "ch".into(), join: Some((5, caller)), hold: None, state, mode: None, whisper: WhisperMemo::default() }));
         (voice, joined)
     }
 
@@ -4175,7 +4412,7 @@ mod tests {
         let secret = singularity_protocol::VoiceSecretInfo { epoch: 1, secret: B64.encode([3u8; 32]) };
         let joined = ServerMsg::VoiceJoined { req: 5, channel_id: "ch".into(), session, peers: vec![], secret: Some(secret) };
         let (reply, mut res) = oneshot::channel();
-        let mut voice = Voice::Active(Box::new(ActiveVoice { driver, channel_id: "ch".into(), join: Some((5, Some(reply))), hold: None, state: (false, false), mode: None }));
+        let mut voice = Voice::Active(Box::new(ActiveVoice { driver, channel_id: "ch".into(), join: Some((5, Some(reply))), hold: None, state: (false, false), mode: None, whisper: WhisperMemo::default() }));
         let mut outbox = Vec::new();
         assert!(voice_message(&joined, &mut voice, &shared, &mut outbox));
         assert!(matches!(voice, Voice::None));
@@ -4224,5 +4461,275 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(15), run_it).await.expect("deadlock: a sink reading the voice record");
         run.shutdown().await;
+    }
+
+    // ------------------------------------------------- whisper, commander
+
+    use crate::voice::TargetRecipient;
+    use singularity_protocol::WhisperKind;
+
+    fn list(slot: u8, channels: &[&str], users: &[&str]) -> WhisperList {
+        WhisperList { slot, channels: channels.iter().map(|s| s.to_string()).collect(), users: users.iter().map(|s| s.to_string()).collect() }
+    }
+
+    /// A captured frame for a whisper slot.
+    fn opus_to(slot: u8) -> Bytes {
+        let mut v = vec![slot];
+        v.extend_from_slice(&[8u8; 60]);
+        Bytes::from(v)
+    }
+
+    /// Waits for a `Target` event of `slot` whose released recipients are exactly `want`.
+    async fn wait_target(rx: &mut Rx, server_id: &str, slot: u8, want: &[&str]) -> Vec<TargetRecipient> {
+        let ev = wait_voice(rx, 10, server_id, |e| match e {
+            VoiceEvent::Target { slot: s, recipients, .. } if *s == slot => {
+                let mut got: Vec<&str> = recipients.iter().filter(|r| r.held.is_none()).map(|r| r.user_id.as_str()).collect();
+                got.sort_unstable();
+                let mut want = want.to_vec();
+                want.sort_unstable();
+                got == want
+            }
+            _ => false,
+        })
+        .await;
+        match ev {
+            VoiceEvent::Target { recipients, .. } => recipients,
+            _ => unreachable!(),
+        }
+    }
+
+    fn is_target(slot: u8) -> impl Fn(&ClientEvent) -> bool {
+        move |e| is_voice(e, |v| matches!(v, VoiceEvent::Target { slot: s, .. } if *s == slot))
+    }
+
+    /// `from` whispers on `slot` every 20 ms until `to` played `n` frames of it.
+    async fn hear_whisper(from: &Audio, slot: u8, to: &mut Audio, from_id: &str, n: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let mut got = 0;
+        while got < n {
+            tokio::select! {
+                _ = tick.tick() => {
+                    assert!(tokio::time::Instant::now() < deadline, "heard {got} of {n} whisper frames");
+                    from.opus_tx.send(opus_to(slot)).unwrap();
+                }
+                p = to.played.recv() => {
+                    let (u, o) = p.unwrap();
+                    if u == from_id && !o.is_empty() {
+                        got += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A in the first voice channel, B in the second, both joined.
+    async fn two_channels(f: &mut Funk) -> (Audio, Audio) {
+        let (io_a, au_a) = audio();
+        let (io_b, au_b) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io_a).await.unwrap();
+        f.b.m.voice_join(&f.id, &f.chans[1], io_b).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, joined).await;
+        wait_voice(&mut f.b.rx, 5, &f.id, joined).await;
+        (au_a, au_b)
+    }
+
+    #[test]
+    fn whisper_memo_names_the_changed_slots() {
+        let mut memo = WhisperMemo::default();
+        assert_eq!(memo.set(vec![list(1, &[], &["b"]), list(3, &["h"], &[])], None).unwrap(), vec![1, 3]);
+        // The same again changes nothing; one slot changed, one dropped, one new.
+        assert!(memo.set(vec![list(3, &["h"], &[]), list(1, &[], &["b"])], None).unwrap().is_empty());
+        assert_eq!(memo.set(vec![list(1, &[], &["c"]), list(8, &[], &["b"])], None).unwrap(), vec![1, 3, 8]);
+        // An empty list is no list.
+        assert_eq!(memo.set(vec![list(1, &[], &["c"]), list(8, &[], &[])], None).unwrap(), vec![8]);
+        assert_eq!(memo.lists.keys().copied().collect::<Vec<_>>(), vec![1]);
+        // A bad slot or a slot named twice changes nothing.
+        for bad in [vec![list(0, &[], &["b"])], vec![list(9, &[], &["b"])], vec![list(2, &[], &["b"]), list(2, &[], &["c"])]] {
+            assert!(memo.set(bad, None).is_err());
+        }
+        assert_eq!(memo.lists.keys().copied().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn a_whisper_crosses_channels_and_the_server_cannot_open_it() {
+        let (mut f, _sd) = funk().await;
+        let hooks = f.run.voice_hooks();
+        let (au_a, mut au_b) = two_channels(&mut f).await;
+        assert!(matches!(f.a.m.voice_set_lists("nope", vec![]).await, Err(SgError::VoiceBusy)));
+        f.a.m.voice_set_lists(&f.id, vec![list(1, &[], &[&f.b_id])]).await.unwrap();
+        let target = wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
+        assert_eq!(target, vec![TargetRecipient { user_id: f.b_id.clone(), kind: WhisperKind::Direct, held: None }]);
+        // Both sit in standard channels; the whisper still gets through,
+        // and the listener is told who whispers and how.
+        hooks.take_frames();
+        hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 5).await;
+        wait_voice(&mut f.b.rx, 5, &f.id, |e| *e == VoiceEvent::Whisper { user_id: f.a_id.clone(), kind: WhisperKind::Direct, on: true }).await;
+        // What the server routed is an end-to-end frame of slot 1 that
+        // none of the secrets it ever issued opens.
+        let tapped: Vec<_> = hooks.take_frames().into_iter().filter(|t| t.speaker == f.a_id).collect();
+        assert!(!tapped.is_empty());
+        let sid = hooks.joins().into_iter().rev().find(|(u, _)| *u == f.a_id).unwrap().1;
+        let secrets = hooks.secrets();
+        assert!(secrets.len() >= 2, "each standard channel has a server secret");
+        for t in &tapped {
+            assert_eq!(t.slot, 1);
+            let inner = singularity_protocol::voice::parse_inner(&t.inner).unwrap();
+            assert!(inner.e2e);
+            for (channel, epoch, secret) in &secrets {
+                assert!(!crate::voice::keys::secret_opens_whisper(secret, *epoch, channel, &f.a_id, &sid, 1, &inner), "a server secret opened a whisper");
+            }
+        }
+        // A's own channel heard nothing of it, and a slot without a list sends nothing.
+        hooks.take_frames();
+        for _ in 0..5 {
+            au_a.opus_tx.send(opus_to(2)).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(hooks.take_frames().is_empty());
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn only_changed_lists_are_sent() {
+        let (mut f, _sd) = funk().await;
+        let (_au_a, _au_b) = two_channels(&mut f).await;
+        f.a.m.voice_set_lists(&f.id, vec![list(1, &[], &[&f.b_id]), list(2, &[&f.chans[1]], &[])]).await.unwrap();
+        wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
+        // Until the channel list shows B there, the announcement holds it back; then it is released.
+        wait_target(&mut f.a.rx, &f.id, 2, &[&f.b_id]).await;
+        while !none_within(&mut f.a.rx, 300, |e| is_target(1)(e) || is_target(2)(e)).await {}
+        // Slot 1 unchanged, slot 2 changed: one answer, for slot 2 only.
+        f.a.m.voice_set_lists(&f.id, vec![list(1, &[], &[&f.b_id]), list(2, &[], &[&f.b_id])]).await.unwrap();
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+        while let Ok(Some(e)) = tokio::time::timeout_at(deadline, f.a.rx.recv()).await {
+            if let ClientEvent::Voice { ev: VoiceEvent::Target { slot, .. }, .. } = e {
+                seen.push(slot);
+            }
+        }
+        assert!(!seen.is_empty() && seen.iter().all(|s| *s == 2), "{seen:?}");
+        // A slot that is no longer named is deleted on the server too.
+        f.a.m.voice_set_lists(&f.id, vec![list(1, &[], &[&f.b_id])]).await.unwrap();
+        let gone = wait_voice(&mut f.a.rx, 5, &f.id, |e| matches!(e, VoiceEvent::Target { slot: 2, recipients, .. } if recipients.is_empty())).await;
+        assert!(matches!(gone, VoiceEvent::Target { .. }));
+        assert!(f.run.voice_hooks().joins().len() >= 2);
+        // Without a voice session there is nothing to set lists on.
+        f.a.m.voice_leave(&f.id).await.unwrap();
+        assert!(matches!(f.a.m.voice_set_lists(&f.id, vec![]).await, Err(SgError::NotInVoice)));
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_limit_answer_is_retried_once() {
+        let (mut f, _sd) = funk().await;
+        let (_au_a, _au_b) = two_channels(&mut f).await;
+        // Eight list changes use up the server's burst.
+        let eight: Vec<WhisperList> = (1..=8).map(|s| list(s, &[], &["nobody"])).collect();
+        f.a.m.voice_set_lists(&f.id, eight.clone()).await.unwrap();
+        for slot in 1..=8 {
+            wait_voice(&mut f.a.rx, 5, &f.id, |e| matches!(e, VoiceEvent::Target { slot: s, .. } if *s == slot)).await;
+        }
+        // The ninth is refused with `limit`; the caller is not bothered,
+        // and the newest list of that slot goes out again by itself.
+        let mut ninth = eight;
+        ninth[0] = list(1, &[], &[&f.b_id]);
+        let t0 = std::time::Instant::now();
+        f.a.m.voice_set_lists(&f.id, ninth).await.unwrap();
+        wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
+        assert!(t0.elapsed() >= LIST_RETRY_AFTER - Duration::from_millis(200), "it took the retry: {:?}", t0.elapsed());
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rejoin_announces_targets_again() {
+        let port = free_port();
+        let sd = tempfile::tempdir().unwrap();
+        let run = server_at(sd.path(), port, false).await;
+        let mut f = funk_with(run, None).await;
+        let (au_a, mut au_b) = two_channels(&mut f).await;
+        f.a.m.voice_set_lists(&f.id, vec![list(1, &[], &[&f.b_id])]).await.unwrap();
+        wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
+        hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
+        // A takes the commander status of its channel (it is the owner).
+        f.a.m.voice_commander(&f.id, &f.a_id, true).await.unwrap();
+        wait_for(&mut f.a.rx, 5, |_| f.a.m.state()[0].snapshot.as_ref().is_some_and(|s| s.voice.iter().any(|v| v.user_id == f.a_id && v.commander))).await;
+        // The server restarts: nobody is in voice there, no list, no commander.
+        f.run.shutdown().await;
+        wait_voice(&mut f.a.rx, 5, &f.id, |e| *e == VoiceEvent::Interrupted).await;
+        // A list change during the outage is taken over into the rejoin.
+        f.a.m.voice_set_lists(&f.id, vec![list(1, &[], &[&f.b_id]), list(2, &[], &["nobody"])]).await.unwrap();
+        f.run = server_at(sd.path(), port, false).await;
+        wait_voice(&mut f.a.rx, 20, &f.id, joined).await;
+        // The new session announced both lists without being asked ...
+        wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
+        assert!(f.run.voice_hooks().joins().iter().any(|(u, _)| *u == f.b_id), "B is back as well");
+        // ... the whisper works again with fresh keys ...
+        hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
+        // ... and A asked for the commander status again, once.
+        let t0 = std::time::Instant::now();
+        while !f.a.m.state()[0].snapshot.as_ref().is_some_and(|s| s.voice.iter().any(|v| v.user_id == f.a_id && v.commander)) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the commander status was not restored");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(none_within(&mut f.a.rx, 300, |e| is_voice(e, |v| matches!(v, VoiceEvent::CommanderLost { .. }))).await);
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_restore_is_reported() {
+        let port = free_port();
+        let sd = tempfile::tempdir().unwrap();
+        let run = server_at(sd.path(), port, false).await;
+        let mut f = funk_with(run, None).await;
+        let (_au_a, _au_b) = two_channels(&mut f).await;
+        // B is appointed by the owner; it has no right to take the status itself.
+        assert!(matches!(f.b.m.voice_commander(&f.id, &f.b_id, true).await, Err(SgError::Server { code, .. }) if code == "forbidden"));
+        f.a.m.voice_commander(&f.id, &f.b_id, true).await.unwrap();
+        let t0 = std::time::Instant::now();
+        while !f.b.m.state()[0].snapshot.as_ref().is_some_and(|s| s.voice.iter().any(|v| v.user_id == f.b_id && v.commander)) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "B never saw itself as commander");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        f.run.shutdown().await;
+        wait_voice(&mut f.b.rx, 5, &f.id, |e| *e == VoiceEvent::Interrupted).await;
+        f.run = server_at(sd.path(), port, false).await;
+        // B tries once after the rejoin and is told that it did not work.
+        let lost = wait_voice(&mut f.b.rx, 20, &f.id, |e| matches!(e, VoiceEvent::CommanderLost { .. })).await;
+        assert_eq!(lost, VoiceEvent::CommanderLost { taken: false });
+        assert!(none_within(&mut f.b.rx, 500, |e| is_voice(e, |v| matches!(v, VoiceEvent::CommanderLost { .. }))).await, "reported once");
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn block_round_trips_into_the_snapshot_and_the_core() {
+        let (mut f, _sd) = funk().await;
+        let (au_a, mut au_b) = two_channels(&mut f).await;
+        f.a.m.voice_set_lists(&f.id, vec![list(1, &[], &[&f.b_id])]).await.unwrap();
+        wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
+        hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
+        // B blocks A: stored in B's snapshot, and A's target loses B.
+        f.b.m.whisper_block(&f.id, &f.a_id, true).await.unwrap();
+        assert_eq!(f.b.m.state()[0].snapshot.as_ref().unwrap().whisper_blocks, vec![f.a_id.clone()]);
+        wait_target(&mut f.a.rx, &f.id, 1, &[]).await;
+        while au_b.played.try_recv().is_ok() {}
+        for _ in 0..10 {
+            au_a.opus_tx.send(opus_to(1)).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(300), au_b.played.recv()).await.is_err(), "nothing of A reaches B");
+        // Oneself and a stranger cannot be blocked.
+        assert!(matches!(f.b.m.whisper_block(&f.id, &f.b_id, true).await, Err(SgError::Server { code, .. }) if code == "invalid"));
+        // Allowed again: A's target has B back and the whisper returns.
+        f.b.m.whisper_block(&f.id, &f.a_id, false).await.unwrap();
+        assert!(f.b.m.state()[0].snapshot.as_ref().unwrap().whisper_blocks.is_empty());
+        wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
+        hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
+        // The plain request path does not take these messages.
+        assert!(f.a.m.request(&f.id, ClientMsg::SetWhisperBlock { user_id: f.b_id.clone(), on: true }).await.is_err());
+        assert!(f.a.m.request(&f.id, ClientMsg::VoiceCommander { user_id: f.a_id.clone(), on: true }).await.is_err());
+        assert!(f.a.m.request(&f.id, ClientMsg::VoiceTargetSet { slot: 1, channels: vec![], users: vec![] }).await.is_err());
+        f.run.shutdown().await;
     }
 }

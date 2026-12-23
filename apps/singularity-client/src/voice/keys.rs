@@ -1589,6 +1589,22 @@ fn open_std(secrets: &[StdSecret], ps: &mut PeerState, inner: &Inner, aad: &[u8]
     Ok(opus)
 }
 
+/// Test helper for other modules: whether the holder of a channel secret
+/// (the server) could open this whisper frame of `user`/`sid`, trying
+/// everything it could derive from it: the standard-mode sender key of that
+/// epoch and of the frame's epoch, and the bare secret, each under the
+/// whisper AAD and under both channel AADs.
+#[cfg(test)]
+pub(crate) fn secret_opens_whisper(secret: &[u8; 32], secret_epoch: u32, channel_id: &str, user: &str, sid: &[u8; 8], slot: u8, inner: &Inner) -> bool {
+    let keys = [std_key(secret, secret_epoch, user, sid), std_key(secret, inner.epoch, user, sid), Zeroizing::new(*secret)];
+    let aads = [
+        whisper_frame_aad(user, sid, slot, inner.epoch),
+        frame_aad(channel_id, user, sid, true, inner.epoch),
+        frame_aad(channel_id, user, sid, false, inner.epoch),
+    ];
+    keys.iter().any(|k| aads.iter().any(|aad| open_with(k, inner.counter, aad, inner.sealed).is_some()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

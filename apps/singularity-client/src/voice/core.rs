@@ -41,6 +41,9 @@ const KEY_ANSWER_INTERVAL: Duration = Duration::from_secs(2);
 const WHISPER_REKEY_AFTER_LEAVE: Duration = Duration::from_secs(5);
 /// "Is whispering to me": a whisper frame of it opened within this time.
 const WHISPER_HOLD: Duration = Duration::from_millis(500);
+/// Verified voice sessions remembered at most before unreferenced remote
+/// ones are dropped (each holds a KEM key of about 1.2 KB).
+const MAX_KNOWN_SESSIONS: usize = 1024;
 /// `TargetRecipient.held`: its session keys are missing or do not verify.
 pub const HELD_UNUSABLE: &str = "unusable";
 /// The server's channel list has not arrived yet: nobody can be explained.
@@ -1187,8 +1190,17 @@ impl VoiceCore {
         Some(Out::Event(VoiceEvent::Target { slot, recipients, dropped: t.dropped.clone() }))
     }
 
-    /// Drops remote sessions no target and no source refers to any more.
+    /// Drops remote sessions no target and no source refers to, once there
+    /// are very many. Not before: the server sends a session's keys once
+    /// per pair of sessions and names it by sid alone afterwards, so a
+    /// recipient that falls out of a target and comes back (a block lifted,
+    /// a list changed back) must still be known. A session forgotten here
+    /// that the server names again without its keys is held back as
+    /// unusable.
     fn forget_unreferenced(&mut self) {
+        if self.known.len() <= MAX_KNOWN_SESSIONS {
+            return;
+        }
         let used: HashSet<[u8; 8]> =
             self.targets.values().flat_map(|t| t.members.values().map(|m| m.sid)).chain(self.sources.values().map(|s| s.sid)).collect();
         let gone: Vec<[u8; 8]> = self.known.iter().filter(|(sid, k)| !k.channel_peer && !used.contains(*sid)).map(|(sid, _)| *sid).collect();
@@ -3181,6 +3193,20 @@ mod tests {
         let m = w.member("b", Direct, false);
         w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 1, member: m, on: true });
         assert_eq!(w.target_of("a", 1), vec![released("b", Direct)]);
+        // It falls out of the target and comes back (a block lifted, say):
+        // the server does not send its keys a second time.
+        let m = w.member("b", Direct, false);
+        w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 1, member: m.clone(), on: false });
+        w.source("b", "a", 1, Direct, false);
+        assert!(w.target_of("a", 1).is_empty());
+        w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 1, member: m, on: true });
+        assert_eq!(w.target_of("a", 1), vec![released("b", Direct)], "still known by its sid");
+        let from = w.member("a", Direct, false);
+        w.deliver("b", ServerMsg::VoiceSource { slot: 1, from, on: true });
+        w.relay_keys("a");
+        let before = w.heard("b", "a");
+        w.run(ms(100), Some(("a", 1, &["b"])));
+        assert!(w.heard("b", "a") > before, "and audible again");
         // A known sid under another user's name is refused.
         let mut liar = w.member("b", Direct, false);
         liar.user_id = "c".into();
