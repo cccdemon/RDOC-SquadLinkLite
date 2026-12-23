@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use singularity_client::conn::ConnectError;
 use singularity_client::keystore::MemKeystore;
-use singularity_client::manager::{ClientEvent, ConnState, Manager, ServerView, SgError, WhisperList};
+use singularity_client::manager::{ClientEvent, ConnState, Manager, ServerView, SgError, TrustSpec, WhisperList};
 use singularity_client::voice::{VoiceEvent, VoiceIo};
 use singularity_protocol::{ChannelKind, ClientMsg, ServerMsg, Snapshot};
 
@@ -231,6 +231,32 @@ fn fingerprint_of(x: &singularity_protocol::Member) -> Option<String> {
     Some(singularity_protocol::member_fingerprint(&b64.decode(&x.sign_pub).ok()?, &b64.decode(&x.kem_pub).ok()?))
 }
 
+/// The whisper setup of a voice run: every person of a list is pinned to
+/// the fingerprint it showed when it was first chosen, and lists and pins
+/// are handed over together.
+#[derive(Default)]
+struct Setup {
+    rev: u64,
+    pins: std::collections::HashMap<String, String>,
+}
+
+impl Setup {
+    async fn apply(&mut self, m: &Manager, sid: &str, lists: Vec<WhisperList>) -> Result<(), SgError> {
+        let state = m.state();
+        let snapshot = state.iter().find(|v| v.server_id == sid).and_then(|v| v.snapshot.as_ref());
+        for user in lists.iter().flat_map(|l| &l.users) {
+            if !self.pins.contains_key(user) {
+                // Without a fingerprint: one that matches nobody.
+                let fp = snapshot.and_then(|s| s.members.iter().find(|x| &x.user_id == user)).and_then(fingerprint_of).unwrap_or_else(|| "00".into());
+                self.pins.insert(user.clone(), fp);
+            }
+        }
+        let expected = lists.iter().flat_map(|l| &l.users).filter_map(|u| self.pins.get(u).map(|fp| (u.clone(), fp.clone()))).collect();
+        self.rev += 1;
+        m.voice_set_trust(sid, TrustSpec { rev: self.rev, lists, expected }).await.map(|_| ())
+    }
+}
+
 /// Which members `who` selects. `fp:<hex>` selects by fingerprint (a
 /// prefix, spaces and case ignored); anything else is a display name.
 fn members_matching(s: &Snapshot, who: &str) -> Vec<String> {
@@ -307,6 +333,10 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
     let (play_tx, mut played) = tokio::sync::mpsc::unbounded_channel();
     let io = VoiceIo { opus_rx, play_tx, bitrate: Arc::new(std::sync::atomic::AtomicU32::new(0)) };
     m.voice_join(sid, &channel_id, io).await.map_err(server_err)?;
+    // Without a hand-over the session releases no whisper key, not even
+    // for the command circle.
+    let mut setup = Setup::default();
+    setup.apply(m, sid, Vec::new()).await.map_err(server_err)?;
 
     if commander {
         m.voice_commander(sid, &me, true).await.map_err(server_err)?;
@@ -331,7 +361,7 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
                 users.push(member_id(m, n).await?);
             }
             base_lists.push(WhisperList { slot: SMOKE_SLOT, channels: vec![], users });
-            m.voice_set_lists(sid, base_lists.clone()).await.map_err(server_err)?;
+            setup.apply(m, sid, base_lists.clone()).await.map_err(server_err)?;
             Some(SMOKE_SLOT)
         }
         Some(SendTo::Announce(names)) => {
@@ -340,7 +370,7 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
                 channels.push(voice_channel_id(m, n).await?);
             }
             base_lists.push(WhisperList { slot: SMOKE_SLOT, channels, users: vec![] });
-            m.voice_set_lists(sid, base_lists.clone()).await.map_err(server_err)?;
+            setup.apply(m, sid, base_lists.clone()).await.map_err(server_err)?;
             Some(SMOKE_SLOT)
         }
     };
@@ -396,7 +426,7 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
                                 let mut lists = base_lists.clone();
                                 lists.push(WhisperList { slot: ECHO_SLOT, channels: vec![], users: echo_to.clone() });
                                 // A refusal (rate limit) leaves the echo silent, nothing else.
-                                let _ = m.voice_set_lists(sid, lists).await;
+                                let _ = setup.apply(m, sid, lists).await;
                             }
                             echo_q.push_back((Instant::now() + ECHO_DELAY, opus));
                         }

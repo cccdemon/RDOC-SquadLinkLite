@@ -379,6 +379,30 @@ impl VoiceDriver {
         self.handle(outs);
     }
 
+    /// Nothing valid is known about whom the user trusts: no whisper key
+    /// leaves this session until `set_distrusted` is called again.
+    pub fn clear_trust(&mut self) {
+        let now = Instant::now();
+        let Some(core) = self.core.as_mut() else { return };
+        let outs = core.clear_trust(&self.identity, now);
+        self.handle(outs);
+    }
+
+    /// Switches "send end-to-end only" (see `VoiceCore::set_e2e_only`).
+    pub fn set_e2e_only(&mut self, on: bool) {
+        let Some(core) = self.core.as_mut() else { return };
+        let outs = core.set_e2e_only(on);
+        self.handle(outs);
+    }
+
+    /// The user agrees to send in the standard mode (see
+    /// `VoiceCore::allow_standard`).
+    pub fn allow_standard(&mut self) {
+        let Some(core) = self.core.as_mut() else { return };
+        let outs = core.allow_standard();
+        self.handle(outs);
+    }
+
     /// Blocks or allows the direct whisper of `user` on this session.
     pub fn set_blocked(&mut self, user: &str, on: bool) {
         if let Some(core) = self.core.as_mut() {

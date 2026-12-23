@@ -60,6 +60,15 @@ pub enum VoiceEvent {
     /// take the status again after the rejoin was refused. `taken`: the
     /// channel has another commander now.
     CommanderLost { taken: bool },
+    /// "Send end-to-end only" locks (`locked`) or no longer locks sending
+    /// into my channel: while locked the voice core drops every channel
+    /// frame. Reported after `Joined` when locked, then on every change.
+    ChannelLock { locked: bool },
+    /// The whisper lists and expected fingerprints of revision `rev` are
+    /// in force for this voice session; `distrusted` are the members that
+    /// do not show the fingerprint the user expects (no whisper key).
+    /// Sent again whenever the member list changes that set.
+    Trust { rev: u64, distrusted: Vec<Id> },
 }
 
 /// One recipient of a whisper target as the server named it.
