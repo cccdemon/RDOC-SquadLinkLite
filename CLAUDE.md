@@ -70,7 +70,8 @@ implementation plans written from them. A spec there is not proof of code:
 check the plan's checkboxes. Singularity part 3 (whisper lists, channel
 commander) is implemented on branch `feat/singularity-fluestern` up to the
 UI (`plans/2026-12-22-singularity-3-fluestern.md`, Tasks 1–10 and 12–14);
-its end-to-end script run, docs and deployment are still open.
+it is deployed on the test server LXC 115, and `e2e/singularity.sh`,
+`e2e/whisper.sh` and `e2e/test-all.sh` passed on 2026-12-23.
 `plans/2026-12-22-security-review.md` holds the verdicts and the state of
 every finding of `Securityfindings.md`.
 
@@ -80,14 +81,14 @@ src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-23): init 144,
 singularity-protocol 46, subraum-singularity 267 + 4 (with `test-hooks`, as
-`test-all.sh` runs it), singularity-client 269 + 24 (sg-load),
-src-tauri 120; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
+`test-all.sh` runs it), singularity-client 272 + 30 (sg-load),
+src-tauri 121; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 238). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 258). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -122,7 +123,10 @@ bash e2e/singularity.sh   # Singularity server + sg-smoke client in containers:
                           # pinned-cert join, owner claim, structure, restart
                           # survives, wrong DATA_KEY refuses to start; voice
                           # (Funk) with sg-load in both modes (standard, E2E),
-                          # each over UDP and over the WS fallback
+                          # each over UDP and over the WS fallback; whisper
+                          # runs (`sg-load --whisper direct|announce|circle`)
+                          # with outsiders that must hear nothing.
+                          # CARGO_VOL=<volume> keeps the crates between runs
 ```
 
 `docker build` re-copies the tree, so every edit means a cold build. For an
@@ -141,7 +145,10 @@ docker run --rm -v "$PWD:/work" -v subraum-target-tauri:/target \
   -w /work/apps/companion/src-tauri subraum-test cargo test
 ```
 
-Two agents running cargo against the same volume serialize on the target
+Do not share one target volume between the two images (`subraum-test`,
+`subraum-rust-local`): the rust stage of `test-all.sh` then failed in `zbus`
+with "can't find crate" and passed on a volume of its own. Two agents
+running cargo against the same volume serialize on the target
 lock; clone the volume instead (`docker run --rm -v subraum-target:/from -v
 <new>:/to subraum-test cp -a /from/. /to/`, ~12 GB). A Linux cargo run drops
 `gen/schemas/linux-schema.json` in src-tauri — gitignored, leave it.
@@ -434,6 +441,9 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
 
 - Windows-only code is gated `#[cfg(windows)]` and **must** have a Linux fallback —
   global PTT is Windows-only, but the in-app PTT button works everywhere.
+  Off Windows the webview feeds its own key events to the same key handling
+  (`key_edge` / `keys_reset` in `lib.rs`), so bound keys work while the
+  window has focus; no mouse or gamepad buttons there.
 - Language split: code, comments, doc-comments and commit messages are **English**;
   user-facing prose (`README.md`, `CHANGELOG.md`, `docs/STORE-LISTING.md`, the UI
   strings, the site copy in `i18n.rs`) is **German** first. Match whichever side of
@@ -462,6 +472,12 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   reverse proxy set `TRUSTED_PROXIES` (IPs/CIDRs) — otherwise every client
   shares the proxy's IP for the per-IP limits; `X-Forwarded-For` is honoured
   only from loopback and listed proxies, and an invalid entry is a start error.
+- **A display name never identifies a whisper target** (user rule, 2026-12-23):
+  names only help choosing. A whisper list stores user ids and pins each
+  person's fingerprint (`WhisperList.pins`); a person that shows another
+  fingerprint gets no whisper key. A list is either a group list (persons)
+  or a room list (channels), never both. Test tools select members by
+  `fp:<fingerprint>` when a name is not unique.
 - **Singularity voice (Funk) rules — do not relax:**
   - UDP never passes a reverse proxy: the voice port is published straight
     from the container (`VOICE_PORT`, `VOICE_PUBLIC_PORT` when the outside

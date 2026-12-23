@@ -312,7 +312,14 @@ pub async fn run(
                     }
                     if plan.sends {
                         let mut t = tokio::time::interval_at(s.start.into(), FRAME_EVERY);
-                        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        // A late wake-up must not move the whole grid: an audio
+                        // clock keeps its 20 ms raster, and with `Delay` every
+                        // stall of the host shifted all later frames (2.5 % of
+                        // them went missing on a laptop's Docker VM while the
+                        // server delivered everything). A stall longer than a
+                        // period still loses its frames, and --min-send-rate
+                        // still fails a host that is too slow.
+                        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         frames = Some(t);
                     }
                     schedule = Some(s);
