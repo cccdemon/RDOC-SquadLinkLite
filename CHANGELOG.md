@@ -6,6 +6,11 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
+- **Singularity-Protokoll 4 (Text): Server und Client gemeinsam
+  aktualisieren.** Mit den Textkanälen ändert sich das Protokoll erneut; ein
+  Server oder Client mit Protokoll 3 wird beim Verbinden abgewiesen. Die
+  Datenbank geht beim ersten Start auf Schema 4, wieder nur in eine
+  Richtung: vorher das Daten-Volume sichern.
 - **Singularity-Protokoll 3: Server und Client gemeinsam aktualisieren.**
   Ein Singularity-Server und ein Client mit unterschiedlicher Version
   verstehen sich nicht mehr; der ältere Teil wird beim Verbinden abgewiesen.
@@ -25,6 +30,20 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Server-Modus: Textkanäle.** In einem Kanal mit dem Schild TEXT kannst
+  du schreiben und den Verlauf lesen; er bleibt über Neustarts erhalten.
+  Eigene Nachrichten lassen sich bearbeiten und löschen, Besitzer können
+  auch fremde löschen. Text ist Markdown (fett, kursiv, Code, Zitate,
+  Listen, Links); HTML wird nie ausgeführt, sondern als Text gezeigt. Ein
+  Link öffnet sich im Browser, und wenn der sichtbare Text etwas anderes ist
+  als die Adresse, zeigt subraum die Adresse vorher an. Kanäle mit
+  Ungelesenem sind markiert. **Text kann der Betreiber des Servers lesen**;
+  das steht über jedem Verlauf.
+- **Server-Modus: Chat am Funkkanal.** Jeder Funkkanal hat einen eigenen
+  Textverlauf („Chat“ an der Kanalzeile). Lesen und schreiben kann, wer den
+  Kanal betreten darf, auch ohne gerade drin zu sein. In einem
+  Ende-zu-Ende-verschlüsselten Funkkanal ist nur der Funk so geschützt, der
+  Chat nicht; auch das steht dort.
 - **Server-Modus: Flüstern.** Im Funk lassen sich bis zu acht Flüsterlisten
   anlegen, jede mit Kanälen und Personen. Solange der Halte-Knopf (oder unter
   Windows die Taste) der Liste gedrückt ist, hören dich genau ihre Empfänger,

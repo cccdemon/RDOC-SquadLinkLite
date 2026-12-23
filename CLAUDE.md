@@ -81,14 +81,14 @@ src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-23): init 144,
 singularity-protocol 50, subraum-singularity 296 + 4 (with `test-hooks`, as
-`test-all.sh` runs it), singularity-client 278 + 30 (sg-load),
-src-tauri 122; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
+`test-all.sh` runs it), singularity-client 279 + 30 (sg-load),
+src-tauri 124; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 263). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 301). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -113,6 +113,11 @@ bash e2e/run.sh   # REAL 3-client mesh + server in containers: reproduces the
 bash e2e/desktop.sh   # REAL Linux desktop app (webkit2gtk) under Xvfb; probes
                       # the control API from inside (e2e/probe-control.py) —
                       # proves boot + webview
+bash e2e/text.sh          # text channels and the chat of a voice channel:
+                          # server and three headless members (`sg-smoke
+                          # say/history/edit/unsay`), with a server restart.
+                          # Not part of test-all.sh.
+                          # IMG=subraum-rust-local bash e2e/text.sh
 bash e2e/whisper.sh       # whisper lists, blocks and the command circle: a
                           # Singularity server and up to five headless
                           # members (`sg-smoke voice`), each in its own
@@ -318,8 +323,8 @@ selection and mic gain versus a webview-based client).
     two-`RTCPeerConnection` DataChannel echo proves send/receive, a public STUN
     reflexive candidate proves outbound UDP works, plus a signaling reachability
     probe.
-- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~70 `#[tauri::command]`
-  handlers (42 in `lib.rs`, 30 `sg_*` in `singularity.rs`) that validate input at the IPC boundary and drive the engine. Windows-only
+- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~78 `#[tauri::command]`
+  handlers (43 in `lib.rs`, 35 `sg_*` in `singularity.rs`) that validate input at the IPC boundary and drive the engine. Windows-only
   extras live here behind `#[cfg(windows)]` — Raw Input PTT (a `WH_KEYBOARD_LL` hook
   does *not* keep firing under a fullscreen/elevated game) and WASAPI per-session
   audio ducking. `main.rs` is a stub that calls `lib.rs::run()`; `run()` carries
@@ -481,6 +486,19 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   reverse proxy set `TRUSTED_PROXIES` (IPs/CIDRs) — otherwise every client
   shares the proxy's IP for the per-IP limits; `X-Forwarded-For` is honoured
   only from loopback and listed proxies, and an invalid entry is a start error.
+- **Singularity text (part 4a) rules:** text is never called encrypted
+  without the operator caveat; the fixed wording above every history is
+  "Text und Dateien kann der Betreiber dieses Servers lesen." Message text
+  is untrusted: it is rendered from the tree of `src/lib/markdown.ts`
+  (no HTML node, no image node) as React elements, never as HTML; the
+  webview never fetches an address because a message contains it; links go
+  through the `open_link` command (`link_ok`, http/https only) to the
+  system browser. Messages are named `(origin server, id)` and edits and
+  deletions are stored as events (`message_events`), for the federation of
+  part 7; a deletion erases every stored copy of the text. Spec and plan:
+  `docs/superpowers/specs/2026-12-23-singularity-4-text-design.md`,
+  `plans/2026-12-23-singularity-4a-text.md` (4b files, 4c link preview,
+  GIF search and search are not built).
 - **A display name never identifies a whisper target** (user rule, 2026-12-23):
   names only help choosing. A whisper list stores user ids and pins each
   person's fingerprint (`WhisperList.pins`); a person that shows another
