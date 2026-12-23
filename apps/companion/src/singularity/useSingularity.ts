@@ -22,6 +22,7 @@ import {
   type VoiceCurrent,
   type Views,
 } from "../lib/singularity";
+import { textReducer, type TextAction, type TextState } from "../lib/sgtext";
 import { asCode, type Call } from "./common";
 
 export interface Singularity {
@@ -52,6 +53,10 @@ export interface Singularity {
   /** Why the last voice session ended without my doing (`voiceLeftText`). */
   funkEnded: string | null;
   clearFunkEnded(): void;
+  /** The loaded text history per server and channel (only channels that
+   *  were opened). New, edited and deleted messages arrive by themselves. */
+  texts: Record<string, TextState>;
+  textDispatch(serverId: string, a: TextAction): void;
 }
 
 function toViews(list: ServerView[]): Views {
@@ -225,6 +230,16 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
   const funkTrustAck = useCallback((distrusted: string[]) => dispatchFunk({ t: "trust_ack", distrusted }), [dispatchFunk]);
   const clearFunkEnded = useCallback(() => setFunkEnded(null), []);
 
+  // ---------------------------------------------------------------- text
+  const [texts, setTexts] = useState<Record<string, TextState>>({});
+  const textDispatch = useCallback((serverId: string, a: TextAction) => {
+    setTexts((all) => {
+      const cur = all[serverId] ?? {};
+      const next = textReducer(cur, a);
+      return next === cur ? all : { ...all, [serverId]: next };
+    });
+  }, []);
+
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
@@ -243,6 +258,15 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
         else dispatchFunk({ t: "voice", serverId: ev.server_id, ev: ev.ev });
       } else if (ev.t === "removed") {
         dispatchFunk({ t: "removed", serverId: ev.server_id });
+        setTexts((all) => {
+          if (!(ev.server_id in all)) return all;
+          const { [ev.server_id]: _gone, ...rest } = all;
+          return rest;
+        });
+      } else if (ev.t === "delta") {
+        const m = ev.msg;
+        if (m.t === "msg_posted" || m.t === "msg_sent" || m.t === "msg_changed") textDispatch(ev.server_id, { t: "message", message: m.message });
+        else if (m.t === "channel_deleted") textDispatch(ev.server_id, { t: "drop", channelId: m.id });
       }
     });
     // Seed only once the listener is in place, so nothing falls in between.
@@ -264,7 +288,7 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
       alive = false;
       off.then((f) => f());
     };
-  }, [enabled, refreshVault, seed, call, dispatchFunk, endFunk]);
+  }, [enabled, refreshVault, seed, call, dispatchFunk, endFunk, textDispatch]);
 
   // Re-seed when the vault flips to unlocked (the servers start then).
   const unlocked = vault?.unlocked === true;
@@ -290,5 +314,7 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
     funkTrustAck,
     funkEnded,
     clearFunkEnded,
+    texts,
+    textDispatch,
   };
 }

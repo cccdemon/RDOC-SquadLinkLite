@@ -125,6 +125,7 @@ const snap = (): Snapshot => ({
   members: [member("a", ["owner"], true), member("b", ["member"], false)],
   voice: [],
   whisper_blocks: [],
+  text_heads: [],
 });
 const view = (s: Snapshot | null = snap(), conn: ServerView["conn"] = { state: "online" }): ServerView => ({
   server_id: "sid",
@@ -1170,6 +1171,28 @@ describe("whisper texts and menus", () => {
     const before = s;
     expect(applyDelta(s, { t: "voice_target", req: null, slot: 9, members: [], dropped: [] })).toBe(before);
     expect(applyDelta(s, { t: "voice_target_dropped", slot: 1, dropped: [] })).toBe(before);
+  });
+});
+
+describe("text heads in the snapshot", () => {
+  const m = (channel_id: string, seq: number) => ({ origin: "s", id: `m${seq}`, channel_id, seq, author: "a", at: 1, edited_at: null, text: "x" });
+  it("follow new messages, mine and others', and never move back", () => {
+    let s = applyDelta(snap(), { t: "msg_posted", message: m("h1", 1) });
+    s = applyDelta(s, { t: "msg_sent", req: 3, message: m("h1", 2) });
+    s = applyDelta(s, { t: "msg_posted", message: m("h2", 7) });
+    expect([...s.text_heads].sort((a, b) => a.channel_id.localeCompare(b.channel_id))).toEqual([
+      { channel_id: "h1", last_seq: 2 },
+      { channel_id: "h2", last_seq: 7 },
+    ]);
+    const same = applyDelta(s, { t: "msg_posted", message: m("h1", 1) });
+    expect(same).toBe(s);
+  });
+  it("edits, deletions and pages do not touch the snapshot; a deleted channel loses its head", () => {
+    const s = applyDelta(snap(), { t: "msg_posted", message: m("h1", 1) });
+    expect(applyDelta(s, { t: "msg_changed", message: { ...m("h1", 1), text: null } })).toBe(s);
+    expect(applyDelta(s, { t: "msg_page", req: 1, channel_id: "h1", messages: [], more: false })).toBe(s);
+    expect(applyDelta(s, { t: "channel_deleted", id: "h1" }).text_heads).toEqual([]);
+    expect(PERM.MANAGE_MESSAGES).toBe(131072);
   });
 });
 

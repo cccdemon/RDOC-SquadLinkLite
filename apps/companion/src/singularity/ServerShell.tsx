@@ -11,6 +11,7 @@
 
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import type { TextState } from "../lib/sgtext";
 import {
   CMD_KEY_STORAGE,
   confirmedKey,
@@ -148,6 +149,7 @@ function readConfirmed(serverId: string): Confirmed {
 }
 
 const NO_MEMBERS: Member[] = [];
+const NO_TEXTS: TextState = {};
 
 function readLists(serverId: string): WhisperList[] {
   try {
@@ -573,6 +575,8 @@ export function ServerShell(props: {
         confirmed={readConfirmed(sid)}
         onConfirm={(userId, fingerprint) => confirm(sid, userId, fingerprint)}
         onSettings={props.onSettings}
+        texts={sg.texts[sid] ?? NO_TEXTS}
+        textDispatch={(a) => sg.textDispatch(sid, a)}
       />
     );
   }

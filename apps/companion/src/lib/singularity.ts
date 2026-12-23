@@ -6,6 +6,8 @@
 // Snapshot::apply, clean_name, member_fingerprint) and
 // apps/singularity-client/src/manager.rs (ServerView, ConnState, ClientEvent).
 
+import type { TextHead, TextMessage } from "./sgtext";
+
 // ---------------------------------------------------------------- wire types
 
 export type ChannelKind = "voice" | "text" | "forum";
@@ -121,6 +123,8 @@ export interface Snapshot {
   voice: VoiceStateInfo[];
   /** The members whose direct whisper I have blocked (mine only). */
   whisper_blocks: string[];
+  /** The newest sequence number of every channel that has messages. */
+  text_heads: TextHead[];
 }
 
 /** Server -> client, tagged by "t". */
@@ -155,7 +159,13 @@ export type ServerMsg =
   | { t: "voice_target_dropped"; slot: number; dropped: string[] }
   | { t: "voice_source"; slot: number; from: VoiceTargetMember; on: boolean }
   /** Answer to `set_whisper_block`, only to the blocking member. */
-  | { t: "whisper_block"; req: number; user_id: string; on: boolean };
+  | { t: "whisper_block"; req: number; user_id: string; on: boolean }
+  /** Text: the answer to my own message, a new one of somebody else, an
+   *  edited or deleted one, a page of history. */
+  | { t: "msg_sent"; req: number; message: TextMessage }
+  | { t: "msg_posted"; message: TextMessage }
+  | { t: "msg_changed"; message: TextMessage }
+  | { t: "msg_page"; req: number; channel_id: string; messages: TextMessage[]; more: boolean };
 
 /** Client -> server, tagged by "t" (the shell adds `req`). */
 export type ClientMsg =
@@ -295,6 +305,7 @@ export const PERM = {
   MANAGE_SERVER: 16384,
   MANAGE_VOICE_ENCRYPTION: 32768,
   MANAGE_COMMANDERS: 65536,
+  MANAGE_MESSAGES: 131072,
 } as const;
 
 export const NAME_MAX = 64;
@@ -324,7 +335,20 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "channel_upserted":
       return { ...s, channels: upsert(s.channels, msg.channel, (c) => c.id) };
     case "channel_deleted":
-      return { ...s, channels: s.channels.filter((c) => c.id !== msg.id), voice: s.voice.filter((v) => v.channel_id !== msg.id) };
+      return {
+        ...s,
+        channels: s.channels.filter((c) => c.id !== msg.id),
+        voice: s.voice.filter((v) => v.channel_id !== msg.id),
+        text_heads: s.text_heads.filter((h) => h.channel_id !== msg.id),
+      };
+    case "msg_posted":
+    case "msg_sent": {
+      // The head only ever moves forward.
+      const { channel_id, seq } = msg.message;
+      const cur = s.text_heads.find((h) => h.channel_id === channel_id);
+      if (cur && cur.last_seq >= seq) return s;
+      return { ...s, text_heads: [...s.text_heads.filter((h) => h.channel_id !== channel_id), { channel_id, last_seq: seq }] };
+    }
     case "member_upserted":
       return { ...s, members: upsert(s.members, msg.member, (m) => m.user_id) };
     case "member_left":
@@ -365,6 +389,8 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "voice_target_peer":
     case "voice_target_dropped":
     case "voice_source":
+    case "msg_changed":
+    case "msg_page":
       return s;
     default: {
       const _never: never = msg;

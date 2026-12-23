@@ -1,0 +1,408 @@
+// The history of a text channel or of a voice channel's chat, and the
+// composer under it. Outlined rows, name and time in mono; no bubbles, no
+// avatars.
+//
+// What is shown comes from other people on a server nobody vetted. Message
+// text is rendered from the Markdown tree as React elements only (never as
+// HTML), and a link is opened in the system browser, after showing its real
+// address when the visible text is something else.
+
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { parseMarkdown, type Block, type Inline } from "../lib/markdown";
+import {
+  TEXT_E2E_FUNK_NOTICE,
+  TEXT_MAX_CHARS,
+  TEXT_OPERATOR_NOTICE,
+  TEXT_PAGE,
+  composerKey,
+  dayKey,
+  dayLabel,
+  olderBound,
+  retryable,
+  textCount,
+  textErrorText,
+  timeLabel,
+  type ChannelText,
+  type PendingText,
+  type TextAction,
+  type TextMessage,
+} from "../lib/sgtext";
+import { PERM, shortId, type Channel, type Snapshot } from "../lib/singularity";
+import { asCode, type Call } from "./common";
+
+type OnLink = (href: string, shown: string) => void;
+
+function inlines(xs: Inline[], onLink: OnLink): ReactNode[] {
+  return xs.map((x, i) => {
+    switch (x.t) {
+      case "text":
+        return x.text;
+      case "br":
+        return <br key={i} />;
+      case "bold":
+        return <b key={i}>{inlines(x.children, onLink)}</b>;
+      case "italic":
+        return <i key={i}>{inlines(x.children, onLink)}</i>;
+      case "code":
+        return (
+          <code key={i} className="sg-tcode">
+            {x.text}
+          </code>
+        );
+      case "link":
+        return (
+          <button key={i} type="button" className="sg-tlink" title={x.href} onClick={() => onLink(x.href, x.text)}>
+            {x.text}
+          </button>
+        );
+    }
+  });
+}
+
+function Markdown({ text, onLink }: { text: string; onLink: OnLink }) {
+  const blocks: Block[] = parseMarkdown(text);
+  return (
+    <div className="sg-tbody">
+      {blocks.map((b, i) => {
+        switch (b.t) {
+          case "p":
+            return <p key={i}>{inlines(b.children, onLink)}</p>;
+          case "quote":
+            return <blockquote key={i}>{inlines(b.children, onLink)}</blockquote>;
+          case "code":
+            return (
+              <pre key={i} className="sg-tpre">
+                {b.text}
+              </pre>
+            );
+          case "list": {
+            const items = b.items.map((it, j) => <li key={j}>{inlines(it, onLink)}</li>);
+            return b.ordered ? <ol key={i}>{items}</ol> : <ul key={i}>{items}</ul>;
+          }
+        }
+      })}
+    </div>
+  );
+}
+
+export function TextView(props: {
+  serverId: string;
+  channel: Channel;
+  snapshot: Snapshot;
+  me: string;
+  /** My permission bits on this server. */
+  perms: number;
+  online: boolean;
+  call: Call;
+  /** What is loaded of this channel; undefined before it was opened. */
+  state: ChannelText | undefined;
+  dispatch(a: TextAction): void;
+  /** The newest message on screen: the channel is read up to here. */
+  onRead(seq: number): void;
+}) {
+  const { serverId, channel, call, state, online } = props;
+  const channelId = channel.id;
+  const dispatchRef = useRef(props.dispatch);
+  dispatchRef.current = props.dispatch;
+  const onReadRef = useRef(props.onRead);
+  onReadRef.current = props.onRead;
+
+  const load = (before: number | null) => {
+    dispatchRef.current({ t: "loading", channelId });
+    call<{ messages: TextMessage[]; more: boolean }>("sg_text_history", { serverId, channelId, before, limit: TEXT_PAGE })
+      .then((p) => dispatchRef.current({ t: "page", channelId, before, messages: p.messages, more: p.more }))
+      .catch((e: unknown) => dispatchRef.current({ t: "failed", channelId, code: asCode(e) }));
+  };
+  // The newest page when the channel is opened and whenever the server is
+  // back: messages may have been missed while it was away.
+  useEffect(() => {
+    if (online) load(null);
+    // `load` only closes over the ids and stable refs.
+  }, [serverId, channelId, online]);
+
+  const messages = state?.messages ?? [];
+  const firstSeq = messages.length > 0 ? messages[0].seq : null;
+  const lastSeq = messages.length > 0 ? messages[messages.length - 1].seq : null;
+
+  const [pending, setPending] = useState<PendingText[]>([]);
+  const [draft, setDraft] = useState("");
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+  const [deleteAsk, setDeleteAsk] = useState<string | null>(null);
+  const [linkAsk, setLinkAsk] = useState<{ href: string; shown: string } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  // Scrolling: stay at the bottom while the user is there; keep the place
+  // when older messages are put in front.
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const stick = useRef(true);
+  const before = useRef<{ first: number | null; height: number }>({ first: null, height: 0 });
+  const onScroll = () => {
+    const el = listRef.current;
+    if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  };
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const was = before.current;
+    if (was.first !== null && firstSeq !== null && firstSeq < was.first) el.scrollTop += el.scrollHeight - was.height;
+    else if (stick.current) el.scrollTop = el.scrollHeight;
+    before.current = { first: firstSeq, height: el.scrollHeight };
+  }, [firstSeq, lastSeq, pending.length, messages.length]);
+
+  useEffect(() => {
+    if (lastSeq !== null) onReadRef.current(lastSeq);
+  }, [lastSeq]);
+
+  const attempt = (p: PendingText) => {
+    call<TextMessage>("sg_text_send", { serverId, channelId: p.channelId, nonce: p.nonce, text: p.text })
+      .then((m) => {
+        setPending((ps) => ps.filter((x) => x.nonce !== p.nonce));
+        dispatchRef.current({ t: "message", message: m });
+      })
+      .catch((e: unknown) => {
+        const code = asCode(e);
+        setPending((ps) => ps.map((x) => (x.nonce === p.nonce ? { ...x, state: "failed", code } : x)));
+      });
+  };
+  const send = () => {
+    if (!textCount(draft).ok) return;
+    const text = draft;
+    setDraft("");
+    setErr(null);
+    stick.current = true;
+    call<string>("sg_text_nonce")
+      .then((nonce) => {
+        const p: PendingText = { nonce, channelId, text, state: "sending", code: null };
+        setPending((ps) => [...ps, p]);
+        attempt(p);
+      })
+      .catch((e: unknown) => {
+        // Nothing was sent: the text goes back into the field.
+        setDraft(text);
+        setErr(asCode(e));
+      });
+  };
+  const retry = (p: PendingText) => {
+    setPending((ps) => ps.map((x) => (x.nonce === p.nonce ? { ...x, state: "sending", code: null } : x)));
+    attempt(p);
+  };
+  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (composerKey({ key: e.key, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing }) === "send") {
+      e.preventDefault();
+      send();
+    }
+  };
+
+  const saveEdit = () => {
+    if (!editing || !textCount(editing.text).ok) return;
+    const { id, text } = editing;
+    setErr(null);
+    call<void>("sg_text_edit", { serverId, channelId, id, text })
+      .then(() => setEditing(null))
+      .catch((e: unknown) => setErr(asCode(e)));
+  };
+  const remove = (id: string) => {
+    setDeleteAsk(null);
+    setErr(null);
+    call<void>("sg_text_delete", { serverId, channelId, id }).catch((e: unknown) => setErr(asCode(e)));
+  };
+
+  // A link whose visible text is its own address opens at once; anything
+  // else shows where it really goes first.
+  const onLink: OnLink = (href, shown) => {
+    const same = shown.trim() === href || `${shown.trim()}/` === href;
+    if (same) openLink(href);
+    else setLinkAsk({ href, shown });
+  };
+  const openLink = (href: string) => {
+    setLinkAsk(null);
+    call<void>("open_link", { url: href }).catch((e: unknown) => setErr(asCode(e)));
+  };
+
+  const voice = channel.kind === "voice";
+  const need = PERM.SEE_CHANNEL | PERM.WRITE | (voice ? PERM.JOIN : 0);
+  const canWrite = (props.perms & need) === need;
+  const canManage = (props.perms & PERM.MANAGE_MESSAGES) !== 0;
+  const nameOf = (userId: string) => props.snapshot.members.find((m) => m.user_id === userId)?.name ?? null;
+  const now = Date.now();
+  const count = textCount(draft);
+  const shown = messages.filter((m) => m.text !== null);
+
+  let lastDay = "";
+  return (
+    <div className="sg-text">
+      <div className="sg-notice sg-tnotice" role="note">
+        <span>{TEXT_OPERATOR_NOTICE}</span>
+        {voice && channel.e2e && <span>{TEXT_E2E_FUNK_NOTICE}</span>}
+      </div>
+      <div className="sg-tlist" ref={listRef} onScroll={onScroll} aria-label="Verlauf" aria-live="polite">
+        {state?.more === true && (
+          <button type="button" className="sg-link sg-tmore" disabled={state.loading} onClick={() => load(olderBound(state))}>
+            {state.loading ? "Lade …" : "Ältere Nachrichten laden"}
+          </button>
+        )}
+        {state?.more === false && shown.length > 0 && <div className="sg-dim sg-tstart">Anfang des Verlaufs</div>}
+        {(!state || state.more === null) && !state?.error && <div className="sg-dim">Lade …</div>}
+        {state?.more === false && shown.length === 0 && pending.length === 0 && <div className="sg-dim">Noch keine Nachrichten.</div>}
+        {shown.map((m) => {
+          const day = dayKey(m.at);
+          const sep = day !== lastDay;
+          lastDay = day;
+          const name = nameOf(m.author);
+          const mine = m.author === props.me;
+          const isEditing = editing?.id === m.id;
+          return (
+            <div key={m.seq}>
+              {sep && <div className="sg-tday">{dayLabel(m.at, now)}</div>}
+              <div className={`sg-msg${mine ? " mine" : ""}`}>
+                <div className="sg-msghead">
+                  <bdi className="sg-msgname">{name ?? shortId(m.author)}</bdi>
+                  {name === null && <span className="sg-dim">nicht mehr Mitglied</span>}
+                  <span className="sg-mono sg-dim">{timeLabel(m.at, now)}</span>
+                  {m.edited_at !== null && <span className="sg-dim">bearbeitet</span>}
+                  <span className="sg-msgacts">
+                    {mine && canWrite && !isEditing && (
+                      <button type="button" className="sg-link" onClick={() => setEditing({ id: m.id, text: m.text ?? "" })}>
+                        Bearbeiten
+                      </button>
+                    )}
+                    {(mine || canManage) &&
+                      (deleteAsk === m.id ? (
+                        <>
+                          <button type="button" className="sg-link" onClick={() => remove(m.id)}>
+                            Wirklich löschen?
+                          </button>
+                          <button type="button" className="sg-link" onClick={() => setDeleteAsk(null)}>
+                            Abbrechen
+                          </button>
+                        </>
+                      ) : (
+                        <button type="button" className="sg-link" onClick={() => setDeleteAsk(m.id)}>
+                          Löschen
+                        </button>
+                      ))}
+                  </span>
+                </div>
+                {isEditing && editing ? (
+                  <div className="sg-tedit">
+                    <textarea
+                      className="sg-tinput"
+                      value={editing.text}
+                      rows={Math.min(8, Math.max(2, editing.text.split("\n").length))}
+                      maxLength={TEXT_MAX_CHARS * 2}
+                      aria-label="Nachricht bearbeiten"
+                      onChange={(e) => setEditing({ id: m.id, text: e.target.value })}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") setEditing(null);
+                        else if (composerKey({ key: e.key, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing }) === "send") {
+                          e.preventDefault();
+                          saveEdit();
+                        }
+                      }}
+                    />
+                    <div className="sg-btnrow">
+                      <button type="button" className="btn sm" disabled={!textCount(editing.text).ok} onClick={saveEdit}>
+                        Speichern
+                      </button>
+                      <button type="button" className="btn alt sm" onClick={() => setEditing(null)}>
+                        Abbrechen
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <Markdown text={m.text ?? ""} onLink={onLink} />
+                )}
+              </div>
+            </div>
+          );
+        })}
+        {pending.map((p) => (
+          <div key={p.nonce} className={`sg-msg mine pending${p.state === "failed" ? " failed" : ""}`}>
+            <div className="sg-msghead">
+              <span className="sg-dim">{p.state === "sending" ? "wird gesendet …" : textErrorText(p.code ?? "")}</span>
+              {p.state === "failed" && (
+                <span className="sg-msgacts">
+                  {retryable(p.code ?? "") && (
+                    <button type="button" className="sg-link" onClick={() => retry(p)}>
+                      Erneut senden
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="sg-link"
+                    onClick={() => {
+                      setPending((ps) => ps.filter((x) => x.nonce !== p.nonce));
+                      // Not lost: back into the field if that is empty.
+                      setDraft((d) => (d === "" ? p.text : d));
+                    }}
+                  >
+                    Verwerfen
+                  </button>
+                </span>
+              )}
+            </div>
+            <div className="sg-tbody">
+              <p>{p.text}</p>
+            </div>
+          </div>
+        ))}
+      </div>
+      {state?.error && (
+        <div className="sg-notice warn sg-notice-row" role="alert">
+          <span>Der Verlauf konnte nicht geladen werden. {textErrorText(state.error)}</span>
+          <button type="button" className="btn sm" onClick={() => load(null)}>
+            Erneut laden
+          </button>
+        </div>
+      )}
+      {err && (
+        <div className="sg-notice warn sg-notice-row" role="alert">
+          <span>{textErrorText(err)}</span>
+          <button type="button" className="sg-link" onClick={() => setErr(null)}>
+            Schließen
+          </button>
+        </div>
+      )}
+      {linkAsk && (
+        <div className="sg-notice sg-notice-row" role="alertdialog" aria-label="Link öffnen">
+          <span>
+            Dieser Link führt zu <bdi className="sg-mono sg-tlinkaddr">{linkAsk.href}</bdi>
+          </span>
+          <span className="sg-btnrow">
+            <button type="button" className="btn sm" onClick={() => openLink(linkAsk.href)}>
+              Im Browser öffnen
+            </button>
+            <button type="button" className="btn alt sm" onClick={() => setLinkAsk(null)}>
+              Abbrechen
+            </button>
+          </span>
+        </div>
+      )}
+      {canWrite ? (
+        <div className="sg-tcompose">
+          <textarea
+            className="sg-tinput"
+            value={draft}
+            rows={Math.min(6, Math.max(1, draft.split("\n").length))}
+            maxLength={TEXT_MAX_CHARS * 2}
+            placeholder={online ? "Nachricht schreiben. Enter sendet, Umschalt+Enter macht eine neue Zeile." : "Der Server ist nicht erreichbar."}
+            aria-label={`Nachricht an ${channel.name}`}
+            disabled={!online}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={onKey}
+          />
+          <div className="sg-tcomposerow">
+            <span className={`sg-mono sg-dim${count.chars > TEXT_MAX_CHARS ? " bad" : ""}`}>
+              {count.chars > TEXT_MAX_CHARS - 500 ? `${count.chars} / ${TEXT_MAX_CHARS}` : ""}
+            </span>
+            <button type="button" className="btn sm" disabled={!online || !count.ok} onClick={send}>
+              Senden
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="sg-notice">Du darfst in diesem Kanal nicht schreiben.</div>
+      )}
+    </div>
+  );
+}

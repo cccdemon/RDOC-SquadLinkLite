@@ -109,10 +109,12 @@ pub text_heads: Vec<TextHead>,                  // only channels with messages
 > Task 6 done 2026-12-23: vitest 299 (36 new: 16 Markdown, 20 history/unread/composer/time), `pnpm build` clean. The Markdown tree has no HTML and no image node; only absolute `http`/`https` addresses without credentials become links. Deviation: the history reducer keeps at most 400 messages per channel instead of the plan's 200, and a channel holds messages only once it was opened. Not done here: the snapshot type and `applyDelta` do not know `text_heads` and the three message deltas yet; that comes with the view in Task 7.
 
 ### Task 7: Frontend UI
-- [ ] `TextView.tsx`: the history (outlined rows, name and time in mono), the notice lines, load-more on scroll to the top, stick to the bottom unless the user scrolled up, the composer, edit in place, delete with a second click, "bearbeitet".
-- [ ] `ChannelTree.tsx`: a `TEXT` row opens its history; a `FUNK` row gets "Chat"; unread mark on both. `FunkBar.tsx`: "Chat" for the channel I am in.
-- [ ] Links open through the shell's existing opener after the scheme check, never inside the webview.
+- [x] `TextView.tsx`: the history (outlined rows, name and time in mono), the notice lines, load-more on scroll to the top, stick to the bottom unless the user scrolled up, the composer, edit in place, delete with a second click, "bearbeitet".
+- [x] `ChannelTree.tsx`: a `TEXT` row opens its history; a `FUNK` row gets "Chat"; unread mark on both. `FunkBar.tsx`: "Chat" for the channel I am in.
+- [x] Links open through the shell's existing opener after the scheme check, never inside the webview.
 - [ ] `pnpm build`, `pnpm test`, app build into `test-build/`. Commit `feat(companion): text channels and voice-channel chat`.
+
+> Task 7, code done 2026-12-23 (vitest 301, src-tauri 124, `pnpm build` and clippy clean): `TextView.tsx`, the wiring in `ServerView`/`ChannelTree`/`useSingularity`, `open_link` in the shell (only what `link_ok` accepts reaches the system opener). **Nobody has seen this UI run:** it is verified by the type check, the build and the logic tests only. Deviations: older messages load through a button at the top, not on scrolling; a deleted message disappears from the view; a link whose visible text is not its address shows the address and asks first; a pending message lives in the open view and is lost if the user switches channels while it is unconfirmed; the "Chat" entry in the Funk bar is not built (the channel row has it); the open step of the last checkbox (app build in `test-build/`) follows with a local protocol-4 test server, since LXC 115 still runs protocol 3.
 
 ### Task 8: End to end and docs
 - [ ] `e2e/text.sh`: server and two `sg-smoke` members in containers: write, read, edit, delete, restart, history is still there, a member without `WRITE` is refused.

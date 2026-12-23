@@ -64,6 +64,8 @@ export function ChannelTree(props: {
   perms: number;
   selected: string | null;
   onSelect(channelId: string): void;
+  /** Channels with messages I have not read here. */
+  unread: Set<string>;
   /** Occupants of the voice channels come from here. */
   snapshot: Snapshot | null;
   /** My voice session if it is on this server. */
@@ -413,12 +415,29 @@ export function ChannelTree(props: {
                   <span className="sg-kind">{kindLabel(ch.kind)}</span>
                   {voice && ch.e2e && <span className="sg-kind sg-e2e">E2E</span>}
                   <bdi className="sg-chname">{ch.name}</bdi>
+                  {!voice && props.unread.has(ch.id) && (
+                    <span className="sg-kind sg-new" aria-label="Ungelesene Nachrichten">
+                      NEU
+                    </span>
+                  )}
                   {occ.length > 0 && (
                     <span className="sg-count" aria-label={`${occ.length} im Kanal`}>
                       {occ.length}
                     </span>
                   )}
                 </button>
+                {voice && (
+                  <button
+                    type="button"
+                    className={`sg-ibtn sg-chatbtn${ch.id === selected ? " on" : ""}`}
+                    title="Chat dieses Funkkanals"
+                    aria-label={`Chat von ${ch.name}${props.unread.has(ch.id) ? ", ungelesene Nachrichten" : ""}`}
+                    aria-pressed={ch.id === selected}
+                    onClick={() => props.onSelect(ch.id)}
+                  >
+                    Chat{props.unread.has(ch.id) ? " ●" : ""}
+                  </button>
+                )}
                 {more && (
                   <button
                     type="button"

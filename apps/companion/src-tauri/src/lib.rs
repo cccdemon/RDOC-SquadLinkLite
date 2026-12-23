@@ -1510,6 +1510,32 @@ fn open_download() {
     open_url("https://subraum.cc/download/");
 }
 
+/// Whether `url` may be handed to the system's URL opener: an absolute
+/// `http://` or `https://` address with a host, at most 2000 bytes, made of
+/// printable ASCII only (the UI passes the URL parser's normalised form, in
+/// which everything else is percent-encoded) and without the characters
+/// that could end the address early or mean something to a launcher.
+/// Message text comes from strangers: nothing else ever reaches `open_url`.
+fn link_ok(url: &str) -> bool {
+    let rest = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(r), _) | (None, Some(r)) => r,
+        (None, None) => return false,
+    };
+    let host_ok = rest.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'[');
+    url.len() <= 2000 && host_ok && url.bytes().all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'<' | b'>' | b'\\' | b'`' | b'^' | b'|'))
+}
+
+/// Opens a link from a message in the system browser. Only what `link_ok`
+/// accepts; never inside the webview.
+#[tauri::command]
+fn open_link(url: String) -> Result<(), String> {
+    if !link_ok(&url) {
+        return Err("invalid".into());
+    }
+    open_url(&url);
+    Ok(())
+}
+
 #[cfg(windows)]
 fn open_url(url: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -1732,6 +1758,7 @@ pub fn run() {
             disconnect,
             net_selfcheck,
             open_download,
+            open_link,
             take_pending_deeplink,
             is_store_build,
             set_ptt_binding,
@@ -2240,6 +2267,37 @@ mod binding_state_tests {
         assert_eq!(clean_talk_targets(vec!["   ".into()]), Vec::<String>::new(), "blank after trim");
         assert_eq!(clean_talk_targets(vec!["  alpha ".into()]), vec!["alpha".to_string()]);
         assert_eq!(clean_talk_targets(vec![]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_plain_http_links_reach_the_opener() {
+        for ok in ["https://subraum.cc/get", "http://example.org", "https://example.org/a?b=c&d=%20#frag", "https://[::1]:8443/x", "https://xn--mnchen-3ya.de/"] {
+            assert!(link_ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "https://",
+            "http:///etc/passwd",
+            "https:// example.org",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "subraum://join/x",
+            "HTTPS://example.org",
+            "-a https://example.org",
+            " https://example.org",
+            "https://example.org/a b",
+            "https://example.org/\"x",
+            "https://example.org/<x>",
+            "https://example.org/\\x",
+            "https://example.org/`id`",
+            "https://example.org/a|b",
+            "https://example.org/\n",
+            "https://exämple.org/",
+        ] {
+            assert!(!link_ok(bad), "{bad:?}");
+        }
+        assert!(link_ok(&format!("https://example.org/{}", "a".repeat(1980))));
+        assert!(!link_ok(&format!("https://example.org/{}", "a".repeat(1981))));
     }
 
     #[test]
