@@ -226,6 +226,10 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // The voice session is the manager's (`sg_voice_*`); only the
         // channel's mode switch is a plain request.
         VoiceJoin { .. } | VoiceLeave | VoiceSetState { .. } | VoiceKeys { .. } | VoiceKeyRequest { .. } => false,
+        // Whisper lists, the commander status and the block list go through
+        // their own commands (the voice core must see them), never as a
+        // plain request.
+        VoiceTargetSet { .. } | VoiceCommander { .. } | SetWhisperBlock { .. } => false,
         SetVoiceEncryption { channel_id, .. } => valid_id(channel_id),
         Ping | ListInvites => true,
         ClaimOwner { code } => (1..=128).contains(&code.len()),
@@ -972,7 +976,10 @@ mod tests {
         assert!(!valid_request(&ClientMsg::VoiceKeys { keys: vec![] }));
         assert!(!valid_request(&ClientMsg::VoiceJoin { channel_id: "c".into(), sid: "00112233aabbccdd".into(), kem_pub: "k".into(), kem_sig: "s".into() }));
         assert!(!valid_request(&ClientMsg::VoiceSetState { muted: true, deafened: false }));
-        assert!(!valid_request(&ClientMsg::VoiceKeyRequest { from: "u".into() }));
+        assert!(!valid_request(&ClientMsg::VoiceKeyRequest { from: "u".into(), slot: 0 }));
+        assert!(!valid_request(&ClientMsg::VoiceTargetSet { slot: 1, channels: vec![], users: vec!["u".into()] }));
+        assert!(!valid_request(&ClientMsg::VoiceCommander { user_id: "u".into(), on: true }));
+        assert!(!valid_request(&ClientMsg::SetWhisperBlock { user_id: "u".into(), on: true }));
     }
 
     #[test]
