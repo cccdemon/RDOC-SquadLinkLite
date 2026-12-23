@@ -8,6 +8,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
+  COMMAND_SLOT,
   GONE_TAG,
   LIST_CHANNELS_MAX,
   LIST_USERS_MAX,
@@ -220,6 +221,66 @@ export function WhisperEditor(props: {
             </button>
           )}
         </span>
+        <button type="button" className="sg-link" onClick={props.onClose}>
+          Abbrechen
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+/** The talk key of the command circle (one for all servers). Offered only
+ *  where global keys exist; the circle always has its hold button. */
+export function CommanderKeyDialog(props: {
+  cmdKey: string | null;
+  lists: WhisperList[];
+  keys: WhisperKeys;
+  onSave(code: string | null): void;
+  onClose(): void;
+}) {
+  const [key, setKey] = useState<string | null>(props.cmdKey);
+  const [capturing, setCapturing] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const keysRef = useRef(props.keys);
+  keysRef.current = props.keys;
+  useEffect(() => () => keysRef.current.cancel(), []);
+  const startCapture = () => {
+    setErr(null);
+    setCapturing(true);
+    props.keys.capture("cmd", (code) => {
+      setCapturing(false);
+      const clash = whisperKeyClash(props.lists, props.cmdKey, props.keys.bindings, code, COMMAND_SLOT);
+      if (clash) {
+        setErr(`Diese Taste ist schon belegt: ${clash}.`);
+        return;
+      }
+      setKey(code);
+    });
+  };
+  return (
+    <Modal label="Taste für den Führungskreis" onClose={props.onClose}>
+      <h4>Taste für den Führungskreis</h4>
+      <div className="sg-s sg-s0">Gilt, solange du Commander bist. {SERVER_DECIDES}</div>
+      {props.keys.available ? (
+        <div className="sg-btnrow sg-wl-keyrow">
+          <span className="sg-mono">{capturing ? "Taste drücken …" : key ?? "keine"}</span>
+          <button type="button" className="btn sm" onClick={startCapture} disabled={capturing}>
+            Taste zuweisen
+          </button>
+          {key !== null && !capturing && (
+            <button type="button" className="sg-link" onClick={() => setKey(null)}>
+              Entfernen
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="sg-s">Globale Tasten gibt es auf diesem System nicht. Der Führungskreis hat seinen Halte-Knopf in der Funk-Leiste.</div>
+      )}
+      {err && <div className="err sg-err" role="alert">{err}</div>}
+      <div className="sg-row">
+        <button type="button" className="btn sm" onClick={() => props.onSave(key)}>
+          Speichern
+        </button>
         <button type="button" className="sg-link" onClick={props.onClose}>
           Abbrechen
         </button>

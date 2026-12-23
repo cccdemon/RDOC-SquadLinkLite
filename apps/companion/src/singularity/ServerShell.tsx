@@ -43,7 +43,7 @@ import {
 } from "../lib/singularity";
 import { AddServerDialog } from "./AddServerDialog";
 import { FunkBar, readPeerVol, storePeerVol } from "./FunkBar";
-import { WhisperEditor, type WhisperKeys } from "./WhisperEditor";
+import { CommanderKeyDialog, WhisperEditor, type WhisperKeys } from "./WhisperEditor";
 import { keyOf, useFingerprints } from "./MemberList";
 import { VaultDialog } from "./VaultDialog";
 import { ServerView } from "./ServerView";
@@ -344,7 +344,17 @@ export function ServerShell(props: {
   useEffect(() => {
     setLists(funkServer === null ? [] : readLists(funkServer));
   }, [funkServer]);
-  const [cmdKey] = useState<string | null>(readCmdKey);
+  const [cmdKey, setCmdKeyState] = useState<string | null>(readCmdKey);
+  const [editingCmdKey, setEditingCmdKey] = useState(false);
+  const setCmdKey = (code: string | null) => {
+    setCmdKeyState(code);
+    try {
+      if (code) localStorage.setItem(CMD_KEY_STORAGE, code);
+      else localStorage.removeItem(CMD_KEY_STORAGE);
+    } catch {
+      /* ignore */
+    }
+  };
   // "Nur E2E senden", per server; the agreement to send into one standard
   // channel anyway lasts until the app restarts.
   const [e2eOnly, setE2eOnly] = useState(false);
@@ -577,6 +587,7 @@ export function ServerShell(props: {
           commander={amCommander}
           nameOf={nameOf}
           onEditList={editList}
+          onEditCommandKey={() => setEditingCmdKey(true)}
           onLeave={() => void sg.leaveFunk()}
           onDismissNotice={sg.dismissFunkNotice}
           onDismissCommanderLost={sg.dismissCommanderLost}
@@ -584,6 +595,18 @@ export function ServerShell(props: {
           onToggleE2eOnly={toggleE2eOnly}
           channelBlocked={channelBlocked}
           onAllowStandard={() => setStandardOk(standardConsentKey(funk))}
+        />
+      )}
+      {funk && editingCmdKey && (
+        <CommanderKeyDialog
+          cmdKey={cmdKey}
+          lists={lists}
+          keys={audio.keys}
+          onSave={(code) => {
+            setCmdKey(code);
+            setEditingCmdKey(false);
+          }}
+          onClose={() => setEditingCmdKey(false)}
         />
       )}
       {funk && funkSnapshot && editing && (

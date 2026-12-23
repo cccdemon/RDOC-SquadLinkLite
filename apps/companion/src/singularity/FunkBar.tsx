@@ -99,6 +99,8 @@ export function FunkBar(props: {
   nameOf(userId: string): string;
   /** Opens the list editor; null = a new list. */
   onEditList(slot: number | null): void;
+  /** Opens the dialog for the command circle's talk key. */
+  onEditCommandKey(): void;
   onLeave(): void;
   onDismissNotice(index: number): void;
   onDismissCommanderLost(): void;
@@ -168,14 +170,19 @@ export function FunkBar(props: {
         <span className="sg-whisperlabel">Flüstern</span>
         <div className="sg-btnrow">
           {props.commander && (
-            <HoldButton
-              label={`◆ ${COMMAND_CIRCLE}`}
-              slot={COMMAND_SLOT}
-              count={targetCount(funk, COMMAND_SLOT)}
-              sending={sendingTo(COMMAND_SLOT)}
-              disabled={holdOff}
-              audio={audio}
-            />
+            <span className="sg-holdgroup">
+              <HoldButton
+                label={`◆ ${COMMAND_CIRCLE}`}
+                slot={COMMAND_SLOT}
+                count={targetCount(funk, COMMAND_SLOT)}
+                sending={sendingTo(COMMAND_SLOT)}
+                disabled={holdOff}
+                audio={audio}
+              />
+              <button type="button" className="sg-link" aria-label="Taste für den Führungskreis" title="Taste" onClick={props.onEditCommandKey}>
+                …
+              </button>
+            </span>
           )}
           {props.lists.map((l) => (
             <span key={l.slot} className="sg-holdgroup">
