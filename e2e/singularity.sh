@@ -3,11 +3,13 @@
 # a pinned self-signed certificate, claim ownership, build structure, restart the
 # server, and check that the state survived. Then voice ("Funk"): simulated
 # participants in standard and end-to-end mode, over UDP and over the WebSocket
-# fallback. Also checks that a server started on the same data volume with the
+# fallback; then whisper runs (announcement, direct whisper, command circle)
+# with outsiders that must hear nothing. Also checks that a server started on the same data volume with the
 # wrong DATA_KEY refuses to run.
 #
 #   bash e2e/singularity.sh      # from anywhere; needs Docker (Linux engine)
 #   TARGET_VOL=my-volume bash e2e/singularity.sh   # another cargo target volume
+#   CARGO_VOL=my-crates bash e2e/singularity.sh    # keep downloaded crates in a volume
 #
 # The clients are `sg-smoke` (apps/singularity-client/src/bin/sg-smoke.rs) and
 # the load generator `sg-load` (src/bin/sg-load/, built in release mode). They
@@ -37,6 +39,9 @@ SRV2="$RUN-server-wrongkey"
 SERVER_IMG="subraum-singularity:e2e"
 TEST_IMG="${IMG:-subraum-test}"
 TARGET_VOL="${TARGET_VOL:-subraum-target}"
+# Optional: a volume that keeps the downloaded crates between runs.
+CARGO_MOUNT=()
+if [ -n "${CARGO_VOL:-}" ]; then CARGO_MOUNT=(-v "$CARGO_VOL:/usr/local/cargo/registry"); fi
 KEY_A="e2e-data-key-0123456789"
 KEY_B="e2e-other-key-9876543210"
 PASS="e2e-vault-passphrase"
@@ -85,10 +90,10 @@ echo "== build =="
 if ! "$DOCKER" image inspect "$TEST_IMG" >/dev/null 2>&1; then
   "$DOCKER" build -q -t "$TEST_IMG" -f e2e/Dockerfile.test e2e >/dev/null
 fi
-"$DOCKER" run --rm -v "$ROOT:/work" -v "$TARGET_VOL:/target" -w /work "$TEST_IMG" \
+"$DOCKER" run --rm -v "$ROOT:/work" -v "$TARGET_VOL:/target" ${CARGO_MOUNT[@]+"${CARGO_MOUNT[@]}"} -w /work "$TEST_IMG" \
   cargo build -q -p singularity-client --bin sg-smoke
 # The load generator only measures anything meaningful in a release build.
-"$DOCKER" run --rm -v "$ROOT:/work" -v "$TARGET_VOL:/target" -w /work "$TEST_IMG" \
+"$DOCKER" run --rm -v "$ROOT:/work" -v "$TARGET_VOL:/target" ${CARGO_MOUNT[@]+"${CARGO_MOUNT[@]}"} -w /work "$TEST_IMG" \
   cargo build -q --release -p singularity-client --bin sg-load
 
 echo "== server =="
@@ -214,6 +219,48 @@ grep -qE '"name":"Brücke","position":[0-9]+,"e2e":true' <<<"$SNAP" || fail "sna
 STATUS=$(sg status)
 grep -qF '{"e2e":true,"name":"Brücke"}' <<<"$STATUS" || fail "status does not show Brücke as end-to-end: $STATUS"
 echo "PASS: snapshot and status show the end-to-end channel"
+
+echo "== whisper: announcement, direct whisper and command circle =="
+# One sender (participant 1), measured at every recipient. Each run fails
+# unless the sender's own client released its keys to exactly the expected
+# recipients (target_ok) and nobody else played a frame (stray_frames): two
+# outsiders sit in a channel of another category that no target names.
+sg create-channel --category Einsatz --kind voice --name Hangar >/dev/null
+sg create-category --name Reserve >/dev/null
+sg create-channel --category Reserve --kind voice --name Lager >/dev/null
+sgwhisper() { "$DOCKER" run --rm --network "$NET" -v "$TARGET_VOL:/target:ro" "$TEST_IMG" \
+  /target/release/sg-load --url "$URL" --fp "$FP" --channels Brücke,Hangar \
+  --outsiders 2 --outsider-channel Lager --count 4 --secs 6 "$@"; }
+# A fresh invite (6 uses) and, where the sender needs rights, a fresh
+# one-time owner code per run.
+winvite() { "$DOCKER" exec "$SRV" subraum-singularity invite --max-uses 6 | tr -d '[:space:]'; }
+wowner() { "$DOCKER" exec "$SRV" subraum-singularity owner-code | tr -d '[:space:]'; }
+wcheck() { # <what> <recipients> <udp participants> <output>
+  grep -qF '"target_ok":true' <<<"$4" || fail "$1: the sender's client did not release exactly the expected recipients: $4"
+  grep -qF '"stray_frames":0' <<<"$4" || fail "$1: somebody outside the target played a frame: $4"
+  grep -qF "\"recipients\":$2," <<<"$4" || fail "$1: expected $2 recipients: $4"
+  grep -qF "\"udp\":$3," <<<"$4" || fail "$1: expected $3 participants on UDP: $4"
+  echo "PASS: $1"
+}
+OUT=$(sgwhisper --whisper announce --invite "$(winvite)" --owner-code "$(wowner)" --require-udp) || fail "announcement (UDP) failed: $OUT"
+echo "$OUT"; wcheck "announcement into two channels over UDP" 3 6 "$OUT"
+OUT=$(sgwhisper --whisper announce --invite "$(winvite)" --owner-code "$(wowner)" --no-udp) || fail "announcement (no UDP) failed: $OUT"
+echo "$OUT"; wcheck "announcement over the WebSocket fallback" 3 0 "$OUT"
+OUT=$(sgwhisper --whisper direct --invite "$(winvite)" --require-udp) || fail "direct whisper (UDP) failed: $OUT"
+echo "$OUT"; wcheck "direct whisper over UDP" 3 6 "$OUT"
+OUT=$(sgwhisper --whisper direct --invite "$(winvite)" --no-udp) || fail "direct whisper (no UDP) failed: $OUT"
+echo "$OUT"; wcheck "direct whisper over the WebSocket fallback" 3 0 "$OUT"
+OUT=$(sgwhisper --whisper circle --invite "$(winvite)" --owner-code "$(wowner)" --require-udp) || fail "command circle failed: $OUT"
+echo "$OUT"; wcheck "command circle of two commanders" 1 6 "$OUT"
+# The whisper checks can fail: the same direct run with an impossible threshold.
+if OUT=$(sgwhisper --whisper direct --invite "$(winvite)" --min-delivery 101); then
+  fail "a whisper run passed with --min-delivery 101: its checks cannot fail ($OUT)"
+else
+  CODE=$?
+fi
+[ "$CODE" = "1" ] || fail "the whisper run with --min-delivery 101 exited $CODE, expected 1: $OUT"
+grep -qF '"target_ok":true' <<<"$OUT" || fail "the failing whisper run did not even reach its recipients: $OUT"
+echo "PASS: an impossible threshold fails a whisper run"
 
 echo "== wrong DATA_KEY refuses to start =="
 "$DOCKER" stop "$SRV" >/dev/null
