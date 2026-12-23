@@ -165,6 +165,33 @@ das Betreten abgelehnt. Gesendet wird nur, solange PTT gehalten oder
 eingerastet ist; ein offenes Mikro und eine Sprach-Erkennung gibt es im
 Server-Funk nicht. Funk gibt es nur auf dem Desktop.
 
+### Flüstern, Commander und Führungskreis
+
+- **Flüsterlisten:** Jedes Mitglied im Funk kann bis zu 8 Listen haben, jede
+  mit höchstens 32 Kanälen und 64 Personen. Solange die Liste gehalten wird,
+  geht die Stimme nur an ihre Empfänger, nicht in den eigenen Kanal.
+- **Rechte:** Personen direkt anflüstern darf jedes Mitglied. In Kanäle
+  flüstern (Durchsage) braucht das Recht „In Kanäle flüstern“, Commander
+  werden das Recht „Kanal-Commander“, andere ernennen das Recht „Commander
+  ernennen“. Bis es eine Rollenverwaltung gibt, hat diese drei nur der
+  Besitzer.
+- **Grenzen:** höchstens 250 Empfänger je Liste und 500 über alle Listen
+  eines Senders. Ein Kanal, der nicht mehr hineinpasst, wird ganz ausgelassen
+  und dem Sender gemeldet. Listen ändern darf eine Verbindung achtmal am
+  Stück, danach einmal alle 5 Sekunden.
+- **Commander:** höchstens einer je Kanal. Der Status endet beim Verlassen
+  oder Wechseln des Kanals. Die Commander der Kanäle einer Kategorie bilden
+  den Führungskreis.
+- **Blocken:** Ein Mitglied kann das direkte Flüstern einzelner Personen
+  sperren. Die Sperre wird auf dem Server gespeichert und gilt nicht für
+  Durchsagen und den Führungskreis.
+- **Was der Betreiber sieht:** Flüstern kann der Server nicht mithören, auch
+  nicht zwischen Kanälen im Standard-Modus. Er sieht, wer wem flüstert, wer
+  welche Listen hat, wer Commander ist und wer wen blockiert.
+- Die App verlässt sich für die Empfänger nicht blind auf den Server: Sie gibt
+  ihre Flüster-Schlüssel nur an Personen, die die eigene Liste erklärt. Wer in
+  einem gelisteten Kanal steht und wer Commander ist, bestimmt der Server.
+
 ### Netzwerk: der UDP-Port
 
 Der Ton läuft über UDP auf `VOICE_PORT` (Standard wie `PORT`, also 8443).

@@ -193,6 +193,14 @@ UDP), mit Rückfall über die normale Verbindung, wenn UDP gesperrt ist. Unter
 dem eigenen Kanal zeigt die App jeden, mit dem ihr Client im Kanal spricht,
 und warnt, wenn die Kanalliste des Servers jemanden davon verschweigt.
 
+Im Funk gibt es **Flüsterlisten** (bis zu acht, mit Kanälen und Personen):
+Solange ihr Halte-Knopf gedrückt ist, hören dich nur ihre Empfänger, der
+eigene Kanal nicht. Jeder Kanal kann einen **Commander** haben; die Commander
+einer Kategorie sprechen über den **Führungskreis** miteinander. Flüstern kann
+der Server nicht mithören. Er sieht, wer wem flüstert. Die App gibt ihre
+Flüster-Schlüssel nur an Empfänger, die die eigene Liste erklärt; wer in einem
+Kanal ist und wer Commander ist, bestimmt allerdings der Server.
+
 Betrieb, Einstellungen (`DATA_KEY` ist Pflicht, `TRUSTED_PROXIES` hinter einem
 Proxy, UDP-Port für Funk), Besitzer-Code und erste Einladung:
 [`deploy/singularity/README.md`](deploy/singularity/README.md).
