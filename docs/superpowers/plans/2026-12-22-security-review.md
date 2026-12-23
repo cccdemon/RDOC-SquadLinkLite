@@ -82,7 +82,7 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 ### Decided 2026-12-22: SUB-05 — room access after the invite expired
 The user decided: the room token (`HMAC(secret, room)`) stays valid; only resolving link and PIN expires (while the room has members, 5 minutes after, 24 hours at most). The link code expires **with** the PIN — "the link stays valid" would be wrong; what stays is the access of whoever already holds room and token.
 - [x] UI text next to the PIN (`App.tsx`), decision recorded at `auth::check`, test `a_room_token_does_not_expire_and_is_bound_to_room_and_secret`.
-- [ ] A socket test: rejoin with a held token after the session was reaped, and after a restart.
+- [x] A socket test: rejoin with a held token after the session was reaped, and after a restart (`a_held_room_token_outlives_the_invite_and_a_restart`, init 145).
 - [x] `pnpm build` and `pnpm test` (208) green, 2026-12-23, natively on the notebook.
 
 ### Planned, needs a release run: SUB-07 — workflow permissions
