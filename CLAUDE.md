@@ -80,7 +80,7 @@ no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-23): init 144,
-singularity-protocol 46, subraum-singularity 279 + 4 (with `test-hooks`, as
+singularity-protocol 50, subraum-singularity 296 + 4 (with `test-hooks`, as
 `test-all.sh` runs it), singularity-client 278 + 30 (sg-load),
 src-tauri 122; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
@@ -364,8 +364,11 @@ selection and mic gain versus a webview-based client).
   `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (currently 3 on the whisper branch and on
-  the test server LXC 115, 2 on `main`), matched exactly via
+  `SINGULARITY_PROTOCOL_VERSION` (4 on branch `feat/singularity-fluestern`
+  since part 4a began on 2026-12-23, **3 on the test server LXC 115**, 2 on
+  `main`: an app built from the branch head does not connect to LXC 115
+  until that is rolled out; the last protocol-3 app build is
+  `test-build/0.4.0-fluestern-661084e`), matched exactly via
   `Hello { proto }` and independent of the mesh `PROTOCOL_VERSION` in
   `crates/protocol` — bumping one never implies the other. Same no-shims rule:
   no `#[serde(default)]` on wire types.
