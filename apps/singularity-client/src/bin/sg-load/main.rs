@@ -19,8 +19,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use args::{Args, Parsed};
-use participant::{Live, Note, Plan, Schedule, Shared};
-use stats::{mode_of, summarize, Mode, Part, Window};
+use participant::{Job, Live, Note, Plan, Schedule, Shared};
+use stats::{mode_of, stray_frames, summarize, Mode, Part, Window};
 
 /// Registrations in flight at once: below the server's limit of 8
 /// unauthenticated sockets per IP (`MAX_UNAUTH_CONNS_PER_IP`).
@@ -59,6 +59,15 @@ pub struct Report {
     pub duplicates: u64,
     pub misattributed: u64,
     pub lost_markers: u64,
+    /// The kind of a whisper run, `null` for the channel run.
+    pub whisper: Option<&'static str>,
+    /// Whisper run: how many participants had to hear the sender.
+    pub recipients: usize,
+    /// Whisper run: the sender's own client released its keys to exactly
+    /// the expected recipients.
+    pub target_ok: Option<bool>,
+    /// Whisper run: frames played at anybody who is no recipient.
+    pub stray_frames: u64,
 }
 
 impl Report {
@@ -84,19 +93,35 @@ impl Report {
             duplicates: 0,
             misattributed: 0,
             lost_markers: 0,
+            whisper: a.whisper.map(args::Whisper::word),
+            recipients: 0,
+            target_ok: None,
+            stray_frames: 0,
         }
     }
 
     /// Why this run fails, empty if it passes.
     pub fn failures(&self, a: &Args) -> Vec<String> {
         let mut f = Vec::new();
-        if self.joined != a.count {
-            f.push(format!("only {} of {} joined", self.joined, a.count));
+        if self.joined != a.total() {
+            f.push(format!("only {} of {} joined", self.joined, a.total()));
         }
-        if self.finished != a.count {
-            f.push(format!("only {} of {} finished with a live voice session", self.finished, a.count));
+        if self.finished != a.total() {
+            f.push(format!("only {} of {} finished with a live voice session", self.finished, a.total()));
         }
-        if !matches!(self.e2e, Some(Mode::Same(_))) {
+        if a.whisper.is_some() {
+            if self.recipients == 0 {
+                f.push("the whisper run has no recipient".into());
+            }
+            if self.target_ok != Some(true) {
+                f.push("the sender's client did not release its keys to exactly the expected recipients".into());
+            }
+            if self.stray_frames > 0 {
+                f.push(format!("{} frames were played at participants outside the target", self.stray_frames));
+            }
+        }
+        // A whisper run spans channels, which may differ in their mode.
+        if a.whisper.is_none() && !matches!(self.e2e, Some(Mode::Same(_))) {
             f.push("the participants did not all end in the same mode".into());
         }
         if self.delivery_min < a.min_delivery {
@@ -108,8 +133,8 @@ impl Report {
         if self.send_rate_pct < a.min_send_rate {
             f.push(format!("send_rate_pct {} < {} (the host could not keep the 20 ms pace)", self.send_rate_pct, a.min_send_rate));
         }
-        if a.require_udp && (self.udp != a.count || self.fallbacks > 0) {
-            f.push(format!("--require-udp: {} of {} on UDP at the end, {} fallbacks", self.udp, a.count, self.fallbacks));
+        if a.require_udp && (self.udp != a.total() || self.fallbacks > 0) {
+            f.push(format!("--require-udp: {} of {} on UDP at the end, {} fallbacks", self.udp, a.total(), self.fallbacks));
         }
         f
     }
@@ -139,12 +164,23 @@ pub async fn run(a: &Args) -> Report {
     let (notes_tx, mut notes) = mpsc::unbounded_channel();
     let (start_tx, start_rx) = watch::channel(None::<Schedule>);
     let mut tasks: JoinSet<(Part, Option<String>)> = JoinSet::new();
-    let mut ids: Vec<String> = vec![String::new(); a.count + 1];
+    let total = a.total();
+    let mut ids: Vec<String> = vec![String::new(); total + 1];
+    // The channel of participant `i`: the run's one channel, or in a
+    // whisper run spread over `--channels`, outsiders in their own.
+    let channel_of = |i: usize| -> &str {
+        match a.whisper {
+            None => &a.channel,
+            Some(_) if i > a.count => a.outsider_channel.as_deref().unwrap_or(&a.channel),
+            Some(_) => &a.channels[(i - 1) % a.channels.len()],
+        }
+    };
+    let mut channel_ids: Vec<(String, String)> = Vec::new();
 
     // Register in small parallel batches; each participant joins voice as
     // soon as it is registered.
     let t0 = Instant::now();
-    let mut regs = futures::stream::iter(1..=a.count)
+    let mut regs = futures::stream::iter(1..=total)
         .map(|i| async move { (i, participant::register(&a.url, a.fp.as_deref(), &a.invite, &format!("load-{i:03}")).await) })
         .buffer_unordered(REGISTER_PARALLEL);
     let mut registered = 0;
@@ -156,19 +192,28 @@ pub async fn run(a: &Args) -> Report {
                 break;
             }
         };
-        let Some(channel) = member.channel(&a.channel) else {
-            say(format!("no voice channel named {:?}", a.channel));
+        let Some(channel) = member.channel(channel_of(i)) else {
+            say(format!("no voice channel named {:?}", channel_of(i)));
             break;
         };
+        if let Some(missing) = a.channels.iter().find(|c| member.channel(c).is_none()) {
+            say(format!("no voice channel named {missing:?}"));
+            break;
+        }
+        if channel_ids.is_empty() {
+            channel_ids = a.channels.iter().filter_map(|c| member.channel(c).map(|ch| (c.clone(), ch.id))).collect();
+        }
         ids[i] = member.user_id().to_string();
         let plan = Plan {
             number: i as u32,
-            count: a.count,
+            count: total,
             sends: i <= a.senders,
             no_udp: a.no_udp,
             url: a.url.clone(),
             channel,
             leave: !a.keep_members,
+            whisper: a.whisper.is_some(),
+            owner_code: if i == 1 { a.owner_code.clone() } else { None },
         };
         tasks.spawn(participant::run(member, plan, shared.clone(), notes_tx.clone(), start_rx.clone()));
         registered += 1;
@@ -186,7 +231,7 @@ pub async fn run(a: &Args) -> Report {
         Ok((p, None)) => say(format!("load-{:03} ended early", p.number)),
         Err(e) => say(format!("a participant task died: {e}")),
     };
-    while registered == a.count && joined < a.count {
+    while registered == total && joined < total {
         tokio::select! {
             n = notes.recv() => match n {
                 Some(Note::Joined { e2e: m, .. }) => {
@@ -204,12 +249,12 @@ pub async fn run(a: &Args) -> Report {
                 break;
             },
             _ = tokio::time::sleep_until(deadline) => {
-                say(format!("only {joined} of {} joined within {} s", a.count, JOIN_WAIT.as_secs()));
+                say(format!("only {joined} of {total} joined within {} s", JOIN_WAIT.as_secs()));
                 break;
             }
         }
     }
-    if joined < a.count {
+    if joined < total {
         while let Some(r) = tasks.try_join_next() {
             failed(r);
         }
@@ -224,7 +269,30 @@ pub async fn run(a: &Args) -> Report {
     let from = start + Duration::from_secs(a.settle_secs);
     let stop = from + Duration::from_secs(a.secs);
     let window = Window { from_us: shared.us(from), to_us: shared.us(stop - TAIL) };
-    let _ = start_tx.send(Some(Schedule { start, stop, window, ids: Arc::new(ids) }));
+    // Whisper run: who has to hear participant 1, and what it sets up.
+    let n = a.channels.len().max(1);
+    let recipients: Vec<u32> = match a.whisper {
+        None => Vec::new(),
+        Some(args::Whisper::Direct | args::Whisper::Announce) => (2..=a.count as u32).collect(),
+        // The first participant of every other channel (participant k + 1
+        // is the first one in channel k).
+        Some(args::Whisper::Circle) => (2..=n as u32).collect(),
+    };
+    let ids_of = |numbers: &[u32]| -> Vec<String> { numbers.iter().map(|&i| ids[i as usize].clone()).collect() };
+    let job = a.whisper.map(|w| {
+        Arc::new(match w {
+            args::Whisper::Direct => Job { slot: 1, channels: vec![], users: ids_of(&recipients), appoint: vec![] },
+            args::Whisper::Announce => Job { slot: 1, channels: channel_ids.iter().map(|(_, id)| id.clone()).collect(), users: vec![], appoint: vec![] },
+            args::Whisper::Circle => {
+                let mut appoint = vec![ids[1].clone()];
+                appoint.extend(ids_of(&recipients));
+                Job { slot: singularity_protocol::voice::TARGET_COMMAND, channels: vec![], users: vec![], appoint }
+            }
+        })
+    });
+    let mut expected_target = ids_of(&recipients);
+    expected_target.sort();
+    let _ = start_tx.send(Some(Schedule { start, stop, window, ids: Arc::new(ids), job }));
 
     // Every participant comes back, finished or not: one that dropped out
     // still counts (as not finished, and as a receiver that missed frames).
@@ -258,7 +326,14 @@ pub async fn run(a: &Args) -> Report {
     }
     parts.sort_by_key(|p| p.number);
     let senders: Vec<u32> = (1..=a.senders as u32).collect();
-    let s = summarize(&parts, &senders);
+    // A whisper run measures the sender against its recipients only; what
+    // anybody else played is counted apart, and must be nothing.
+    let measured: Vec<Part> = match a.whisper {
+        None => parts.clone(),
+        Some(_) => parts.iter().filter(|p| p.number == 1 || recipients.contains(&p.number)).cloned().collect(),
+    };
+    let s = summarize(&measured, &senders);
+    let target_ok = a.whisper.map(|_| parts.iter().find(|p| p.number == 1).and_then(|p| p.target.as_ref()) == Some(&expected_target));
     let expected_sent = a.senders as u64 * window.expected_frames();
     let r = Report {
         count: a.count,
@@ -281,6 +356,10 @@ pub async fn run(a: &Args) -> Report {
         duplicates: s.duplicates,
         misattributed: s.misattributed,
         lost_markers: s.lost_markers,
+        whisper: a.whisper.map(args::Whisper::word),
+        recipients: recipients.len(),
+        target_ok,
+        stray_frames: if a.whisper.is_some() { stray_frames(&parts, &recipients, 1) } else { 0 },
     };
     for f in r.failures(a) {
         say(format!("FAIL: {f}"));
@@ -426,6 +505,11 @@ mod tests {
                 settle_secs: 3,
                 report_every: 0,
                 keep_members: false,
+                whisper: None,
+                channels: vec![],
+                owner_code: None,
+                outsiders: 0,
+                outsider_channel: None,
             };
             let r = super::run(&a).await;
             eprintln!("{}", serde_json::to_string(&r).unwrap());
@@ -459,11 +543,84 @@ mod tests {
             settle_secs: 0,
             report_every: 0,
             keep_members: true,
+            whisper: None,
+            channels: vec![],
+            owner_code: None,
+            outsiders: 0,
+            outsider_channel: None,
         };
         let r = super::run(&a).await;
         assert_eq!(r.finished, 2, "{r:?}");
         assert_eq!(load_members(&run).await, 2);
         run.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn whisper_runs_pass_locally_and_reach_nobody_else() {
+        let (run, _d) = server().await;
+        setup(&run, &[("A", false), ("B", false), ("C", true), ("Z", false)]).await;
+        for (kind, recipients, no_udp) in [
+            (args::Whisper::Direct, 5, false),
+            (args::Whisper::Announce, 5, false),
+            (args::Whisper::Circle, 2, false),
+            (args::Whisper::Direct, 5, true),
+        ] {
+            let a = Args {
+                url: run.local_url(),
+                fp: None,
+                invite: run.mint_invite().await.unwrap(),
+                channel: "A".into(),
+                count: 6,
+                secs: 4,
+                senders: 1,
+                no_udp,
+                min_delivery: 99.5,
+                max_p99_ms: 250.0,
+                min_send_rate: 50.0,
+                require_udp: !no_udp,
+                settle_secs: 3,
+                report_every: 0,
+                keep_members: false,
+                whisper: Some(kind),
+                channels: vec!["A".into(), "B".into(), "C".into()],
+                owner_code: Some(run.new_owner_code().await.unwrap()),
+                outsiders: 2,
+                outsider_channel: Some("Z".into()),
+            };
+            let r = super::run(&a).await;
+            eprintln!("{}", serde_json::to_string(&r).unwrap());
+            assert_eq!((r.joined, r.finished), (8, 8), "{r:?}");
+            assert_eq!(r.whisper, Some(kind.word()), "{r:?}");
+            assert_eq!(r.recipients, recipients, "{r:?}");
+            assert_eq!(r.target_ok, Some(true), "{r:?}");
+            assert_eq!(r.stray_frames, 0, "{r:?}");
+            assert_eq!(r.expected_sent, 3 * 50, "{r:?}");
+            assert!(r.received >= recipients as u64 * 100, "{r:?}");
+            assert_eq!(r.exit_code(&a), 0, "{r:?}");
+        }
+        run.shutdown().await;
+    }
+
+    #[test]
+    fn a_whisper_report_fails_on_a_wrong_target_or_a_stray_frame() {
+        let a = match args::parse(
+            ["--url", "wss://h/ws", "--invite", "i", "--count", "4", "--secs", "4", "--whisper", "direct", "--channels", "A"].iter().map(|s| s.to_string()).collect(),
+        ) {
+            Ok(Parsed::Run(a)) => a,
+            _ => panic!("args"),
+        };
+        let mut ok = Report::empty(&a, 4, Some(Mode::Same(false)));
+        ok.finished = 4;
+        ok.delivery_min = 100.0;
+        ok.send_rate_pct = 100.0;
+        ok.recipients = 3;
+        ok.target_ok = Some(true);
+        assert!(ok.failures(&a).is_empty(), "{:?}", ok.failures(&a));
+        for spoil in [|r: &mut Report| r.target_ok = Some(false), |r: &mut Report| r.target_ok = None, |r: &mut Report| r.stray_frames = 1, |r: &mut Report| r.recipients = 0] {
+            let mut r = ok.clone();
+            spoil(&mut r);
+            assert_eq!(r.exit_code(&a), 1, "{r:?}");
+        }
     }
 
     /// The `load-…` members the server has, as a new member sees them.

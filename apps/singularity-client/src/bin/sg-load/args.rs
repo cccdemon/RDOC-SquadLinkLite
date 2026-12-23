@@ -6,6 +6,9 @@ usage: sg-load --url <wss://host:port/ws> [--fp <sha256 hex>] --invite <code>
                [--senders <M>] [--no-udp | --require-udp] [--min-delivery <percent>]
                [--max-p99-ms <ms>] [--min-send-rate <percent>]
                [--settle-secs <s>] [--report-every <s>] [--keep-members]
+       sg-load … --whisper direct|announce|circle --channels <a,b,c>
+               [--owner-code <code>] [--outsiders <n> --outsider-channel <name>]
+               (instead of --channel and --senders)
 
 Simulates N voice participants (load-001 … load-N) in one voice channel of a
 Singularity server, with real encryption and real packet sizes but no audio
@@ -43,10 +46,28 @@ frame every 20 ms.
                      members behind. A leave that fails is reported on stderr
                      and does not change the exit code
 
+Whisper run (--whisper): the N participants are spread evenly over the
+voice channels of --channels (participant i in channel (i-1) mod their
+number); participant 1 is the only sender and nobody talks into a channel.
+  direct     participant 1 whispers to all other participants through one
+             list of persons (N-1 at most 64)
+  announce   through one list that names every channel of --channels;
+             needs --owner-code (participant 1 claims ownership for the right)
+  circle     participant 1 makes itself and the first participant of every
+             other channel commanders and sends to the command circle;
+             needs --owner-code, at least two channels, all in one category
+  --outsiders n --outsider-channel <name>
+             n more participants in a channel that is in no target
+A whisper run passes only if, besides the thresholds, the sender's own
+client released its keys to exactly the expected recipients (target_ok),
+delivery holds at every recipient, and nobody else played a single frame
+(stray_frames 0: other participants in the channels and the outsiders).
+
 Prints one JSON line on stdout:
   {count,senders,secs,joined,finished,e2e,udp,fallbacks,delivery_min,
    delivery_avg,latency_p50_ms,latency_p99_ms,latency_max_ms,expected_sent,sent,
-   send_rate_pct,received,duplicates,misattributed,lost_markers}
+   send_rate_pct,received,duplicates,misattributed,lost_markers,
+   whisper,recipients,target_ok,stray_frames}
 e2e is true/false when every participant ended in that mode, else \"mixed\";
 received counts distinct frames (dedupe per sender over the last 256
 sequences; older repeats count as duplicates); a frame the driver attributes to the wrong
@@ -58,6 +79,24 @@ session, the mode is not mixed, and every threshold (and --require-udp) holds;
 Measure with a release build only; a debug build is far too slow for the
 crypto at scale:
   cargo build --release -p singularity-client --bin sg-load";
+
+/// The kind of a whisper run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whisper {
+    Direct,
+    Announce,
+    Circle,
+}
+
+impl Whisper {
+    pub fn word(self) -> &'static str {
+        match self {
+            Whisper::Direct => "direct",
+            Whisper::Announce => "announce",
+            Whisper::Circle => "circle",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -76,8 +115,24 @@ pub struct Args {
     pub settle_secs: u64,
     pub report_every: u64,
     pub keep_members: bool,
+    /// A whisper run instead of the channel run.
+    pub whisper: Option<Whisper>,
+    /// Whisper run: the channels the participants are spread over.
+    pub channels: Vec<String>,
+    pub owner_code: Option<String>,
+    pub outsiders: usize,
+    pub outsider_channel: Option<String>,
 }
 
+impl Args {
+    /// Everybody the run registers.
+    pub fn total(&self) -> usize {
+        self.count + self.outsiders
+    }
+}
+
+// Parsed once per process: the size of `Args` does not matter here.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
 pub enum Parsed {
     Run(Args),
@@ -112,7 +167,8 @@ pub fn parse(argv: Vec<String>) -> Result<Parsed, String> {
             "require-udp" => require_udp = true,
             "keep-members" if keep_members => return Err("--keep-members given twice".into()),
             "keep-members" => keep_members = true,
-            "url" | "fp" | "invite" | "channel" | "count" | "secs" | "senders" | "min-delivery" | "max-p99-ms" | "min-send-rate" | "settle-secs" | "report-every" => {
+            "url" | "fp" | "invite" | "channel" | "count" | "secs" | "senders" | "min-delivery" | "max-p99-ms" | "min-send-rate" | "settle-secs" | "report-every" | "whisper"
+            | "channels" | "owner-code" | "outsiders" | "outsider-channel" => {
                 if seen.iter().any(|(k, _)| k == name) {
                     return Err(format!("--{name} given twice"));
                 }
@@ -147,11 +203,61 @@ pub fn parse(argv: Vec<String>) -> Result<Parsed, String> {
     if settle_secs > 3600 || report_every > 86_400 {
         return Err("--settle-secs or --report-every is out of range".into());
     }
+    let whisper = match get("whisper") {
+        None => None,
+        Some("direct") => Some(Whisper::Direct),
+        Some("announce") => Some(Whisper::Announce),
+        Some("circle") => Some(Whisper::Circle),
+        Some(other) => return Err(format!("--whisper must be direct, announce or circle, not {other:?}")),
+    };
+    let channels: Vec<String> = get("channels").map(|v| v.split(',').map(|c| c.trim().to_string()).collect()).unwrap_or_default();
+    let outsiders: usize = get("outsiders").map_or(Ok(0), |v| num("outsiders", v))?;
+    let outsider_channel = get("outsider-channel").map(str::to_string);
+    let owner_code = get("owner-code").map(str::to_string);
+    let (channel, senders) = match whisper {
+        None => {
+            for k in ["channels", "owner-code", "outsiders", "outsider-channel"] {
+                if get(k).is_some() {
+                    return Err(format!("--{k} belongs to a whisper run (--whisper)"));
+                }
+            }
+            (need("channel")?.to_string(), senders)
+        }
+        Some(w) => {
+            if get("channel").is_some() || get("senders").is_some() {
+                return Err("--channel and --senders do not go with --whisper: use --channels, participant 1 is the only sender".into());
+            }
+            if channels.is_empty() || channels.len() > singularity_protocol::MAX_LIST_CHANNELS || channels.iter().any(String::is_empty) {
+                return Err(format!("--channels needs 1 to {} channel names", singularity_protocol::MAX_LIST_CHANNELS));
+            }
+            if channels.iter().enumerate().any(|(i, c)| channels[..i].contains(c)) {
+                return Err("--channels names a channel twice".into());
+            }
+            if w != Whisper::Direct && owner_code.is_none() {
+                return Err(format!("--whisper {} needs --owner-code", w.word()));
+            }
+            if w == Whisper::Direct && count - 1 > singularity_protocol::MAX_LIST_USERS {
+                return Err(format!("--whisper direct takes at most {} participants", singularity_protocol::MAX_LIST_USERS + 1));
+            }
+            if w == Whisper::Circle && (channels.len() < 2 || count < channels.len()) {
+                return Err("--whisper circle needs at least two channels and a participant in each".into());
+            }
+            match (&outsider_channel, outsiders) {
+                (None, 0) => {}
+                (Some(c), n) if n > 0 && !channels.contains(c) => {}
+                _ => return Err("--outsiders and --outsider-channel go together, and that channel must not be one of --channels".into()),
+            }
+            if count + outsiders > MAX_COUNT {
+                return Err(format!("--count plus --outsiders must not exceed {MAX_COUNT}"));
+            }
+            (channels[0].clone(), 1)
+        }
+    };
     Ok(Parsed::Run(Args {
         url: need("url")?.to_string(),
         fp: get("fp").map(str::to_string),
         invite: need("invite")?.to_string(),
-        channel: need("channel")?.to_string(),
+        channel,
         count,
         secs,
         senders,
@@ -163,6 +269,11 @@ pub fn parse(argv: Vec<String>) -> Result<Parsed, String> {
         settle_secs,
         report_every,
         keep_members,
+        whisper,
+        channels,
+        owner_code,
+        outsiders,
+        outsider_channel,
     }))
 }
 
@@ -203,6 +314,11 @@ mod tests {
                 settle_secs: 3,
                 report_every: 0,
                 keep_members: false,
+                whisper: None,
+                channels: vec![],
+                owner_code: None,
+                outsiders: 0,
+                outsider_channel: None,
             }
         );
         let Parsed::Run(b) = parse(with(&[
@@ -260,5 +376,56 @@ mod tests {
         assert!(parse(with(&["--senders", "0"])).is_err());
         assert!(matches!(parse(with(&["--senders", "4"])), Ok(Parsed::Run(a)) if a.senders == 4));
         assert!(matches!(parse(with(&["--senders", "1"])), Ok(Parsed::Run(a)) if a.senders == 1));
+    }
+    const WBASE: &[&str] = &["--url", "wss://h:8443/ws", "--invite", "inv", "--count", "6", "--secs", "6"];
+
+    fn wwith(extra: &[&str]) -> Vec<String> {
+        let mut v = argv(WBASE);
+        v.extend(argv(extra));
+        v
+    }
+
+    #[test]
+    fn parses_a_whisper_run() {
+        let Parsed::Run(a) = parse(wwith(&["--whisper", "announce", "--channels", "A, B,C", "--owner-code", "X", "--outsiders", "2", "--outsider-channel", "Z"])).unwrap() else {
+            panic!("help")
+        };
+        assert_eq!(a.whisper, Some(Whisper::Announce));
+        assert_eq!(a.channels, vec!["A", "B", "C"]);
+        assert_eq!((a.senders, a.outsiders, a.total()), (1, 2, 8));
+        assert_eq!((a.owner_code.as_deref(), a.outsider_channel.as_deref()), (Some("X"), Some("Z")));
+        let Parsed::Run(d) = parse(wwith(&["--whisper", "direct", "--channels", "A"])).unwrap() else { panic!("help") };
+        assert_eq!((d.whisper, d.senders, d.total()), (Some(Whisper::Direct), 1, 6));
+    }
+
+    #[test]
+    fn a_whisper_run_refuses_what_does_not_fit() {
+        for bad in [
+            &["--whisper", "shout", "--channels", "A"][..],
+            &["--whisper", "direct"],
+            &["--whisper", "direct", "--channels", "A,A"],
+            &["--whisper", "direct", "--channels", "A,,B"],
+            &["--whisper", "direct", "--channels", "A", "--channel", "A"],
+            &["--whisper", "direct", "--channels", "A", "--senders", "2"],
+            &["--whisper", "announce", "--channels", "A"],
+            &["--whisper", "circle", "--channels", "A,B"],
+            &["--whisper", "circle", "--channels", "A", "--owner-code", "X"],
+            &["--whisper", "direct", "--channels", "A", "--outsiders", "2"],
+            &["--whisper", "direct", "--channels", "A", "--outsider-channel", "Z"],
+            &["--whisper", "direct", "--channels", "A", "--outsiders", "2", "--outsider-channel", "A"],
+            &["--whisper", "direct", "--channels", "A", "--outsiders", "999", "--outsider-channel", "Z"],
+        ] {
+            assert!(parse(wwith(bad)).is_err(), "{bad:?}");
+        }
+        // More participants than one list of persons holds.
+        let mut many = argv(&["--url", "wss://h/ws", "--invite", "i", "--count", "66", "--secs", "6", "--whisper", "direct", "--channels", "A"]);
+        assert!(parse(many.clone()).is_err());
+        many[5] = "65".into();
+        assert!(parse(many).is_ok());
+        // Whisper options without --whisper.
+        for bad in [&["--channels", "A"][..], &["--owner-code", "X"], &["--outsiders", "1"], &["--outsider-channel", "Z"]] {
+            assert!(parse(with(bad)).is_err(), "{bad:?}");
+        }
+        assert!(USAGE.contains("--whisper direct|announce|circle"));
     }
 }
