@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 7;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 8;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -279,6 +279,59 @@ pub struct Message {
     /// first: the server fetches after the message is out and announces
     /// the result with `MsgChanged`. Empty again once it is deleted.
     pub previews: Vec<LinkPreview>,
+    /// A GIF from the provider's search: a reference, not a file. `None`
+    /// once the message is deleted.
+    pub gif: Option<GifRef>,
+}
+
+/// A GIF picked from KLIPY's search. The message carries only this
+/// reference; every reader's client loads the picture from KLIPY itself
+/// (KLIPY's terms forbid passing it on through a server). Whoever shows
+/// it checks it with `gif_ok` first: the address must be KLIPY's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GifRef {
+    /// `GIF_PROVIDER`.
+    pub provider: String,
+    /// The provider's id of the item.
+    pub id: String,
+    pub title: String,
+    /// `https://static[1|2].klipy.com/….gif|.webp`.
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub const GIF_PROVIDER: &str = "klipy";
+/// The hosts KLIPY serves media from (its network requirements page).
+pub const GIF_MEDIA_HOSTS: [&str; 3] = ["static.klipy.com", "static1.klipy.com", "static2.klipy.com"];
+
+/// Whether `url` is a picture address at KLIPY: https, one of its media
+/// hosts, a plain path that ends in `.gif` or `.webp`, no query, no
+/// fragment, nothing that could mean another host.
+pub fn gif_url_ok(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let Some((host, path)) = rest.split_once('/') else { return false };
+    GIF_MEDIA_HOSTS.contains(&host)
+        && !path.is_empty()
+        && !path.starts_with('/')
+        && path.len() <= 300
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
+        && !path.contains("..")
+        && !path.contains("//")
+        && (path.ends_with(".gif") || path.ends_with(".webp"))
+}
+
+/// Whether a GIF reference may be stored and shown.
+pub fn gif_ok(g: &GifRef) -> bool {
+    g.provider == GIF_PROVIDER
+        && !g.id.is_empty()
+        && g.id.len() <= 64
+        && g.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && g.title.chars().count() <= 200
+        && !g.title.chars().any(|c| c.is_control() || ('\u{202A}'..='\u{202E}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c))
+        && gif_url_ok(&g.url)
+        && (1..=4096).contains(&g.width)
+        && (1..=4096).contains(&g.height)
 }
 
 /// What the server read from a linked page. Everything in it comes from a
@@ -341,6 +394,9 @@ pub struct Snapshot {
     pub whisper_blocks: Vec<Id>,
     /// Only channels that have messages; kept current by `apply`.
     pub text_heads: Vec<TextHead>,
+    /// The operator's key for KLIPY's GIF search, if this server offers
+    /// it: the member's client searches at KLIPY itself with it.
+    pub gif_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -387,7 +443,9 @@ pub enum ClientMsg {
     /// `reply_to`: the id of a message of the same channel this one answers.
     /// `files`: ids of files I uploaded into this channel and attached to
     /// nothing yet; with at least one the text may be empty.
-    MsgSend { channel_id: Id, nonce: String, text: String, reply_to: Option<Id>, files: Vec<Id> },
+    /// `gif`: a GIF from the provider's search (`gif_ok`); with one the
+    /// text may be empty too.
+    MsgSend { channel_id: Id, nonce: String, text: String, reply_to: Option<Id>, files: Vec<Id>, gif: Option<GifRef> },
     /// Searches the text of the messages I may read, in `channel_id` or
     /// (`None`) in all channels. Answered with `MsgFound`.
     MsgSearch { query: String, channel_id: Option<Id> },
@@ -768,6 +826,7 @@ mod tests {
             voice: vec![],
             whisper_blocks: vec![],
             text_heads: vec![],
+            gif_key: None,
         }
     }
     fn voice_state(user: &str, ch: &str) -> VoiceStateInfo {
@@ -833,8 +892,8 @@ mod tests {
             ClientMsg::VoiceTargetSet { slot: 8, channels: vec![], users: vec![] },
             ClientMsg::VoiceCommander { user_id: "u".into(), on: true },
             ClientMsg::SetWhisperBlock { user_id: "u".into(), on: false },
-            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into(), reply_to: None, files: vec![] },
-            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into(), reply_to: Some("m1".into()), files: vec!["f1".into()] },
+            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into(), reply_to: None, files: vec![], gif: None },
+            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into(), reply_to: Some("m1".into()), files: vec!["f1".into()], gif: None },
             ClientMsg::MsgEdit { channel_id: "c".into(), id: "m".into(), text: "neu".into() },
             ClientMsg::MsgDelete { channel_id: "c".into(), id: "m".into() },
             ClientMsg::MsgHistory { channel_id: "c".into(), before: Some(7), limit: 50 },
@@ -967,7 +1026,7 @@ mod tests {
     }
 
     fn message(seq: u64, text: Option<&str>) -> Message {
-        Message { origin: "srv".into(), id: format!("m{seq}"), channel_id: "ch1".into(), seq, author: "a".into(), at: 1_700_000_000_000, edited_at: None, text: text.map(String::from), reply: None, files: vec![], previews: vec![] }
+        Message { origin: "srv".into(), id: format!("m{seq}"), channel_id: "ch1".into(), seq, author: "a".into(), at: 1_700_000_000_000, edited_at: None, text: text.map(String::from), reply: None, files: vec![], previews: vec![], gif: None }
     }
 
     #[test]
@@ -984,14 +1043,14 @@ mod tests {
         }
         assert_eq!(
             serde_json::to_string(&ServerMsg::MsgPosted { message: message(3, Some("x")) }).unwrap(),
-            r#"{"t":"msg_posted","message":{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1700000000000,"edited_at":null,"text":"x","reply":null,"files":[],"previews":[]}}"#
+            r#"{"t":"msg_posted","message":{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1700000000000,"edited_at":null,"text":"x","reply":null,"files":[],"previews":[],"gif":null}}"#
         );
         let answer = Message { reply: Some(ReplyInfo { id: "m3".into(), seq: 3, author: "a".into(), excerpt: Some("x".into()) }), ..message(4, Some("y")) };
         let s = serde_json::to_string(&ServerMsg::MsgPosted { message: answer.clone() }).unwrap();
-        assert!(s.ends_with(r#""reply":{"id":"m3","seq":3,"author":"a","excerpt":"x"},"files":[],"previews":[]}}"#), "{s}");
+        assert!(s.ends_with(r#""reply":{"id":"m3","seq":3,"author":"a","excerpt":"x"},"files":[],"previews":[],"gif":null}}"#), "{s}");
         assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), ServerMsg::MsgPosted { message: answer });
-        let f = ClientFrame { req: 3, msg: ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".into(), text: "x".into(), reply_to: Some("m3".into()), files: vec!["f1".into()] } };
-        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":3,"t":"msg_send","channel_id":"c","nonce":"00","text":"x","reply_to":"m3","files":["f1"]}"#);
+        let f = ClientFrame { req: 3, msg: ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".into(), text: "x".into(), reply_to: Some("m3".into()), files: vec!["f1".into()], gif: None } };
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":3,"t":"msg_send","channel_id":"c","nonce":"00","text":"x","reply_to":"m3","files":["f1"],"gif":null}"#);
         // A send without its file list does not parse (no shims).
         assert!(serde_json::from_str::<ClientFrame>(r#"{"req":1,"t":"msg_send","channel_id":"c","nonce":"00","text":"x","reply_to":null}"#).is_err());
         for msg in [
@@ -1006,12 +1065,12 @@ mod tests {
         assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"t":"file_ticket","req":2,"file_id":"f1","token":"tok"}"#);
         let with_file = Message { files: vec![FileInfo { id: "f1".into(), name: "bild.png".into(), size: 9, image: Some("image/png".into()) }], ..message(5, Some("")) };
         let s = serde_json::to_string(&with_file).unwrap();
-        assert!(s.ends_with(r#""files":[{"id":"f1","name":"bild.png","size":9,"image":"image/png"}],"previews":[]}"#), "{s}");
+        assert!(s.ends_with(r#""files":[{"id":"f1","name":"bild.png","size":9,"image":"image/png"}],"previews":[],"gif":null}"#), "{s}");
 assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         let p = LinkPreview { url: "https://subraum.cc/".into(), site: Some("subraum".into()), title: Some("Titel".into()), description: None, image: Some("f9".into()) };
         let with_preview = Message { previews: vec![p], ..message(6, Some("https://subraum.cc/")) };
         let s = serde_json::to_string(&with_preview).unwrap();
-        assert!(s.ends_with(r#""previews":[{"url":"https://subraum.cc/","site":"subraum","title":"Titel","description":null,"image":"f9"}]}"#), "{s}");
+        assert!(s.ends_with(r#""previews":[{"url":"https://subraum.cc/","site":"subraum","title":"Titel","description":null,"image":"f9"}],"gif":null}"#), "{s}");
         assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_preview);
         let f = ClientFrame { req: 8, msg: ClientMsg::MsgSearch { query: "wache".into(), channel_id: None } };
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":8,"t":"msg_search","query":"wache","channel_id":null}"#);
@@ -1084,6 +1143,63 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         assert_eq!(clean_text_with_files(&"x".repeat(MAX_TEXT_CHARS + 1)), None);
     }
 
+    fn gif() -> GifRef {
+        GifRef { provider: "klipy".into(), id: "4551195970372378".into(), title: "Greetings: Man Waving Hello".into(), url: "https://static.klipy.com/ii/d7aec6f6/ec/f3/0fbcxcN4.webp".into(), width: 640, height: 640 }
+    }
+
+    #[test]
+    fn a_gif_reference_must_point_at_the_provider() {
+        assert!(gif_ok(&gif()));
+        for host in GIF_MEDIA_HOSTS {
+            assert!(gif_url_ok(&format!("https://{host}/a/b_c-d.gif")), "{host}");
+        }
+        for bad in [
+            "",
+            "http://static.klipy.com/a.gif",
+            "https://static.klipy.com",
+            "https://static.klipy.com/",
+            "https://static.klipy.com/a.png",
+            "https://static.klipy.com/a.gif?x=1",
+            "https://static.klipy.com/a.gif#x",
+            "https://static.klipy.com/../a.gif",
+            "https://static.klipy.com//evil.example/a.gif",
+            "https://static.klipy.com/a b.gif",
+            "https://static.klipy.com/%2e%2e/a.gif",
+            "https://static.klipy.com.evil.example/a.gif",
+            "https://evil.example/static.klipy.com/a.gif",
+            "https://static.klipy.com@evil.example/a.gif",
+            "https://static.klipy.com:8443/a.gif",
+            "https://STATIC.klipy.com/a.gif",
+            "https://static3.klipy.com/a.gif",
+            "https://api.klipy.com/a.gif",
+            "javascript:alert(1)//static.klipy.com/a.gif",
+            "data:image/gif;base64,AAAA",
+        ] {
+            assert!(!gif_url_ok(bad), "{bad:?}");
+        }
+        assert!(!gif_url_ok(&format!("https://static.klipy.com/{}.gif", "a".repeat(300))));
+        let bad = |f: &dyn Fn(&mut GifRef)| {
+            let mut g = gif();
+            f(&mut g);
+            !gif_ok(&g)
+        };
+        assert!(bad(&|g| g.provider = "giphy".into()));
+        assert!(bad(&|g| g.id = String::new()));
+        assert!(bad(&|g| g.id = "a b".into()));
+        assert!(bad(&|g| g.id = "x".repeat(65)));
+        assert!(bad(&|g| g.title = "x".repeat(201)));
+        assert!(bad(&|g| g.title = "a\u{202E}b".into()));
+        assert!(bad(&|g| g.url = "https://evil.example/a.gif".into()));
+        assert!(bad(&|g| g.width = 0));
+        assert!(bad(&|g| g.height = 5000));
+        // An empty title is fine.
+        assert!(!bad(&|g| g.title = String::new()));
+        let m = Message { gif: Some(gif()), ..message(7, Some("")) };
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(s.contains(r#""gif":{"provider":"klipy","id":"4551195970372378","title":"Greetings: Man Waving Hello","url":"https://static.klipy.com/ii/d7aec6f6/ec/f3/0fbcxcN4.webp","width":640,"height":640}"#), "{s}");
+        assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), m);
+    }
+
     #[test]
     fn links_are_taken_from_the_text_as_they_stand() {
         assert_eq!(extract_links("siehe https://subraum.cc/get. Und (http://a.example/x), fertig"), ["https://subraum.cc/get", "http://a.example/x"]);
@@ -1149,7 +1265,7 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
 
     #[test]
     fn version_and_perm_bits_part_4() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 7);
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 8);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
         assert_eq!(perm::MANAGE_MESSAGES, 131072);

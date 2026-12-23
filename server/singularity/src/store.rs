@@ -7,8 +7,8 @@ use std::fmt;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use singularity_protocol::{
-    clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, perm, valid_text_nonce, FileInfo,
-    LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
+    clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, valid_text_nonce,
+    FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
     KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN,
 };
@@ -202,7 +202,8 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
     let whisper_blocks = whisper_blocks_of(c, me)?;
     // Heads only for someone who may read the channels.
     let text_heads = if perms_of(c, me).is_ok_and(|p| p & perm::SEE_CHANNEL != 0) { text_heads(c)? } else { Vec::new() };
-    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads })
+    // `gif_key` is the caller's to fill in: it comes from the configuration.
+    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, gif_key: None })
 }
 
 /// (id, expires_at, max_uses, uses, revoked)
@@ -677,7 +678,7 @@ pub fn delete_channel(c: &mut Connection, id: &str) -> R<Vec<Channel>> {
 
 /// A message with the message it answers joined in (same origin, same
 /// channel): columns 8.. are the answered one's id, seq, author and text.
-const MESSAGE_FROM: &str = "SELECT m.origin, m.id, m.channel_id, m.seq, m.author, m.at, m.edited_at, m.text, p.id, p.seq, p.author, p.text \
+const MESSAGE_FROM: &str = "SELECT m.origin, m.id, m.channel_id, m.seq, m.author, m.at, m.edited_at, m.text, p.id, p.seq, p.author, p.text, m.gif \
      FROM messages m LEFT JOIN messages p ON p.origin = m.origin AND p.id = m.reply_id AND p.channel_id = m.channel_id";
 
 fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
@@ -704,6 +705,8 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         // Filled in by `with_files`.
         files: Vec::new(),
         previews: Vec::new(),
+        // What does not read as a valid reference is not passed on.
+        gif: r.get::<_, Option<String>>(12)?.and_then(|j| serde_json::from_str::<GifRef>(&j).ok()).filter(gif_ok),
     })
 }
 
@@ -789,7 +792,28 @@ pub fn post_message(
     files: &[String],
     at: i64,
 ) -> R<(Message, bool)> {
-    let text = if files.is_empty() { clean_text(text) } else { clean_text_with_files(text) }.ok_or(StoreError::Invalid)?;
+    post_message_with(c, author, channel_id, nonce, text, reply_to, files, None, at)
+}
+
+/// `post_message` with a GIF reference (`Invalid` unless `gif_ok`); with
+/// one the text may be empty, as with files.
+#[allow(clippy::too_many_arguments)]
+pub fn post_message_with(
+    c: &mut Connection,
+    author: &str,
+    channel_id: &str,
+    nonce: &str,
+    text: &str,
+    reply_to: Option<&str>,
+    files: &[String],
+    gif: Option<&GifRef>,
+    at: i64,
+) -> R<(Message, bool)> {
+    if gif.is_some_and(|g| !gif_ok(g)) {
+        return Err(StoreError::Invalid);
+    }
+    let bare = files.is_empty() && gif.is_none();
+    let text = if bare { clean_text(text) } else { clean_text_with_files(text) }.ok_or(StoreError::Invalid)?;
     if files.len() > MAX_MESSAGE_FILES || files.iter().enumerate().any(|(i, f)| files[..i].contains(f)) {
         return Err(StoreError::Invalid);
     }
@@ -817,8 +841,8 @@ pub fn post_message(
     };
     let id = new_id();
     tx.execute(
-        "INSERT INTO messages (origin, id, channel_id, seq, author, at, text, nonce, reply_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![origin, id, channel_id, seq, author, at, text, nonce, reply.as_ref().map(|r| r.id.as_str())],
+        "INSERT INTO messages (origin, id, channel_id, seq, author, at, text, nonce, reply_id, gif) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![origin, id, channel_id, seq, author, at, text, nonce, reply.as_ref().map(|r| r.id.as_str()), gif.map(|g| serde_json::to_string(g).unwrap_or_default())],
     )?;
     for (position, file) in files.iter().enumerate() {
         let taken = tx.execute(
@@ -834,7 +858,7 @@ pub fn post_message(
     let attached = files_of(&tx, &origin, &id)?;
     tx.commit()?;
     Ok((
-        Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply, files: attached, previews: Vec::new() },
+        Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply, files: attached, previews: Vec::new(), gif: gif.cloned() },
         true,
     ))
 }
@@ -853,8 +877,8 @@ pub fn edit_message(c: &mut Connection, user: &str, channel_id: &str, id: &str, 
     let tx = begin(c)?;
     may_text(&tx, user, channel_id, true)?;
     let mut m = get_message(&tx, channel_id, id)?;
-    // A message that carries files may lose all its text.
-    let text = if m.files.is_empty() { clean_text(text) } else { clean_text_with_files(text) }.ok_or(StoreError::Invalid)?;
+    // A message that carries files or a GIF may lose all its text.
+    let text = if m.files.is_empty() && m.gif.is_none() { clean_text(text) } else { clean_text_with_files(text) }.ok_or(StoreError::Invalid)?;
     if m.text.is_none() {
         return Err(StoreError::NotFound);
     }
@@ -893,13 +917,14 @@ pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str
     if m.author != user && have & perm::MANAGE_MESSAGES == 0 {
         return Err(StoreError::Forbidden);
     }
-    tx.execute("UPDATE messages SET text = NULL, edited_at = ?1 WHERE origin = ?2 AND id = ?3", params![at, m.origin, m.id])?;
+    tx.execute("UPDATE messages SET text = NULL, gif = NULL, edited_at = ?1 WHERE origin = ?2 AND id = ?3", params![at, m.origin, m.id])?;
     tx.execute("UPDATE message_events SET text = NULL WHERE origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
     // Its files go with it: the rows here, the bytes with the next sweep.
     tx.execute("DELETE FROM files WHERE message_origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
     tx.execute("DELETE FROM previews WHERE message_origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
     m.files.clear();
     m.previews.clear();
+    m.gif = None;
     tx.execute(
         "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, 'delete', ?3, ?4, NULL)",
         params![m.origin, m.id, at, user],
@@ -1941,6 +1966,33 @@ mod tests {
         // Later: what was never attached goes; what a message carries stays for good.
         assert_eq!(ids(&mut c, 101), vec![kept.clone()]);
         assert_eq!(ids(&mut c, i64::MAX), vec![kept]);
+    }
+
+    #[test]
+    fn a_gif_message_carries_a_checked_reference_and_loses_it_when_deleted() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let gif = GifRef { provider: "klipy".into(), id: "42".into(), title: "Hallo".into(), url: "https://static.klipy.com/ii/ab/cd/x.webp".into(), width: 320, height: 240 };
+        // A GIF alone is a message.
+        let (m, _) = post_message_with(&mut c, &a.user_id, &log.id, &nonce(1), "", None, &[], Some(&gif), 1).unwrap();
+        assert_eq!((m.text.as_deref(), m.gif.as_ref()), (Some(""), Some(&gif)));
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].gif.as_ref(), Some(&gif));
+        assert_eq!(post_message_with(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], None, 9).unwrap().0, m, "a repeated nonce");
+        // A reference that does not point at the provider is refused.
+        for bad in ["https://evil.example/x.gif", "http://static.klipy.com/x.gif", "https://static.klipy.com/x.gif?u=1", "javascript:alert(1)"] {
+            let g = GifRef { url: bad.into(), ..gif.clone() };
+            assert!(matches!(post_message_with(&mut c, &a.user_id, &log.id, &nonce(2), "", None, &[], Some(&g), 2), Err(StoreError::Invalid)), "{bad}");
+        }
+        // One that is stored damaged (or by an older rule) is not passed on.
+        c.execute("UPDATE messages SET gif = ?1 WHERE id = ?2", params![r#"{"provider":"klipy","id":"1","title":"","url":"https://evil.example/x.gif","width":1,"height":1}"#, m.id]).unwrap();
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].gif, None);
+        c.execute("UPDATE messages SET gif = 'kein json' WHERE id = ?1", params![m.id]).unwrap();
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].gif, None);
+        // Deleted: the reference is gone from the database.
+        let (m2, _) = post_message_with(&mut c, &a.user_id, &log.id, &nonce(3), "mit Text", None, &[], Some(&gif), 3).unwrap();
+        assert_eq!(delete_message(&mut c, &a.user_id, &log.id, &m2.id, 4).unwrap().gif, None);
+        let left: i64 = c.query_row("SELECT count(*) FROM messages WHERE id = ?1 AND gif IS NOT NULL", params![m2.id], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

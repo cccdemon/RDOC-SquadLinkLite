@@ -41,6 +41,7 @@ const msg = (seq: number, text: string | null = `m${seq}`, channel = "c1"): Text
   reply: null,
   files: [],
   previews: [],
+  gif: null,
 });
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i));
 const seqs = (s: TextState, c = "c1") => s[c].messages.map((m) => m.seq);

@@ -126,6 +126,7 @@ const snap = (): Snapshot => ({
   voice: [],
   whisper_blocks: [],
   text_heads: [],
+  gif_key: null,
 });
 const view = (s: Snapshot | null = snap(), conn: ServerView["conn"] = { state: "online" }): ServerView => ({
   server_id: "sid",
@@ -1175,7 +1176,7 @@ describe("whisper texts and menus", () => {
 });
 
 describe("text heads in the snapshot", () => {
-  const m = (channel_id: string, seq: number) => ({ origin: "s", id: `m${seq}`, channel_id, seq, author: "a", at: 1, edited_at: null, text: "x", reply: null, files: [], previews: [] });
+  const m = (channel_id: string, seq: number) => ({ origin: "s", id: `m${seq}`, channel_id, seq, author: "a", at: 1, edited_at: null, text: "x", reply: null, files: [], previews: [], gif: null });
   it("follow new messages, mine and others', and never move back", () => {
     let s = applyDelta(snap(), { t: "msg_posted", message: m("h1", 1) });
     s = applyDelta(s, { t: "msg_sent", req: 3, message: m("h1", 2) });

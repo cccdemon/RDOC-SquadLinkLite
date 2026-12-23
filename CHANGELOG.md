@@ -6,10 +6,10 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
-- **Singularity-Protokoll 6 (Text, Antworten, Dateien): Server und Client
-  gemeinsam aktualisieren.** Mit den Textkanälen ändert sich das Protokoll
+- **Singularity-Protokoll 8 (Text, Antworten, Dateien, Suche, Vorschau,
+  GIFs): Server und Client gemeinsam aktualisieren.** Mit den Textkanälen ändert sich das Protokoll
   erneut; ein Server oder Client mit einem älteren Protokoll wird beim
-  Verbinden abgewiesen. Die Datenbank geht beim ersten Start auf Schema 6,
+  Verbinden abgewiesen. Die Datenbank geht beim ersten Start auf Schema 8,
   wieder nur in eine Richtung: vorher das Daten-Volume sichern.
 - **Singularity-Protokoll 3: Server und Client gemeinsam aktualisieren.**
   Ein Singularity-Server und ein Client mit unterschiedlicher Version
@@ -39,6 +39,19 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   als die Adresse, zeigt subraum die Adresse vorher an. Kanäle mit
   Ungelesenem sind markiert. **Text kann der Betreiber des Servers lesen**;
   das steht über jedem Verlauf.
+- **Server-Modus: Suche im Verlauf.** Über jedem Verlauf steht ein
+  Suchfeld. Es findet Nachrichten in diesem Kanal oder, mit „alle Kanäle“,
+  in allen, die du lesen darfst; Groß- und Kleinschreibung spielt keine
+  Rolle. Ein Klick springt zur Nachricht oder öffnet ihren Kanal.
+- **Server-Modus: Linkvorschau.** Steht in einer Nachricht ein Link, holt
+  der **Server** Titel, Beschreibung und ein Bild der Seite und zeigt sie
+  unter der Nachricht. Deine App ruft die fremde Seite dabei nicht auf; sie
+  sieht nur die Adresse des Servers. Der Betreiber kann das abschalten.
+- **Server-Modus: GIF-Suche über KLIPY.** Hat der Betreiber einen
+  KLIPY-Schlüssel eingetragen, öffnet „GIF“ unter dem Eingabefeld eine
+  Suche. **Suche und GIFs kommen direkt von KLIPY**, so verlangt es KLIPY:
+  KLIPY sieht dabei deine IP-Adresse und deine Suchwörter. Mit „GIFs von
+  KLIPY laden AUS“ lädt dieses Gerät ein solches GIF erst nach einem Klick.
 - **Server-Modus: Dateien, Bilder und GIFs.** „Datei anhängen“ unter dem
   Eingabefeld hängt bis zu zehn Dateien an eine Nachricht, in Textkanälen
   und im Chat eines Funkkanals. Bilder (PNG, JPEG, WebP) und GIFs bis 10 MB

@@ -3,6 +3,8 @@
 // labels. No React, no IPC. The server is the truth; this is only what the
 // view has loaded of it.
 
+import type { GifRef } from "./gifs";
+
 /** One message as the server sends it (`Message` in the protocol crate). */
 export interface TextMessage {
   origin: string;
@@ -23,6 +25,9 @@ export interface TextMessage {
   /** What the server read from the pages the text links to. It arrives a
    *  moment after the message, as a change of it. */
   previews: LinkPreview[];
+  /** A GIF from KLIPY's search: a reference to check with `gifOk` before
+   *  anything is loaded. null: none, or the message is deleted. */
+  gif: GifRef | null;
 }
 
 /** What the server found behind a link. All of it is text from a

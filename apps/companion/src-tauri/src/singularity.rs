@@ -946,6 +946,33 @@ pub async fn sg_text_search(app: AppHandle, server_id: String, query: String, ch
     mgr(&app).await?.text_search(&server_id, &query, channel_id.as_deref()).await.map_err(|e| err_string(&e))
 }
 
+/// Async worker: sends a GIF from KLIPY's search as a message: the
+/// reference only. `"invalid"` unless it is a well-formed reference to
+/// KLIPY's media hosts (`gif_ok`): the webview picked it, but what goes out
+/// is checked here.
+#[tauri::command]
+pub async fn sg_gif_send(
+    app: AppHandle,
+    server_id: String,
+    channel_id: String,
+    nonce: String,
+    gif: singularity_protocol::GifRef,
+    reply_to: Option<String>,
+) -> Result<singularity_protocol::Message, String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id)
+        || !singularity_protocol::valid_text_nonce(&nonce)
+        || !singularity_protocol::gif_ok(&gif)
+        || reply_to.as_deref().is_some_and(|r| !valid_id(r))
+    {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.gif_send(&server_id, &channel_id, &nonce, gif, reply_to.as_deref()).await.map_err(|e| match e {
+        SgError::Other(_) => "invalid".to_string(),
+        e => err_string(&e),
+    })
+}
+
 /// At most ten file ids, each well-formed and named once.
 fn valid_file_ids(files: &[String]) -> bool {
     files.len() <= singularity_protocol::MAX_MESSAGE_FILES && files.iter().enumerate().all(|(i, f)| valid_id(f) && !files[..i].contains(f))

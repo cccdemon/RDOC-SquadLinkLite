@@ -125,6 +125,9 @@ export interface Snapshot {
   whisper_blocks: string[];
   /** The newest sequence number of every channel that has messages. */
   text_heads: TextHead[];
+  /** The operator's key for KLIPY's GIF search; null: this server offers
+   *  none. */
+  gif_key: string | null;
 }
 
 /** Server -> client, tagged by "t". */

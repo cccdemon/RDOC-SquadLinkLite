@@ -6,6 +6,15 @@ Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
 mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
 Teil 4) ist für den Betreiber lesbar.
 
+**Update (Teil 4c, Suche, Linkvorschau, GIF-Suche):** Protokoll 8, Schema 8.
+Mit `LINK_PREVIEW=1` (Vorgabe) baut der Server selbst Verbindungen ins
+Internet auf: zu den Seiten, auf die Mitglieder verlinken. Er braucht dafür
+ausgehend DNS und TCP 80/443; wer das nicht will, setzt `LINK_PREVIEW=0`.
+Die GIF-Suche läuft nicht über den Server: Mit `GIF_API_KEY` sprechen die
+Apps der Mitglieder direkt mit KLIPY (`api.klipy.com`, `static.klipy.com`),
+und KLIPY sieht deren IP-Adressen und Suchwörter. Das gehört in die
+Datenschutzhinweise eines Servers, der den Schlüssel setzt.
+
 **Update (Teil 4b, Dateien):** Protokoll 6, Schema 6. Angehängte Dateien
 liegen im Daten-Volume unter `files/`, jede mit einem aus `DATA_KEY`
 abgeleiteten Schlüssel versiegelt; ohne `DATA_KEY` (nur Entwicklung) liegen
@@ -140,6 +149,8 @@ direkt (`VOICE_PUBLIC_PORT`, Standard 8443). Er muss von außen erreichbar sein
 | `VOICE_CHANNEL_MAX` | `100` | Höchstzahl Personen pro Funk-Kanal, 2 bis 1000; alles andere ist ein Startfehler |
 | `FILE_MAX_MB` | `25` | Größte Datei, die ein Mitglied an eine Nachricht hängen darf, 1 bis 512 MB. Eine Datei steht beim Speichern und Ausliefern ganz im Arbeitsspeicher, höchstens vier Übertragungen laufen gleichzeitig: Der Server braucht dafür bis zu viermal diesen Wert an RAM |
 | `FILES_MAX_GB` | `10` | Speicher für alle angehängten Dateien zusammen, 1 bis 100000 GB. Ist er voll, lehnt der Server neue Dateien ab |
+| `LINK_PREVIEW` | `1` | `1`: Der Server ruft die Seiten ab, auf die Nachrichten verlinken, und zeigt Titel, Beschreibung und ein Bild. `0`: keine Abrufe. Der Server ruft nur öffentliche Adressen über Port 80 und 443 ab, nie Adressen des eigenen Netzes; verlinkte Seiten sehen dabei die Adresse des Servers |
+| `GIF_API_KEY` | leer | Ein App-Schlüssel von KLIPY (16 bis 128 Buchstaben und Ziffern). Ist er gesetzt, bekommen angemeldete Mitglieder ihn mitgeteilt, und ihre Apps suchen damit **direkt bei KLIPY** nach GIFs. Jedes Mitglied kann den Schlüssel also auslesen. Leer: keine GIF-Suche |
 | `VOICE_SEND_BATCH` | `1` | Wie viele Funk-Pakete der Server dem Betriebssystem pro Aufruf übergibt, 1 bis 64. `1` sendet einzeln. Mehr bündelt (nur Linux, sonst wird einzeln gesendet und das beim Start gemeldet). An Paketen, Empfängern und Bandbreite ändert das nichts. Experimentell, der Nutzen ist noch nicht gemessen |
 | `VOICE_STATS_SECS` | `0` | Schreibt alle so viele Sekunden (bis 3600) eine Zeile Funk-Zähler ins Log; `0` schreibt keine |
 | `TLS_CERT`, `TLS_KEY` | leer | eigenes Zertifikat, nur zusammen; die Dateien müssen für uid 10001 lesbar sein |

@@ -21,6 +21,7 @@ pub fn config(dir: &Path, port: u16, tls: bool) -> Config {
         file_max_bytes: 25 << 20,
         files_max_bytes: 10 << 30,
         link_preview: false,
+        gif_key: None,
         tls: if tls { TlsMode::SelfSigned { sans: Vec::new() } } else { TlsMode::Plain },
         server_password: None,
         data_key: Some(DATA_KEY.into()),

@@ -32,6 +32,9 @@ pub struct Config {
     pub files_max_bytes: u64,
     /// The server fetches the pages messages link to (`LINK_PREVIEW`).
     pub link_preview: bool,
+    /// The operator's KLIPY key (`GIF_API_KEY`): handed to members so their
+    /// clients can search GIFs at KLIPY themselves. `None`: no GIF search.
+    pub gif_key: Option<String>,
     pub tls: TlsMode,
     pub server_password: Option<String>,
     pub data_key: Option<String>,
@@ -52,6 +55,7 @@ pub struct RawEnv<'a> {
     pub file_max_mb: Option<&'a str>,
     pub files_max_gb: Option<&'a str>,
     pub link_preview: Option<&'a str>,
+    pub gif_api_key: Option<&'a str>,
     pub tls_cert: Option<&'a str>,
     pub tls_key: Option<&'a str>,
     pub tls_san: Option<&'a str>,
@@ -154,6 +158,7 @@ impl Config {
         let (voice_send_batch, voice_stats_secs) = (get("VOICE_SEND_BATCH"), get("VOICE_STATS_SECS"));
         let (file_max_mb, files_max_gb) = (get("FILE_MAX_MB"), get("FILES_MAX_GB"));
         let link_preview = get("LINK_PREVIEW");
+        let gif_api_key = get("GIF_API_KEY");
         Self::from_values(RawEnv {
             data_dir: data_dir.as_deref(),
             port: port.as_deref(),
@@ -165,6 +170,7 @@ impl Config {
             file_max_mb: file_max_mb.as_deref(),
             files_max_gb: files_max_gb.as_deref(),
             link_preview: link_preview.as_deref(),
+            gif_api_key: gif_api_key.as_deref(),
             tls_cert: tls_cert.as_deref(),
             tls_key: tls_key.as_deref(),
             tls_san: tls_san.as_deref(),
@@ -237,6 +243,12 @@ Set DATA_KEY=<at least 16 characters>, or ALLOW_PLAINTEXT_DATA=1 for local dev o
                 Some("0") => false,
                 Some(other) => bail!("LINK_PREVIEW must be 0 or 1: {other:?}"),
             },
+            // It goes into an address at the provider: letters and digits only.
+            gif_key: match set(raw.gif_api_key) {
+                None => None,
+                Some(k) if (16..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric()) => Some(k.to_string()),
+                Some(_) => bail!("GIF_API_KEY must be 16 to 128 letters and digits"),
+            },
             tls,
             server_password: set(raw.server_password).map(String::from),
             data_key,
@@ -261,6 +273,7 @@ mod tests {
             file_max_mb: None,
             files_max_gb: None,
             link_preview: None,
+            gif_api_key: None,
             tls_cert: None,
             tls_key: None,
             tls_san: None,
@@ -314,6 +327,17 @@ mod tests {
         for bad in ["3601", "-1", "x"] {
             let e = Config::from_values(RawEnv { voice_stats_secs: Some(bad), ..raw() }).err().unwrap().to_string();
             assert!(e.contains("VOICE_STATS_SECS"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_gif_key_is_optional_and_plain() {
+        assert_eq!(Config::from_values(raw()).unwrap().gif_key, None);
+        let key = "nNru7roHuMEyzOvP0123456789abcdef";
+        assert_eq!(Config::from_values(RawEnv { gif_api_key: Some(key), ..raw() }).unwrap().gif_key.as_deref(), Some(key));
+        for bad in ["kurz", "mit/schraegstrich0000000", "mit leerzeichen 00000000", &"x".repeat(129)] {
+            let e = Config::from_values(RawEnv { gif_api_key: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("GIF_API_KEY") && !e.contains(bad), "the message must not repeat the key: {e}");
         }
     }
 

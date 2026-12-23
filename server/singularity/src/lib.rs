@@ -245,6 +245,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         command_burst: ws::command_burst(cfg.voice_channel_max),
         files: Arc::new(files::Files::new(&cfg.data_dir, cfg.data_key.clone(), cfg.file_max_bytes, cfg.files_max_bytes).context("creating the files directory")?),
         previews: cfg.link_preview.then_some(preview_tx),
+        gif_key: cfg.gif_key.clone(),
         shutdown: stop_rx,
         _alive: alive_tx,
         #[cfg(test)]
@@ -357,6 +358,7 @@ pub(crate) mod test_util {
             file_max_bytes: 25 << 20,
             files_max_bytes: 10 << 30,
             link_preview: false,
+            gif_key: None,
             tls: TlsMode::Plain,
             server_password: password.map(String::from),
             data_key: Some("0123456789abcdef".into()),

@@ -1812,6 +1812,7 @@ pub fn run() {
             singularity::sg_text_delete,
             singularity::sg_text_history,
             singularity::sg_text_search,
+            singularity::sg_gif_send,
             singularity::sg_file_pick,
             singularity::sg_file_forget,
             singularity::sg_file_upload,

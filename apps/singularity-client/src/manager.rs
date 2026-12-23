@@ -1302,7 +1302,31 @@ impl Manager {
         if !valid_text_nonce(nonce) {
             return Err(other("invalid nonce"));
         }
-        let msg = ClientMsg::MsgSend { channel_id: channel_id.to_string(), nonce: nonce.to_string(), text, reply_to: reply_to.map(String::from), files: files.to_vec() };
+        let msg = ClientMsg::MsgSend { channel_id: channel_id.to_string(), nonce: nonce.to_string(), text, reply_to: reply_to.map(String::from), files: files.to_vec(), gif: None };
+        match self.send_request(server_id, msg).await? {
+            ServerMsg::MsgSent { message, .. } => Ok(message),
+            m => Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        }
+    }
+
+    /// Sends a GIF picked from the provider's search as a message of its
+    /// own: only the reference (`gif_ok`), never the picture. Every reader's
+    /// client loads it from the provider itself. Refused with `invalid` by
+    /// a server that offers no GIF search. The nonce works as in
+    /// `text_send`.
+    pub async fn gif_send(&self, server_id: &str, channel_id: &str, nonce: &str, gif: singularity_protocol::GifRef, reply_to: Option<&str>) -> Result<Message, SgError> {
+        self.check_unlocked()?;
+        if !valid_text_nonce(nonce) || !singularity_protocol::gif_ok(&gif) {
+            return Err(other("invalid GIF"));
+        }
+        let msg = ClientMsg::MsgSend {
+            channel_id: channel_id.to_string(),
+            nonce: nonce.to_string(),
+            text: String::new(),
+            reply_to: reply_to.map(String::from),
+            files: Vec::new(),
+            gif: Some(gif),
+        };
         match self.send_request(server_id, msg).await? {
             ServerMsg::MsgSent { message, .. } => Ok(message),
             m => Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
@@ -4478,6 +4502,7 @@ mod tests {
             voice: vec![],
             whisper_blocks: vec![],
             text_heads: vec![],
+            gif_key: None,
         };
         let shared = Shared {
             server_id: "sid".into(),
@@ -5201,6 +5226,7 @@ mod tests {
             voice: vec![],
             whisper_blocks: vec![],
             text_heads: vec![],
+            gif_key: None,
         };
         let exp = |v: &[(&str, &str)]| v.iter().map(|(u, f)| (u.to_string(), f.to_string())).collect::<Vec<_>>();
         // Right, wrong, gone, and one member named twice with one wrong entry.
@@ -5274,6 +5300,12 @@ mod tests {
         assert!(matches!(delta_text(&got), Some(ServerMsg::MsgPosted { message }) if *message == answer));
         assert!(matches!(f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "x", Some("nope"), &[]).await, Err(SgError::Server { code, .. }) if code == "not-found"));
         f.b.m.text_delete(&f.id, &ch, &answer.id).await.unwrap();
+        // A GIF: this server offers no search (no key), so it takes none; a
+        // reference that points elsewhere never leaves the client.
+        let gif = singularity_protocol::GifRef { provider: "klipy".into(), id: "1".into(), title: "x".into(), url: "https://static.klipy.com/a/b.gif".into(), width: 10, height: 10 };
+        assert!(matches!(f.a.m.gif_send(&f.id, &ch, &Manager::new_text_nonce(), gif.clone(), None).await, Err(SgError::Server { code, .. }) if code == "invalid"));
+        let evil = singularity_protocol::GifRef { url: "https://evil.example/b.gif".into(), ..gif };
+        assert!(matches!(f.a.m.gif_send(&f.id, &ch, &Manager::new_text_nonce(), evil, None).await, Err(SgError::Other(_))));
         // Search: without case, newest first; local checks first.
         let found = f.a.m.text_search(&f.id, "LAGE", None).await.unwrap();
         assert_eq!(found.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![m.id.as_str()]);

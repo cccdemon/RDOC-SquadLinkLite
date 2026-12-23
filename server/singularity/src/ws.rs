@@ -247,6 +247,8 @@ pub(crate) struct AppState {
     pub command_burst: f64,
     /// Attached files: storage, limits and the HTTP tickets.
     pub files: Arc<crate::files::Files>,
+    /// The operator's key for the GIF search, handed to members.
+    pub gif_key: Option<String>,
     /// Messages whose links wait for a preview; `None` with `LINK_PREVIEW=0`.
     pub previews: Option<mpsc::UnboundedSender<PreviewJob>>,
     /// Flips to true on shutdown; every socket task watches it.
@@ -767,6 +769,8 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
         Ok(Some(mut snapshot)) => {
             // Read after `attach`, like the presence: a later change reaches us as an event.
             snapshot.voice = st.voice.states();
+            // Only a member that is logged in learns the operator's key.
+            snapshot.gif_key = st.gif_key.clone();
             conn.send(&ServerMsg::Welcome { user_id: user_id.clone(), snapshot }).await
         }
         Ok(None) => {
@@ -1024,7 +1028,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         ClientMsg::VoiceTargetSet { slot, channels, users } => voice_target_set(st, s, req, slot, channels, users).await,
         ClientMsg::VoiceCommander { user_id, on } => voice_commander(st, s, req, user_id, on).await,
         ClientMsg::SetWhisperBlock { user_id, on } => set_whisper_block(st, s, req, user_id, on).await,
-        ClientMsg::MsgSend { channel_id, nonce, text, reply_to, files } => msg_send(st, s, req, channel_id, nonce, text, reply_to, files).await,
+        ClientMsg::MsgSend { channel_id, nonce, text, reply_to, files, gif } => msg_send(st, s, req, channel_id, nonce, text, reply_to, files, gif).await,
         ClientMsg::MsgSearch { query, channel_id } => msg_search(st, s, req, query, channel_id).await,
         ClientMsg::FileBegin { channel_id, name, size } => file_begin(st, s, req, channel_id, name, size).await,
         ClientMsg::FileGet { channel_id, file_id } => file_get(st, s, req, channel_id, file_id).await,
@@ -1616,7 +1620,21 @@ async fn msg_search(st: &AppState, s: &mut Session, req: u32, query: String, cha
 /// `MsgPosted`. Under `mutate`, so everyone sees messages in the order of
 /// their sequence numbers.
 #[allow(clippy::too_many_arguments)]
-async fn msg_send(st: &AppState, s: &mut Session, req: u32, channel_id: Id, nonce: String, text: String, reply_to: Option<Id>, files: Vec<Id>) {
+async fn msg_send(
+    st: &AppState,
+    s: &mut Session,
+    req: u32,
+    channel_id: Id,
+    nonce: String,
+    text: String,
+    reply_to: Option<Id>,
+    files: Vec<Id>,
+    gif: Option<singularity_protocol::GifRef>,
+) {
+    // A GIF reference only on a server that offers the search, and only a valid one.
+    if gif.as_ref().is_some_and(|g| st.gif_key.is_none() || !singularity_protocol::gif_ok(g)) {
+        return s.reply(error(Some(req), ERR_INVALID, "no such GIF"));
+    }
     if !s.texts.take(Instant::now()) {
         return s.reply(error(Some(req), ERR_LIMIT, "too many messages, slow down"));
     }
@@ -1627,7 +1645,7 @@ async fn msg_send(st: &AppState, s: &mut Session, req: u32, channel_id: Id, nonc
     let _order = st.mutate.lock().await;
     let author = s.user_id.clone();
     let stored = store_call(st, move |c| {
-        let (m, new) = store::post_message(c, &author, &channel_id, &nonce, &text, reply_to.as_deref(), &files, unix_now_ms())?;
+        let (m, new) = store::post_message_with(c, &author, &channel_id, &nonce, &text, reply_to.as_deref(), &files, gif.as_ref(), unix_now_ms())?;
         // A repeated nonce answers the sender only: the others have it.
         let readers = if new { text_readers(c, &m)? } else { Vec::new() };
         Ok((m, readers))
@@ -4322,7 +4340,7 @@ pub(crate) mod tests {
 
     /// Sends a text and returns the stored message from `MsgSent`.
     async fn say(c: &mut TestClient, channel: &str, n: u32, text: &str) -> TextMessage {
-        let req = c.send(ClientMsg::MsgSend { channel_id: channel.into(), nonce: nonce(n), text: text.into(), reply_to: None, files: vec![] }).await;
+        let req = c.send(ClientMsg::MsgSend { channel_id: channel.into(), nonce: nonce(n), text: text.into(), reply_to: None, files: vec![], gif: None }).await;
         match until(c, |m| matches!(m, ServerMsg::MsgSent { req: r, .. } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await {
             ServerMsg::MsgSent { message, .. } => message,
             other => panic!("{other:?}"),
@@ -4394,7 +4412,7 @@ pub(crate) mod tests {
         let first = say(&mut w.m[0].0, &log, 1, "Wer übernimmt die Wache?").await;
         posted(w.m[1].0.next().await);
         posted(w.o.next().await);
-        let send = |reply: &str, n: u32| ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(n), text: "ich".into(), reply_to: Some(reply.into()), files: vec![] };
+        let send = |reply: &str, n: u32| ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(n), text: "ich".into(), reply_to: Some(reply.into()), files: vec![], gif: None };
         let req = w.m[1].0.send(send(&first.id, 1)).await;
         let answer = match w.m[1].0.next().await {
             ServerMsg::MsgSent { req: r, message } if r == req => message,
@@ -4457,7 +4475,7 @@ pub(crate) mod tests {
         let (run, _d) = spawn(None).await;
         let mut w = world(&run, &["A"]).await;
         let log = w.text.id.clone();
-        let send = |channel: &str, n: &str, text: &str| ClientMsg::MsgSend { channel_id: channel.into(), nonce: n.into(), text: text.into(), reply_to: None, files: vec![] };
+        let send = |channel: &str, n: &str, text: &str| ClientMsg::MsgSend { channel_id: channel.into(), nonce: n.into(), text: text.into(), reply_to: None, files: vec![], gif: None };
         assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(1), "   ")).await), ERR_INVALID);
         assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(1), &"x".repeat(4001))).await), ERR_INVALID);
         assert_eq!(code(&ask(&mut w.m[0].0, send(&log, "kurz", "x")).await), ERR_INVALID);
@@ -4488,7 +4506,7 @@ pub(crate) mod tests {
         let mut w = world(&run, &["A", "B"]).await;
         let log = w.text.id.clone();
         run.db().call(|c| Ok(c.execute("UPDATE roles SET perms = ?1 WHERE id = 'member'", [(perm::SEE_CHANNEL | perm::JOIN) as i64])?)).await.unwrap();
-        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: "x".into(), reply_to: None, files: vec![] }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: "x".into(), reply_to: None, files: vec![], gif: None }).await), ERR_FORBIDDEN);
         // The owner writes; members that may see the channel read it.
         let m = say(&mut w.o, &log, 1, "nur lesen").await;
         assert_eq!(posted(w.m[0].0.next().await), m);
@@ -4570,7 +4588,7 @@ pub(crate) mod tests {
         assert_eq!(status, 204);
         // The ticket worked once.
         assert_eq!(http(&run, "PUT", &format!("/files/up/{up}"), PNG).await.0, 404);
-        let req = w.m[0].0.send(ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: String::new(), reply_to: None, files: vec![file.clone()] }).await;
+        let req = w.m[0].0.send(ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: String::new(), reply_to: None, files: vec![file.clone()], gif: None }).await;
         let sent = match w.m[0].0.next().await {
             ServerMsg::MsgSent { req: r, message } if r == req => message,
             other => panic!("{other:?}"),
@@ -4623,7 +4641,7 @@ pub(crate) mod tests {
         assert_eq!(http(&run, "PUT", &format!("/files/up/{up}"), b"abcdefgh").await.0, 413);
         for id in [&short, &long] {
             assert!(!d.path().join("files").join(id).exists());
-            let send = ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(7), text: "x".into(), reply_to: None, files: vec![(*id).clone()] };
+            let send = ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(7), text: "x".into(), reply_to: None, files: vec![(*id).clone()], gif: None };
             assert_eq!(code(&ask(&mut w.m[0].0, send).await), ERR_NOT_FOUND);
         }
         // What the announcement refuses.
@@ -4639,7 +4657,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let (fake, up) = begin(&mut w.m[0].0, &log, "bild.png", 5).await;
         assert_eq!(http(&run, "PUT", &format!("/files/up/{up}"), b"<svg>").await.0, 204);
-        let req = w.m[0].0.send(ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(8), text: "x".into(), reply_to: None, files: vec![fake] }).await;
+        let req = w.m[0].0.send(ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(8), text: "x".into(), reply_to: None, files: vec![fake], gif: None }).await;
         match until(&mut w.m[0].0, |m| matches!(m, ServerMsg::MsgSent { req: r, .. } if *r == req)).await {
             ServerMsg::MsgSent { message, .. } => assert_eq!(message.files[0].image, None),
             other => panic!("{other:?}"),
@@ -4695,6 +4713,39 @@ pub(crate) mod tests {
 
     async fn page_of(c: &mut TestClient, channel: &str) -> Vec<TextMessage> {
         page(c, channel, None, 50).await.0
+    }
+
+    #[tokio::test]
+    async fn a_gif_is_a_reference_that_only_a_server_with_a_key_takes() {
+        let gif = singularity_protocol::GifRef { provider: "klipy".into(), id: "42".into(), title: "Hallo".into(), url: "https://static.klipy.com/ii/ab/x.webp".into(), width: 320, height: 240 };
+        let send = |log: &str, n: u32, g: &singularity_protocol::GifRef| ClientMsg::MsgSend { channel_id: log.into(), nonce: nonce(n), text: String::new(), reply_to: None, files: vec![], gif: Some(g.clone()) };
+        // Without a key the server offers no GIF search and takes no GIF.
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&w.text.id, 1, &gif)).await), ERR_INVALID);
+        // With one: members learn the key at login, and a GIF reaches the others as it was sent.
+        let dir = tempfile::tempdir().unwrap();
+        let key = "0123456789abcdefKEY0".to_string();
+        let run = start(crate::config::Config { gif_key: Some(key.clone()), ..config(&dir, None) }).await.unwrap();
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let code_ = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        match n.register(&ch, &code_, None, "Neu").await {
+            ServerMsg::Welcome { snapshot, .. } => assert_eq!(snapshot.gif_key, Some(key)),
+            other => panic!("{other:?}"),
+        }
+        let req = w.m[0].0.send(send(&log, 1, &gif)).await;
+        let sent = match until(&mut w.m[0].0, |m| matches!(m, ServerMsg::MsgSent { req: r, .. } if *r == req)).await {
+            ServerMsg::MsgSent { message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((sent.text.as_deref(), sent.gif.as_ref()), (Some(""), Some(&gif)));
+        assert_eq!(posted(until(&mut w.m[1].0, |m| matches!(m, ServerMsg::MsgPosted { .. })).await), sent);
+        // A reference that points elsewhere is refused, whatever it claims to be.
+        let evil = singularity_protocol::GifRef { url: "https://evil.example/x.gif".into(), ..gif.clone() };
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&log, 2, &evil)).await), ERR_INVALID);
+        run.shutdown().await;
     }
 
     #[tokio::test]

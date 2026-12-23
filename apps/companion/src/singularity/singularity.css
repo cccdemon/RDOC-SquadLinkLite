@@ -349,3 +349,10 @@
 .sg-prevtitle { font-weight: 600; }
 .sg-prevdesc { color: var(--dim); overflow-wrap: anywhere; }
 .sg-previmg { max-width: 120px; max-height: 90px; object-fit: contain; border: 1px solid var(--line); flex: none; }
+/* GIF search at KLIPY. */
+.sg-gifpick { border: 1px solid var(--line); padding: 8px; display: flex; flex-direction: column; gap: 6px; max-height: 320px; }
+.sg-gifgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; overflow-y: auto; }
+.sg-gifcell { background: var(--fill); border: 1px solid var(--line); padding: 0; cursor: pointer; aspect-ratio: 1; overflow: hidden; }
+.sg-gifcell:hover { border-color: var(--copper); }
+.sg-gifcell img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.sg-gifvia { font-size: 10px; }

@@ -8,6 +8,18 @@
 // address when the visible text is something else.
 
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  GIF_LOAD_STORAGE,
+  GIF_PRIVACY_NOTE,
+  GIF_SEARCH_PLACEHOLDER,
+  gifKeyOk,
+  gifLoadOn,
+  gifOk,
+  gifSearchUrl,
+  parseGifSearch,
+  type GifChoice,
+  type GifRef,
+} from "../lib/gifs";
 import { parseMarkdown, type Block, type Inline } from "../lib/markdown";
 import {
   TEXT_E2E_FUNK_NOTICE,
@@ -185,6 +197,99 @@ function PreviewCard(props: { serverId: string; channelId: string; preview: Link
   );
 }
 
+/** A GIF from KLIPY in a message. The address was checked (`gifOk`) by the
+ *  caller; the picture is loaded straight from KLIPY, and only while the
+ *  device switch allows it or after a click. */
+function KlipyGif(props: { gif: GifRef; load: boolean }) {
+  const [once, setOnce] = useState(false);
+  const { gif } = props;
+  if (!props.load && !once) {
+    return (
+      <div className="sg-tfile">
+        <span className="sg-kind">GIF</span>
+        <bdi className="sg-tfilename">{gif.title || "GIF von KLIPY"}</bdi>
+        <button type="button" className="sg-link" title={GIF_PRIVACY_NOTE} onClick={() => setOnce(true)}>
+          Von KLIPY laden
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="sg-timgwrap">
+      <img className="sg-timg" src={gif.url} alt={gif.title} loading="lazy" referrerPolicy="no-referrer" />
+      <span className="sg-dim sg-gifvia">via KLIPY</span>
+    </div>
+  );
+}
+
+/** The GIF search. It asks KLIPY directly from this client (KLIPY's terms)
+ *  with the key the server's operator set; a click sends the GIF. */
+function GifPicker(props: { gifKey: string; onPick(gif: GifRef): void; onClose(): void }) {
+  const [query, setQuery] = useState("");
+  const [asked, setAsked] = useState("");
+  const [state, setState] = useState<{ choices: GifChoice[]; more: boolean } | "loading" | "failed">("loading");
+  useEffect(() => {
+    const url = gifSearchUrl(props.gifKey, asked, 1);
+    if (url === null) {
+      setState("failed");
+      return;
+    }
+    let alive = true;
+    setState("loading");
+    fetch(url, { referrerPolicy: "no-referrer", credentials: "omit" })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((json: unknown) => {
+        if (alive) setState(parseGifSearch(json));
+      })
+      .catch(() => {
+        if (alive) setState("failed");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [props.gifKey, asked]);
+  return (
+    <div className="sg-gifpick" role="dialog" aria-label="GIF suchen">
+      <form
+        className="sg-tsearch"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setAsked(query);
+        }}
+      >
+        <input className="sg-tinput sg-tsearchin" type="search" value={query} maxLength={100} placeholder={GIF_SEARCH_PLACEHOLDER} aria-label="GIF suchen" autoFocus onChange={(e) => setQuery(e.target.value)} />
+        <button type="submit" className="btn alt sm">
+          Suchen
+        </button>
+        <button type="button" className="sg-link" onClick={props.onClose}>
+          Schließen
+        </button>
+      </form>
+      <div className="sg-dim">{GIF_PRIVACY_NOTE}</div>
+      {state === "loading" && <div className="sg-dim">Lade …</div>}
+      {state === "failed" && <div className="sg-notice warn">KLIPY ist nicht erreichbar.</div>}
+      {typeof state === "object" && state.choices.length === 0 && <div className="sg-dim">Nichts gefunden.</div>}
+      {typeof state === "object" && (
+        <div className="sg-gifgrid">
+          {state.choices.map((c) => (
+            <button key={c.ref.id} type="button" className="sg-gifcell" title={c.ref.title} onClick={() => props.onPick(c.ref)}>
+              <img src={c.thumb} alt={c.ref.title} loading="lazy" referrerPolicy="no-referrer" />
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function readGifLoad(): boolean {
+  try {
+    return gifLoadOn(localStorage.getItem(GIF_LOAD_STORAGE));
+  } catch {
+    return true;
+  }
+}
+
 function FileRow(props: { file: FileInfo; onSave(): void; note?: string }) {
   return (
     <div className="sg-tfile">
@@ -260,6 +365,31 @@ export function TextView(props: {
         setFound(null);
         setErr(asCode(e));
       });
+  };
+  // GIFs from KLIPY: the picker, and the device switch for loading them.
+  const gifKey = gifKeyOk(props.snapshot.gif_key) ? props.snapshot.gif_key : null;
+  const [picking, setPicking] = useState(false);
+  const [gifLoad, setGifLoad] = useState(readGifLoad);
+  const toggleGifLoad = () => {
+    const next = !gifLoad;
+    setGifLoad(next);
+    try {
+      if (next) localStorage.removeItem(GIF_LOAD_STORAGE);
+      else localStorage.setItem(GIF_LOAD_STORAGE, "0");
+    } catch {
+      /* ignore */
+    }
+  };
+  const sendGif = (gif: GifRef) => {
+    setPicking(false);
+    setErr(null);
+    const answering = replyTo;
+    setReplyTo(null);
+    stick.current = true;
+    call<string>("sg_text_nonce")
+      .then((nonce) => call<TextMessage>("sg_gif_send", { serverId, channelId, nonce, gif, replyTo: answering ? answering.id : null }))
+      .then((m) => dispatchRef.current({ t: "message", message: m }))
+      .catch((e: unknown) => setErr(asCode(e)));
   };
   // Files picked for the next message.
   const [picked, setPicked] = useState<PickedFile[]>([]);
@@ -578,6 +708,7 @@ export function TextView(props: {
                 ) : (
                   m.text !== "" && <Markdown text={m.text ?? ""} onLink={onLink} />
                 )}
+                {m.gif !== null && gifOk(m.gif) && <KlipyGif gif={m.gif} load={gifLoad} />}
                 {m.previews.map((p, i) => (
                   <PreviewCard key={`${i}:${p.url}`} serverId={serverId} channelId={channelId} preview={p} call={call} onLink={onLink} />
                 ))}
@@ -668,6 +799,7 @@ export function TextView(props: {
           </span>
         </div>
       )}
+      {picking && gifKey !== null && <GifPicker gifKey={gifKey} onPick={sendGif} onClose={() => setPicking(false)} />}
       {canWrite ? (
         <div className="sg-tcompose">
           {replyTo && (
@@ -712,6 +844,16 @@ export function TextView(props: {
                 <button type="button" className="btn alt sm" disabled={!online || picked.length >= 10} title="Dateien anhängen (höchstens zehn)" onClick={pickFiles}>
                   Datei anhängen
                 </button>
+              )}
+              {gifKey !== null && (
+                <>
+                  <button type="button" className={`btn alt sm sg-tog${picking ? " on" : ""}`} aria-pressed={picking} disabled={!online} onClick={() => setPicking((p) => !p)}>
+                    GIF
+                  </button>
+                  <button type="button" className={`btn alt sm sg-tog${gifLoad ? " on" : ""}`} aria-pressed={gifLoad} title={GIF_PRIVACY_NOTE} onClick={toggleGifLoad}>
+                    GIFs von KLIPY laden <i>{gifLoad ? "AN" : "AUS"}</i>
+                  </button>
+                </>
               )}
               <span className={`sg-mono sg-dim${count.chars > TEXT_MAX_CHARS ? " bad" : ""}`}>
                 {count.chars > TEXT_MAX_CHARS - 500 ? `${count.chars} / ${TEXT_MAX_CHARS}` : ""}

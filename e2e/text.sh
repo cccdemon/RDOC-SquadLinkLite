@@ -106,6 +106,14 @@ grep -qE '"text":"ich auch","reply":\{"id":"'"$ID2"'"' <<<"$H" || fail "the hist
 if OUT="$(sg Cem say --channel Log --text 'x' --reply nope 2>&1)"; then fail "a reply to a message that does not exist was taken: $OUT"; fi
 ok "an answer carries the id, the author and the beginning of the answered message"
 
+echo "== search =="
+S="$(sg Cem search --query 'VERSTANDEN')" || fail "Cem could not search: $S"
+grep -qF '"text":"verstanden"' <<<"$S" || fail "the search did not find the message: $S"
+grep -qF 'Lage ruhig' <<<"$S" && fail "the search returned a message without the word: $S"
+S="$(sg Cem search --query 'verstanden' --channel Bruecke)" || fail "Cem could not search one channel"
+grep -qF '"messages":[]' <<<"$S" || fail "the search in another channel found something: $S"
+ok "search finds text without regard to case, in all channels or one"
+
 echo "== a file goes from one member to another =="
 # 300 KiB of random bytes behind a PNG signature, written into Bert's vault dir.
 mkdir -p "$WORK/Bert" "$WORK/Cem"
