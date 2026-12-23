@@ -43,6 +43,7 @@ export function ServerView({
   vault,
   call,
   funk,
+  sending,
   unlisted,
   onVoice,
   onPeerVolume,
@@ -57,6 +58,8 @@ export function ServerView({
   onSettings(): void;
   /** My voice session if it is on this server. */
   funk: Funk | null;
+  /** I am sending right now. */
+  sending: boolean;
   /** Peers of that session the server does not list in its channel (no grace). */
   unlisted: string[];
   onVoice(channelId: string): void;
@@ -161,6 +164,7 @@ export function ServerView({
           }}
           snapshot={snap}
           funk={funk}
+          sending={sending}
           unlisted={unlisted}
           onVoice={(id) => {
             setMenuErr(null);

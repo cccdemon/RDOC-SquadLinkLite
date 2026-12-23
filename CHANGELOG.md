@@ -130,6 +130,8 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 - **Einstellungen im Server-Bereich.** Das Zahnrad-Menü eines Servers hat den Eintrag „Einstellungen“; dort steht ein Abschnitt „Flüstern und Führungskreis“ mit den Flüsterlisten, ihren Tasten und der Taste für den Führungskreis. Der Knopf für eine neue Liste in der Funk-Leiste heißt jetzt „+ Flüsterliste“.
 - **Flüsterlisten haben einen Modus.** „Gruppe“ flüstert an einzelne Personen, „Raum“ in einen oder mehrere Kanäle. Eine Liste ist das eine oder das andere, nicht beides.
 - **Flüsterlisten merken sich den Fingerabdruck.** Der Anzeigename hilft nur beim Auswählen; wen eine Liste meint, legt der Fingerabdruck der Person bei der Auswahl fest. Zeigt sie später einen anderen, bekommt sie kein Flüstern, bis du sie neu auswählst. Im Editor steht der Fingerabdruck neben jedem Namen, damit sich gleichnamige Mitglieder unterscheiden lassen.
+- **Commander bleibt beim Kanalwechsel.** Wer als Commander auf demselben Server den Funk-Kanal wechselt, wird es im neuen Kanal wieder, sofern der noch keinen hat; sonst sagt es die Funk-Leiste. In den Einstellungen gibt es dafür „Commander werden“ und „Commander abgeben“.
+- **Sprech-Anzeige im Kanalbaum.** Der eigene Name leuchtet, solange man sendet; ebenso der Name von jemandem, dessen Flüstern gerade ankommt, auch aus einem anderen Kanal.
 - **Server-Verbindung trotz totem IPv6-Eintrag.** Hat ein Server eine IPv6-Adresse im DNS, die nicht erreichbar ist, probiert die App nach 2 Sekunden die nächste Adresse, statt nach 10 Sekunden mit „no answer“ aufzugeben.
 
 ### Geändert

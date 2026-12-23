@@ -594,6 +594,12 @@ pub async fn sg_voice_join(
     let _owner = st.audio_owner.lock().await;
     crate::funk::may_join_funk(&crate::funk::busy(&st))?;
     let joining = crate::funk::begin_join(&st);
+    // A commander that switches channels on the same server stays one: the
+    // status is asked for again in the new channel (below).
+    let keep_commander = match crate::funk::current(&st) {
+        Some((old, _)) if old == server_id => commander_of(&m.state(), &server_id),
+        _ => None,
+    };
     if let Some((old, _)) = crate::funk::current(&st) {
         // Leaving must succeed locally whatever the server says.
         let _ = m.voice_leave(&old).await;
@@ -622,6 +628,17 @@ pub async fn sg_voice_join(
     let joins = joining.joins();
     let want = Some((server_id.clone(), channel_id));
     let session = joining.store_confirmed(funk, || m.voice_channel() == want)?;
+    if let Some(me) = keep_commander {
+        let (m3, sid, handle) = (m.clone(), server_id.clone(), app.clone());
+        tauri::async_runtime::spawn(async move {
+            // Refused (the new channel has a commander, or the right is
+            // gone): the bar says so; an offline server says nothing.
+            if let Err(singularity_client::manager::SgError::Server { code, .. }) = m3.voice_commander(&sid, &me, true).await {
+                let ev = VoiceEvent::CommanderLost { taken: code == singularity_protocol::ERR_COMMANDER_TAKEN };
+                let _ = handle.emit(EVENT, ClientEvent::Voice { server_id: sid, ev });
+            }
+        });
+    }
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(AFTER_JOIN).await;
@@ -634,6 +651,13 @@ pub async fn sg_voice_join(
         let _ = handle.emit(EVENT, ClientEvent::Voice { server_id, ev });
     });
     Ok(())
+}
+
+/// My user id on `server_id` if the server shows me as a commander there.
+fn commander_of(views: &[singularity_client::manager::ServerView], server_id: &str) -> Option<String> {
+    let v = views.iter().find(|v| v.server_id == server_id)?;
+    let s = v.snapshot.as_ref()?;
+    s.voice.iter().any(|x| x.user_id == v.user_id && x.commander).then(|| v.user_id.clone())
 }
 
 /// Async worker: leaves server voice. Always ends the audio locally; a

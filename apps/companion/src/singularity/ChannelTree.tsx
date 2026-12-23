@@ -68,6 +68,8 @@ export function ChannelTree(props: {
   snapshot: Snapshot | null;
   /** My voice session if it is on this server. */
   funk: Funk | null;
+  /** I am sending right now (into the channel or as a whisper). */
+  sending: boolean;
   /** Peers of that session the server does not list in its channel (no grace). */
   unlisted: string[];
   /** A click on a voice row. */
@@ -432,7 +434,13 @@ export function ChannelTree(props: {
                 {occ.length > 0 && (
                   <ul className="sg-occs" aria-label="Im Kanal">
                     {occ.map(({ userId, member, state }) => {
-                      const speaking = mf !== null && userId in mf.speaking;
+                      // Lit: a peer of my channel that is heard, someone whose
+                      // whisper reaches me (wherever they sit), and I myself
+                      // while I send.
+                      const speaking =
+                        (mf !== null && userId in mf.speaking) ||
+                        (funk !== null && userId !== props.me && funk.whispers.some((w) => w.userId === userId && w.active)) ||
+                        (mf !== null && userId === props.me && props.sending);
                       const keyMissing = mf !== null && userId in mf.keyMissing;
                       const unlisted = mf !== null && state === null && props.unlisted.includes(userId);
                       const label = member ? member.name : shortId(userId);
