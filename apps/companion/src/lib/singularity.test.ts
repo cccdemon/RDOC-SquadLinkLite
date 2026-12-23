@@ -1,5 +1,34 @@
 import { describe, expect, it } from "vitest";
 import {
+  CMD_KEY_STORAGE,
+  COMMAND_SLOT,
+  GONE_TAG,
+  NOBODY_REACHABLE,
+  SERVER_DECIDES,
+  WHISPER_FOOTER,
+  blockItem,
+  cleanWhisperList,
+  commanderItems,
+  commanderLostText,
+  droppedNotice,
+  errorText as errText,
+  freeSlot,
+  funkTalkKeys,
+  heldText,
+  isCommander,
+  listEntries,
+  listsForShell,
+  loadWhisperLists,
+  sendingLabel,
+  talkIdSlot,
+  targetCount,
+  unexpectedRecipients,
+  whisperKeyClash,
+  whisperLine,
+  whisperListsKey,
+  type WhisperList,
+} from "./singularity";
+import {
   NAME_MAX,
   PERM,
   applyDelta,
@@ -82,6 +111,7 @@ const snap = (): Snapshot => ({
   ],
   members: [member("a", ["owner"], true), member("b", ["member"], false)],
   voice: [],
+  whisper_blocks: [],
 });
 const view = (s: Snapshot | null = snap(), conn: ServerView["conn"] = { state: "online" }): ServerView => ({
   server_id: "sid",
@@ -457,7 +487,7 @@ describe("inviteLink", () => {
 
 // ------------------------------------------------------------------- funk
 
-const vs = (user_id: string, channel_id: string) => ({ user_id, channel_id, muted: false, deafened: false });
+const vs = (user_id: string, channel_id: string) => ({ user_id, channel_id, muted: false, deafened: false, commander: false });
 const nameOf = (id: string) => (id === "a" ? "Anna" : id === "b" ? "Bert" : id);
 
 describe("voice state in the snapshot", () => {
@@ -508,6 +538,7 @@ describe("funkReducer", () => {
     let f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
     expect(f).toEqual({
       serverId: "S", channelId: "h1", state: "joining", udp: null, speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [], peers: {},
+      targets: {}, whispers: [], commanderLost: null,
     });
     f = funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf);
     expect(f?.state).toBe("in");
@@ -569,11 +600,11 @@ describe("funkReducer", () => {
     expect(funkReducer(joined(), { t: "removed", serverId: "S" }, nameOf)).toBeNull();
   });
   it("mode notices use the exact wording", () => {
-    expect(modeNotice(true, "Anna")).toBe("Anna hat den verschlüsselten Modus eingeschaltet. Der Server kann diesen Kanal nicht mehr mithören.");
+    expect(modeNotice(true, "Anna")).toBe("Anna hat den verschlüsselten Modus eingeschaltet. E2E für die angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht Verbindungsdaten.");
     expect(modeNotice(false, "Anna")).toBe("Anna hat den verschlüsselten Modus ausgeschaltet. Der Server kann diesen Kanal jetzt mithören.");
   });
   it("name-less mode notices use the exact wording", () => {
-    expect(modeNotice(true, "")).toBe("Der verschlüsselte Modus wurde eingeschaltet. Der Server kann diesen Kanal nicht mehr mithören.");
+    expect(modeNotice(true, "")).toBe("Der verschlüsselte Modus wurde eingeschaltet. E2E für die angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht Verbindungsdaten.");
     expect(modeNotice(false, "")).toBe("Der verschlüsselte Modus wurde ausgeschaltet. Der Server kann diesen Kanal jetzt mithören.");
     let f: Funk | null = joined();
     f = funkReducer(f, ev({ t: "mode_changed", channel_id: "h1", e2e: true, by: "" }), nameOf);
@@ -709,6 +740,7 @@ describe("funk sessions (fix round 1)", () => {
     f = funkReducer(f, commit("B"), nameOf);
     expect(f).toEqual({
       serverId: "S", channelId: "B", state: "in", udp: null, speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [], peers: {},
+      targets: {}, whispers: [], commanderLost: null,
     });
     // after the commit a left ends the session
     expect(funkReducer(f, ev({ t: "left", reason: "reset" }), nameOf)).toBeNull();
@@ -730,7 +762,7 @@ describe("funk sessions (fix round 1)", () => {
   });
   it("footer text follows my channel's mode", () => {
     expect(encFooterText(false)).toBe("Funk Standard: Server kann mithören · E2E-Kanäle: Server kann nicht mithören · Text für Serverbetreiber lesbar");
-    expect(encFooterText(true)).toBe("Funk in diesem Kanal Ende-zu-Ende verschlüsselt · Text für Serverbetreiber lesbar");
+    expect(encFooterText(true)).toBe("Funk in diesem Kanal: E2E für die angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht Verbindungsdaten. · Text für Serverbetreiber lesbar");
   });
   it("per-person volume: key and clamping", () => {
     expect(peerVolKey("S1", "u-1")).toBe("sa.sgvol.S1.u-1");
@@ -869,6 +901,7 @@ describe("final review (C items)", () => {
     const f = funkReducer(null, { t: "restore", serverId: "S", channelId: "h1", e2e: true, udp: false }, nameOf);
     expect(f).toEqual({
       serverId: "S", channelId: "h1", state: "in", udp: false, speaking: {}, keyMissing: {}, lossBad: false, e2e: true, notices: [], peers: {},
+      targets: {}, whispers: [], commanderLost: null,
     });
     const g = funkReducer(null, { t: "restore", serverId: "S", channelId: "h1", e2e: null, udp: null }, nameOf);
     expect(g).toMatchObject({ e2e: null, udp: null });
@@ -886,5 +919,243 @@ describe("final review (C items)", () => {
     expect(errorText("invalid-channel-id")).toBe("Ungültiger Kanal.");
     expect(voiceLeftText("mode-changed")).toBe("Der Modus des Kanals hat sich geändert. Bitte erneut betreten.");
     expect(voiceLeftText("reset")).toBe("Der Kanal wurde neu gestartet. Bitte erneut betreten.");
+  });
+});
+
+// ------------------------------------------------------------------ whispers
+
+const wl = (slot: number, name: string, channels: string[] = [], users: string[] = [], key: string | null = null): WhisperList => ({
+  slot, name, channels, users, key,
+});
+
+describe("whisper lists", () => {
+  it("storage keys", () => {
+    expect(whisperListsKey("S1")).toBe("sa.sg.whisper.S1");
+    expect(CMD_KEY_STORAGE).toBe("sa.sg.cmdkey");
+    expect(COMMAND_SLOT).toBe(9);
+  });
+  it("cleaning trims the name, dedupes ids and refuses malformed lists", () => {
+    expect(cleanWhisperList({ slot: 2, name: "  Alle Staffeln ", channels: ["h1", "h1", "h2"], users: ["b"], key: "KeyF" })).toEqual(
+      wl(2, "Alle Staffeln", ["h1", "h2"], ["b"], "KeyF"),
+    );
+    expect(cleanWhisperList({ slot: 1, name: "x", channels: [], users: [], key: "" })?.key).toBeNull();
+    expect(cleanWhisperList({ slot: 1, name: "x".repeat(80), channels: [], users: [] })?.name).toHaveLength(32);
+    for (const bad of [
+      null,
+      "x",
+      { slot: 0, name: "x", channels: [], users: [] },
+      { slot: 9, name: "x", channels: [], users: [] },
+      { slot: 1.5, name: "x", channels: [], users: [] },
+      { slot: 1, name: "   ", channels: [], users: [] },
+      { slot: 1, name: "x", channels: "h1", users: [] },
+      { slot: 1, name: "x", channels: [1], users: [] },
+      { slot: 1, name: "x", channels: [""], users: [] },
+      { slot: 1, name: "x", channels: Array.from({ length: 33 }, (_, i) => `c${i}`), users: [] },
+      { slot: 1, name: "x", channels: [], users: Array.from({ length: 65 }, (_, i) => `u${i}`) },
+    ]) {
+      expect(cleanWhisperList(bad)).toBeNull();
+    }
+  });
+  it("loading drops malformed entries, keeps one list per slot and sorts by slot", () => {
+    expect(loadWhisperLists(null)).toEqual([]);
+    expect(loadWhisperLists("not json")).toEqual([]);
+    expect(loadWhisperLists("{}")).toEqual([]);
+    const raw = JSON.stringify([wl(3, "C"), { slot: 12, name: "bad" }, wl(1, "A", ["h1"]), wl(3, "Doppelt"), "junk"]);
+    expect(loadWhisperLists(raw)).toEqual([wl(1, "A", ["h1"]), wl(3, "C")]);
+    const many = JSON.stringify(Array.from({ length: 12 }, (_, i) => wl((i % 8) + 1, `L${i}`)));
+    expect(loadWhisperLists(many)).toHaveLength(8);
+  });
+  it("freeSlot is the lowest unused slot", () => {
+    expect(freeSlot([])).toBe(1);
+    expect(freeSlot([wl(1, "A"), wl(3, "C")])).toBe(2);
+    expect(freeSlot(Array.from({ length: 8 }, (_, i) => wl(i + 1, "x")))).toBeNull();
+  });
+  it("the shell gets slots, channels and persons, nothing local", () => {
+    expect(listsForShell([wl(2, "Geheim", ["h1"], ["b"], "KeyF")])).toEqual([{ slot: 2, channels: ["h1"], users: ["b"] }]);
+  });
+  it("entries carry current names and mark what no longer exists", () => {
+    const s = snap();
+    const e = listEntries(s, wl(1, "L", ["h1", "weg-kanal-0001"], ["b", "weg-user-0001"]));
+    expect(e.channels[0]).toMatchObject({ id: "h1", gone: false });
+    expect(e.channels[0].name).toBe(s.channels[0].name);
+    expect(e.channels[1].gone).toBe(true);
+    expect(e.users[0]).toMatchObject({ id: "b", gone: false });
+    expect(e.users[1].gone).toBe(true);
+    expect(GONE_TAG).toBe("gibt es nicht mehr");
+  });
+  it("a key already in use is refused with the name of what uses it", () => {
+    const lists = [wl(1, "Staffel", [], [], "KeyF"), wl(2, "Stab", [], [], null)];
+    const bindings = [{ label: "Sprechtaste", code: "Space" }, { label: "Stumm", code: null }];
+    expect(whisperKeyClash(lists, "KeyG", bindings, "KeyF", 2)).toBe("Flüsterliste „Staffel“");
+    expect(whisperKeyClash(lists, "KeyG", bindings, "KeyF", 1)).toBeNull();
+    expect(whisperKeyClash(lists, "KeyG", bindings, "KeyG", 2)).toBe("Führungskreis");
+    expect(whisperKeyClash(lists, "KeyG", bindings, "KeyG", COMMAND_SLOT)).toBeNull();
+    expect(whisperKeyClash(lists, "KeyG", bindings, "Space", 2)).toBe("Sprechtaste");
+    expect(whisperKeyClash(lists, "KeyG", bindings, "KeyF", COMMAND_SLOT)).toBe("Flüsterliste „Staffel“");
+    expect(whisperKeyClash(lists, null, bindings, "KeyX", 2)).toBeNull();
+  });
+  it("talk keys for the shell: one per list with a key, the commander key only for a commander", () => {
+    const lists = [wl(1, "A", [], [], "KeyF"), wl(2, "B"), wl(8, "H", [], [], "KeyH")];
+    expect(funkTalkKeys(lists, "KeyG", false)).toEqual([{ id: "w:1", code: "KeyF" }, { id: "w:8", code: "KeyH" }]);
+    expect(funkTalkKeys(lists, "KeyG", true)).toEqual([{ id: "w:1", code: "KeyF" }, { id: "w:8", code: "KeyH" }, { id: "cmd", code: "KeyG" }]);
+    expect(funkTalkKeys([], null, true)).toEqual([]);
+    expect(talkIdSlot("w:1")).toBe(1);
+    expect(talkIdSlot("w:8")).toBe(8);
+    expect(talkIdSlot("cmd")).toBe(9);
+    for (const bad of ["w:0", "w:9", "w:", "all", "c:alpha", "w:11", "CMD"]) expect(talkIdSlot(bad)).toBeNull();
+  });
+});
+
+describe("whisper state in the Funk reducer", () => {
+  const inFunk = (): Funk => {
+    let f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "joined", channel_id: "h1", e2e: false } }, nameOf);
+    return funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf)!;
+  };
+  const ev = (f: Funk | null, e: VoiceEvent) => funkReducer(f, { t: "voice", serverId: "S", ev: e }, nameOf);
+  it("a target event replaces that slot and keeps held recipients apart", () => {
+    let f = ev(inFunk(), {
+      t: "target", slot: 2,
+      recipients: [{ user_id: "b", kind: "direct", held: null }, { user_id: "x", kind: "direct", held: "not-listed" }],
+      dropped: ["h9"],
+    })!;
+    expect(f.targets[2]).toEqual({
+      recipients: [{ userId: "b", kind: "direct", held: null }, { userId: "x", kind: "direct", held: "not-listed" }],
+      dropped: ["h9"],
+    });
+    expect(targetCount(f, 2)).toBe(1);
+    expect(targetCount(f, 3)).toBe(0);
+    expect(targetCount(null, 2)).toBe(0);
+    f = ev(f, { t: "target", slot: 2, recipients: [], dropped: [] })!;
+    expect(targetCount(f, 2)).toBe(0);
+    f = ev(f, { t: "target", slot: 9, recipients: [{ user_id: "b", kind: "command", held: null }], dropped: [] })!;
+    expect(targetCount(f, 9)).toBe(1);
+  });
+  it("whisper lines appear, flag a missing key and go", () => {
+    let f = ev(inFunk(), { t: "whisper", user_id: "b", kind: "direct", on: true })!;
+    expect(f.whispers).toEqual([{ userId: "b", kind: "direct", active: true, keyMissing: false }]);
+    f = ev(f, { t: "whisper", user_id: "b", kind: "direct", on: false })!;
+    expect(f.whispers).toEqual([]);
+    // A whisper that cannot be opened is shown as such, until the key arrives.
+    f = ev(f, { t: "whisper_key_missing", user_id: "b", kind: "announce", missing: true })!;
+    expect(f.whispers).toEqual([{ userId: "b", kind: "announce", active: false, keyMissing: true }]);
+    f = ev(f, { t: "whisper", user_id: "b", kind: "announce", on: true })!;
+    expect(f.whispers).toEqual([{ userId: "b", kind: "announce", active: true, keyMissing: false }]);
+    f = ev(f, { t: "whisper_key_missing", user_id: "b", kind: "announce", missing: false })!;
+    f = ev(f, { t: "whisper", user_id: "b", kind: "announce", on: false })!;
+    expect(f.whispers).toEqual([]);
+    // Two kinds of the same person are two lines.
+    f = ev(f, { t: "whisper", user_id: "b", kind: "direct", on: true })!;
+    f = ev(f, { t: "whisper", user_id: "b", kind: "command", on: true })!;
+    expect(f.whispers.map((w) => w.kind)).toEqual(["direct", "command"]);
+  });
+  it("an interruption and a new session clear targets and lines; leaving clears all", () => {
+    let f = ev(inFunk(), { t: "target", slot: 1, recipients: [{ user_id: "b", kind: "direct", held: null }], dropped: [] })!;
+    f = ev(f, { t: "whisper", user_id: "b", kind: "direct", on: true })!;
+    const cut = ev(f, { t: "interrupted" })!;
+    expect(cut.targets).toEqual({});
+    expect(cut.whispers).toEqual([]);
+    const again = ev(cut, { t: "joined", channel_id: "h1", e2e: false })!;
+    expect(again.targets).toEqual({});
+    expect(ev(again, { t: "left", reason: "left" })).toBeNull();
+  });
+  it("a refused commander restore is kept until dismissed, also across the rejoin", () => {
+    let f = ev(inFunk(), { t: "interrupted" })!;
+    f = ev(f, { t: "joined", channel_id: "h1", e2e: false })!;
+    f = ev(f, { t: "commander_lost", taken: true })!;
+    expect(f.commanderLost).toBe("taken");
+    expect(ev(f, { t: "commander_lost", taken: false })!.commanderLost).toBe("refused");
+    f = funkReducer(f, { t: "dismiss_commander_lost" }, nameOf)!;
+    expect(f.commanderLost).toBeNull();
+    expect(funkReducer(f, { t: "dismiss_commander_lost" }, nameOf)).toBe(f);
+    expect(commanderLostText("taken")).toContain("einen anderen");
+    expect(commanderLostText("refused")).toContain("nicht wieder übernehmen");
+  });
+  it("while a join is on its way, whisper events count only after its joined", () => {
+    let f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
+    // Still the old session's.
+    f = ev(f, { t: "target", slot: 1, recipients: [{ user_id: "b", kind: "direct", held: null }], dropped: [] });
+    expect(f!.targets).toEqual({});
+    f = ev(f, { t: "joined", channel_id: "h1", e2e: false });
+    f = ev(f, { t: "target", slot: 1, recipients: [{ user_id: "b", kind: "direct", held: null }], dropped: [] });
+    expect(targetCount(f, 1)).toBe(1);
+    const committed = funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf);
+    expect(targetCount(committed, 1)).toBe(1);
+  });
+});
+
+describe("whisper texts and menus", () => {
+  it("receive lines", () => {
+    expect(whisperLine("Anna", "direct", false)).toBe("◂ Anna · direkt");
+    expect(whisperLine("Anna", "announce", false)).toBe("◂ Anna · Durchsage");
+    expect(whisperLine("Anna", "command", false)).toBe("◂ Anna · Führungskreis");
+    expect(whisperLine("Anna", "direct", true)).toBe("◂ Anna · Schlüssel fehlt");
+  });
+  it("sending label names the target", () => {
+    const lists = [wl(2, "Alle Staffeln")];
+    expect(sendingLabel(0, lists)).toBe("SENDET");
+    expect(sendingLabel(2, lists)).toBe("SENDET an Alle Staffeln");
+    expect(sendingLabel(9, lists)).toBe("SENDET an Führungskreis");
+    expect(sendingLabel(5, lists)).toBe("SENDET");
+  });
+  it("fixed wording", () => {
+    expect(WHISPER_FOOTER).toBe("Flüstern kann der Server nicht mithören. Er sieht, wer wem flüstert.");
+    expect(SERVER_DECIDES).toBe("Wer in einem Kanal ist und wer Commander ist, bestimmt der Server.");
+    expect(NOBODY_REACHABLE).toBe("niemand erreichbar");
+    expect(droppedNotice("Hangar")).toBe("Kanal Hangar zu groß, nicht erreicht");
+    expect(errText("commander-taken")).toBe("Dieser Kanal hat schon einen Commander.");
+    expect(heldText("not-listed")).toBe("nicht freigegeben: vom Server genannt, aber nicht in deiner Liste");
+    expect(heldText("not-in-channel")).toBe("nicht freigegeben: vom Server genannt, aber nicht in deiner Liste");
+    expect(heldText("unusable")).toContain("Schlüssel");
+    expect(heldText("no-view")).toContain("Kanalliste");
+    expect(heldText("not-commander")).toContain("Commander");
+  });
+  it("recipients my list does not explain are found", () => {
+    const s = { voice: [vs("b", "h1"), vs("c", "h2")] };
+    const list = { channels: ["h1"], users: ["d"] };
+    const r = (userId: string) => ({ userId, kind: "announce" as const, held: null });
+    expect(unexpectedRecipients(s, list, [r("b"), r("c"), r("d"), r("x")])).toEqual(["c", "x"]);
+    expect(unexpectedRecipients(s, { channels: [], users: ["b"] }, [r("b"), r("c")])).toEqual(["c"]);
+  });
+  it("commander menu entries follow the rights and the channel list", () => {
+    const voice = [vs("a", "h1"), { ...vs("b", "h1"), commander: true }, vs("c", "h2")];
+    const s = { voice };
+    expect(isCommander(s, "b")).toBe(true);
+    expect(isCommander(s, "a")).toBe(false);
+    const all = PERM.CHANNEL_COMMANDER + PERM.MANAGE_COMMANDERS;
+    // Myself.
+    expect(commanderItems(PERM.CHANNEL_COMMANDER, "a", "a", s)).toEqual([{ label: "Commander werden", userId: "a", on: true }]);
+    expect(commanderItems(0, "a", "a", s)).toEqual([]);
+    expect(commanderItems(0, "b", "b", s)).toEqual([{ label: "Commander abgeben", userId: "b", on: false }]);
+    // Others need MANAGE_COMMANDERS.
+    expect(commanderItems(all, "a", "c", s)).toEqual([{ label: "Zum Commander machen", userId: "c", on: true }]);
+    expect(commanderItems(all, "a", "b", s)).toEqual([{ label: "Commander entziehen", userId: "b", on: false }]);
+    expect(commanderItems(PERM.CHANNEL_COMMANDER, "a", "c", s)).toEqual([]);
+    // Nobody outside voice can be a commander.
+    expect(commanderItems(all, "a", "z", s)).toEqual([]);
+    expect(PERM.MANAGE_COMMANDERS).toBe(65536);
+  });
+  it("block entry toggles and is absent for myself", () => {
+    expect(blockItem([], "a", "b")).toEqual({ label: "Flüstern blockieren", on: true });
+    expect(blockItem(["b"], "a", "b")).toEqual({ label: "Flüstern wieder erlauben", on: false });
+    expect(blockItem(["b"], "a", "a")).toBeNull();
+  });
+  it("the snapshot tracks my block list and the commander flag", () => {
+    let s = deepFreeze(snap());
+    s = applyDelta(s, { t: "whisper_block", req: 1, user_id: "b", on: true });
+    s = applyDelta(s, { t: "whisper_block", req: 2, user_id: "b", on: true });
+    expect(s.whisper_blocks).toEqual(["b"]);
+    s = applyDelta(s, { t: "voice_state", user_id: "b", state: { ...vs("b", "h1"), commander: true } });
+    expect(isCommander(s, "b")).toBe(true);
+    s = applyDelta(s, { t: "member_left", user_id: "b" });
+    expect(s.whisper_blocks).toEqual([]);
+    expect(isCommander(s, "b")).toBe(false);
+    s = applyDelta(s, { t: "whisper_block", req: 3, user_id: "c", on: true });
+    s = applyDelta(s, { t: "whisper_block", req: 4, user_id: "c", on: false });
+    expect(s.whisper_blocks).toEqual([]);
+    // The voice-session messages never touch the snapshot.
+    const before = s;
+    expect(applyDelta(s, { t: "voice_target", req: null, slot: 9, members: [], dropped: [] })).toBe(before);
+    expect(applyDelta(s, { t: "voice_target_dropped", slot: 1, dropped: [] })).toBe(before);
   });
 });
