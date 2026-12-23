@@ -9,6 +9,7 @@ pub mod store;
 pub mod throttle;
 pub mod tls;
 pub mod voice;
+pub mod voice_send;
 pub mod voice_targets;
 pub mod voice_udp;
 pub mod ws;
@@ -242,7 +243,13 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     });
     spawn_rotation(state.clone());
     let (fatal, voice_fatal) = watch::channel(None);
-    let voice_tasks = voice_udp::spawn_tasks(VoiceRouter::new(voice.clone(), Arc::new(udp)), stop_rx_voice, fatal);
+    let router = VoiceRouter::new(voice.clone(), Arc::new(udp)).with_send(cfg.voice_send_batch, cfg.voice_stats_secs);
+    if router.send_batch() != cfg.voice_send_batch {
+        tracing::warn!("VOICE_SEND_BATCH={} needs Linux: datagrams are sent one by one", cfg.voice_send_batch);
+    } else if cfg.voice_send_batch > 1 {
+        tracing::info!("voice udp: up to {} datagrams per send call", cfg.voice_send_batch);
+    }
+    let voice_tasks = voice_udp::spawn_tasks(router, stop_rx_voice, fatal);
     let app = ws::router(state).into_make_service_with_connect_info::<SocketAddr>();
     let handle = axum_server::Handle::new();
     let server = match rustls {
@@ -325,6 +332,8 @@ pub(crate) mod test_util {
             voice_port: 0,
             voice_public_port: 0,
             voice_channel_max: 100,
+            voice_send_batch: std::env::var("SG_TEST_SEND_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+            voice_stats_secs: 0,
             tls: TlsMode::Plain,
             server_password: password.map(String::from),
             data_key: Some("0123456789abcdef".into()),

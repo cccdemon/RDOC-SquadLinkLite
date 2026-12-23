@@ -80,7 +80,7 @@ no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-23): init 144,
-singularity-protocol 46, subraum-singularity 267 + 4 (with `test-hooks`, as
+singularity-protocol 46, subraum-singularity 279 + 4 (with `test-hooks`, as
 `test-all.sh` runs it), singularity-client 278 + 30 (sg-load),
 src-tauri 122; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
@@ -378,7 +378,12 @@ selection and mic gain versus a webview-based client).
   the whisper targets (per sender and slot a maintained recipient set;
   `voice.rs` turns its changes into ready-to-send messages under the hub
   lock), `voice_udp.rs` the UDP router (session table, per-listener bundling
-  every 10 ms, rate and size limits). Subcommands
+  every 10 ms, rate and size limits, counters `VoiceStats`),
+  `voice_send.rs` the hand-over of finished datagrams to the OS: one by
+  one, or with `VOICE_SEND_BATCH` > 1 on Linux through `sendmmsg` (off by
+  default until measured; work order `Enhancements.md`, the user's file).
+  `SG_TEST_SEND_BATCH=32` makes every in-process test server (server and
+  client tests) use the batched path. Subcommands
   `owner-code` and `invite`. Deploy: `deploy/singularity/` (env table in its
   README).
 - **`apps/singularity-client`** — client core used by src-tauri

@@ -117,6 +117,8 @@ direkt (`VOICE_PUBLIC_PORT`, Standard 8443). Er muss von außen erreichbar sein
 | `VOICE_PORT` | wie `PORT` | UDP-Port für Funk; `0` ist ein Startfehler |
 | `VOICE_PUBLIC_PORT` | wie `VOICE_PORT` | UDP-Port, wie Clients ihn von außen sehen; nur setzen, wenn er außen anders heißt; `0` ist ein Startfehler |
 | `VOICE_CHANNEL_MAX` | `100` | Höchstzahl Personen pro Funk-Kanal, 2 bis 1000; alles andere ist ein Startfehler |
+| `VOICE_SEND_BATCH` | `1` | Wie viele Funk-Pakete der Server dem Betriebssystem pro Aufruf übergibt, 1 bis 64. `1` sendet einzeln. Mehr bündelt (nur Linux, sonst wird einzeln gesendet und das beim Start gemeldet). An Paketen, Empfängern und Bandbreite ändert das nichts. Experimentell, der Nutzen ist noch nicht gemessen |
+| `VOICE_STATS_SECS` | `0` | Schreibt alle so viele Sekunden (bis 3600) eine Zeile Funk-Zähler ins Log; `0` schreibt keine |
 | `TLS_CERT`, `TLS_KEY` | leer | eigenes Zertifikat, nur zusammen; die Dateien müssen für uid 10001 lesbar sein |
 | `TLS_SAN` | leer | zusätzliche Namen/IPs im selbstsignierten Zertifikat |
 | `PLAIN_HTTP` | aus | `1` = Klartext, TLS macht ein Proxy |
@@ -401,6 +403,14 @@ dazu 2 Unbeteiligte in einem Kanal, den die Durchsage nicht nennt.
   Clients nennt. Mit `RUST_LOG=subraum_singularity=debug` kommen Zeilen für Funk-Beitritt,
   bestätigte UDP-Adresse und Wechsel in den Rückfall dazu (nur Nutzer- und
   Kanal-ID, keine Schlüssel).
+- Mit `VOICE_STATS_SECS=10` schreibt der Server alle 10 Sekunden eine Zeile
+  `voice stats 10s: …` mit den Summen dieses Abschnitts: zugestellte
+  Sprachframes (`udp_frames`, `ws_frames`), UDP-Pakete und Bytes, Aufrufe
+  zum Senden (`send_calls`), Teilversand (`partial`), wegen vollem
+  Sendepuffer oder aus anderem Grund verworfene Pakete (`dropped_full`,
+  `dropped_error`) und die direkten Antworten an Clients (`replies`). Es
+  sind nur Zahlen: keine Inhalte, keine Schlüssel, keine Nutzer oder
+  Adressen.
 - Endet ein Funk-Teil des Servers unerwartet, beendet sich der ganze Server
   mit einem Fehler, statt ohne Funk weiterzulaufen; `restart: unless-stopped`
   startet ihn neu.

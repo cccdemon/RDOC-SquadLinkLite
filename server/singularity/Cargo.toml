@@ -49,6 +49,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ipnet = "2"
 zeroize = "1"
 
+# `sendmmsg` for the batched voice send path (already in the tree).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 tokio-tungstenite = "0.24"

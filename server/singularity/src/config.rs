@@ -22,6 +22,11 @@ pub struct Config {
     pub voice_public_port: u16,
     /// Hard cap on simultaneous participants in one voice channel.
     pub voice_channel_max: usize,
+    /// Voice datagrams handed to the OS per send call: 1 = one by one,
+    /// more = batched (`sendmmsg`, Linux only).
+    pub voice_send_batch: usize,
+    /// Seconds between two lines of voice send counters in the log; 0 = none.
+    pub voice_stats_secs: u64,
     pub tls: TlsMode,
     pub server_password: Option<String>,
     pub data_key: Option<String>,
@@ -37,6 +42,8 @@ pub struct RawEnv<'a> {
     pub voice_port: Option<&'a str>,
     pub voice_public_port: Option<&'a str>,
     pub voice_channel_max: Option<&'a str>,
+    pub voice_send_batch: Option<&'a str>,
+    pub voice_stats_secs: Option<&'a str>,
     pub tls_cert: Option<&'a str>,
     pub tls_key: Option<&'a str>,
     pub tls_san: Option<&'a str>,
@@ -91,6 +98,27 @@ fn voice_channel_max(v: Option<&str>) -> Result<usize> {
     }
 }
 
+/// `VOICE_SEND_BATCH`: 1 (the default) to [`crate::voice_send::MAX_BATCH`].
+fn voice_send_batch(v: Option<&str>) -> Result<usize> {
+    let max = crate::voice_send::MAX_BATCH;
+    match set(v) {
+        None => Ok(1),
+        Some(s) => s
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(|| anyhow!("VOICE_SEND_BATCH must be a number from 1 to {max}: {s:?}")),
+    }
+}
+
+/// `VOICE_STATS_SECS`: 0 (the default, no counters in the log) to 3600.
+fn voice_stats_secs(v: Option<&str>) -> Result<u64> {
+    match set(v) {
+        None => Ok(0),
+        Some(s) => s.parse::<u64>().ok().filter(|n| *n <= 3600).ok_or_else(|| anyhow!("VOICE_STATS_SECS must be a number from 0 to 3600: {s:?}")),
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Config> {
         let get = |k: &str| std::env::var(k).ok();
@@ -100,12 +128,15 @@ impl Config {
         let (plain_http, server_password) = (get("PLAIN_HTTP"), get("SERVER_PASSWORD"));
         let (data_key, allow_plaintext_data) = (get("DATA_KEY"), get("ALLOW_PLAINTEXT_DATA"));
         let trusted_proxies = get("TRUSTED_PROXIES");
+        let (voice_send_batch, voice_stats_secs) = (get("VOICE_SEND_BATCH"), get("VOICE_STATS_SECS"));
         Self::from_values(RawEnv {
             data_dir: data_dir.as_deref(),
             port: port.as_deref(),
             voice_port: voice_port.as_deref(),
             voice_public_port: voice_public_port.as_deref(),
             voice_channel_max: voice_channel_max.as_deref(),
+            voice_send_batch: voice_send_batch.as_deref(),
+            voice_stats_secs: voice_stats_secs.as_deref(),
             tls_cert: tls_cert.as_deref(),
             tls_key: tls_key.as_deref(),
             tls_san: tls_san.as_deref(),
@@ -167,6 +198,8 @@ Set DATA_KEY=<at least 16 characters>, or ALLOW_PLAINTEXT_DATA=1 for local dev o
             voice_port,
             voice_public_port,
             voice_channel_max: voice_channel_max(raw.voice_channel_max)?,
+            voice_send_batch: voice_send_batch(raw.voice_send_batch)?,
+            voice_stats_secs: voice_stats_secs(raw.voice_stats_secs)?,
             tls,
             server_password: set(raw.server_password).map(String::from),
             data_key,
@@ -186,6 +219,8 @@ mod tests {
             voice_port: None,
             voice_public_port: None,
             voice_channel_max: None,
+            voice_send_batch: None,
+            voice_stats_secs: None,
             tls_cert: None,
             tls_key: None,
             tls_san: None,
@@ -222,6 +257,23 @@ mod tests {
         for bad in ["1", "1001", "x"] {
             let e = Config::from_values(RawEnv { voice_channel_max: Some(bad), ..raw() }).err().unwrap().to_string();
             assert!(e.contains("VOICE_CHANNEL_MAX"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn voice_send_options_are_validated() {
+        let c = Config::from_values(raw()).unwrap();
+        assert_eq!((c.voice_send_batch, c.voice_stats_secs), (1, 0), "one by one and silent unless asked");
+        let c = Config::from_values(RawEnv { voice_send_batch: Some(" 64 "), voice_stats_secs: Some("10"), ..raw() }).unwrap();
+        assert_eq!((c.voice_send_batch, c.voice_stats_secs), (64, 10));
+        assert_eq!(Config::from_values(RawEnv { voice_send_batch: Some("32"), ..raw() }).unwrap().voice_send_batch, 32);
+        for bad in ["0", "65", "-1", "x", "1.5"] {
+            let e = Config::from_values(RawEnv { voice_send_batch: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("VOICE_SEND_BATCH"), "{bad}: {e}");
+        }
+        for bad in ["3601", "-1", "x"] {
+            let e = Config::from_values(RawEnv { voice_stats_secs: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("VOICE_STATS_SECS"), "{bad}: {e}");
         }
     }
 

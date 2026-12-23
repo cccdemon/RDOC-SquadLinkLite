@@ -410,6 +410,8 @@ mod tests {
             voice_port: 0,
             voice_public_port: 0,
             voice_channel_max: 100,
+            voice_send_batch: std::env::var("SG_TEST_SEND_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+            voice_stats_secs: 0,
             tls: TlsMode::Plain,
             server_password: None,
             data_key: Some("0123456789abcdef".into()),
