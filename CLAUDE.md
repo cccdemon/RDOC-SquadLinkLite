@@ -66,24 +66,28 @@ Local compilates and CI-downloaded installers go in `test-build/<version>/`
 (`generate.mjs` renders the Store tiles/promo PNGs) are intentionally
 untracked local dirs, not stray files to clean up. `docs/superpowers/` **is
 tracked**: `specs/` holds the design documents (German), `plans/` the
-implementation plans written from them. A spec there is not proof of code —
-Singularity part 3 (whisper lists, channel commander) has a spec and a plan
-(`plans/2026-12-22-singularity-3-fluestern.md`) but no code yet.
+implementation plans written from them. A spec there is not proof of code:
+check the plan's checkboxes. Singularity part 3 (whisper lists, channel
+commander) is implemented on branch `feat/singularity-fluestern` up to the
+UI (`plans/2026-12-22-singularity-3-fluestern.md`, Tasks 1–10 and 12–14);
+its end-to-end script run, docs and deployment are still open.
+`plans/2026-12-22-security-review.md` holds the verdicts and the state of
+every finding of `Securityfindings.md`.
 
 Rust tests live in `#[cfg(test)]` modules inside the source files — there is
 no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
-it is out of the workspace). Counts as of Singularity part 2
-(2026-12): companion-core 214, init 138, protocol 18,
-singularity-protocol 35, subraum-singularity 202 + 4 (with `test-hooks`, as
-`test-all.sh` runs it), singularity-client 225 + 24 (sg-load),
-src-tauri 105. Where a function's env/IO access got in
+it is out of the workspace). Counts on
+`feat/singularity-fluestern` (2026-12-23): init 144,
+singularity-protocol 46, subraum-singularity 267 + 4 (with `test-hooks`, as
+`test-all.sh` runs it), singularity-client 269 + 24 (sg-load),
+src-tauri 120; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 208). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 238). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -347,7 +351,8 @@ selection and mic gain versus a webview-based client).
   `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (currently 2), matched exactly via
+  `SINGULARITY_PROTOCOL_VERSION` (currently 3 on the whisper branch, 2 on
+  `main` and on the test server LXC 115), matched exactly via
   `Hello { proto }` and independent of the mesh `PROTOCOL_VERSION` in
   `crates/protocol` — bumping one never implies the other. Same no-shims rule:
   no `#[serde(default)]` on wire types.
@@ -356,8 +361,11 @@ selection and mic gain versus a webview-based client).
   invites, owner code, voice "Funk"; no text yet). axum WS, SQLCipher DB
   (`db.rs`, `store.rs`), own self-signed TLS (`tls.rs`), per-IP throttling
   (`throttle.rs`). `voice.rs` is the voice control plane (occupancy, modes,
-  key relay, WS-fallback frames), `voice_udp.rs` the UDP router (session
-  table, per-listener bundling every 10 ms, rate and size limits). Subcommands
+  key relay, WS-fallback frames, commander per channel), `voice_targets.rs`
+  the whisper targets (per sender and slot a maintained recipient set;
+  `voice.rs` turns its changes into ready-to-send messages under the hub
+  lock), `voice_udp.rs` the UDP router (session table, per-listener bundling
+  every 10 ms, rate and size limits). Subcommands
   `owner-code` and `invite`. Deploy: `deploy/singularity/` (env table in its
   README).
 - **`apps/singularity-client`** — client core used by src-tauri
