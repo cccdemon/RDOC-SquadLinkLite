@@ -13,7 +13,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use singularity_protocol::server_id_of;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const DB_FILE: &str = "singularity.db";
 /// How long a connection waits for another writer (the CLI opens a second
@@ -27,6 +27,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/0001_init.sql")),
     (2, include_str!("migrations/0002_voice.sql")),
     (3, include_str!("migrations/0003_whisper.sql")),
+    (4, include_str!("migrations/0004_text.sql")),
 ];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -245,7 +246,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(roles, vec!["member", "owner"]);
-        assert_eq!(meta(&db, "schema_version"), "3");
+        assert_eq!(meta(&db, "schema_version"), SCHEMA_VERSION.to_string());
         assert_eq!(meta(&db, "server_name"), "subraum");
     }
 
@@ -363,20 +364,23 @@ mod tests {
         c.execute("INSERT INTO categories (id, name, position) VALUES ('c1', 'A', 0)", []).unwrap();
         c.execute("INSERT INTO channels (id, category_id, kind, name, position) VALUES ('v1', 'c1', 'voice', 'F', 0)", []).unwrap();
         migrate(&mut c).unwrap();
-        assert_eq!(role_perms(&c, "member"), 7);
-        assert_eq!(role_perms(&c, "owner"), 131071);
-        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "3");
+        // All later migrations ran as well: the rights are today's.
+        assert_eq!(role_perms(&c, "member"), singularity_protocol::perm::MEMBER_DEFAULT as i64);
+        assert_eq!(role_perms(&c, "member") & 4, 4, "speak");
+        assert_eq!(role_perms(&c, "owner"), singularity_protocol::perm::ALL as i64);
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
         let e2e: i64 = c.query_row("SELECT e2e FROM channels WHERE id = 'v1'", [], |r| r.get(0)).unwrap();
         assert_eq!(e2e, 0);
         // A second run is a no-op.
         migrate(&mut c).unwrap();
-        assert_eq!(role_perms(&c, "member"), 7);
+        assert_eq!(role_perms(&c, "member"), singularity_protocol::perm::MEMBER_DEFAULT as i64);
     }
 
     #[test]
     fn fresh_db_ends_with_the_same_perms_as_a_migrated_one() {
         let (_dir, c) = test_conn();
-        assert_eq!((role_perms(&c, "member"), role_perms(&c, "owner")), (7, 131071));
+        use singularity_protocol::perm;
+        assert_eq!((role_perms(&c, "member"), role_perms(&c, "owner")), (perm::MEMBER_DEFAULT as i64, perm::ALL as i64));
     }
 
     /// A version-2 database with data in it: migrations 1 and 2 applied.
@@ -395,12 +399,34 @@ mod tests {
     fn migration_3_grants_owner_manage_commanders() {
         let mut c = schema_2();
         migrate(&mut c).unwrap();
-        assert_eq!(role_perms(&c, "owner"), 131071);
+        assert_eq!(role_perms(&c, "owner"), singularity_protocol::perm::ALL as i64);
         assert_eq!(role_perms(&c, "owner") & singularity_protocol::perm::MANAGE_COMMANDERS as i64, 65536);
-        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "3");
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
         // A second run is a no-op.
         migrate(&mut c).unwrap();
-        assert_eq!(role_perms(&c, "owner"), 131071);
+        assert_eq!(role_perms(&c, "owner"), singularity_protocol::perm::ALL as i64);
+    }
+
+    #[test]
+    fn migration_4_adds_the_message_tables_and_the_text_rights() {
+        let mut c = schema_2();
+        migrate(&mut c).unwrap();
+        use singularity_protocol::perm;
+        assert_eq!(role_perms(&c, "member") & (perm::WRITE | perm::ATTACH) as i64, (perm::WRITE | perm::ATTACH) as i64);
+        assert_eq!(role_perms(&c, "member") & perm::MANAGE_MESSAGES as i64, 0);
+        assert_eq!(role_perms(&c, "owner") & perm::MANAGE_MESSAGES as i64, perm::MANAGE_MESSAGES as i64);
+        for table in ["messages", "message_events"] {
+            let n: i64 = c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+        // The messages of a channel go with the channel.
+        c.execute("INSERT INTO messages (origin, id, channel_id, seq, author, at, text, nonce) VALUES ('s', 'm', 'v1', 1, 'u', 0, 'x', 'n')", []).unwrap();
+        c.execute("INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES ('s', 'm', 'edit', 1, 'u', 'y')", []).unwrap();
+        c.execute("DELETE FROM channels WHERE id = 'v1'", []).unwrap();
+        for table in ["messages", "message_events"] {
+            let n: i64 = c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{table} after the channel is gone");
+        }
     }
 
     #[test]

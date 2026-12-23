@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 3;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 4;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -23,6 +23,14 @@ pub const MAX_LIST_USERS: usize = 64;
 /// Recipients of one target, and of all targets of one sender together.
 pub const MAX_TARGET_RECIPIENTS: usize = 250;
 pub const MAX_SENDER_RECIPIENTS: usize = 500;
+/// Characters of one text message after trimming.
+pub const MAX_TEXT_CHARS: usize = 4000;
+/// Messages in one history page; a page is also cut at `MAX_PAGE_BYTES`.
+pub const MAX_PAGE_MESSAGES: usize = 50;
+/// Serialized size a history page stays below (a WebSocket frame holds 64 KiB).
+pub const MAX_PAGE_BYTES: usize = 48 * 1024;
+/// Hex characters of the nonce a client sends with a message (16 bytes).
+pub const TEXT_NONCE_HEX: usize = 32;
 pub const ROLE_OWNER: &str = "owner";
 pub const ROLE_MEMBER: &str = "member";
 
@@ -80,8 +88,10 @@ pub mod perm {
     pub const MANAGE_SERVER: u64 = 1 << 14;
     pub const MANAGE_VOICE_ENCRYPTION: u64 = 1 << 15;
     pub const MANAGE_COMMANDERS: u64 = 1 << 16;
-    pub const ALL: u64 = (1 << 17) - 1;
-    pub const MEMBER_DEFAULT: u64 = SEE_CHANNEL | JOIN | SPEAK;
+    /// Delete other members' messages.
+    pub const MANAGE_MESSAGES: u64 = 1 << 17;
+    pub const ALL: u64 = (1 << 18) - 1;
+    pub const MEMBER_DEFAULT: u64 = SEE_CHANNEL | JOIN | SPEAK | WRITE | ATTACH;
 }
 
 /// UUID v4 text, or "owner"/"member" for the built-in roles.
@@ -227,6 +237,34 @@ pub struct Invite {
     pub revoked: bool,
 }
 
+/// One text message of a text channel or of a voice channel's chat. The
+/// server can read it: text is protected on the wire and on disk, not from
+/// the operator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    /// The server that created the message (its `server_id`). With `id` it
+    /// names the message for good, also on another server one day.
+    pub origin: String,
+    /// UUID v4, unique per origin.
+    pub id: Id,
+    pub channel_id: Id,
+    /// Position in the channel: from 1, without gaps, assigned by the server.
+    pub seq: u64,
+    pub author: Id,
+    /// Server time, unix milliseconds.
+    pub at: i64,
+    pub edited_at: Option<i64>,
+    /// `None`: deleted. The entry stays so the sequence has no hole.
+    pub text: Option<String>,
+}
+
+/// The newest sequence number of a channel that has messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextHead {
+    pub channel_id: Id,
+    pub last_seq: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub server_id: String,
@@ -239,6 +277,8 @@ pub struct Snapshot {
     pub voice: Vec<VoiceStateInfo>,
     /// Whose direct whisper `me` blocks. Nobody else sees this list.
     pub whisper_blocks: Vec<Id>,
+    /// Only channels that have messages; kept current by `apply`.
+    pub text_heads: Vec<TextHead>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -279,6 +319,17 @@ pub enum ClientMsg {
     VoiceCommander { user_id: Id, on: bool },
     /// Block or allow `user_id`'s direct whisper. Answered with `WhisperBlock`.
     SetWhisperBlock { user_id: Id, on: bool },
+    /// Writes into a text channel or a voice channel's chat. `nonce`: 16
+    /// random bytes as hex; the same nonce of the same author again returns
+    /// the stored message instead of a second one. Answered with `MsgSent`.
+    MsgSend { channel_id: Id, nonce: String, text: String },
+    /// Replaces the text of my own message. Answered with `Ok`.
+    MsgEdit { channel_id: Id, id: Id, text: String },
+    /// Deletes my own message, or anyone's with `MANAGE_MESSAGES`.
+    MsgDelete { channel_id: Id, id: Id },
+    /// The messages before sequence `before` (`None`: the newest), at most
+    /// `limit` and `MAX_PAGE_MESSAGES`. Answered with `MsgPage`.
+    MsgHistory { channel_id: Id, before: Option<u64>, limit: u32 },
 }
 
 /// Every client frame: `{"req":7,"t":"create_category","name":"Einsatz"}`.
@@ -338,6 +389,14 @@ pub enum ServerMsg {
     VoiceSource { slot: u8, from: VoiceTargetMember, on: bool },
     /// Answer to `SetWhisperBlock`, only to the blocking member.
     WhisperBlock { req: u32, user_id: Id, on: bool },
+    /// Answer to `MsgSend`, only to the sender.
+    MsgSent { req: u32, message: Message },
+    /// A new message, to every other member that may see the channel.
+    MsgPosted { message: Message },
+    /// A message was edited or deleted (`text: None`).
+    MsgChanged { message: Message },
+    /// Answer to `MsgHistory`: ascending by `seq`; `more`: older ones exist.
+    MsgPage { req: u32, channel_id: Id, messages: Vec<Message>, more: bool },
 }
 
 impl Snapshot {
@@ -352,6 +411,13 @@ impl Snapshot {
             ServerMsg::ChannelDeleted { id } => {
                 self.channels.retain(|c| &c.id != id);
                 self.voice.retain(|v| &v.channel_id != id);
+                self.text_heads.retain(|h| &h.channel_id != id);
+            }
+            ServerMsg::MsgPosted { message } | ServerMsg::MsgSent { message, .. } => {
+                match self.text_heads.iter_mut().find(|h| h.channel_id == message.channel_id) {
+                    Some(h) => h.last_seq = h.last_seq.max(message.seq),
+                    None => self.text_heads.push(TextHead { channel_id: message.channel_id.clone(), last_seq: message.seq }),
+                }
             }
             ServerMsg::MemberUpserted { member } => upsert(&mut self.members, member, |m| &m.user_id),
             ServerMsg::MemberLeft { user_id } => {
@@ -412,6 +478,34 @@ pub fn clean_name(raw: &str) -> Option<String> {
         return None;
     }
     Some(t.to_string())
+}
+
+/// The text of a message as it is stored: trimmed, line endings as `\n`,
+/// 1..=`MAX_TEXT_CHARS` characters, no control characters but `\n` and
+/// `\t`, no bidi override or isolate characters. `None` otherwise.
+pub fn clean_text(raw: &str) -> Option<String> {
+    let t = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let t = t.trim();
+    let n = t.chars().count();
+    if n == 0 || n > MAX_TEXT_CHARS {
+        return None;
+    }
+    let bad = |c: char| (c.is_control() && c != '\n' && c != '\t') || ('\u{202A}'..='\u{202E}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c);
+    if t.chars().any(bad) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// A message nonce: exactly `TEXT_NONCE_HEX` lower-case hex characters.
+pub fn valid_text_nonce(s: &str) -> bool {
+    s.len() == TEXT_NONCE_HEX && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// How many messages a history request for `limit` gets: at least one, at
+/// most `MAX_PAGE_MESSAGES`.
+pub fn page_limit(limit: u32) -> usize {
+    (limit as usize).clamp(1, MAX_PAGE_MESSAGES)
 }
 
 /// `b"subraum-singularity-login-v1" || nonce || server_id || user_id`
@@ -480,6 +574,7 @@ mod tests {
             members: vec![member("a", &[ROLE_OWNER], true), member("b", &[ROLE_MEMBER], false)],
             voice: vec![],
             whisper_blocks: vec![],
+            text_heads: vec![],
         }
     }
     fn voice_state(user: &str, ch: &str) -> VoiceStateInfo {
@@ -545,6 +640,11 @@ mod tests {
             ClientMsg::VoiceTargetSet { slot: 8, channels: vec![], users: vec![] },
             ClientMsg::VoiceCommander { user_id: "u".into(), on: true },
             ClientMsg::SetWhisperBlock { user_id: "u".into(), on: false },
+            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into() },
+            ClientMsg::MsgEdit { channel_id: "c".into(), id: "m".into(), text: "neu".into() },
+            ClientMsg::MsgDelete { channel_id: "c".into(), id: "m".into() },
+            ClientMsg::MsgHistory { channel_id: "c".into(), before: Some(7), limit: 50 },
+            ClientMsg::MsgHistory { channel_id: "c".into(), before: None, limit: 1 },
         ];
         for (i, msg) in client.into_iter().enumerate() {
             let f = ClientFrame { req: i as u32, msg };
@@ -672,13 +772,81 @@ mod tests {
         assert_eq!(perm::MANAGE_INVITES, 8192);
     }
 
+    fn message(seq: u64, text: Option<&str>) -> Message {
+        Message { origin: "srv".into(), id: format!("m{seq}"), channel_id: "ch1".into(), seq, author: "a".into(), at: 1_700_000_000_000, edited_at: None, text: text.map(String::from) }
+    }
+
     #[test]
-    fn version_and_perm_bits_part_3() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 3);
+    fn text_messages_round_trip_and_have_a_fixed_shape() {
+        let server = vec![
+            ServerMsg::MsgSent { req: 4, message: message(1, Some("hallo")) },
+            ServerMsg::MsgPosted { message: message(2, Some("zwei\nZeilen")) },
+            ServerMsg::MsgChanged { message: Message { edited_at: Some(5), ..message(2, None) } },
+            ServerMsg::MsgPage { req: 9, channel_id: "ch1".into(), messages: vec![message(1, Some("a")), message(2, None)], more: true },
+        ];
+        for msg in server {
+            let s = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), msg, "{s}");
+        }
+        assert_eq!(
+            serde_json::to_string(&ServerMsg::MsgPosted { message: message(3, Some("x")) }).unwrap(),
+            r#"{"t":"msg_posted","message":{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1700000000000,"edited_at":null,"text":"x"}}"#
+        );
+        let f = ClientFrame { req: 2, msg: ClientMsg::MsgHistory { channel_id: "c".into(), before: None, limit: 50 } };
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":2,"t":"msg_history","channel_id":"c","before":null,"limit":50}"#);
+        // No shims: a message without its nonce does not parse.
+        assert!(serde_json::from_str::<ClientFrame>(r#"{"req":1,"t":"msg_send","channel_id":"c","text":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn text_is_cleaned_and_bounded() {
+        assert_eq!(clean_text("  hallo \n").as_deref(), Some("hallo"));
+        assert_eq!(clean_text("a\r\nb\rc\td").as_deref(), Some("a\nb\nc\td"), "line endings become \\n, tabs stay");
+        assert_eq!(clean_text("ä€😀").as_deref(), Some("ä€😀"));
+        for bad in ["", "   ", "\n\n", "a\u{0}b", "a\u{1b}[31m", "a\u{202E}b", "a\u{2066}b", "\u{7f}"] {
+            assert_eq!(clean_text(bad), None, "{bad:?}");
+        }
+        // Counted in characters, not bytes, after trimming.
+        assert!(clean_text(&"ä".repeat(MAX_TEXT_CHARS)).is_some());
+        assert!(clean_text(&"ä".repeat(MAX_TEXT_CHARS + 1)).is_none());
+        assert!(clean_text(&format!("  {}  ", "x".repeat(MAX_TEXT_CHARS))).is_some());
+    }
+
+    #[test]
+    fn nonces_and_page_limits() {
+        assert!(valid_text_nonce(&"0a".repeat(16)));
+        for bad in ["", &"0a".repeat(15), &"0a".repeat(17), &"0A".repeat(16), &"zz".repeat(16), &" a".repeat(16)] {
+            assert!(!valid_text_nonce(bad), "{bad:?}");
+        }
+        assert_eq!((page_limit(0), page_limit(1), page_limit(50), page_limit(51), page_limit(u32::MAX)), (1, 1, 50, 50, 50));
+    }
+
+    #[test]
+    fn text_heads_follow_the_messages() {
+        let mut s = snap();
+        assert!(s.apply(&ServerMsg::MsgPosted { message: message(1, Some("a")) }));
+        assert!(s.apply(&ServerMsg::MsgSent { req: 1, message: message(2, Some("b")) }));
+        assert_eq!(s.text_heads, vec![TextHead { channel_id: "ch1".into(), last_seq: 2 }]);
+        // An older message arriving late never moves the head back.
+        assert!(s.apply(&ServerMsg::MsgPosted { message: message(1, Some("a")) }));
+        assert_eq!(s.text_heads[0].last_seq, 2);
+        // Edits, deletions and pages are no snapshot events.
+        assert!(!s.apply(&ServerMsg::MsgChanged { message: message(2, None) }));
+        assert!(!s.apply(&ServerMsg::MsgPage { req: 1, channel_id: "ch1".into(), messages: vec![], more: false }));
+        assert!(s.apply(&ServerMsg::ChannelDeleted { id: "ch1".into() }));
+        assert!(s.text_heads.is_empty());
+    }
+
+    #[test]
+    fn version_and_perm_bits_part_4() {
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 4);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
-        assert_eq!(perm::ALL, 131071);
-        assert_eq!(perm::MEMBER_DEFAULT, 7);
+        assert_eq!(perm::MANAGE_MESSAGES, 131072);
+        assert_eq!(perm::ALL, 262143);
+        // Every member may write and attach from the start (part 4).
+        assert_eq!(perm::MEMBER_DEFAULT, 7 | perm::WRITE | perm::ATTACH);
+        assert_eq!(perm::MEMBER_DEFAULT & perm::MANAGE_MESSAGES, 0);
         // Until roles can be edited, only the owner whispers into channels or commands.
         assert_eq!(perm::MEMBER_DEFAULT & (perm::WHISPER_CHANNEL | perm::CHANNEL_COMMANDER | perm::MANAGE_COMMANDERS), 0);
     }

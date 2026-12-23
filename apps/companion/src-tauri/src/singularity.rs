@@ -230,6 +230,9 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // their own commands (the voice core must see them), never as a
         // plain request.
         VoiceTargetSet { .. } | VoiceCommander { .. } | SetWhisperBlock { .. } => false,
+        // Text goes through `sg_text_*`: the manager makes the nonce and
+        // keeps the history.
+        MsgSend { .. } | MsgEdit { .. } | MsgDelete { .. } | MsgHistory { .. } => false,
         SetVoiceEncryption { channel_id, .. } => valid_id(channel_id),
         Ping | ListInvites => true,
         ClaimOwner { code } => (1..=128).contains(&code.len()),

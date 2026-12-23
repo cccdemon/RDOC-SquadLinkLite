@@ -34,6 +34,7 @@ use singularity_protocol::{
     MAX_LIST_USERS, NONCE_LEN, SIGN_PUB_LEN,
     SINGULARITY_PROTOCOL_VERSION,
 };
+use singularity_protocol::{page_limit, Message as TextMessage};
 use tokio::sync::{mpsc, watch};
 
 use crate::codes::password_matches;
@@ -44,7 +45,7 @@ use crate::throttle::{Throttle, CONN_MAX_FAILURES};
 use crate::voice::{CommanderError, LeaveOutcome, Perms, Renewal, TargetNews, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
 use crate::voice_targets::ListSpec;
 use crate::voice_udp::{VoiceQueue, WS_SEND_BATCH};
-use crate::{unix_now, Limits};
+use crate::{unix_now, unix_now_ms, Limits};
 
 /// Set as BOTH max_message_size and max_frame_size on the upgrade, so an
 /// oversized frame is refused from its header and never buffered.
@@ -123,6 +124,34 @@ impl TargetBucket {
     pub(crate) fn take(&mut self, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
         self.tokens = (self.tokens + elapsed / TARGET_SET_EVERY.as_secs_f64()).min(TARGET_SET_BURST);
+        self.at = self.at.max(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Text messages and edits per connection: a burst of `TEXT_BURST`, then
+/// one per `TEXT_EVERY`.
+pub const TEXT_BURST: f64 = 5.0;
+pub const TEXT_EVERY: Duration = Duration::from_secs(1);
+
+pub(crate) struct TextBucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl TextBucket {
+    pub(crate) fn new(now: Instant) -> Self {
+        TextBucket { tokens: TEXT_BURST, at: now }
+    }
+
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed / TEXT_EVERY.as_secs_f64()).min(TEXT_BURST);
         self.at = self.at.max(now);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -624,6 +653,8 @@ pub(crate) struct Session {
     pub commands: CommandBucket,
     /// The `VoiceTargetSet` rate limit.
     pub target_sets: TargetBucket,
+    /// The rate limit for writing and editing text.
+    pub texts: TextBucket,
 }
 
 impl Session {
@@ -755,6 +786,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
             voice_out: Arc::default(),
             commands: CommandBucket::new(st.command_burst, Instant::now()),
             target_sets: TargetBucket::new(Instant::now()),
+            texts: TextBucket::new(Instant::now()),
         };
         run(st, &mut s, &mut sink, &mut stream, &mut rx).await;
         end_voice_on_close(st, &user_id, conn_id).await;
@@ -982,6 +1014,10 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         ClientMsg::VoiceTargetSet { slot, channels, users } => voice_target_set(st, s, req, slot, channels, users).await,
         ClientMsg::VoiceCommander { user_id, on } => voice_commander(st, s, req, user_id, on).await,
         ClientMsg::SetWhisperBlock { user_id, on } => set_whisper_block(st, s, req, user_id, on).await,
+        ClientMsg::MsgSend { channel_id, nonce, text } => msg_send(st, s, req, channel_id, nonce, text).await,
+        ClientMsg::MsgEdit { channel_id, id, text } => msg_change(st, s, req, channel_id, id, Some(text)).await,
+        ClientMsg::MsgDelete { channel_id, id } => msg_change(st, s, req, channel_id, id, None).await,
+        ClientMsg::MsgHistory { channel_id, before, limit } => msg_history(st, s, req, channel_id, before, limit).await,
         msg => mutate(st, s, req, msg).await,
     }
     Flow::Continue
@@ -1093,6 +1129,10 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::VoiceTargetSet { .. }
         | ClientMsg::VoiceCommander { .. }
         | ClientMsg::SetWhisperBlock { .. }
+        | ClientMsg::MsgSend { .. }
+        | ClientMsg::MsgEdit { .. }
+        | ClientMsg::MsgDelete { .. }
+        | ClientMsg::MsgHistory { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     };
@@ -1155,6 +1195,10 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::VoiceTargetSet { .. }
         | ClientMsg::VoiceCommander { .. }
         | ClientMsg::SetWhisperBlock { .. }
+        | ClientMsg::MsgSend { .. }
+        | ClientMsg::MsgEdit { .. }
+        | ClientMsg::MsgDelete { .. }
+        | ClientMsg::MsgHistory { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => return Err(StoreError::Invalid),
     })
@@ -1452,6 +1496,89 @@ pub const MAX_VOICE_KEYS: usize = 24;
 const SIG_LEN: usize = 64;
 
 /// Standard base64 of exactly `len` bytes (length checked before decoding).
+/// A text message into a text channel or a voice channel's chat. The
+/// sender gets `MsgSent`, every other member that may read the channel
+/// `MsgPosted`. Under `mutate`, so everyone sees messages in the order of
+/// their sequence numbers.
+async fn msg_send(st: &AppState, s: &mut Session, req: u32, channel_id: Id, nonce: String, text: String) {
+    if !s.texts.take(Instant::now()) {
+        return s.reply(error(Some(req), ERR_LIMIT, "too many messages, slow down"));
+    }
+    if channel_id.is_empty() || channel_id.len() > MAX_ID_LEN {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed channel id"));
+    }
+    let _order = st.mutate.lock().await;
+    let author = s.user_id.clone();
+    let stored = store_call(st, move |c| {
+        let (m, new) = store::post_message(c, &author, &channel_id, &nonce, &text, unix_now_ms())?;
+        // A repeated nonce answers the sender only: the others have it.
+        let readers = if new { text_readers(c, &m)? } else { Vec::new() };
+        Ok((m, readers))
+    })
+    .await;
+    match stored {
+        Ok((message, readers)) => {
+            s.reply(ServerMsg::MsgSent { req, message: message.clone() });
+            for user in readers.iter().filter(|u| **u != s.user_id) {
+                st.hub.send_to(user, ServerMsg::MsgPosted { message: message.clone() });
+            }
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// Who gets the events of `m`'s channel: the members that may read it.
+fn text_readers(c: &rusqlite::Connection, m: &TextMessage) -> Result<Vec<String>, StoreError> {
+    let channel = store::channel(c, &m.channel_id)?;
+    store::members_with(c, store::text_rights(&channel, false))
+}
+
+/// `MsgEdit` (`text: Some`) and `MsgDelete` (`None`): answered with `Ok`,
+/// and announced as `MsgChanged` to everyone that may read the channel,
+/// the actor included.
+async fn msg_change(st: &AppState, s: &mut Session, req: u32, channel_id: Id, id: Id, text: Option<String>) {
+    if text.is_some() && !s.texts.take(Instant::now()) {
+        return s.reply(error(Some(req), ERR_LIMIT, "too many messages, slow down"));
+    }
+    let id_ok = |id: &Id| !id.is_empty() && id.len() <= MAX_ID_LEN;
+    if !id_ok(&channel_id) || !id_ok(&id) {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed id"));
+    }
+    let _order = st.mutate.lock().await;
+    let user = s.user_id.clone();
+    let changed = store_call(st, move |c| {
+        let m = match text {
+            Some(text) => store::edit_message(c, &user, &channel_id, &id, &text, unix_now_ms())?,
+            None => store::delete_message(c, &user, &channel_id, &id, unix_now_ms())?,
+        };
+        let readers = text_readers(c, &m)?;
+        Ok((m, readers))
+    })
+    .await;
+    match changed {
+        Ok((message, readers)) => {
+            s.reply(ServerMsg::Ok { req });
+            for user in &readers {
+                st.hub.send_to(user, ServerMsg::MsgChanged { message: message.clone() });
+            }
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// One page of a channel's history, newest first in time, ascending in the
+/// answer.
+async fn msg_history(st: &AppState, s: &Session, req: u32, channel_id: Id, before: Option<u64>, limit: u32) {
+    if channel_id.is_empty() || channel_id.len() > MAX_ID_LEN {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed channel id"));
+    }
+    let (user, ch) = (s.user_id.clone(), channel_id.clone());
+    match store_call(st, move |c| store::history(c, &user, &ch, before, page_limit(limit))).await {
+        Ok((messages, more)) => s.reply(ServerMsg::MsgPage { req, channel_id, messages, more }),
+        Err(e) => s.fail(req, e),
+    }
+}
+
 fn plausible_b64(s: &str, len: usize) -> bool {
     s.len() == len.div_ceil(3) * 4 && B64.decode(s).is_ok_and(|v| v.len() == len)
 }
@@ -4021,5 +4148,207 @@ pub(crate) mod tests {
         assert_eq!(code(&ask(&mut w.m[1].0, ClientMsg::VoiceKeyRequest { from: a.clone(), slot: 10 }).await), ERR_INVALID);
         assert_eq!(code(&ask(&mut w.m[3].0, ClientMsg::VoiceKeyRequest { from: a.clone(), slot: 1 }).await), ERR_NOT_IN_VOICE);
         assert!(none_of(&mut w.m[0].0, asked).await);
+    }
+
+    // --- text ---
+
+    use super::{TextBucket, TextMessage};
+    use std::time::Instant;
+
+    fn nonce(n: u32) -> String {
+        format!("{n:032x}")
+    }
+
+    /// Sends a text and returns the stored message from `MsgSent`.
+    async fn say(c: &mut TestClient, channel: &str, n: u32, text: &str) -> TextMessage {
+        let req = c.send(ClientMsg::MsgSend { channel_id: channel.into(), nonce: nonce(n), text: text.into() }).await;
+        match until(c, |m| matches!(m, ServerMsg::MsgSent { req: r, .. } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await {
+            ServerMsg::MsgSent { message, .. } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn page(c: &mut TestClient, channel: &str, before: Option<u64>, limit: u32) -> (Vec<TextMessage>, bool) {
+        let req = c.send(ClientMsg::MsgHistory { channel_id: channel.into(), before, limit }).await;
+        match until(c, |m| matches!(m, ServerMsg::MsgPage { req: r, .. } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await {
+            ServerMsg::MsgPage { messages, more, channel_id, .. } => {
+                assert_eq!(channel_id, channel);
+                (messages, more)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn posted(m: ServerMsg) -> TextMessage {
+        match m {
+            ServerMsg::MsgPosted { message } => message,
+            other => panic!("expected MsgPosted, got {other:?}"),
+        }
+    }
+
+    fn changed(m: ServerMsg) -> TextMessage {
+        match m {
+            ServerMsg::MsgChanged { message } => message,
+            other => panic!("expected MsgChanged, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_reaches_every_reader_once_and_stays() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let a_id = w.m[0].1.clone();
+        let sent = say(&mut w.m[0].0, &log, 1, "  Lage ruhig  ").await;
+        assert_eq!((sent.seq, sent.text.as_deref(), sent.author.as_str(), sent.channel_id.as_str()), (1, Some("Lage ruhig"), a_id.as_str(), log.as_str()));
+        assert_eq!(sent.origin, run.server_id);
+        // The others get it as an event, the sender only as its answer.
+        assert_eq!(posted(w.m[1].0.next().await), sent);
+        assert_eq!(posted(w.o.next().await), sent);
+        assert!(w.m[0].0.quiet(150).await, "the sender is not told twice");
+        // The same nonce again (a retry): the stored message, and no second event.
+        assert_eq!(say(&mut w.m[0].0, &log, 1, "anders").await, sent);
+        assert!(w.m[1].0.quiet(150).await);
+        let second = say(&mut w.m[1].0, &log, 1, "verstanden").await;
+        assert_eq!(second.seq, 2);
+        assert_eq!(posted(w.m[0].0.next().await), second);
+        assert_eq!(posted(w.o.next().await), second);
+        assert_eq!(page(&mut w.o, &log, None, 50).await, (vec![sent.clone(), second.clone()], false));
+        assert_eq!(page(&mut w.o, &log, Some(2), 50).await, (vec![sent], false));
+        // A newcomer's snapshot names the head of the channel.
+        let code = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        match n.register(&ch, &code, None, "Neu").await {
+            ServerMsg::Welcome { snapshot, .. } => assert_eq!(snapshot.text_heads, vec![singularity_protocol::TextHead { channel_id: log, last_seq: 2 }]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_chat_of_a_voice_channel_needs_no_voice_session() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let funk = w.v1.id.clone();
+        let sent = say(&mut w.m[0].0, &funk, 1, "wer kommt in den Funk?").await;
+        assert_eq!(posted(w.m[1].0.next().await), sent);
+        assert_eq!(page(&mut w.m[1].0, &funk, None, 10).await.0, vec![sent]);
+        // The text channel is another history.
+        assert!(page(&mut w.m[1].0, &w.text.id, None, 10).await.0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn edits_and_deletions_are_announced_to_everyone() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let m = say(&mut w.m[0].0, &log, 1, "Tipfehler").await;
+        w.m[1].0.next().await;
+        w.o.next().await;
+        // Only the author edits.
+        assert_eq!(code(&ask(&mut w.m[1].0, ClientMsg::MsgEdit { channel_id: log.clone(), id: m.id.clone(), text: "x".into() }).await), ERR_FORBIDDEN);
+        let req = w.m[0].0.send(ClientMsg::MsgEdit { channel_id: log.clone(), id: m.id.clone(), text: "Tippfehler".into() }).await;
+        // The actor gets its `Ok` and the event, in that order.
+        assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
+        let e = changed(w.m[0].0.next().await);
+        assert_eq!((e.text.as_deref(), e.seq, e.edited_at.is_some()), (Some("Tippfehler"), 1, true));
+        assert_eq!(changed(w.m[1].0.next().await), e);
+        assert_eq!(changed(w.o.next().await), e);
+        // Another member cannot delete it; the owner (MANAGE_MESSAGES) can.
+        assert_eq!(code(&ask(&mut w.m[1].0, ClientMsg::MsgDelete { channel_id: log.clone(), id: m.id.clone() }).await), ERR_FORBIDDEN);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::MsgDelete { channel_id: log.clone(), id: m.id.clone() }).await));
+        let d = changed(w.m[0].0.next().await);
+        assert_eq!((d.text, d.seq), (None, 1));
+        changed(w.m[1].0.next().await);
+        // Gone from every later page, and it cannot be deleted or edited again.
+        assert_eq!(page(&mut w.m[1].0, &log, None, 50).await.0.iter().map(|m| m.text.clone()).collect::<Vec<_>>(), vec![None]);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgDelete { channel_id: log.clone(), id: m.id.clone() }).await), ERR_NOT_FOUND);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgEdit { channel_id: log, id: m.id, text: "zurück".into() }).await), ERR_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn bad_text_commands_are_refused() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let log = w.text.id.clone();
+        let send = |channel: &str, n: &str, text: &str| ClientMsg::MsgSend { channel_id: channel.into(), nonce: n.into(), text: text.into() };
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(1), "   ")).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(1), &"x".repeat(4001))).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&log, "kurz", "x")).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[0].0, send("nope", &nonce(1), "x")).await), ERR_NOT_FOUND);
+        assert_eq!(code(&ask(&mut w.m[0].0, send("", &nonce(1), "x")).await), ERR_INVALID);
+        // The burst is used up now: the limit answers, and the socket stays.
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(2), "x")).await), ERR_LIMIT);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgEdit { channel_id: log.clone(), id: "m".into(), text: "x".into() }).await), ERR_LIMIT);
+        // Reading and deleting are not limited by it.
+        assert!(page(&mut w.m[0].0, &log, None, 0).await.0.is_empty());
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgDelete { channel_id: log.clone(), id: "nope".into() }).await), ERR_NOT_FOUND);
+        let req = w.m[0].0.send(ClientMsg::MsgHistory { channel_id: "nope".into(), before: None, limit: 5 }).await;
+        assert_eq!(code(&until(&mut w.m[0].0, |m| matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await), ERR_NOT_FOUND);
+        // A forum channel takes no messages yet.
+        let cat = w.text.category_id.clone();
+        let req = w.o.send(ClientMsg::CreateChannel { category_id: cat, kind: ChannelKind::Forum, name: "Forum".into() }).await;
+        ok(&mut w.o, req).await;
+        let forum = match until(&mut w.o, |m| matches!(m, ServerMsg::ChannelUpserted { .. })).await {
+            ServerMsg::ChannelUpserted { channel } => channel.id,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(code(&ask(&mut w.o, send(&forum, &nonce(9), "x")).await), ERR_INVALID);
+    }
+
+    #[tokio::test]
+    async fn without_the_right_nobody_writes_and_nobody_without_sight_is_told() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        run.db().call(|c| Ok(c.execute("UPDATE roles SET perms = ?1 WHERE id = 'member'", [(perm::SEE_CHANNEL | perm::JOIN) as i64])?)).await.unwrap();
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: "x".into() }).await), ERR_FORBIDDEN);
+        // The owner writes; members that may see the channel read it.
+        let m = say(&mut w.o, &log, 1, "nur lesen").await;
+        assert_eq!(posted(w.m[0].0.next().await), m);
+        assert_eq!(page(&mut w.m[1].0, &log, None, 5).await.0, vec![m]);
+        // Without sight: no event and no history.
+        run.db().call(|c| Ok(c.execute("UPDATE roles SET perms = 0 WHERE id = 'member'", [])?)).await.unwrap();
+        say(&mut w.o, &log, 2, "unter uns").await;
+        assert!(w.m[0].0.quiet(200).await);
+        let req = w.m[0].0.send(ClientMsg::MsgHistory { channel_id: log, before: None, limit: 5 }).await;
+        assert_eq!(code(&until(&mut w.m[0].0, |m| matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await), ERR_FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_history_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(config(&dir, None)).await.unwrap();
+        let (mut o, oid, mut m, _mid) = owner_and_member(&run).await;
+        let cat = make_category(&mut o, &mut m, "Einsatz").await;
+        let log = make_channel(&mut o, &mut m, &cat.id, ChannelKind::Text, "Log").await;
+        let first = say(&mut o, &log.id, 1, "vor dem Neustart").await;
+        let osign = o.sign.clone();
+        run.shutdown().await;
+        drop((o, m));
+        let run2 = start(config(&dir, None)).await.unwrap();
+        let (mut o, reply) = login(&run2, &osign, &oid).await;
+        match reply {
+            ServerMsg::Welcome { snapshot, .. } => assert_eq!(snapshot.text_heads.iter().map(|h| h.last_seq).collect::<Vec<_>>(), vec![1]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(page(&mut o, &log.id, None, 50).await, (vec![first], false));
+        // The sequence goes on where it was.
+        assert_eq!(say(&mut o, &log.id, 2, "danach").await.seq, 2);
+        run2.shutdown().await;
+    }
+
+    #[test]
+    fn the_text_bucket_refills_one_per_second() {
+        let t0 = Instant::now();
+        let mut b = TextBucket::new(t0);
+        assert!((0..5).all(|_| b.take(t0)));
+        assert!(!b.take(t0));
+        assert!(!b.take(t0 + Duration::from_millis(900)));
+        assert!(b.take(t0 + Duration::from_millis(1000)));
+        assert!(!b.take(t0 + Duration::from_millis(1100)));
+        // Never more than the burst, however long the pause.
+        let later = t0 + Duration::from_secs(3600);
+        assert!((0..5).all(|_| b.take(later)));
+        assert!(!b.take(later));
     }
 }

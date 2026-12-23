@@ -4344,6 +4344,7 @@ mod tests {
             members: vec![],
             voice: vec![],
             whisper_blocks: vec![],
+            text_heads: vec![],
         };
         let shared = Shared {
             server_id: "sid".into(),
@@ -5066,6 +5067,7 @@ mod tests {
             members: vec![m("x", &x), m("y", &y)],
             voice: vec![],
             whisper_blocks: vec![],
+            text_heads: vec![],
         };
         let exp = |v: &[(&str, &str)]| v.iter().map(|(u, f)| (u.to_string(), f.to_string())).collect::<Vec<_>>();
         // Right, wrong, gone, and one member named twice with one wrong entry.

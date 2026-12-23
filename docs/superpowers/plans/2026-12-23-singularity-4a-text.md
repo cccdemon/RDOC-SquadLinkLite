@@ -69,22 +69,24 @@ pub text_heads: Vec<TextHead>,                  // only channels with messages
 ## Tasks
 
 ### Task 1: Protocol — types, rules, version 4
-- [ ] `Message`, `TextHead`, the four client and four server messages, `Snapshot.text_heads`, `perm::MANAGE_MESSAGES`, `ALL`, `MEMBER_DEFAULT`, `SINGULARITY_PROTOCOL_VERSION = 4`.
-- [ ] Pure rules with tests: `clean_text(&str) -> Option<String>` (trim, 1..=`MAX_TEXT_CHARS`, control characters), `valid_nonce`, `page_limit(u32) -> usize`, `Snapshot::apply` for the new events, serde round trips of every new message.
-- [ ] Everything that builds a `Snapshot` by hand compiles again (server, client, tests). Commit `feat(singularity-protocol): text messages, protocol 4`.
+- [x] `Message`, `TextHead`, the four client and four server messages, `Snapshot.text_heads`, `perm::MANAGE_MESSAGES`, `ALL`, `MEMBER_DEFAULT`, `SINGULARITY_PROTOCOL_VERSION = 4`.
+- [x] Pure rules with tests: `clean_text(&str) -> Option<String>` (trim, 1..=`MAX_TEXT_CHARS`, control characters), `valid_nonce`, `page_limit(u32) -> usize`, `Snapshot::apply` for the new events, serde round trips of every new message.
+- [x] Everything that builds a `Snapshot` by hand compiles again (server, client, tests). Commit `feat(singularity-protocol): text messages, protocol 4`.
 
 ### Task 2: Server — schema 4 and the message store
-- [ ] Migration 4: `messages` (`origin`, `id`, `channel_id` with `ON DELETE CASCADE`, `seq`, `author`, `at`, `edited_at`, `text` nullable, `nonce`; unique `(channel_id, seq)`, `(origin, id)`, `(author, nonce)`), `message_events` (`message_origin`, `message_id`, `kind` `edit|delete`, `at`, `by`, `text` nullable), and `UPDATE roles SET perms = perms | WRITE | ATTACH WHERE id = 'member'`.
-- [ ] `store.rs`: `post_message`, `edit_message` (author only), `delete_message` (author or `MANAGE_MESSAGES`; clears the text and the edit events' texts), `history`, `text_heads`. Each in one transaction. Tests: sequence without gaps under repeated inserts, nonce repeat returns the first message, edit and delete of a foreign or unknown message, history paging in both directions of the boundary, cascade on channel deletion, migration from a schema-3 database keeps everything and adds the bits.
-- [ ] Commit `feat(singularity): message store, schema 4`.
+- [x] Migration 4: `messages` (`origin`, `id`, `channel_id` with `ON DELETE CASCADE`, `seq`, `author`, `at`, `edited_at`, `text` nullable, `nonce`; unique `(channel_id, seq)`, `(origin, id)`, `(author, nonce)`), `message_events` (`message_origin`, `message_id`, `kind` `edit|delete`, `at`, `by`, `text` nullable), and `UPDATE roles SET perms = perms | WRITE | ATTACH WHERE id = 'member'`.
+- [x] `store.rs`: `post_message`, `edit_message` (author only), `delete_message` (author or `MANAGE_MESSAGES`; clears the text and the edit events' texts), `history`, `text_heads`. Each in one transaction. Tests: sequence without gaps under repeated inserts, nonce repeat returns the first message, edit and delete of a foreign or unknown message, history paging in both directions of the boundary, cascade on channel deletion, migration from a schema-3 database keeps everything and adds the bits.
+- [x] Commit `feat(singularity): message store, schema 4`.
 
 ### Task 3: Server — commands, rights, distribution
-- [ ] `ws.rs`: the four commands. Rights: reading needs `SEE_CHANNEL`; sending and editing need `WRITE`; a voice channel additionally needs `JOIN` (who may enter may chat); a `FORUM` channel refuses with `invalid`. Deleting: the author, or `MANAGE_MESSAGES`.
-- [ ] Send rate (fixed values) per connection, in the session like the list limiter of part 3.
-- [ ] Distribution through the hub to every online member that may see the channel; the sender gets `MsgSent` instead of `MsgPosted`. `Welcome` carries `text_heads`.
-- [ ] `MsgHistory` cuts the page at 48 KiB and reports `more`.
-- [ ] Tests with the `spawn`/`world` helpers: post reaches the others and not the sender twice; a member without `WRITE` is refused; history after a restart; edit and delete are announced; a deleted message has no text in any later page; `limit` after a burst; a text of 4001 characters and one of only spaces are `invalid`; the plain `request` path of the client crate does not carry these messages if the manager wraps them (decide in Task 4).
-- [ ] Commit `feat(singularity): text commands and distribution`.
+- [x] `ws.rs`: the four commands. Rights: reading needs `SEE_CHANNEL`; sending and editing need `WRITE`; a voice channel additionally needs `JOIN` (who may enter may chat); a `FORUM` channel refuses with `invalid`. Deleting: the author, or `MANAGE_MESSAGES`.
+- [x] Send rate (fixed values) per connection, in the session like the list limiter of part 3.
+- [x] Distribution through the hub to every online member that may see the channel; the sender gets `MsgSent` instead of `MsgPosted`. `Welcome` carries `text_heads`.
+- [x] `MsgHistory` cuts the page at 48 KiB and reports `more`.
+- [x] Tests with the `spawn`/`world` helpers: post reaches the others and not the sender twice; a member without `WRITE` is refused; history after a restart; edit and delete are announced; a deleted message has no text in any later page; `limit` after a burst; a text of 4001 characters and one of only spaces are `invalid`; the plain `request` path of the client crate does not carry these messages if the manager wraps them (decide in Task 4).
+- [x] Commit `feat(singularity): text commands and distribution`.
+
+> Tasks 1–3 done 2026-12-23 in one commit (the workspace does not compile in between): protocol 50 tests, server 296 + 4 (17 new for text), client 278 + 30 and src-tauri 122 unchanged and green against protocol 4, clippy clean. Deviations: `StoreError::Forbidden` is new (another member's message); a repeated nonce answers the sender only; `MsgEdit` counts against the send rate, `MsgDelete` and `MsgHistory` do not; a page keeps the newest messages when it is cut by size; the plain `request` path of the shell refuses the four text messages (they get their own commands in Tasks 4 and 5). Not done here: nothing in the UI knows text yet, and LXC 115 still runs protocol 3.
 
 ### Task 4: Client core — text in the manager
 - [ ] `Manager::text_send`, `text_edit`, `text_delete`, `text_history`; the nonce is made here and kept until the answer, so a retry after a reconnect cannot double a message.
