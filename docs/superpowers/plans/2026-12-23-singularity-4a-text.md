@@ -1,0 +1,119 @@
+# Singularity Part 4a — Messages: Text Channels and the Voice-Channel Chat
+
+> Steps use checkbox (`- [ ]`) syntax. Tick a step when it is done and committed; a note under a task says what deviated.
+
+**Goal:** A member can write into a `TEXT` channel and into the chat of a `FUNK` channel, read the history (paged), edit and delete its own messages, and sees which channels have something unread. Everything survives a server restart.
+
+**Not in 4a:** files, images, GIFs (4b); link preview, GIF search, search (4c); forum (part 5); roles UI and moderation beyond deleting a message (part 6).
+
+**Spec:** `docs/superpowers/specs/2026-12-23-singularity-4-text-design.md` (binding, German). Umbrella: `docs/superpowers/specs/2026-12-21-singularity-overview-design.md`.
+
+## Global Constraints
+
+- `SINGULARITY_PROTOCOL_VERSION` becomes **4**, the database schema **4**. A part-3 client is refused afterwards; intended. 4b and 4c bump the protocol again when they change the wire. The mesh protocol is not touched.
+- No `#[serde(default)]` on wire types, no shims. Permission bits are never renumbered. New: `MANAGE_MESSAGES = 1 << 17`, `ALL = (1 << 18) - 1`. `MEMBER_DEFAULT` gains `WRITE | ATTACH` (spec decision 2, the user has not objected); the migration adds both bits to the stored built-in member role.
+- Text is never called encrypted without the operator caveat. Fixed wording above every history: "Text und Dateien kann der Betreiber dieses Servers lesen." In the chat of an E2E voice channel additionally: "Der Funk in diesem Kanal ist Ende-zu-Ende verschlüsselt, dieser Chat nicht."
+- The client never fetches a foreign address because of message content. Links open in the system browser only on a click, `http`/`https` only.
+- Message content comes from foreign servers and is untrusted: the Markdown renderer builds React elements from a parsed tree, never `dangerouslySetInnerHTML`, never raw HTML.
+- Must not look like Discord: outlined rows, mono for name and time, no bubbles, no avatars, no `#` (`sg-` CSS prefix).
+- Federation preparation (umbrella spec): a message id is `(origin server id, random id)`; edits and deletions are stored as events, not as overwrites.
+- Voice rules of parts 2 and 3 are untouched. The voice send path keeps `VOICE_SEND_BATCH=1` by default; measurements are deferred (user, 2026-12-23).
+- Tooling as in part 3: workspace crates in the `subraum-rust-local` Docker image (`sh <scratchpad>/c.sh <cargo args>` or the `docker run` line of the part-3 plan, `--offline`), src-tauri and the frontend natively on the notebook. `cargo clippy --all-targets -- -D warnings` clean in both cargo roots. Small commits; they end with `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`.
+- Code, comments, commits English; user-facing strings German.
+- LXC 115 gets this only after the user was told that part-3 clients stop connecting (Task 9).
+
+## Fixed values
+
+| Name | Value |
+| --- | --- |
+| Text of one message | 1..=4000 characters after trimming; no control characters except `\n` and `\t` |
+| History page | at most 50 messages, and at most 48 KiB serialized (the WebSocket frame holds 64 KiB) |
+| Send rate | per connection: burst 5, then one per second; excess answers `limit` |
+| Client nonce | 16 random bytes, hex; `(author, nonce)` is unique: a repeat returns the stored message |
+| Sequence | per channel, from 1, assigned by the server inside the insert transaction |
+| Client cache | the newest 200 messages per channel, at most 50 channels |
+
+## Wire (Task 1)
+
+```rust
+pub struct Message {
+    pub origin: String,          // server id of the server that created it
+    pub id: Id,                  // UUID v4, unique per origin
+    pub channel_id: Id,
+    pub seq: u64,
+    pub author: Id,
+    pub at: i64,                 // server time, unix milliseconds
+    pub edited_at: Option<i64>,
+    pub text: Option<String>,    // None: deleted
+}
+pub struct TextHead { pub channel_id: Id, pub last_seq: u64 }
+
+// ClientMsg
+MsgSend { channel_id: Id, nonce: String, text: String }        // -> MsgSent
+MsgEdit { channel_id: Id, id: Id, text: String }               // -> Ok, event MsgChanged
+MsgDelete { channel_id: Id, id: Id }                           // -> Ok, event MsgChanged
+MsgHistory { channel_id: Id, before: Option<u64>, limit: u32 } // -> MsgPage
+
+// ServerMsg
+MsgSent { req: u32, message: Message }          // to the sender
+MsgPosted { message: Message }                  // to every other member that may see the channel
+MsgChanged { message: Message }                 // edit or deletion, to every member that may see it
+MsgPage { req: u32, channel_id: Id, messages: Vec<Message>, more: bool } // ascending by seq
+
+// Snapshot
+pub text_heads: Vec<TextHead>,                  // only channels with messages
+```
+
+`before: None` asks for the newest page. `Snapshot::apply` keeps `text_heads` current from `MsgPosted`/`MsgSent` and drops a head with `ChannelDeleted`.
+
+## Tasks
+
+### Task 1: Protocol — types, rules, version 4
+- [ ] `Message`, `TextHead`, the four client and four server messages, `Snapshot.text_heads`, `perm::MANAGE_MESSAGES`, `ALL`, `MEMBER_DEFAULT`, `SINGULARITY_PROTOCOL_VERSION = 4`.
+- [ ] Pure rules with tests: `clean_text(&str) -> Option<String>` (trim, 1..=`MAX_TEXT_CHARS`, control characters), `valid_nonce`, `page_limit(u32) -> usize`, `Snapshot::apply` for the new events, serde round trips of every new message.
+- [ ] Everything that builds a `Snapshot` by hand compiles again (server, client, tests). Commit `feat(singularity-protocol): text messages, protocol 4`.
+
+### Task 2: Server — schema 4 and the message store
+- [ ] Migration 4: `messages` (`origin`, `id`, `channel_id` with `ON DELETE CASCADE`, `seq`, `author`, `at`, `edited_at`, `text` nullable, `nonce`; unique `(channel_id, seq)`, `(origin, id)`, `(author, nonce)`), `message_events` (`message_origin`, `message_id`, `kind` `edit|delete`, `at`, `by`, `text` nullable), and `UPDATE roles SET perms = perms | WRITE | ATTACH WHERE id = 'member'`.
+- [ ] `store.rs`: `post_message`, `edit_message` (author only), `delete_message` (author or `MANAGE_MESSAGES`; clears the text and the edit events' texts), `history`, `text_heads`. Each in one transaction. Tests: sequence without gaps under repeated inserts, nonce repeat returns the first message, edit and delete of a foreign or unknown message, history paging in both directions of the boundary, cascade on channel deletion, migration from a schema-3 database keeps everything and adds the bits.
+- [ ] Commit `feat(singularity): message store, schema 4`.
+
+### Task 3: Server — commands, rights, distribution
+- [ ] `ws.rs`: the four commands. Rights: reading needs `SEE_CHANNEL`; sending and editing need `WRITE`; a voice channel additionally needs `JOIN` (who may enter may chat); a `FORUM` channel refuses with `invalid`. Deleting: the author, or `MANAGE_MESSAGES`.
+- [ ] Send rate (fixed values) per connection, in the session like the list limiter of part 3.
+- [ ] Distribution through the hub to every online member that may see the channel; the sender gets `MsgSent` instead of `MsgPosted`. `Welcome` carries `text_heads`.
+- [ ] `MsgHistory` cuts the page at 48 KiB and reports `more`.
+- [ ] Tests with the `spawn`/`world` helpers: post reaches the others and not the sender twice; a member without `WRITE` is refused; history after a restart; edit and delete are announced; a deleted message has no text in any later page; `limit` after a burst; a text of 4001 characters and one of only spaces are `invalid`; the plain `request` path of the client crate does not carry these messages if the manager wraps them (decide in Task 4).
+- [ ] Commit `feat(singularity): text commands and distribution`.
+
+### Task 4: Client core — text in the manager
+- [ ] `Manager::text_send`, `text_edit`, `text_delete`, `text_history`; the nonce is made here and kept until the answer, so a retry after a reconnect cannot double a message.
+- [ ] A bounded cache per server (fixed values) fed by pages and events; `ClientEvent::Text { server_id, ev }` with `Posted`, `Changed`, `Page`. The UI keeps no second truth: it renders what these events carry.
+- [ ] `sg-smoke`: `say --channel <name> --text <t>`, `history --channel <name> [--limit n]`, `edit`, `unsay`.
+- [ ] Tests against the in-process server: two members, send, receive, history after reconnect, edit, delete, refused send.
+- [ ] Commit `feat(singularity-client): text messages`.
+
+### Task 5: Shell — `sg_text_*`
+- [ ] `sg_text_send`, `sg_text_edit`, `sg_text_delete`, `sg_text_history` with validation at the IPC boundary (ids, text length in characters, limit); errors as codes. Registered behind the desktop install like the other `sg_*` commands.
+- [ ] Tests for the validators. Commit `feat(companion): text commands`.
+
+### Task 6: Frontend logic
+- [ ] `src/lib/sgtext.ts`: reducer for the per-channel history (insert by `seq`, replace on change, merge pages, gaps), unread (`lastRead` per channel in localStorage, head from the snapshot and from events), the composer rules (Enter sends, Shift+Enter breaks, limit counter), time labels.
+- [ ] `src/lib/markdown.ts`: a small parser to a tree (paragraphs, line breaks, bold, italic, inline code, code blocks, quotes, lists, links `http`/`https` only, autolinks). No HTML node type exists. Tests with hostile input: tags, `javascript:` and `data:` links, nested emphasis bombs, 4000 characters of `*`, unterminated code blocks.
+- [ ] Commit `feat(companion): text history and markdown logic`.
+
+### Task 7: Frontend UI
+- [ ] `TextView.tsx`: the history (outlined rows, name and time in mono), the notice lines, load-more on scroll to the top, stick to the bottom unless the user scrolled up, the composer, edit in place, delete with a second click, "bearbeitet".
+- [ ] `ChannelTree.tsx`: a `TEXT` row opens its history; a `FUNK` row gets "Chat"; unread mark on both. `FunkBar.tsx`: "Chat" for the channel I am in.
+- [ ] Links open through the shell's existing opener after the scheme check, never inside the webview.
+- [ ] `pnpm build`, `pnpm test`, app build into `test-build/`. Commit `feat(companion): text channels and voice-channel chat`.
+
+### Task 8: End to end and docs
+- [ ] `e2e/text.sh`: server and two `sg-smoke` members in containers: write, read, edit, delete, restart, history is still there, a member without `WRITE` is refused.
+- [ ] `CHANGELOG.md` (Breaking: protocol 4; Neu), `README.md`, `deploy/singularity/README.md` (schema 4 is one-way, what the volume holds now), `CLAUDE.md` (versions, counts, modules, the wording rule), the umbrella spec's status line.
+- [ ] `bash e2e/test-all.sh`, `e2e/singularity.sh`, `e2e/whisper.sh`, `e2e/text.sh` green. Commit `docs(singularity): text channels`.
+
+### Task 9: Rollout to LXC 115 (controller)
+- [ ] Tell the user: from the rollout on, the part-3 app no longer connects; wait for the go-ahead.
+- [ ] Back up the data volume, build the image, switch, check `healthz`, same server id, a headless member writes and reads.
+- [ ] Manual check by the user in the Mac app: write in a text channel, chat of a voice channel while talking, edit, delete, unread marks, restart of the app.
