@@ -11,20 +11,31 @@
 
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
+  CMD_KEY_STORAGE,
   errorText,
+  freeSlot,
   funkEndsTransmit,
+  funkTalkKeys,
+  isCommander,
+  listsForShell,
+  loadWhisperLists,
   longHidden,
   nextHiddenDue,
+  shortId,
   tabMark,
   trackSince,
   unlistedPeers,
+  whisperLine,
+  whisperListsKey,
   type Funk,
+  type WhisperList,
   type ServerLink,
   type ServerView as View,
   type Snapshot,
 } from "../lib/singularity";
 import { AddServerDialog } from "./AddServerDialog";
 import { FunkBar, readPeerVol, storePeerVol } from "./FunkBar";
+import { WhisperEditor, type WhisperKeys } from "./WhisperEditor";
 import { VaultDialog } from "./VaultDialog";
 import { ServerView } from "./ServerView";
 import { ErrorLine, Modal, asCode, isBusy, useAlive } from "./common";
@@ -92,8 +103,33 @@ export interface ShellAudio {
   stopTransmit(): void;
   /** Re-sends DSP, radio, volumes and earcon (as App does after a mesh connect). */
   pushSettings(): void;
-  /** App feeds the overlay and the control API from it; `leave` ends Funk. */
-  onFunkChange(f: { channel: string; leave(): Promise<void> } | null): void;
+  /** Where the voice goes right now (the transmit intent with its target). */
+  target: number | null;
+  whisperDown(slot: number): void;
+  whisperUp(slot: number): void;
+  /** Key assignment for whisper lists (global talk keys, Windows only). */
+  keys: WhisperKeys;
+  /** App feeds the overlay, the control API and the shell's talk keys from
+   *  it; `leave` ends Funk. `talkKeys`: the whisper and commander keys the
+   *  shell must watch while in Funk; `whispers`: who whispers to me, as
+   *  ready-made lines. */
+  onFunkChange(f: { channel: string; leave(): Promise<void>; talkKeys: { id: string; code: string }[]; whispers: string[] } | null): void;
+}
+
+function readLists(serverId: string): WhisperList[] {
+  try {
+    return loadWhisperLists(localStorage.getItem(whisperListsKey(serverId)));
+  } catch {
+    return [];
+  }
+}
+
+function readCmdKey(): string | null {
+  try {
+    return localStorage.getItem(CMD_KEY_STORAGE) || null;
+  } catch {
+    return null;
+  }
 }
 
 export function ServerShell(props: {
@@ -263,9 +299,57 @@ export function ServerShell(props: {
   const funkView = funk ? views[funk.serverId] : undefined;
   const funkChannel = funk ? funkView?.snapshot?.channels.find((c) => c.id === funk.channelId) : undefined;
   const funkChannelName = funk ? funkChannel?.name ?? "…" : null;
+
+  // ---------------------------------------------------------------- whisper
+  // The lists of the server I am in Funk on. They are the user's, stored
+  // locally; the server only ever gets slot, channels and persons.
+  const funkServer = funk?.serverId ?? null;
+  const [lists, setLists] = useState<WhisperList[]>([]);
   useEffect(() => {
-    audioRef.current.onFunkChange(funkChannelName === null ? null : { channel: funkChannelName, leave: sg.leaveFunk });
-  }, [funkChannelName, sg.leaveFunk]);
+    setLists(funkServer === null ? [] : readLists(funkServer));
+  }, [funkServer]);
+  const [cmdKey] = useState<string | null>(readCmdKey);
+  const [editing, setEditing] = useState<{ list: WhisperList; isNew: boolean } | null>(null);
+  // Announced after every join (also the rejoin after an interruption) and
+  // after every save. The shell sends only the slots that changed.
+  const listsJson = JSON.stringify(listsForShell(lists));
+  useEffect(() => {
+    if (!inVoice) return;
+    call("sg_voice_set_lists", { lists: JSON.parse(listsJson) }).catch(() => {});
+  }, [inVoice, listsJson, call]);
+  const saveLists = (next: WhisperList[]) => {
+    const sorted = [...next].sort((a, b) => a.slot - b.slot);
+    setLists(sorted);
+    if (funkServer === null) return;
+    try {
+      localStorage.setItem(whisperListsKey(funkServer), JSON.stringify(sorted));
+    } catch {
+      /* ignore */
+    }
+  };
+  const editList = (slot: number | null) => {
+    if (slot === null) {
+      const free = freeSlot(lists);
+      if (free !== null) setEditing({ list: { slot: free, name: "", channels: [], users: [], key: null }, isNew: true });
+      return;
+    }
+    const l = lists.find((x) => x.slot === slot);
+    if (l) setEditing({ list: l, isNew: false });
+  };
+  const funkSnapshot = funkView?.snapshot ?? null;
+  const amCommander = !!(funkSnapshot && meId && isCommander(funkSnapshot, meId));
+  const nameOf = (userId: string) => funkSnapshot?.members.find((m) => m.user_id === userId)?.name ?? shortId(userId);
+  const talkKeysJson = JSON.stringify(inVoice ? funkTalkKeys(lists, cmdKey, amCommander) : []);
+  const whisperLines = (funk?.whispers ?? []).map((w) => whisperLine(nameOf(w.userId), w.kind, w.keyMissing && !w.active));
+  const whisperLinesJson = JSON.stringify(whisperLines);
+
+  useEffect(() => {
+    audioRef.current.onFunkChange(
+      funkChannelName === null
+        ? null
+        : { channel: funkChannelName, leave: sg.leaveFunk, talkKeys: JSON.parse(talkKeysJson), whispers: JSON.parse(whisperLinesJson) },
+    );
+  }, [funkChannelName, sg.leaveFunk, talkKeysJson, whisperLinesJson]);
   // Unmounted (server mode off): no Funk, and nothing keeps sending.
   useEffect(
     () => () => {
@@ -395,8 +479,34 @@ export function ServerShell(props: {
           unlistedCount={unlisted.long.length}
           serverName={funkView?.server_name ?? "…"}
           audio={audio}
+          lists={lists}
+          commander={amCommander}
+          nameOf={nameOf}
+          onEditList={editList}
           onLeave={() => void sg.leaveFunk()}
           onDismissNotice={sg.dismissFunkNotice}
+          onDismissCommanderLost={sg.dismissCommanderLost}
+        />
+      )}
+      {funk && funkSnapshot && editing && (
+        <WhisperEditor
+          key={`${editing.list.slot}:${editing.isNew}`}
+          snapshot={funkSnapshot}
+          list={editing.list}
+          isNew={editing.isNew}
+          lists={lists}
+          cmdKey={cmdKey}
+          target={funk.targets[editing.list.slot]}
+          keys={audio.keys}
+          onSave={(l) => {
+            saveLists([...lists.filter((x) => x.slot !== l.slot), l]);
+            setEditing(null);
+          }}
+          onDelete={(slot) => {
+            saveLists(lists.filter((x) => x.slot !== slot));
+            setEditing(null);
+          }}
+          onClose={() => setEditing(null)}
         />
       )}
       {!funk && (voiceErr || sg.funkEnded) && (

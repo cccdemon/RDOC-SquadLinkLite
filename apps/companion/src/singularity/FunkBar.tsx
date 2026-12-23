@@ -7,7 +7,25 @@
 // them for the mesh as well); the bar only shows and drives them.
 
 import { useState, type PointerEvent as ReactPointerEvent } from "react";
-import { clampPeerVol, funkStatusLabel, modeMismatchText, parsePeerVol, peerVolKey, unlistedNotice, type Funk } from "../lib/singularity";
+import {
+  COMMAND_CIRCLE,
+  COMMAND_SLOT,
+  NOBODY_REACHABLE,
+  WHISPER_FOOTER,
+  WHISPER_LISTS_MAX,
+  clampPeerVol,
+  commanderLostText,
+  funkStatusLabel,
+  modeMismatchText,
+  parsePeerVol,
+  peerVolKey,
+  sendingLabel,
+  targetCount,
+  unlistedNotice,
+  whisperLine,
+  type Funk,
+  type WhisperList,
+} from "../lib/singularity";
 import { Modal } from "./common";
 
 export interface FunkAudio {
@@ -21,6 +39,47 @@ export interface FunkAudio {
   latched: boolean;
   pttDown(e: ReactPointerEvent): void;
   pttUp(e: ReactPointerEvent): void;
+  /** Where the voice goes right now: null = nowhere, 0 = my channel,
+   *  1..=8 a whisper list, 9 the command circle. One target at a time. */
+  target: number | null;
+  /** A whisper or commander hold button (or key) went down / up. */
+  whisperDown(slot: number): void;
+  whisperUp(slot: number): void;
+}
+
+/** A hold-to-talk button for one whisper target. It sends only while it
+ *  reaches somebody; a whisper is never latched. */
+function HoldButton(props: {
+  label: string;
+  slot: number;
+  count: number;
+  sending: string | null;
+  disabled: boolean;
+  audio: FunkAudio;
+}) {
+  const { audio, slot } = props;
+  const empty = props.count === 0;
+  const up = () => audio.whisperUp(slot);
+  return (
+    <button
+      type="button"
+      className={`btn sm sg-talk sg-hold${props.sending ? " live" : ""}`}
+      aria-pressed={props.sending !== null}
+      title={empty ? NOBODY_REACHABLE : "Halten zum Flüstern"}
+      disabled={props.disabled || empty}
+      onPointerDown={() => audio.whisperDown(slot)}
+      onPointerUp={up}
+      onPointerCancel={up}
+      onPointerLeave={up}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {props.sending ?? (
+        <>
+          <bdi>{props.label}</bdi> <i>{empty ? NOBODY_REACHABLE : props.count}</i>
+        </>
+      )}
+    </button>
+  );
 }
 
 export function FunkBar(props: {
@@ -32,16 +91,28 @@ export function FunkBar(props: {
   unlistedCount: number;
   serverName: string;
   audio: FunkAudio;
+  /** My whisper lists on this server. */
+  lists: WhisperList[];
+  /** The channel list shows me as commander: the circle button exists. */
+  commander: boolean;
+  nameOf(userId: string): string;
+  /** Opens the list editor; null = a new list. */
+  onEditList(slot: number | null): void;
   onLeave(): void;
   onDismissNotice(index: number): void;
+  onDismissCommanderLost(): void;
 }) {
   const { funk, audio } = props;
   const status = funkStatusLabel(funk);
   // Same three states as the mesh PTT button: idle, sending, latched.
   const latched = !audio.micMuted && audio.latched;
   const mismatch = modeMismatchText(funk.e2e, props.channelE2e);
-  const live = !audio.micMuted && audio.transmitting;
+  // The main button shows the own channel only: while a whisper or
+  // commander key is held the voice goes to that target and not here.
+  const live = !audio.micMuted && audio.transmitting && (audio.target === 0 || audio.target === null);
   const unlisted = unlistedNotice(props.unlistedCount, funk.e2e);
+  const holdOff = audio.micMuted || funk.state !== "in";
+  const sendingTo = (slot: number) => (audio.target === slot ? sendingLabel(slot, props.lists) : null);
 
   return (
     <section className="sg-funkbar" aria-label="Funk">
@@ -77,6 +148,53 @@ export function FunkBar(props: {
           </button>
         </div>
       </div>
+      <div className="sg-funkrow sg-whisperrow">
+        <span className="sg-whisperlabel">Flüstern</span>
+        <div className="sg-btnrow">
+          {props.commander && (
+            <HoldButton
+              label={`◆ ${COMMAND_CIRCLE}`}
+              slot={COMMAND_SLOT}
+              count={targetCount(funk, COMMAND_SLOT)}
+              sending={sendingTo(COMMAND_SLOT)}
+              disabled={holdOff}
+              audio={audio}
+            />
+          )}
+          {props.lists.map((l) => (
+            <span key={l.slot} className="sg-holdgroup">
+              <HoldButton label={l.name} slot={l.slot} count={targetCount(funk, l.slot)} sending={sendingTo(l.slot)} disabled={holdOff} audio={audio} />
+              <button type="button" className="sg-link" aria-label={`Liste ${l.name} bearbeiten`} title="Bearbeiten" onClick={() => props.onEditList(l.slot)}>
+                …
+              </button>
+            </span>
+          ))}
+          <button
+            type="button"
+            className="btn sm"
+            title={props.lists.length >= WHISPER_LISTS_MAX ? "Höchstens acht Listen" : "Neue Flüsterliste"}
+            aria-label="Neue Flüsterliste"
+            disabled={props.lists.length >= WHISPER_LISTS_MAX}
+            onClick={() => props.onEditList(null)}
+          >
+            +
+          </button>
+        </div>
+        <span className="sg-whisperhint">{WHISPER_FOOTER}</span>
+      </div>
+      {funk.whispers.map((w) => (
+        <div key={`${w.userId}:${w.kind}`} className={`sg-whisperline${w.keyMissing && !w.active ? " warn" : ""}`} role="status">
+          {whisperLine(props.nameOf(w.userId), w.kind, w.keyMissing && !w.active)}
+        </div>
+      ))}
+      {funk.commanderLost && (
+        <div className="sg-notice sg-notice-row warn" role="alert">
+          <span>{commanderLostText(funk.commanderLost)}</span>
+          <button type="button" className="sg-link" onClick={props.onDismissCommanderLost}>
+            Schließen
+          </button>
+        </div>
+      )}
       {funk.lossBad && <div className="sg-notice warn">Leitung reicht nicht, Stimmen setzen aus.</div>}
       {mismatch && <div className="sg-notice warn" role="status">{mismatch}</div>}
       {unlisted && (

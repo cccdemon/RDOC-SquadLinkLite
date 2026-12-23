@@ -69,8 +69,8 @@ import {
   type Bindings,
   type Slot,
 } from "./lib/talkkeys";
-import { meshConnectErrorText } from "./lib/singularity";
-import { TX_IDLE, controlTransmitting, isTransmitting, transmitIntent, type TxAction, type TxState } from "./lib/transmit";
+import { meshConnectErrorText, talkIdSlot } from "./lib/singularity";
+import { TX_IDLE, controlTransmitting, isTransmitting, transmitIntent, transmitTarget, type TxAction, type TxState } from "./lib/transmit";
 import { ServerShell } from "./singularity/ServerShell";
 import { Modal } from "./singularity/common";
 import { useServerMode } from "./singularity/useServerMode";
@@ -289,8 +289,19 @@ export default function App() {
   const micMutedRef = useRef(false);
   const [deaf, setDeaf] = useState(false);
   // The server voice channel I am in (server mode only); null = no Funk.
-  const [funkInfo, setFunkInfo] = useState<{ channel: string; leave(): Promise<void> } | null>(null);
+  const [funkInfo, setFunkInfo] = useState<{
+    channel: string;
+    leave(): Promise<void>;
+    /** Whisper and commander keys the shell watches while in Funk. */
+    talkKeys: { id: string; code: string }[];
+    /** Who whispers to me, as ready-made lines (for the overlay). */
+    whispers: string[];
+  } | null>(null);
   const funkChannel = funkInfo?.channel ?? null;
+  // For handlers registered once: in Funk the shell's transmit is driven by
+  // the transmit intent alone (the effect below), with its target.
+  const inFunkRef = useRef(false);
+  inFunkRef.current = funkChannel !== null;
   // "Leave Funk and join the mesh room?" before the mesh join.
   const [funkAsk, setFunkAsk] = useState(false);
   const [dsp, setDsp] = useState<DspConfig>(() => {
@@ -382,6 +393,24 @@ export default function App() {
     txRef.current = next;
     setTx(next);
   };
+  // The mesh's transmit switch. In Funk the intent decides where the voice
+  // goes (own channel, a whisper list, the command circle), and one effect
+  // tells the shell; a direct on/off here would cut a held whisper key.
+  const shellTransmit = (on: boolean) => {
+    if (inFunkRef.current) return;
+    invoke("set_transmit", { on }).catch(() => {});
+  };
+  // A whisper or commander key (global key or hold button). Muted: locked,
+  // like PTT; releases always pass.
+  const whisperDown = (slot: number) => {
+    if (micMutedRef.current || !inFunkRef.current) return;
+    applyTx({ t: "whisper_down", slot });
+  };
+  const whisperUp = (slot: number) => applyTx({ t: "whisper_up", slot });
+  const whisperRef = useRef({ whisperDown, whisperUp });
+  whisperRef.current = { whisperDown, whisperUp };
+  // The list editor waiting for a captured key.
+  const whisperKeyDone = useRef<((code: string) => void) | null>(null);
   const setLatched = (on: boolean) => {
     applyTx({ t: on ? "latch" : "unlatch" });
     if (pttLatchedRef.current === on) return;
@@ -807,13 +836,13 @@ export default function App() {
         // Key released: a latched session keeps transmitting.
         applyTx({ t: "up" });
         if (pttLatchedRef.current) return;
-        invoke("set_transmit", { on: false }).catch(() => {});
+        shellTransmit(false);
         return;
       }
       if (pttLatchedRef.current) {
         // Any further press leaves the latch again.
         setLatched(false);
-        invoke("set_transmit", { on: false }).catch(() => {});
+        shellTransmit(false);
         lastDown = 0;
         return;
       }
@@ -821,13 +850,13 @@ export default function App() {
       if (now - lastDown < PTT_LATCH_MS) {
         // Second tap of a double-tap: latch transmit until the next press.
         setLatched(true);
-        invoke("set_transmit", { on: true }).catch(() => {});
+        shellTransmit(true);
         lastDown = 0;
         return;
       }
       lastDown = now;
       applyTx({ t: "down" });
-      invoke("set_transmit", { on: true }).catch(() => {});
+      shellTransmit(true);
     });
     // The shell has already stored the new code; assignKey checks collisions
     // and pushes the old value back on refusal.
@@ -1088,15 +1117,32 @@ export default function App() {
   }, []);
   // The shell keeps no talk keys of its own: push the whole list on start and
   // on every change, and persist it.
+  // In Funk the list also carries the whisper and commander keys.
+  const funkKeysJson = JSON.stringify(funkInfo?.talkKeys ?? []);
   useEffect(() => {
-    invoke("set_talk_keys", { keys: Object.entries(talk).map(([id, code]) => ({ id, code })) }).catch(() => {});
+    const funkKeys: { id: string; code: string }[] = JSON.parse(funkKeysJson);
+    invoke("set_talk_keys", { keys: [...Object.entries(talk).map(([id, code]) => ({ id, code })), ...funkKeys] }).catch(() => {});
     try { localStorage.setItem("sa.talkkeys", JSON.stringify(talk)); } catch { /* ignore */ }
-  }, [talk]);
+  }, [talk, funkKeysJson]);
+  // Funk: the shell sends where the intent says, and nowhere else. A key
+  // held for a target that reaches nobody sends nothing (the voice core
+  // drops it); it never falls back to the channel.
+  useEffect(() => {
+    if (funkChannel === null) return;
+    invoke("sg_voice_transmit_slot", { slot: transmitTarget(tx, micMuted) }).catch(() => {});
+  }, [tx, micMuted, funkChannel]);
   useEffect(() => {
     const offKey = listen<{ id: string; down: boolean }>("talk-key", (e) => {
       const { id, down } = e.payload;
       // Muted: talk keys are locked, like PTT. Releases always pass.
       if (down && micMutedRef.current) return;
+      // A whisper list's key or the commander key (server voice).
+      const slot = talkIdSlot(id);
+      if (slot !== null) {
+        if (down) whisperRef.current.whisperDown(slot);
+        else whisperRef.current.whisperUp(slot);
+        return;
+      }
       dispatchHold({ t: "key", id, down });
     });
     const offBound = listen<{ id: string; code: string | null }>("talk-bound", (e) => {
@@ -1115,6 +1161,13 @@ export default function App() {
       // A wheel tick is a momentary pulse: it cannot be held to talk.
       if (isWheelCode(code)) {
         setLog("Mausrad kann keine Sprechtaste sein.");
+        return;
+      }
+      // A whisper list's key goes back to its editor (which checks clashes).
+      if (talkIdSlot(id) !== null) {
+        const done = whisperKeyDone.current;
+        whisperKeyDone.current = null;
+        done?.(code);
         return;
       }
       assignKeyRef.current(id, code);
@@ -1454,13 +1507,13 @@ PIN: ${sessionInfo.pin}`);
     if (micMutedRef.current) return;
     if (pttLatchedRef.current) {
       setLatched(false);
-      invoke("set_transmit", { on: false }).catch(() => {});
+      shellTransmit(false);
       pttHeldRef.current = false;
       return;
     }
     pttHeldRef.current = true;
     applyTx({ t: "down" });
-    invoke("set_transmit", { on: true }).catch(() => {});
+    shellTransmit(true);
     if (pttHoldTimer.current) window.clearTimeout(pttHoldTimer.current);
     pttHoldTimer.current = window.setTimeout(() => {
       if (pttHeldRef.current) setLatched(true); // held long enough → stays on
@@ -1475,7 +1528,7 @@ PIN: ${sessionInfo.pin}`);
     pttHeldRef.current = false;
     applyTx({ t: "up" });
     if (pttLatchedRef.current) return; // latched: keep transmitting
-    invoke("set_transmit", { on: false }).catch(() => {});
+    shellTransmit(false);
   };
   const send = () => {
     const t = msg.trim();
@@ -1883,6 +1936,27 @@ PIN: ${sessionInfo.pin}`);
           latched: tx.latched,
           pttDown,
           pttUp,
+          target: transmitTarget(tx, micMuted),
+          whisperDown,
+          whisperUp,
+          keys: {
+            available: globalHotkeys,
+            bindings: [
+              { label: "Sprechtaste", code: pttBinding || null },
+              { label: "zweite Sprechtaste", code: pttBinding2 || null },
+              { label: "Kanal zurück", code: chanPrev || null },
+              { label: "Kanal vor", code: chanNext || null },
+              ...Object.entries(talk).map(([id, code]) => ({ label: id === TALK_ALL ? "Sprechtaste „Alle“" : `Sprechtaste ${id.slice(2)}`, code })),
+            ],
+            capture: (id, done) => {
+              whisperKeyDone.current = done;
+              startTalkCapture(id);
+            },
+            cancel: () => {
+              whisperKeyDone.current = null;
+              cancelTalkCapture();
+            },
+          },
           stopTransmit,
           pushSettings: pushFunkSettings,
           onFunkChange: setFunkInfo,
