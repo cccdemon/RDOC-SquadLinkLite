@@ -32,6 +32,7 @@ import {
   WHISPER_MODE_HINT,
   WHISPER_MODE_LABEL,
   modeEntries,
+  pinUsers,
   whisperMode,
 } from "../lib/singularity";
 import { Modal } from "./common";
@@ -63,6 +64,8 @@ export function WhisperEditor(props: {
   /** What the saved list reaches right now; undefined before it was announced. */
   target: FunkTarget | undefined;
   keys: WhisperKeys;
+  /** A member's current fingerprint, null while unknown. */
+  fingerprintOf(userId: string): string | null;
   onSave(list: WhisperList): void;
   onDelete(slot: number): void;
   onClose(): void;
@@ -71,6 +74,9 @@ export function WhisperEditor(props: {
   const [name, setName] = useState(props.list.name);
   const [channels, setChannels] = useState<string[]>(props.list.channels);
   const [users, setUsers] = useState<string[]>(props.list.users);
+  // Unchecking a person drops its pin: choosing it again accepts the
+  // fingerprint it shows then.
+  const [pins, setPins] = useState<Record<string, string>>(props.list.pins);
   const [mode, setMode] = useState<WhisperMode>(whisperMode(props.list));
   const [key, setKey] = useState<string | null>(props.list.key);
   const [capturing, setCapturing] = useState(false);
@@ -108,7 +114,8 @@ export function WhisperEditor(props: {
   };
 
   const save = () => {
-    const cleaned = cleanWhisperList({ slot: props.list.slot, name, ...modeEntries(mode, channels, users), key });
+    const kept = modeEntries(mode, channels, users);
+    const cleaned = cleanWhisperList({ slot: props.list.slot, name, ...kept, pins: pinUsers(kept.users, pins, props.fingerprintOf), key });
     if (!cleaned) {
       setErr("Gib der Liste einen Namen.");
       return;
@@ -176,14 +183,25 @@ export function WhisperEditor(props: {
       )}
       {mode === "group" && (
         <>
-          <label>
+          <div className="sg-s sg-s0">Der Name hilft nur beim Auswählen. Wen die Liste meint, legt der Fingerabdruck fest.</div>
+      <label>
             Personen <span className="sg-mono">{users.length}/{LIST_USERS_MAX}</span>
           </label>
           <div className="sg-wl-pick">
             {members.map((m) => (
               <label key={m.user_id} className="sg-ck">
-                <input type="checkbox" checked={users.includes(m.user_id)} onChange={() => toggle(users, setUsers, m.user_id, LIST_USERS_MAX)} />
-                <bdi>{m.name}</bdi>
+                <input
+                  type="checkbox"
+                  checked={users.includes(m.user_id)}
+                  onChange={() => {
+                    if (users.includes(m.user_id)) setPins(Object.fromEntries(Object.entries(pins).filter(([id]) => id !== m.user_id)));
+                    toggle(users, setUsers, m.user_id, LIST_USERS_MAX);
+                  }}
+                />
+                <bdi>{m.name}</bdi> <span className="sg-mono sg-wl-dim">{props.fingerprintOf(m.user_id) ?? "…"}</span>
+                {users.includes(m.user_id) && pins[m.user_id] !== undefined && props.fingerprintOf(m.user_id) !== pins[m.user_id] && (
+                  <span className="sg-wl-held"> Fingerabdruck anders als bei der Auswahl ({pins[m.user_id]}): kein Flüstern. Abwählen und neu wählen übernimmt den neuen.</span>
+                )}
               </label>
             ))}
             {goneUsers.map((e) => (

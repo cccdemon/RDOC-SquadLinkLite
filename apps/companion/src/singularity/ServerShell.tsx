@@ -18,6 +18,7 @@ import {
   e2eOnlyKey,
   errorText,
   freeSlot,
+  pinMismatches,
   WHISPER_MODE_LABEL,
   whisperMode,
   funkEndsTransmit,
@@ -411,7 +412,7 @@ export function ServerShell(props: {
   const editList = (slot: number | null) => {
     if (slot === null) {
       const free = freeSlot(lists);
-      if (free !== null) setEditing({ list: { slot: free, name: "", channels: [], users: [], key: null }, isNew: true });
+      if (free !== null) setEditing({ list: { slot: free, name: "", channels: [], users: [], pins: {}, key: null }, isNew: true });
       return;
     }
     const l = lists.find((x) => x.slot === slot);
@@ -437,16 +438,18 @@ export function ServerShell(props: {
   };
   const funkMembers = funkSnapshot?.members ?? NO_MEMBERS;
   const funkFps = useFingerprints(funkMembers);
+  // The fingerprint a member shows right now; null when the member is gone
+  // or its fingerprint is not computed yet or does not compute.
+  const currentFp = (id: string): string | null => {
+    const m = funkMembers.find((x) => x.user_id === id);
+    const fp = m ? funkFps.get(keyOf(m)) : undefined;
+    return fp && fp !== "—" ? fp : null;
+  };
+  // No whisper key for: a confirmed contact that shows other keys, and a
+  // person of a whisper list that no longer shows the fingerprint it was
+  // chosen with. The name never identifies anyone.
   const distrustedJson = JSON.stringify(
-    funkServer === null
-      ? []
-      : distrustedUsers(readConfirmed(funkServer), (id) => {
-          const m = funkMembers.find((x) => x.user_id === id);
-          const fp = m ? funkFps.get(keyOf(m)) : undefined;
-          // A member that is gone, or whose fingerprint is not computed
-          // yet or does not compute, is not trusted.
-          return fp && fp !== "—" ? fp : null;
-        }),
+    funkServer === null ? [] : [...new Set([...distrustedUsers(readConfirmed(funkServer), currentFp), ...pinMismatches(lists, currentFp)])].sort(),
   );
   useEffect(() => {
     if (!inVoice) return;
@@ -713,6 +716,7 @@ export function ServerShell(props: {
           cmdKey={cmdKey}
           target={funk.targets[editing.list.slot]}
           keys={audio.keys}
+          fingerprintOf={currentFp}
           onSave={(l) => {
             saveLists([...lists.filter((x) => x.slot !== l.slot), l]);
             setEditing(null);
