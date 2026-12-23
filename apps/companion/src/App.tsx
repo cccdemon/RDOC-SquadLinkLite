@@ -269,6 +269,8 @@ export default function App() {
 
   // Audio settings (gear): device choice + volumes.
   const [showSettings, setShowSettings] = useState(false);
+  // Where the server shell puts its own section of the settings panel.
+  const [sgSettingsSlot, setSgSettingsSlot] = useState<HTMLElement | null>(null);
   const [devices, setDevices] = useState<{ inputs: string[]; outputs: string[] }>({ inputs: [], outputs: [] });
   const [audioCfg, setAudioCfg] = useState<{ input: string; output: string }>(() => {
     try {
@@ -1596,6 +1598,7 @@ PIN: ${sessionInfo.pin}`);
         <button className={settingsTab === "simple" ? "on" : ""} onClick={() => setSettingsTab("simple")}>Einfach</button>
         <button className={settingsTab === "expert" ? "on" : ""} onClick={() => setSettingsTab("expert")}>Experte</button>
       </div>
+      <div ref={setSgSettingsSlot} />
 
       {settingsTab === "simple" && (
         <>
@@ -2009,6 +2012,10 @@ PIN: ${sessionInfo.pin}`);
         onLinkConsumed={sgMode.consumeLink}
         notice={sgMode.notice}
         onNoticeDismissed={sgMode.dismissNotice}
+        settings={showSettings ? deviceSettings : null}
+        settingsSlot={showSettings ? sgSettingsSlot : null}
+        onSettings={() => setShowSettings(true)}
+        onCloseSettings={() => setShowSettings(false)}
       />
     ) : (
       mesh
@@ -2034,7 +2041,7 @@ PIN: ${sessionInfo.pin}`);
             </button>
           </div>
           <div className="sub">encrypted communication{appVersion ? ` · v${appVersion}` : ""}</div>
-          {showSettings && deviceSettings}
+          {showSettings && !sgMode.active && deviceSettings}
 
           <div className="testmode">
             <button className="btn sm" onClick={runNetCheck} disabled={checking}>
@@ -2255,7 +2262,7 @@ PIN: ${sessionInfo.pin}`);
         </div>
       </header>
       {updateBanner}
-      {showSettings && deviceSettings}
+      {showSettings && !sgMode.active && deviceSettings}
 
       {!sigUp && (
         <div className="sigbanner">

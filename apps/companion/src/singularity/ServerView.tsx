@@ -48,10 +48,13 @@ export function ServerView({
   onPeerVolume,
   confirmed,
   onConfirm,
+  onSettings,
 }: {
   view: View;
   vault: VaultStatus | null;
   call: Call;
+  /** Opens the app's settings. */
+  onSettings(): void;
   /** My voice session if it is on this server. */
   funk: Funk | null;
   /** Peers of that session the server does not list in its channel (no grace). */
@@ -128,7 +131,7 @@ export function ServerView({
           {me && <> · {me.roles.includes("owner") ? "Besitzer" : "Mitglied"}</>}
         </span>
         <span className="sg-statusend">
-          <ServerMenu view={view} vault={vault} perms={perms} call={call} request={request} onError={setMenuErr} />
+          <ServerMenu view={view} vault={vault} perms={perms} call={call} request={request} onError={setMenuErr} onSettings={onSettings} />
         </span>
       </div>
       {(!view.saved || menuErr) && (

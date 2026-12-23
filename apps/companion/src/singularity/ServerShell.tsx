@@ -10,6 +10,7 @@
 // other; the shell refuses the second one, the questions here just ask first.
 
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
   CMD_KEY_STORAGE,
   confirmedKey,
@@ -176,6 +177,13 @@ export function ServerShell(props: {
   /** A link notice from useServerMode (e.g. an invalid server link). */
   notice?: string | null;
   onNoticeDismissed?(): void;
+  /** The app's settings panel while it is open, else null. Rendered here so
+   *  it shows over every tab, not only over the mesh pane. */
+  settings: ReactNode;
+  /** A node inside that panel for this shell's own section. */
+  settingsSlot: HTMLElement | null;
+  onSettings(): void;
+  onCloseSettings(): void;
 }) {
   const { audio } = props;
   const audioRef = useRef(audio);
@@ -528,6 +536,7 @@ export function ServerShell(props: {
         onPeerVolume={(userId, percent) => onPeerVolume(sid, userId, percent)}
         confirmed={readConfirmed(sid)}
         onConfirm={(userId, fingerprint) => confirm(sid, userId, fingerprint)}
+        onSettings={props.onSettings}
       />
     );
   }
@@ -597,6 +606,72 @@ export function ServerShell(props: {
           onAllowStandard={() => setStandardOk(standardConsentKey(funk))}
         />
       )}
+      {props.settings}
+      {props.settingsSlot &&
+        createPortal(
+          <div className="sg-setsec">
+            <label>Flüstern und Führungskreis (Server-Funk)</label>
+            {!funk || !funkSnapshot ? (
+              <div className="sub2">
+                Flüsterlisten und ihre Tasten richtest du ein, während du in einem Funk-Kanal bist: Kanal betreten, dann hier oder unten in der
+                Funk-Leiste unter „Flüstern“.
+              </div>
+            ) : (
+              <>
+                {lists.length === 0 && <div className="sub2">Noch keine Flüsterliste.</div>}
+                {lists.map((l) => (
+                  <div key={l.slot} className="pttrow">
+                    <span className="pttcur">
+                      <bdi>{l.name}</bdi> · Taste: {l.key ?? "keine"}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => {
+                        props.onCloseSettings();
+                        editList(l.slot);
+                      }}
+                    >
+                      Bearbeiten
+                    </button>
+                  </div>
+                ))}
+                <div className="pttrow">
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={freeSlot(lists) === null}
+                    onClick={() => {
+                      props.onCloseSettings();
+                      editList(null);
+                    }}
+                  >
+                    Neue Flüsterliste
+                  </button>
+                </div>
+                <div className="pttrow">
+                  <span className="pttcur">Führungskreis · Taste: {cmdKey ?? "keine"}</span>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => {
+                      props.onCloseSettings();
+                      setEditingCmdKey(true);
+                    }}
+                  >
+                    Taste belegen
+                  </button>
+                </div>
+                <div className="sub2">
+                  {amCommander
+                    ? "Du bist Commander dieses Kanals."
+                    : "Du bist kein Commander. Commander wirst du im Kanalbaum: bei deinem Namen im Funk-Kanal auf ⋯ und „Commander werden“. Andere ernennst du dort mit „Zum Commander machen“. Beides braucht das passende Recht auf dem Server."}
+                </div>
+              </>
+            )}
+          </div>,
+          props.settingsSlot,
+        )}
       {funk && editingCmdKey && (
         <CommanderKeyDialog
           cmdKey={cmdKey}

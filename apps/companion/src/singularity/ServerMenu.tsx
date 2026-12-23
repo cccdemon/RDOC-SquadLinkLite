@@ -35,6 +35,8 @@ export function ServerMenu(props: {
   request: Request;
   /** Errors of actions without a dialog (the remember toggle). */
   onError(code: string): void;
+  /** Opens the app's settings (audio, keys, whisper lists). */
+  onSettings(): void;
 }) {
   const { view, vault, perms, call, request } = props;
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
@@ -46,7 +48,10 @@ export function ServerMenu(props: {
   const online = view.conn.state === "online";
   const myName = view.snapshot?.members.find((m) => m.user_id === view.user_id)?.name ?? "";
 
-  const items: MenuItem[] = [{ label: "Anzeigename ändern", onSelect: () => setDialog("name") }];
+  const items: MenuItem[] = [
+    { label: "Einstellungen", onSelect: props.onSettings },
+    { label: "Anzeigename ändern", onSelect: () => setDialog("name") },
+  ];
   if (perms & PERM.MANAGE_SERVER) items.push({ label: "Servername ändern", onSelect: () => setDialog("server-name") });
   if (perms & PERM.MANAGE_INVITES) items.push({ label: "Einladungen", onSelect: () => setDialog("invites") });
   items.push({ label: "Besitzer-Code eingeben", onSelect: () => setDialog("owner") });
