@@ -1232,7 +1232,7 @@ describe("Nur E2E senden", () => {
 describe("whisper setup for the shell", () => {
   const wl = (slot: number, users: string[], pins: Record<string, string>): WhisperList => ({ slot, name: `L${slot}`, channels: [], users, pins, key: null });
   it("lists and every expected fingerprint travel together", () => {
-    const t = trustForShell([wl(2, ["b", "c"], { b: "AAAA", c: "CCCC" }), wl(1, ["b", "d"], { b: "BBBB" })], { z: "ZZZZ", b: "AAAA" });
+    const t = trustForShell([wl(2, ["b", "c"], { b: "AAAA", c: "CCCC" }), wl(1, ["b", "d"], { b: "BBBB" })], { z: "EEEE", b: "AAAA" });
     expect(t.lists).toEqual([
       { slot: 2, channels: [], users: ["b", "c"] },
       { slot: 1, channels: [], users: ["b", "d"] },
@@ -1244,7 +1244,7 @@ describe("whisper setup for the shell", () => {
       { user: "b", fingerprint: "AAAA" },
       { user: "b", fingerprint: "BBBB" },
       { user: "c", fingerprint: "CCCC" },
-      { user: "z", fingerprint: "ZZZZ" },
+      { user: "z", fingerprint: "EEEE" },
     ]);
   });
   it("equal setups serialize equally, whatever the order of the confirmations", () => {
@@ -1252,6 +1252,12 @@ describe("whisper setup for the shell", () => {
     const b = trustForShell([wl(1, ["b"], { b: "AAAA" })], { y: "2", x: "1" });
     expect(JSON.stringify(a)).toBe(JSON.stringify(b));
     expect(trustForShell([], {})).toEqual({ lists: [], expected: [] });
+    // A stored value that is no fingerprint is expected as one nobody shows.
+    expect(trustForShell([], { x: "—", y: "", z: "4F2A 91C0" }).expected).toEqual([
+      { user: "x", fingerprint: "00" },
+      { user: "y", fingerprint: "00" },
+      { user: "z", fingerprint: "4F2A 91C0" },
+    ]);
   });
   it("a revision is always newer than the last one and than an earlier run", () => {
     expect(nextTrustRev(0, 1700000000000.7)).toBe(1700000000000);

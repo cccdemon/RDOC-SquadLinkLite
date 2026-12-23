@@ -50,7 +50,9 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   Funk-Leiste. Ist er an, sendest du in einen Kanal im Standard-Modus erst
   nach ausdrücklicher Bestätigung; wechselt ein Kanal in den Standard-Modus,
   stoppt eine gehaltene oder eingerastete Sprechtaste sofort. Flüstern ist
-  davon nicht betroffen.
+  davon nicht betroffen. Die Bestätigung gilt für die laufende Verbindung
+  zum Kanal und den aktuellen Modus: Nach einem Verbindungsabbruch, einem
+  Kanalwechsel oder einem erneuten Wechsel des Modus fragt subraum wieder.
 - **Server-Modus: Fingerabdruck bestätigen.** Rechtsklick auf ein Mitglied →
   „Fingerabdruck bestätigen“ merkt sich den verglichenen Fingerabdruck auf
   diesem Gerät. Zeigt der Server später andere Schlüssel für dieses Mitglied,
@@ -151,6 +153,17 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   ist, statt gleichzeitig ein zweites Mal Mikrofon und Lautsprecher zu öffnen.
 
 ### Sicherheit
+- **Server-Modus: „Nur E2E senden“ sperrt im Funk selbst.** Die Sperre sitzt
+  jetzt dort, wo gesendet wird, nicht mehr nur in der Oberfläche. Auch wenn
+  die Oberfläche hängt oder eine Taste gehalten wird, verlässt in einem
+  Standard-Kanal ohne deine Bestätigung kein Sprachpaket das Gerät.
+- **Server-Modus: Flüsterlisten und Fingerabdrücke werden gemeinsam
+  übergeben und im Funk geprüft.** Listen und die erwarteten Fingerabdrücke
+  gehen in einem Schritt an den Funk; der vergleicht sie selbst mit der
+  Mitgliederliste, auch nach jedem Wiederverbinden. Solange nichts Gültiges
+  übergeben ist, gibt der Funk an niemanden Flüster-Schlüssel heraus, und
+  die Flüstertasten bleiben aus. Schlägt die Übergabe fehl, steht das in der
+  Funk-Leiste.
 - **Signalisierungsserver hinter einem Proxy:** Mit `TRUSTED_PROXIES` bekommt
   jeder Nutzer wieder sein eigenes Limit für Erstellen und Beitreten. Vorher
   teilten sich hinter einem Docker-Port alle ein gemeinsames.

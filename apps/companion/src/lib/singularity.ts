@@ -1088,7 +1088,11 @@ export function trustForShell(
 ): { lists: ReturnType<typeof listsForShell>; expected: { user: string; fingerprint: string }[] } {
   const seen = new Set<string>();
   const expected: { user: string; fingerprint: string }[] = [];
-  const add = (user: string, fingerprint: string) => {
+  const add = (user: string, stored: string) => {
+    // A stored value that is no fingerprint must not make the member
+    // trusted, and must not make the shell refuse the whole setup: it is
+    // sent as one that matches nobody.
+    const fingerprint = /^[0-9A-Fa-f ]{1,64}$/.test(stored) && /[0-9A-Fa-f]/.test(stored) ? stored : "00";
     const k = `${user}\n${fingerprint}`;
     if (seen.has(k)) return;
     seen.add(k);

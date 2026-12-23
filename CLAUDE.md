@@ -81,14 +81,14 @@ src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-23): init 144,
 singularity-protocol 46, subraum-singularity 267 + 4 (with `test-hooks`, as
-`test-all.sh` runs it), singularity-client 272 + 30 (sg-load),
-src-tauri 121; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
+`test-all.sh` runs it), singularity-client 278 + 30 (sg-load),
+src-tauri 122; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 258). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 263). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -318,8 +318,8 @@ selection and mic gain versus a webview-based client).
     two-`RTCPeerConnection` DataChannel echo proves send/receive, a public STUN
     reflexive candidate proves outbound UDP works, plus a signaling reachability
     probe.
-- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~65 `#[tauri::command]`
-  handlers (40 in `lib.rs`, 24 `sg_*` in `singularity.rs`) that validate input at the IPC boundary and drive the engine. Windows-only
+- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~70 `#[tauri::command]`
+  handlers (42 in `lib.rs`, 30 `sg_*` in `singularity.rs`) that validate input at the IPC boundary and drive the engine. Windows-only
   extras live here behind `#[cfg(windows)]` — Raw Input PTT (a `WH_KEYBOARD_LL` hook
   does *not* keep firing under a fullscreen/elevated game) and WASAPI per-session
   audio ducking. `main.rs` is a stub that calls `lib.rs::run()`; `run()` carries
@@ -395,6 +395,7 @@ selection and mic gain versus a webview-based client).
   In src-tauri, `funk.rs` joins the voice engine to the shared audio path
   (mesh OR server voice owns it, never both) and the `sg_voice_*` commands
   (`sg_voice_join`, `sg_voice_leave`, `sg_voice_set_state`,
+  `sg_voice_set_trust`, `sg_voice_set_e2e_only`, `sg_voice_allow_standard`,
   `sg_voice_current`) in `singularity.rs` drive it. Every session start
   (mesh `connect`, the serverless offers, `sg_voice_join`) holds
   `AppState.audio_owner` from its busy check until the session is stored;
@@ -502,6 +503,15 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
     key recipients in E2E mode, `peer` voice events) and flags anyone the
     server's channel list does not show ("nicht in der Kanalliste"). A
     member's keys never change within a connection.
+  - What may be sent is decided in the voice core (`voice/core.rs`), never
+    in the UI alone: "Nur E2E senden" (`set_e2e_only`, `allow_standard`,
+    event `channel_lock`; the agreement lasts one session and one mode) and
+    the whisper setup (`Manager::voice_set_trust`: lists and expected
+    fingerprints in one step with a revision; the client checks them
+    against its own member list, and a session that was handed nothing
+    valid releases no whisper key, `HELD_NO_TRUST`). Headless tools must
+    hand in a setup too (`sg-smoke` pins what it selects, `sg-load` calls
+    `set_distrusted(&[])`).
   - Server-to-client voice peer lists (`VoiceJoined.peers`) are not chunked:
     about 170 KB at 100 occupants. Accepted.
   - Do not export `MSYS_NO_PATHCONV` in the Git Bash session that runs
