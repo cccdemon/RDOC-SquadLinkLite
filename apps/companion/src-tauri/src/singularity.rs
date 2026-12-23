@@ -875,6 +875,79 @@ pub async fn sg_whisper_block(app: AppHandle, server_id: String, user_id: String
     mgr(&app).await?.whisper_block(&server_id, &user_id, on).await.map_err(|e| err_string(&e))
 }
 
+/// What the webview may send as a message text: what the server would
+/// store (`clean_text`: 1..=4000 characters after trimming, no control
+/// characters but line break and tab). Checked here so a refusal costs no
+/// round trip and nothing oversized crosses into the manager.
+fn valid_text(text: &str) -> bool {
+    // Bytes first: a cheap bound before the text is walked.
+    text.len() <= singularity_protocol::MAX_TEXT_CHARS * 4 + 64 && singularity_protocol::clean_text(text).is_some()
+}
+
+/// Ids of a text command: the server and the channel.
+fn valid_text_target(server_id: &str, channel_id: &str) -> bool {
+    valid_server_id(server_id) && valid_id(channel_id)
+}
+
+/// A fresh nonce for `sg_text_send`. The UI keeps it with the pending
+/// message and sends it again on a retry, so a message is never doubled.
+#[tauri::command]
+pub fn sg_text_nonce() -> String {
+    singularity_client::manager::Manager::new_text_nonce()
+}
+
+/// Async worker: writes `text` into a text channel or the chat of a voice
+/// channel and returns the stored message. The server can read it.
+/// `"invalid"` for a text, nonce or id that does not validate; otherwise
+/// the manager's code (`"forbidden"`, `"limit"`, `"not-found"`,
+/// `"offline"`, `"timeout"`). After `"offline"` or `"timeout"` the UI
+/// retries with the same nonce.
+#[tauri::command]
+pub async fn sg_text_send(app: AppHandle, server_id: String, channel_id: String, nonce: String, text: String) -> Result<singularity_protocol::Message, String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) || !singularity_protocol::valid_text_nonce(&nonce) || !valid_text(&text) {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_send(&server_id, &channel_id, &nonce, &text).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: replaces the text of my own message.
+#[tauri::command]
+pub async fn sg_text_edit(app: AppHandle, server_id: String, channel_id: String, id: String, text: String) -> Result<(), String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) || !valid_id(&id) || !valid_text(&text) {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_edit(&server_id, &channel_id, &id, &text).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: deletes a message (my own, or any with the right).
+#[tauri::command]
+pub async fn sg_text_delete(app: AppHandle, server_id: String, channel_id: String, id: String) -> Result<(), String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) || !valid_id(&id) {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_delete(&server_id, &channel_id, &id).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: one page of a channel's history, `{ messages, more }`,
+/// ascending: the messages before sequence `before` (`null`: the newest).
+#[tauri::command]
+pub async fn sg_text_history(
+    app: AppHandle,
+    server_id: String,
+    channel_id: String,
+    before: Option<u64>,
+    limit: u32,
+) -> Result<singularity_client::manager::TextPage, String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) || limit as usize > singularity_protocol::MAX_PAGE_MESSAGES {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_history(&server_id, &channel_id, before, limit).await.map_err(|e| err_string(&e))
+}
+
 /// The running Funk session (the shell's truth, not the manager's):
 /// `{ server_id, channel_id, e2e, udp }`, where `e2e` / `udp` are the mode
 /// and path its events last reported (`null` = not yet, or interrupted).
@@ -1230,6 +1303,23 @@ mod tests {
         let many = |n: usize| (0..n).map(|i| e(&format!("u{i}"), "AB")).collect::<Vec<_>>();
         assert!(valid_expected(&many(singularity_client::manager::MAX_EXPECTED)));
         assert!(!valid_expected(&many(singularity_client::manager::MAX_EXPECTED + 1)));
+    }
+
+    #[test]
+    fn message_texts_are_validated() {
+        assert!(valid_text("hallo"));
+        assert!(valid_text("  zwei\nZeilen\tmit Tab  "));
+        assert!(valid_text(&"ä".repeat(4000)));
+        for bad in ["", "   ", "\n", "a\u{0}b", "a\u{202E}b"] {
+            assert!(!valid_text(bad), "{bad:?}");
+        }
+        assert!(!valid_text(&"ä".repeat(4001)));
+        assert!(!valid_text(&"x".repeat(1_000_000)), "refused by size before it is walked");
+        assert!(valid_text_target(&"ab".repeat(32), "c1"));
+        assert!(!valid_text_target("kurz", "c1"));
+        assert!(!valid_text_target(&"ab".repeat(32), ""));
+        let n = sg_text_nonce();
+        assert!(singularity_protocol::valid_text_nonce(&n) && n != sg_text_nonce());
     }
 
     #[test]

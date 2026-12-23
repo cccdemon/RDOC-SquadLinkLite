@@ -29,6 +29,14 @@ commands:
   create-channel  --category <category name> --kind voice|text|forum --name <name>
   set-e2e         --channel <voice channel name> --on true|false
                   switch the channel's voice end-to-end encryption
+  say             --channel <text or voice channel name> --text <text>
+                  write a message (the server can read it); prints the stored
+                  message {origin,id,channel_id,seq,author,at,edited_at,text}
+  history         --channel <name> [--limit <n>]
+                  print {messages,more}: the newest messages, oldest first
+  edit            --channel <name> --id <message id> --text <text>
+  unsay           --channel <name> --id <message id>
+                  delete a message; both print {\"ok\":true}
   snapshot        print the snapshot of the single server in the vault
   leave           leave the single server in the vault (removes this member on the
                   server and the vault entry); prints {\"left\":\"<server_id>\"}
@@ -111,6 +119,10 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "create-channel" => &["category", "kind", "name"],
         "set-e2e" => &["channel", "on"],
         "voice" => &["channel", "secs", "send", "send-after", "commander", "appoint", "block", "unblock", "echo"],
+        "say" => &["channel", "text"],
+        "history" => &["channel", "limit"],
+        "edit" => &["channel", "id", "text"],
+        "unsay" => &["channel", "id"],
         "snapshot" | "status" | "leave" => &[],
         _ => return None,
     })
@@ -574,6 +586,35 @@ async fn run(args: Args) -> Result<(), Failure> {
                 v.snapshot.as_ref().is_some_and(|s| s.channels.iter().any(|c| c.id == id && c.e2e == on))
             })
             .await?;
+        }
+        "say" | "history" | "edit" | "unsay" => {
+            let name = args.need("channel")?.to_string();
+            // A text channel, or a voice channel (its chat).
+            let Some(channel) = snap(&v).channels.iter().find(|c| c.kind != ChannelKind::Forum && c.name == name) else {
+                return run_err(format!("no text or voice channel named {name:?}"));
+            };
+            let ch = channel.id.clone();
+            match args.cmd.as_str() {
+                "say" => {
+                    let nonce = Manager::new_text_nonce();
+                    print_json(&m.text_send(&sid, &ch, &nonce, args.need("text")?).await.map_err(server_err)?)?;
+                }
+                "history" => {
+                    let limit = match args.opt("limit") {
+                        None => 50,
+                        Some(n) => n.parse::<u32>().map_err(|_| Failure::Usage(format!("--limit must be a number, not {n:?}")))?,
+                    };
+                    print_json(&m.text_history(&sid, &ch, None, limit).await.map_err(server_err)?)?;
+                }
+                "edit" => {
+                    m.text_edit(&sid, &ch, args.need("id")?, args.need("text")?).await.map_err(server_err)?;
+                    print_json(&serde_json::json!({ "ok": true }))?;
+                }
+                _ => {
+                    m.text_delete(&sid, &ch, args.need("id")?).await.map_err(server_err)?;
+                    print_json(&serde_json::json!({ "ok": true }))?;
+                }
+            }
         }
         "voice" => return voice(&m, &mut events, &sid, &args).await,
         "leave" => {

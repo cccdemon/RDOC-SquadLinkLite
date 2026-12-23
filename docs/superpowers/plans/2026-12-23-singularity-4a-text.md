@@ -89,15 +89,17 @@ pub text_heads: Vec<TextHead>,                  // only channels with messages
 > Tasks 1–3 done 2026-12-23 in one commit (the workspace does not compile in between): protocol 50 tests, server 296 + 4 (17 new for text), client 278 + 30 and src-tauri 122 unchanged and green against protocol 4, clippy clean. Deviations: `StoreError::Forbidden` is new (another member's message); a repeated nonce answers the sender only; `MsgEdit` counts against the send rate, `MsgDelete` and `MsgHistory` do not; a page keeps the newest messages when it is cut by size; the plain `request` path of the shell refuses the four text messages (they get their own commands in Tasks 4 and 5). Not done here: nothing in the UI knows text yet, and LXC 115 still runs protocol 3.
 
 ### Task 4: Client core — text in the manager
-- [ ] `Manager::text_send`, `text_edit`, `text_delete`, `text_history`; the nonce is made here and kept until the answer, so a retry after a reconnect cannot double a message.
-- [ ] A bounded cache per server (fixed values) fed by pages and events; `ClientEvent::Text { server_id, ev }` with `Posted`, `Changed`, `Page`. The UI keeps no second truth: it renders what these events carry.
-- [ ] `sg-smoke`: `say --channel <name> --text <t>`, `history --channel <name> [--limit n]`, `edit`, `unsay`.
-- [ ] Tests against the in-process server: two members, send, receive, history after reconnect, edit, delete, refused send.
-- [ ] Commit `feat(singularity-client): text messages`.
+- [x] `Manager::text_send`, `text_edit`, `text_delete`, `text_history`; the nonce is made here and kept until the answer, so a retry after a reconnect cannot double a message.
+- [x] A bounded cache per server (fixed values) fed by pages and events; `ClientEvent::Text { server_id, ev }` with `Posted`, `Changed`, `Page`. The UI keeps no second truth: it renders what these events carry.
+- [x] `sg-smoke`: `say --channel <name> --text <t>`, `history --channel <name> [--limit n]`, `edit`, `unsay`.
+- [x] Tests against the in-process server: two members, send, receive, history after reconnect, edit, delete, refused send.
+- [x] Commit `feat(singularity-client): text messages`.
 
 ### Task 5: Shell — `sg_text_*`
-- [ ] `sg_text_send`, `sg_text_edit`, `sg_text_delete`, `sg_text_history` with validation at the IPC boundary (ids, text length in characters, limit); errors as codes. Registered behind the desktop install like the other `sg_*` commands.
-- [ ] Tests for the validators. Commit `feat(companion): text commands`.
+- [x] `sg_text_send`, `sg_text_edit`, `sg_text_delete`, `sg_text_history` with validation at the IPC boundary (ids, text length in characters, limit); errors as codes. Registered behind the desktop install like the other `sg_*` commands.
+- [x] Tests for the validators. Commit `feat(companion): text commands`.
+
+> Tasks 4 and 5 done 2026-12-23: client 279 + 30, src-tauri 123, clippy clean. Deviations: **no cache in the manager.** `MsgPosted`/`MsgChanged` already reach the UI as `Delta` events, and the sender's own `MsgSent` is applied like them; the UI holds the loaded history and asks again after a reload. The nonce is made by the caller (`Manager::new_text_nonce`, `sg_text_nonce`) and kept with the pending message, so the retry lives where the pending message is shown. `sg-smoke` has `say`, `history`, `edit`, `unsay`; they have no test of their own until `e2e/text.sh` (Task 8).
 
 ### Task 6: Frontend logic
 - [ ] `src/lib/sgtext.ts`: reducer for the per-channel history (insert by `seq`, replace on change, merge pages, gaps), unread (`lastRead` per channel in localStorage, head from the snapshot and from events), the composer rules (Enter sends, Shift+Enter breaks, limit counter), time labels.

@@ -1779,6 +1779,11 @@ pub fn run() {
             singularity::sg_voice_transmit_slot,
             singularity::sg_voice_commander,
             singularity::sg_whisper_block,
+            singularity::sg_text_nonce,
+            singularity::sg_text_send,
+            singularity::sg_text_edit,
+            singularity::sg_text_delete,
+            singularity::sg_text_history,
             singularity::sg_voice_current
         ])
         .run(tauri::generate_context!())

@@ -26,7 +26,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::Serialize;
 use singularity_protocol::{
-    clean_name, is_terminal, login_payload, member_fingerprint, register_payload, ClientFrame, ClientMsg, ServerMsg, Snapshot, ERR_COMMANDER_TAKEN, ERR_LEFT,
+    clean_name, clean_text, is_terminal, login_payload, member_fingerprint, register_payload, valid_text_nonce, ClientFrame, Message, ClientMsg, ServerMsg, Snapshot, ERR_COMMANDER_TAKEN, ERR_LEFT,
     ERR_LIMIT, ERR_NOT_FOUND, ERR_TOO_MANY_ATTEMPTS,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -267,6 +267,14 @@ pub struct WhisperList {
     pub slot: u8,
     pub channels: Vec<String>,
     pub users: Vec<String>,
+}
+
+/// One page of a channel's history, ascending by sequence. `more`: older
+/// messages exist.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TextPage {
+    pub messages: Vec<Message>,
+    pub more: bool,
 }
 
 /// Everything the user decided about whispering on one server, handed over
@@ -1069,6 +1077,11 @@ impl Manager {
                 | ClientMsg::VoiceTargetSet { .. }
                 | ClientMsg::VoiceCommander { .. }
                 | ClientMsg::SetWhisperBlock { .. }
+                // Text has its own calls (`text_*`).
+                | ClientMsg::MsgSend { .. }
+                | ClientMsg::MsgEdit { .. }
+                | ClientMsg::MsgDelete { .. }
+                | ClientMsg::MsgHistory { .. }
         ) {
             return Err(other("not allowed"));
         }
@@ -1246,6 +1259,61 @@ impl Manager {
     pub async fn whisper_block(&self, server_id: &str, user_id: &str, on: bool) -> Result<(), SgError> {
         self.check_unlocked()?;
         self.send_request(server_id, ClientMsg::SetWhisperBlock { user_id: user_id.to_string(), on }).await.map(|_| ())
+    }
+
+    /// A nonce for `text_send`: 16 random bytes as hex.
+    pub fn new_text_nonce() -> String {
+        use rand_core::RngCore;
+        let mut b = [0u8; 16];
+        rand_core::OsRng.fill_bytes(&mut b);
+        hex::encode(b)
+    }
+
+    /// Writes `text` into a text channel or a voice channel's chat and
+    /// returns the stored message. The server can read it. `nonce` (from
+    /// `new_text_nonce`) names this attempt: after a timeout or a dropped
+    /// connection the caller sends again **with the same nonce**, and the
+    /// server answers with the message it stored the first time instead of
+    /// a second one. The others get the message as a `Delta` (`MsgPosted`);
+    /// the sender's own `Delta` is the `MsgSent` answer.
+    pub async fn text_send(&self, server_id: &str, channel_id: &str, nonce: &str, text: &str) -> Result<Message, SgError> {
+        self.check_unlocked()?;
+        let text = clean_text(text).ok_or_else(|| other("invalid text"))?;
+        if !valid_text_nonce(nonce) {
+            return Err(other("invalid nonce"));
+        }
+        let msg = ClientMsg::MsgSend { channel_id: channel_id.to_string(), nonce: nonce.to_string(), text };
+        match self.send_request(server_id, msg).await? {
+            ServerMsg::MsgSent { message, .. } => Ok(message),
+            m => Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        }
+    }
+
+    /// Replaces the text of my own message. Everyone that may read the
+    /// channel, me included, gets the result as a `Delta` (`MsgChanged`).
+    pub async fn text_edit(&self, server_id: &str, channel_id: &str, id: &str, text: &str) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        let text = clean_text(text).ok_or_else(|| other("invalid text"))?;
+        self.send_request(server_id, ClientMsg::MsgEdit { channel_id: channel_id.to_string(), id: id.to_string(), text }).await.map(|_| ())
+    }
+
+    /// Deletes my own message, or anyone's with `MANAGE_MESSAGES`. The
+    /// server erases the text; it cannot be taken back from devices that
+    /// already loaded it.
+    pub async fn text_delete(&self, server_id: &str, channel_id: &str, id: &str) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        self.send_request(server_id, ClientMsg::MsgDelete { channel_id: channel_id.to_string(), id: id.to_string() }).await.map(|_| ())
+    }
+
+    /// One page of a channel's history: the messages before sequence
+    /// `before` (`None`: the newest), ascending, at most `limit` and what
+    /// the server allows per page.
+    pub async fn text_history(&self, server_id: &str, channel_id: &str, before: Option<u64>, limit: u32) -> Result<TextPage, SgError> {
+        self.check_unlocked()?;
+        match self.send_request(server_id, ClientMsg::MsgHistory { channel_id: channel_id.to_string(), before, limit }).await? {
+            ServerMsg::MsgPage { messages, more, .. } => Ok(TextPage { messages, more }),
+            m => Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        }
     }
 
     /// (server_id, channel_id) of the voice session, from a successful join
@@ -2346,7 +2414,9 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
         | ServerMsg::InviteCreated { req, .. }
         | ServerMsg::Invites { req, .. }
         | ServerMsg::Pong { req }
-        | ServerMsg::WhisperBlock { req, .. } => Some(*req),
+        | ServerMsg::WhisperBlock { req, .. }
+        | ServerMsg::MsgSent { req, .. }
+        | ServerMsg::MsgPage { req, .. } => Some(*req),
         ServerMsg::Error { req, .. } => *req,
         _ => None,
     }
@@ -2700,8 +2770,9 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
 
 /// Handles one frame on an authenticated socket; `Some` ends the connection.
 fn on_message(msg: ServerMsg, waiters: &mut HashMap<u32, Waiter>, shared: &Shared) -> Option<End> {
-    // The answer to my own block change is also the change itself.
-    if matches!(msg, ServerMsg::WhisperBlock { .. }) {
+    // The answer to my own block change is also the change itself; so is
+    // the answer to my own message (the others get it as `MsgPosted`).
+    if matches!(msg, ServerMsg::WhisperBlock { .. } | ServerMsg::MsgSent { .. }) {
         shared.apply(msg.clone());
     }
     if let Some(r) = reply_req(&msg) {
@@ -5100,6 +5171,65 @@ mod tests {
         assert!(memo.trust.is_none(), "invalid lists leave nothing in force either");
         let rev = memo.rev + 1;
         assert_eq!(memo.take(spec(rev, &fp(&y)), Some(&snap), None).unwrap().0.distrusted, Vec::<String>::new());
+    }
+
+    fn delta_text(e: &ClientEvent) -> Option<&ServerMsg> {
+        match e {
+            ClientEvent::Delta { msg, .. } if matches!(msg, ServerMsg::MsgPosted { .. } | ServerMsg::MsgChanged { .. } | ServerMsg::MsgSent { .. }) => Some(msg),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn text_is_sent_read_edited_and_deleted() {
+        let port = free_port();
+        let sd = tempfile::tempdir().unwrap();
+        let run = server_at(sd.path(), port, false).await;
+        let mut f = funk_with(run, None).await;
+        // The chat of a voice channel: nobody is in voice.
+        let ch = f.chans[0].clone();
+        let nonce = Manager::new_text_nonce();
+        assert!(valid_text_nonce(&nonce) && nonce != Manager::new_text_nonce());
+        let m = f.a.m.text_send(&f.id, &ch, &nonce, "  Lage ruhig  ").await.unwrap();
+        assert_eq!((m.seq, m.text.as_deref(), m.author.as_str()), (1, Some("Lage ruhig"), f.a_id.as_str()));
+        // B is told, A gets its own answer as the delta, and both snapshots know the head.
+        let got = wait_for(&mut f.b.rx, 5, |e| delta_text(e).is_some()).await;
+        assert!(matches!(delta_text(&got), Some(ServerMsg::MsgPosted { message }) if *message == m));
+        let own = wait_for(&mut f.a.rx, 5, |e| delta_text(e).is_some()).await;
+        assert!(matches!(delta_text(&own), Some(ServerMsg::MsgSent { message, .. }) if *message == m));
+        for mgr in [&f.a.m, &f.b.m] {
+            let heads = mgr.state()[0].snapshot.as_ref().unwrap().text_heads.clone();
+            assert_eq!(heads, vec![singularity_protocol::TextHead { channel_id: ch.clone(), last_seq: 1 }]);
+        }
+        // The same nonce again is the same message.
+        assert_eq!(f.a.m.text_send(&f.id, &ch, &nonce, "noch mal").await.unwrap(), m);
+        assert_eq!(f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap(), TextPage { messages: vec![m.clone()], more: false });
+        // Local checks answer before anything is sent.
+        assert!(f.a.m.text_send(&f.id, &ch, &nonce, "   ").await.is_err());
+        assert!(f.a.m.text_send(&f.id, &ch, "kurz", "x").await.is_err());
+        assert!(f.a.m.text_edit(&f.id, &ch, &m.id, "").await.is_err());
+        // The plain request path does not carry text.
+        assert!(f.a.m.request(&f.id, ClientMsg::MsgHistory { channel_id: ch.clone(), before: None, limit: 1 }).await.is_err());
+        // Edit: everyone gets the change, the author too.
+        f.a.m.text_edit(&f.id, &ch, &m.id, "Lage unruhig").await.unwrap();
+        for rx in [&mut f.a.rx, &mut f.b.rx] {
+            let ev = wait_for(rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgChanged { .. }))).await;
+            assert!(matches!(delta_text(&ev), Some(ServerMsg::MsgChanged { message }) if message.text.as_deref() == Some("Lage unruhig") && message.edited_at.is_some()));
+        }
+        assert!(matches!(f.b.m.text_edit(&f.id, &ch, &m.id, "x").await, Err(SgError::Server { code, .. }) if code == "forbidden"));
+        // The history is still there after the server restarted.
+        f.run.shutdown().await;
+        f.run = server_at(sd.path(), port, false).await;
+        wait_for(&mut f.b.rx, 20, |_| f.b.m.state()[0].conn == ConnState::Online).await;
+        let page = f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap();
+        assert_eq!(page.messages.iter().map(|m| m.text.as_deref()).collect::<Vec<_>>(), vec![Some("Lage unruhig")]);
+        // Delete: the text is gone for everyone.
+        wait_for(&mut f.a.rx, 20, |_| f.a.m.state()[0].conn == ConnState::Online).await;
+        f.a.m.text_delete(&f.id, &ch, &m.id).await.unwrap();
+        let ev = wait_for(&mut f.b.rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgChanged { .. }))).await;
+        assert!(matches!(delta_text(&ev), Some(ServerMsg::MsgChanged { message }) if message.text.is_none()));
+        assert_eq!(f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap().messages[0].text, None);
+        f.run.shutdown().await;
     }
 
     #[tokio::test]
