@@ -4,24 +4,25 @@
 //! time ticks, and returns what to send, what to play, what to show and the
 //! Opus bitrate to use. No sockets, no clocks, no tasks.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use rand_core::{OsRng, RngCore};
 use singularity_protocol::voice::{
-    bundle_entries, encode_body, kem_sig_payload, parse_body, parse_inner, parse_sid, Body, KEM_CT_LEN, TARGET_CHANNEL,
-    WRAPPED_KEY_LEN,
+    bundle_entries, encode_body, is_list_slot, is_whisper_slot, kem_sig_payload, parse_body, parse_inner, parse_sid, Body, KEM_CT_LEN,
+    TARGET_CHANNEL, TARGET_COMMAND, WRAPPED_KEY_LEN,
 };
 use singularity_protocol::{
-    Channel, ClientMsg, Id, ServerMsg, VoiceKeyOut, VoicePeerInfo, VoiceSecretInfo, VoiceSession, KEM_PUB_LEN,
+    Channel, ClientMsg, Id, ServerMsg, VoiceKeyOut, VoicePeerInfo, VoiceSecretInfo, VoiceSession, VoiceStateInfo, VoiceTargetMember,
+    WhisperKind, KEM_PUB_LEN,
 };
 use zeroize::Zeroizing;
 
 use super::jitter::{Jitter, Popped};
 use super::keys::{KeyRing, OpenError, Peer};
-use super::VoiceEvent;
+use super::{TargetRecipient, VoiceEvent};
 use crate::identity::{self, Identity};
 use crate::kem::SessionKem;
 
@@ -35,6 +36,26 @@ const KEY_REQUEST_REPEAT: Duration = Duration::from_secs(5);
 /// At most one key-request answer per requester in this time: each answer
 /// costs a KEM encapsulation.
 const KEY_ANSWER_INTERVAL: Duration = Duration::from_secs(2);
+/// A fresh key for a whisper target this long after the first recipient of
+/// a burst left it (the channel: [`REKEY_AFTER_LEAVE`]).
+const WHISPER_REKEY_AFTER_LEAVE: Duration = Duration::from_secs(5);
+/// "Is whispering to me": a whisper frame of it opened within this time.
+const WHISPER_HOLD: Duration = Duration::from_millis(500);
+/// `TargetRecipient.held`: its session keys are missing or do not verify.
+pub const HELD_UNUSABLE: &str = "unusable";
+/// The server's channel list has not arrived yet: nobody can be explained.
+pub const HELD_NO_VIEW: &str = "no-view";
+/// I have no list in this slot.
+pub const HELD_NO_LIST: &str = "no-list";
+/// Named as a direct recipient, but not among the persons of my list.
+pub const HELD_NOT_LISTED: &str = "not-listed";
+/// Named as part of an announcement, but the channel list does not show it
+/// in a channel of my list.
+pub const HELD_NOT_IN_CHANNEL: &str = "not-in-channel";
+/// Named for the command circle, but not shown as a commander of my category.
+pub const HELD_NOT_COMMANDER: &str = "not-commander";
+/// A kind that does not belong to this slot.
+pub const HELD_WRONG_KIND: &str = "wrong-kind";
 /// A speaker is active while a frame of it opened within this time.
 const SPEAKING_HOLD: Duration = Duration::from_millis(500);
 const LOSS_WINDOW: Duration = Duration::from_secs(5);
@@ -167,6 +188,64 @@ impl PeerState {
     }
 }
 
+/// One recipient of one of my targets, as the server named it.
+struct Member {
+    kind: WhisperKind,
+    sid: [u8; 8],
+    /// Its session is known and its KEM key verified.
+    usable: bool,
+    last_answer: Option<Instant>,
+}
+
+/// One of my whisper targets as the server reports it.
+#[derive(Default)]
+struct Target {
+    members: BTreeMap<Id, Member>,
+    dropped: Vec<Id>,
+    /// The key ring has this target (it was set whole once).
+    in_ring: bool,
+    /// A recipient left or was held back: rotate the slot's key then.
+    rotate_at: Option<Instant>,
+}
+
+/// A sender that has me in its target `slot`.
+struct Source {
+    kind: WhisperKind,
+    sid: [u8; 8],
+    /// `Whisper { on: true }` was reported and not yet cleared.
+    whispering: bool,
+    last_frame: Option<Instant>,
+    missing_reported: bool,
+    nokey_since: Option<Instant>,
+    last_nokey: Option<Instant>,
+    next_request: Option<Instant>,
+    stream: Option<Stream>,
+}
+
+impl Source {
+    fn new(kind: WhisperKind, sid: [u8; 8]) -> Source {
+        Source { kind, sid, whispering: false, last_frame: None, missing_reported: false, nokey_since: None, last_nokey: None, next_request: None, stream: None }
+    }
+}
+
+/// A voice session whose keys were verified, by sid.
+struct Known {
+    user_id: Id,
+    /// In my channel (then the channel side owns it).
+    channel_peer: bool,
+}
+
+/// What the server's member-visible state says: who is in which channel,
+/// who is commander, which channel belongs to which category. The same
+/// data the user sees in the channel tree.
+#[derive(Default)]
+struct View {
+    /// user -> (channel, commander)
+    voice: HashMap<Id, (Id, bool)>,
+    /// channel -> category
+    categories: HashMap<Id, Id>,
+}
+
 #[derive(PartialEq, Eq)]
 enum Phase {
     /// `VoiceJoin` sent, waiting for `VoiceJoined`.
@@ -195,6 +274,20 @@ pub struct VoiceCore {
     lost: u64,
     played: u64,
     loss_bad: bool,
+    /// My channel's category: the command circle is its commanders.
+    category_id: Id,
+    /// The whisper lists the user set, by slot: (channels, persons).
+    lists: BTreeMap<u8, (Vec<Id>, Vec<Id>)>,
+    /// My targets as the server reports them, by slot.
+    targets: BTreeMap<u8, Target>,
+    /// Who has me in a target: (sender, slot).
+    sources: HashMap<(Id, u8), Source>,
+    known: HashMap<[u8; 8], Known>,
+    /// Speaker index of the remote sessions (channel peers: `by_index`).
+    by_remote_index: HashMap<u16, Id>,
+    /// `None` until the snapshot was handed in (`set_view`).
+    view: Option<View>,
+    blocked: HashSet<Id>,
 }
 
 impl VoiceCore {
@@ -227,6 +320,14 @@ impl VoiceCore {
             lost: 0,
             played: 0,
             loss_bad: false,
+            category_id: channel.category_id.clone(),
+            lists: BTreeMap::new(),
+            targets: BTreeMap::new(),
+            sources: HashMap::new(),
+            known: HashMap::new(),
+            by_remote_index: HashMap::new(),
+            view: None,
+            blocked: HashSet::new(),
         };
         (core, join)
     }
@@ -275,7 +376,68 @@ impl VoiceCore {
             self.install_secret(s, now);
         }
         self.check_exhausted(&mut out);
+        if self.phase == Phase::Joined {
+            // Every remembered list, before any whisper key can send: the
+            // server holds none for a new voice session.
+            out.extend(self.lists.iter().map(|(slot, (channels, users))| {
+                Out::Control(ClientMsg::VoiceTargetSet { slot: *slot, channels: channels.clone(), users: users.clone() })
+            }));
+        }
         out
+    }
+
+    /// Sets, replaces or (both empty) deletes the whisper list in `slot`
+    /// (1..=8). It is remembered and announced once the session is joined;
+    /// the server answers with the target. Recipients the new list no
+    /// longer explains are cut off at once, before the answer.
+    #[allow(dead_code)] // Called by the driver from Task 10 on.
+    pub fn set_list(&mut self, identity: &Identity, slot: u8, channels: Vec<Id>, users: Vec<Id>, now: Instant) -> Vec<Out> {
+        let mut out = Vec::new();
+        if !is_list_slot(slot) || self.phase == Phase::Finished {
+            return out;
+        }
+        if channels.is_empty() && users.is_empty() {
+            self.lists.remove(&slot);
+        } else {
+            self.lists.insert(slot, (channels.clone(), users.clone()));
+        }
+        if self.phase == Phase::Joined {
+            out.push(Out::Control(ClientMsg::VoiceTargetSet { slot, channels, users }));
+            self.sync(identity, slot, false, now, &mut out);
+        }
+        out
+    }
+
+    /// The server's member-visible state at this moment (from the
+    /// snapshot): who is in which voice channel and who is commander, and
+    /// every channel's category. Later changes arrive through `on_server`.
+    /// Until this was called nobody the server names can be explained, so
+    /// nobody gets a whisper key.
+    #[allow(dead_code)] // Called by the driver from Task 10 on.
+    pub fn set_view(&mut self, identity: &Identity, voice: &[VoiceStateInfo], channels: &[Channel], now: Instant) -> Vec<Out> {
+        let mut view = View::default();
+        for v in voice {
+            view.voice.insert(v.user_id.clone(), (v.channel_id.clone(), v.commander));
+        }
+        for c in channels {
+            view.categories.insert(c.id.clone(), c.category_id.clone());
+        }
+        self.view = Some(view);
+        let mut out = Vec::new();
+        self.sync_all(identity, now, &mut out);
+        out
+    }
+
+    /// Blocks or allows the direct whisper of `user` (also sent to the
+    /// server by the caller): its direct whisper keys are erased and no
+    /// direct whisper of it is opened, whatever the server delivers.
+    pub fn set_blocked(&mut self, user: &str, on: bool) {
+        self.ring.set_blocked(user, on);
+        if on {
+            self.blocked.insert(user.to_string());
+        } else {
+            self.blocked.remove(user);
+        }
     }
 
     /// Any voice-related server message after `VoiceJoin`: peer joined or
@@ -293,6 +455,7 @@ impl VoiceCore {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let view_changed = self.observe(msg);
         match msg {
             ServerMsg::VoiceEnded { reason } => {
                 self.finish();
@@ -328,9 +491,69 @@ impl VoiceCore {
             // may be replaced by a later `MemberUpserted`, her session not.
             ServerMsg::MemberLeft { user_id } => self.peer_left(user_id, now, &mut out),
             ServerMsg::VoiceSecret { secret } => self.install_secret(secret, now),
-            // Whisper slots (1..=9) are not handled yet: their keys and
-            // requests fall through to the catch-all and are ignored.
             ServerMsg::VoiceKey { from, slot: TARGET_CHANNEL, epoch, kem, wrapped, sig } => self.take_key(from, *epoch, kem.as_deref(), wrapped, sig, now),
+            ServerMsg::VoiceKey { from, slot, epoch, kem, wrapped, sig } => {
+                // Taken only from an announced source of that slot; the
+                // channel's mode does not matter for a whisper.
+                if let Some((kem, wrapped, sig)) = decode_key(kem.as_deref(), wrapped, sig) {
+                    let _ = self.ring.on_key_from(from, *slot, *epoch, kem.as_deref(), &wrapped, &sig, now);
+                }
+            }
+            ServerMsg::VoiceTarget { slot, members, dropped, .. } if is_whisper_slot(*slot) => {
+                let mut target = Target { dropped: dropped.clone(), ..Target::default() };
+                for m in members {
+                    self.note_member(&mut target, m, sign_pub_of);
+                }
+                if target.members.is_empty() && is_list_slot(*slot) && !self.lists.contains_key(slot) {
+                    // The answer to a deleted list: the target is gone.
+                    self.targets.remove(slot);
+                    self.ring.target_clear(*slot);
+                    out.push(Out::Event(VoiceEvent::Target { slot: *slot, recipients: Vec::new(), dropped: Vec::new() }));
+                } else {
+                    self.targets.insert(*slot, target);
+                    self.sync(identity, *slot, true, now, &mut out);
+                }
+                self.forget_unreferenced();
+            }
+            ServerMsg::VoiceTargetPeer { slot, member, on } if is_whisper_slot(*slot) => {
+                let mut target = self.targets.remove(slot).unwrap_or_default();
+                if *on {
+                    self.note_member(&mut target, member, sign_pub_of);
+                } else if target.members.get(&member.user_id).is_some_and(|m| parse_sid(&member.sid) == Some(m.sid)) {
+                    // Only the session that is named: a late "gone" of an
+                    // old session must not remove the new one.
+                    target.members.remove(&member.user_id);
+                }
+                self.targets.insert(*slot, target);
+                self.sync(identity, *slot, false, now, &mut out);
+                self.forget_unreferenced();
+            }
+            ServerMsg::VoiceTargetDropped { slot, dropped } if is_whisper_slot(*slot) => {
+                self.targets.entry(*slot).or_default().dropped = dropped.clone();
+                self.sync(identity, *slot, false, now, &mut out);
+            }
+            ServerMsg::VoiceSource { slot, from, on } if is_whisper_slot(*slot) => {
+                if *on {
+                    self.source_on(*slot, from, sign_pub_of, now, &mut out);
+                } else if self.sources.get(&(from.user_id.clone(), *slot)).is_some_and(|s| parse_sid(&from.sid) == Some(s.sid)) {
+                    self.source_off(&from.user_id, *slot, now, &mut out);
+                }
+                self.forget_unreferenced();
+            }
+            ServerMsg::VoiceKeyRequested { by, slot } if is_whisper_slot(*slot) => {
+                let due = self.targets.get(slot).and_then(|t| t.members.get(by)).is_some_and(|m| {
+                    m.last_answer.is_none_or(|t| now.saturating_duration_since(t) >= KEY_ANSWER_INTERVAL)
+                });
+                if due {
+                    if let Some(m) = self.targets.get_mut(slot).and_then(|t| t.members.get_mut(by)) {
+                        m.last_answer = Some(now);
+                    }
+                    // Empty unless `by` is a released recipient of the slot.
+                    let keys = self.ring.target_key_for(identity, *slot, by, now);
+                    out.extend(chunk(keys, |_| true));
+                }
+            }
+            ServerMsg::WhisperBlock { user_id, on, .. } => self.set_blocked(user_id, *on),
             ServerMsg::VoiceKeyRequested { by, slot: TARGET_CHANNEL } => {
                 let due = self.ring.mode()
                     && self.peers.get(by).is_some_and(|p| {
@@ -348,25 +571,38 @@ impl VoiceCore {
             }
             _ => {}
         }
+        // The channel list changed: what the server named may be explained
+        // now, or no longer.
+        if view_changed && self.phase == Phase::Joined {
+            self.sync_all(identity, now, &mut out);
+        }
         self.check_exhausted(&mut out);
         out
     }
 
-    /// One captured Opus frame (only while PTT is held). Nothing is sent
-    /// without a key.
+    /// One captured Opus frame for the own channel (only while PTT is
+    /// held). Nothing is sent without a key.
     pub fn on_opus(&mut self, opus: &[u8], now: Instant) -> Vec<Out> {
+        self.on_opus_to(TARGET_CHANNEL, opus, now)
+    }
+
+    /// One captured Opus frame for `slot`: 0 the own channel, 1..=9 a
+    /// whisper target. The slot was fixed when the frame was captured.
+    /// A whisper target that does not exist, reaches nobody or has no key
+    /// yields nothing: the frame is dropped, never sent to the channel.
+    pub fn on_opus_to(&mut self, slot: u8, opus: &[u8], now: Instant) -> Vec<Out> {
         if self.phase != Phase::Joined {
             return Vec::new();
         }
         let mut inner = Vec::new();
-        if self.ring.seal(opus, &mut inner, now).is_none() {
+        if self.ring.seal_to(slot, opus, &mut inner, now).is_none() {
             return Vec::new();
         }
         let Some(inner) = parse_inner(&inner) else {
             return Vec::new();
         };
         let mut body = Vec::new();
-        encode_body(&Body::Frame { target: TARGET_CHANNEL, inner }, &mut body);
+        encode_body(&Body::Frame { target: slot, inner }, &mut body);
         vec![Out::Frame(body)]
     }
 
@@ -381,8 +617,10 @@ impl VoiceCore {
             return out;
         };
         for (speaker, slot, inner) in bundle_entries(entries) {
-            // A whisper frame is never opened with a channel key.
+            // A whisper frame is never opened with a channel key: it goes
+            // through the keys of its announced source only.
             if slot != TARGET_CHANNEL {
+                self.on_whisper_frame(speaker, slot, &inner, now, &mut out);
                 continue;
             }
             match self.ring.open(speaker, &inner, now) {
@@ -445,6 +683,7 @@ impl VoiceCore {
             }
         }
         // Loss warning.
+        self.tick_whispers(identity, now, &mut out);
         if now.saturating_duration_since(self.loss_since) >= LOSS_WINDOW {
             let total = self.lost + self.played;
             if total > 0 {
@@ -485,7 +724,7 @@ impl VoiceCore {
         let Some(sid) = parse_sid(&info.sid) else {
             // Unusable session: whatever we held for the user is stale.
             if let Some(old) = self.peers.remove(&info.user_id) {
-                self.forget(&info.user_id, old, out);
+                self.forget(&info.user_id, old, now, out);
             }
             let e2e = self.ring.mode();
             let tracked = self.unusable.len() < MAX_UNUSABLE || self.unusable.contains_key(&info.user_id);
@@ -530,18 +769,21 @@ impl VoiceCore {
                 return false;
             }
             if let Some(old) = self.peers.remove(&info.user_id) {
-                self.forget(&info.user_id, old, out);
+                self.forget(&info.user_id, old, now, out);
             }
         }
         // An index taken over from a session we did not see leave: that
         // user left, with everything a leave means.
         if let Some(prev) = self.by_index.get(&info.index).cloned() {
             if let Some(old) = self.peers.remove(&prev) {
-                self.forget(&prev, old, out);
+                self.forget(&prev, old, now, out);
                 self.departed(now);
             }
         }
         self.ring.add_peer(peer);
+        if e2e_ok {
+            self.known.insert(sid, Known { user_id: info.user_id.clone(), channel_peer: true });
+        }
         let mut state = PeerState::new(info.index, sid, e2e_ok);
         if !e2e_ok && self.ring.mode() {
             state.missing_reported = true;
@@ -562,7 +804,7 @@ impl VoiceCore {
             }
         }
         if let Some(p) = self.peers.remove(user_id) {
-            self.forget(user_id, p, out);
+            self.forget(user_id, p, now, out);
             self.departed(now);
         }
     }
@@ -578,11 +820,16 @@ impl VoiceCore {
 
     /// Drops a peer session (already taken out of `peers`) everywhere and
     /// clears what the UI shows for it.
-    fn forget(&mut self, user_id: &str, p: PeerState, out: &mut Vec<Out>) {
+    fn forget(&mut self, user_id: &str, p: PeerState, now: Instant, out: &mut Vec<Out>) {
         if self.by_index.get(&p.index).is_some_and(|u| u == user_id) {
             self.by_index.remove(&p.index);
         }
         self.ring.remove_peer(user_id);
+        // Its session is over for the whispers too; the server's own
+        // messages about that may come later or (from a faulty server) not
+        // at all.
+        self.known.remove(&p.sid);
+        self.session_gone(user_id, &p.sid, now, out);
         out.push(Out::Event(VoiceEvent::Peer { user_id: user_id.into(), on: false }));
         if p.speaking {
             out.push(Out::Event(VoiceEvent::Speaking { user_id: user_id.into(), on: false }));
@@ -611,6 +858,10 @@ impl VoiceCore {
         self.by_index.clear();
         self.unusable.clear();
         self.rotate_at = None;
+        self.targets.clear();
+        self.sources.clear();
+        self.known.clear();
+        self.by_remote_index.clear();
     }
 
     /// Switches the ring to `e2e` if it differs. While joining that is all
@@ -675,19 +926,9 @@ impl VoiceCore {
         if !self.ring.mode() || !self.peers.get(from).is_some_and(|p| p.e2e_ok) {
             return;
         }
-        let kem = match kem {
-            None => None,
-            Some(k) => match B64.decode(k) {
-                Ok(v) if v.len() == KEM_CT_LEN => Some(v),
-                _ => return,
-            },
-        };
-        let (Ok(wrapped), Ok(sig)) = (B64.decode(wrapped), B64.decode(sig)) else {
+        let Some((kem, wrapped, sig)) = decode_key(kem, wrapped, sig) else {
             return;
         };
-        if wrapped.len() != WRAPPED_KEY_LEN || sig.len() != SIG_LEN {
-            return;
-        }
         let _ = self.ring.on_key(from, epoch, kem.as_deref(), &wrapped, &sig, now);
     }
 
@@ -728,9 +969,371 @@ impl VoiceCore {
         play(user, pops, &mut self.lost, &mut self.played, out);
     }
 
+    // --- whisper targets and sources ---
+
+    /// Keeps the view in step with the member-visible events. True if what
+    /// can be explained may have changed.
+    fn observe(&mut self, msg: &ServerMsg) -> bool {
+        let Some(view) = &mut self.view else {
+            return false;
+        };
+        match msg {
+            ServerMsg::VoiceState { user_id, state } => {
+                match state {
+                    Some(s) => view.voice.insert(user_id.clone(), (s.channel_id.clone(), s.commander)),
+                    None => view.voice.remove(user_id),
+                };
+                true
+            }
+            ServerMsg::MemberLeft { user_id } => view.voice.remove(user_id).is_some(),
+            ServerMsg::ChannelUpserted { channel } => {
+                if channel.id == self.channel_id {
+                    self.category_id = channel.category_id.clone();
+                }
+                view.categories.insert(channel.id.clone(), channel.category_id.clone());
+                true
+            }
+            ServerMsg::ChannelDeleted { id } => view.categories.remove(id).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Verifies and remembers the session a target member or source names.
+    /// With `remote`: the KEM key must be signed by the member's identity
+    /// over the remote's own channel and sid; it is then registered with
+    /// the key ring. Without: the sid must be one already verified (a
+    /// channel peer, or a remote sent earlier). `None`: not usable.
+    fn register(&mut self, m: &VoiceTargetMember, sign_pub_of: &dyn Fn(&str) -> Option<[u8; 32]>) -> Option<[u8; 8]> {
+        if m.user_id == self.me {
+            return None;
+        }
+        let sid = parse_sid(&m.sid)?;
+        if let Some(k) = self.known.get(&sid) {
+            return (k.user_id == m.user_id).then_some(sid);
+        }
+        let r = m.remote.as_ref()?;
+        let kem_pub = B64.decode(&r.kem_pub).ok().filter(|k| k.len() == KEM_PUB_LEN)?;
+        let sig = B64.decode(&r.kem_sig).ok()?;
+        let sign_pub = sign_pub_of(&m.user_id)?;
+        if !identity::verify(&sign_pub, &kem_sig_payload(&r.channel_id, &sid, &kem_pub), &sig) {
+            return None;
+        }
+        // A user has one voice session: an older remote one is over.
+        self.known.retain(|_, k| k.channel_peer || k.user_id != m.user_id);
+        self.ring.add_remote(Peer { user_id: m.user_id.clone(), index: r.index, sid, sign_pub, kem_pub });
+        self.by_remote_index.insert(r.index, m.user_id.clone());
+        self.known.insert(sid, Known { user_id: m.user_id.clone(), channel_peer: false });
+        Some(sid)
+    }
+
+    fn note_member(&mut self, target: &mut Target, m: &VoiceTargetMember, sign_pub_of: &dyn Fn(&str) -> Option<[u8; 32]>) {
+        if m.user_id == self.me {
+            return;
+        }
+        let usable = self.register(m, sign_pub_of);
+        let sid = usable.or_else(|| parse_sid(&m.sid)).unwrap_or([0; 8]);
+        let last_answer = target.members.get(&m.user_id).filter(|old| old.sid == sid).and_then(|old| old.last_answer);
+        target.members.insert(m.user_id.clone(), Member { kind: m.kind, sid, usable: usable.is_some(), last_answer });
+    }
+
+    /// Why a recipient the server named gets no key from me, or `None` if
+    /// it is explained by what the user chose and what the channel list
+    /// shows. A list of persons only can therefore never reach anyone the
+    /// user did not pick, whatever the server says.
+    fn hold_reason(&self, slot: u8, user: &str, m: &Member) -> Option<&'static str> {
+        if !m.usable {
+            return Some(HELD_UNUSABLE);
+        }
+        let Some(view) = &self.view else {
+            return Some(HELD_NO_VIEW);
+        };
+        let shown = view.voice.get(user);
+        if slot == TARGET_COMMAND {
+            if m.kind != WhisperKind::Command {
+                return Some(HELD_WRONG_KIND);
+            }
+            let in_my_category = shown.is_some_and(|(ch, commander)| *commander && view.categories.get(ch) == Some(&self.category_id));
+            return (!in_my_category).then_some(HELD_NOT_COMMANDER);
+        }
+        let Some((channels, users)) = self.lists.get(&slot) else {
+            return Some(HELD_NO_LIST);
+        };
+        match m.kind {
+            WhisperKind::Direct => (!users.iter().any(|u| u == user)).then_some(HELD_NOT_LISTED),
+            WhisperKind::Announce => (!shown.is_some_and(|(ch, _)| channels.contains(ch))).then_some(HELD_NOT_IN_CHANNEL),
+            WhisperKind::Command => Some(HELD_WRONG_KIND),
+        }
+    }
+
+    /// Brings the key ring's target `slot` in line with the members that
+    /// are released, sends the keys that takes and reports the target.
+    /// `whole`: the server sent the target whole; a fresh key for the set.
+    fn sync(&mut self, identity: &Identity, slot: u8, whole: bool, now: Instant, out: &mut Vec<Out>) {
+        let Some(t) = self.targets.get(&slot) else {
+            return;
+        };
+        let mut recipients = Vec::with_capacity(t.members.len());
+        let mut want: Vec<(Id, WhisperKind)> = Vec::new();
+        for (user, m) in &t.members {
+            let held = self.hold_reason(slot, user, m);
+            if held.is_none() {
+                want.push((user.clone(), m.kind));
+            }
+            recipients.push(TargetRecipient { user_id: user.clone(), kind: m.kind, held: held.map(str::to_string) });
+        }
+        let dropped = t.dropped.clone();
+        let mut keys = Vec::new();
+        let mut lost = false;
+        if whole || !t.in_ring {
+            keys = self.ring.target_set(identity, slot, &want, now);
+        } else {
+            let have = self.ring.target_recipients(slot);
+            for (user, _) in have.iter().filter(|(u, _)| !want.iter().any(|(w, _)| w == u)) {
+                self.ring.target_peer_gone(slot, user);
+                lost = true;
+            }
+            for (user, kind) in want.iter().filter(|w| !have.contains(w)) {
+                keys.extend(self.ring.target_peer(identity, slot, user, *kind, now));
+            }
+        }
+        if let Some(t) = self.targets.get_mut(&slot) {
+            t.in_ring = true;
+            if whole {
+                t.rotate_at = None;
+            } else if lost && t.rotate_at.is_none() {
+                t.rotate_at = Some(now + WHISPER_REKEY_AFTER_LEAVE);
+            }
+        }
+        out.extend(chunk(keys, |_| true));
+        out.push(Out::Event(VoiceEvent::Target { slot, recipients, dropped }));
+    }
+
+    fn sync_all(&mut self, identity: &Identity, now: Instant, out: &mut Vec<Out>) {
+        let slots: Vec<u8> = self.targets.keys().copied().collect();
+        for slot in slots {
+            self.sync(identity, slot, false, now, out);
+        }
+    }
+
+    fn source_on(&mut self, slot: u8, from: &VoiceTargetMember, sign_pub_of: &dyn Fn(&str) -> Option<[u8; 32]>, now: Instant, out: &mut Vec<Out>) {
+        let Some(sid) = self.register(from, sign_pub_of) else {
+            return;
+        };
+        let key = (from.user_id.clone(), slot);
+        if self.sources.get(&key).is_some_and(|s| s.sid == sid && s.kind == from.kind) {
+            return;
+        }
+        // A new session or another kind: what was shown for the old one ends.
+        self.source_off(&from.user_id, slot, now, out);
+        self.ring.source_set(&from.user_id, slot, from.kind);
+        self.sources.insert(key, Source::new(from.kind, sid));
+    }
+
+    fn source_off(&mut self, user: &str, slot: u8, now: Instant, out: &mut Vec<Out>) {
+        let Some(s) = self.sources.remove(&(user.to_string(), slot)) else {
+            return;
+        };
+        self.ring.source_gone(user, slot, now);
+        self.end_source(user, s, now, out);
+    }
+
+    /// The closing events of a source that is gone.
+    fn end_source(&mut self, user: &str, mut s: Source, now: Instant, out: &mut Vec<Out>) {
+        let user: Id = user.to_string();
+        if let Some(st) = &mut s.stream {
+            let pops = drain(&mut st.jitter, now);
+            play(&user, pops, &mut self.lost, &mut self.played, out);
+        }
+        if s.whispering {
+            out.push(Out::Event(VoiceEvent::Whisper { user_id: user.clone(), kind: s.kind, on: false }));
+        }
+        if s.missing_reported {
+            out.push(Out::Event(VoiceEvent::WhisperKeyMissing { user_id: user, kind: s.kind, missing: false }));
+        }
+    }
+
+    /// A voice session ended (seen as a channel peer leaving): it is no
+    /// recipient and no source any more. The key ring has dropped it
+    /// already; the targets it was in rotate after the usual debounce.
+    fn session_gone(&mut self, user: &str, sid: &[u8; 8], now: Instant, out: &mut Vec<Out>) {
+        let slots: Vec<u8> = self.sources.iter().filter(|((u, _), s)| u == user && &s.sid == sid).map(|((_, slot), _)| *slot).collect();
+        for slot in slots {
+            if let Some(s) = self.sources.remove(&(user.to_string(), slot)) {
+                self.end_source(user, s, now, out);
+            }
+        }
+        let mut changed = Vec::new();
+        for (slot, t) in &mut self.targets {
+            if t.members.get(user).is_some_and(|m| &m.sid == sid) {
+                t.members.remove(user);
+                if t.rotate_at.is_none() {
+                    t.rotate_at = Some(now + WHISPER_REKEY_AFTER_LEAVE);
+                }
+                changed.push(*slot);
+            }
+        }
+        for slot in changed {
+            out.extend(self.target_event(slot));
+        }
+    }
+
+    /// The `Target` event for `slot` as things stand.
+    fn target_event(&self, slot: u8) -> Option<Out> {
+        let t = self.targets.get(&slot)?;
+        let recipients = t
+            .members
+            .iter()
+            .map(|(user, m)| TargetRecipient { user_id: user.clone(), kind: m.kind, held: self.hold_reason(slot, user, m).map(str::to_string) })
+            .collect();
+        Some(Out::Event(VoiceEvent::Target { slot, recipients, dropped: t.dropped.clone() }))
+    }
+
+    /// Drops remote sessions no target and no source refers to any more.
+    fn forget_unreferenced(&mut self) {
+        let used: HashSet<[u8; 8]> =
+            self.targets.values().flat_map(|t| t.members.values().map(|m| m.sid)).chain(self.sources.values().map(|s| s.sid)).collect();
+        let gone: Vec<[u8; 8]> = self.known.iter().filter(|(sid, k)| !k.channel_peer && !used.contains(*sid)).map(|(sid, _)| *sid).collect();
+        for sid in gone {
+            if let Some(k) = self.known.remove(&sid) {
+                self.by_remote_index.retain(|_, u| *u != k.user_id);
+            }
+            self.ring.remove_remote(&sid);
+        }
+    }
+
+    /// Whether the channel list shows `user` as a commander of my category.
+    fn is_commander(&self, user: &str) -> bool {
+        self.view.as_ref().is_some_and(|v| v.voice.get(user).is_some_and(|(ch, c)| *c && v.categories.get(ch) == Some(&self.category_id)))
+    }
+
+    fn on_whisper_frame(&mut self, speaker: u16, slot: u8, inner: &singularity_protocol::voice::Inner, now: Instant, out: &mut Vec<Out>) {
+        let Some(user) = self.by_index.get(&speaker).or_else(|| self.by_remote_index.get(&speaker)).cloned() else {
+            return;
+        };
+        let key = (user.clone(), slot);
+        let Some(kind) = self.sources.get(&key).map(|s| s.kind) else {
+            return;
+        };
+        // The circle is commanders talking to commanders: a sender the
+        // channel list does not show as one is neither played nor shown.
+        if kind == WhisperKind::Command && !self.is_commander(&user) {
+            return;
+        }
+        if kind == WhisperKind::Direct && self.blocked.contains(&user) {
+            return;
+        }
+        match self.ring.open_from(speaker, slot, inner, now) {
+            Ok((from, opus)) if from == user => {
+                let Some(s) = self.sources.get_mut(&key) else {
+                    return;
+                };
+                s.nokey_since = None;
+                s.last_nokey = None;
+                s.next_request = None;
+                if s.missing_reported {
+                    s.missing_reported = false;
+                    out.push(Out::Event(VoiceEvent::WhisperKeyMissing { user_id: user.clone(), kind, missing: false }));
+                }
+                s.last_frame = Some(now);
+                if !s.whispering {
+                    s.whispering = true;
+                    out.push(Out::Event(VoiceEvent::Whisper { user_id: user.clone(), kind, on: true }));
+                }
+                match &mut s.stream {
+                    Some(st) if st.epoch == inner.epoch => {}
+                    // A late frame of a key the sender has moved on from.
+                    Some(st) if st.epoch > inner.epoch => return,
+                    other => {
+                        if let Some(mut old) = other.take() {
+                            let pops = drain(&mut old.jitter, now);
+                            play(&user, pops, &mut self.lost, &mut self.played, out);
+                        }
+                        *other = Some(Stream { e2e: true, epoch: inner.epoch, jitter: Jitter::new() });
+                    }
+                }
+                if let Some(st) = &mut s.stream {
+                    st.jitter.push(u64::from(inner.counter), opus, now);
+                    let pops = st.jitter.pop(now);
+                    play(&user, pops, &mut self.lost, &mut self.played, out);
+                }
+            }
+            Err(OpenError::NoKey) => {
+                if let Some(s) = self.sources.get_mut(&key) {
+                    s.nokey_since.get_or_insert(now);
+                    s.last_nokey = Some(now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tick_whispers(&mut self, identity: &Identity, now: Instant, out: &mut Vec<Out>) {
+        // One rotation per slot for all the recipients that left in the
+        // meantime; the keys of several slots share the messages.
+        let due: Vec<u8> = self.targets.iter().filter(|(_, t)| t.rotate_at.is_some_and(|at| now >= at)).map(|(s, _)| *s).collect();
+        let mut keys = Vec::new();
+        for slot in due {
+            if let Some(t) = self.targets.get_mut(&slot) {
+                t.rotate_at = None;
+            }
+            keys.extend(self.ring.target_rotate(identity, slot, now));
+        }
+        out.extend(chunk_slots(keys));
+        for ((user, slot), s) in &mut self.sources {
+            if let Some(since) = s.nokey_since {
+                if s.last_nokey.is_some_and(|l| now.saturating_duration_since(l) >= KEY_REQUEST_REPEAT) {
+                    s.nokey_since = None;
+                    s.last_nokey = None;
+                    s.next_request = None;
+                } else if now.saturating_duration_since(since) >= KEY_REQUEST_AFTER && s.next_request.is_none_or(|n| now >= n) {
+                    s.next_request = Some(now + KEY_REQUEST_REPEAT);
+                    if !s.missing_reported {
+                        s.missing_reported = true;
+                        out.push(Out::Event(VoiceEvent::WhisperKeyMissing { user_id: user.clone(), kind: s.kind, missing: true }));
+                    }
+                    out.push(Out::Control(ClientMsg::VoiceKeyRequest { from: user.clone(), slot: *slot }));
+                }
+            }
+            if s.whispering && s.last_frame.is_none_or(|l| now.saturating_duration_since(l) >= WHISPER_HOLD) {
+                s.whispering = false;
+                out.push(Out::Event(VoiceEvent::Whisper { user_id: user.clone(), kind: s.kind, on: false }));
+            }
+            if let Some(st) = &mut s.stream {
+                let pops = st.jitter.pop(now);
+                play(user, pops, &mut self.lost, &mut self.played, out);
+            }
+        }
+    }
+
     fn chunk(&self, keys: Vec<VoiceKeyOut>) -> Vec<Out> {
         chunk(keys, |to| self.peers.get(to).is_some_and(|p| p.e2e_ok))
     }
+}
+
+/// A key message's base64 fields, decoded and checked for length.
+#[allow(clippy::type_complexity)]
+fn decode_key(kem: Option<&str>, wrapped: &str, sig: &str) -> Option<(Option<Vec<u8>>, Vec<u8>, Vec<u8>)> {
+    let kem = match kem {
+        None => None,
+        Some(k) => Some(B64.decode(k).ok().filter(|v| v.len() == KEM_CT_LEN)?),
+    };
+    let wrapped = B64.decode(wrapped).ok().filter(|w| w.len() == WRAPPED_KEY_LEN)?;
+    let sig = B64.decode(sig).ok().filter(|s| s.len() == SIG_LEN)?;
+    Some((kem, wrapped, sig))
+}
+
+/// Like [`chunk`] for whisper keys of several slots: at most
+/// `MAX_KEYS_PER_MSG` entries per message and never two for the same
+/// (recipient, slot) in one (the server refuses that).
+fn chunk_slots(keys: Vec<VoiceKeyOut>) -> Vec<Out> {
+    let mut msgs: Vec<Vec<VoiceKeyOut>> = Vec::new();
+    for k in keys {
+        match msgs.iter_mut().find(|m| m.len() < MAX_KEYS_PER_MSG && m.iter().all(|x| x.to != k.to || x.slot != k.slot)) {
+            Some(m) => m.push(k),
+            None => msgs.push(vec![k]),
+        }
+    }
+    msgs.into_iter().map(|keys| Out::Control(ClientMsg::VoiceKeys { keys })).collect()
 }
 
 fn play(user: &Id, pops: Vec<Popped>, lost: &mut u64, played: &mut u64, out: &mut Vec<Out>) {
@@ -1905,5 +2508,753 @@ mod tests {
         assert!(n.plays.is_empty());
         assert_eq!(n.events.len(), events);
         assert!(n.controls.is_empty() && n.bitrates.is_empty());
+    }
+
+    // ------------------------------------------------------------ whispers
+
+    use singularity_protocol::VoiceRemote;
+    use WhisperKind::{Announce, Command, Direct};
+
+    /// One member alone in its own standard channel, with the test playing
+    /// the server: it hands over targets, sources, keys and frames by hand.
+    struct WNode {
+        user: Id,
+        identity: Identity,
+        core: VoiceCore,
+        channel: Id,
+        sid: String,
+        index: u16,
+        kem_pub: String,
+        kem_sig: String,
+        events: Vec<VoiceEvent>,
+        plays: Vec<(Id, Option<Vec<u8>>)>,
+        controls: Vec<ClientMsg>,
+        frames: Vec<Vec<u8>>,
+        bitrates: usize,
+    }
+
+    struct W {
+        t: Instant,
+        nodes: Vec<WNode>,
+        sign_pubs: HashMap<Id, [u8; 32]>,
+        commanders: Vec<Id>,
+        /// channel -> category, for channels not in "cat".
+        categories: HashMap<Id, Id>,
+    }
+
+    impl W {
+        fn new(members: &[(&str, &str)]) -> W {
+            let mut w = W { t: Instant::now(), nodes: Vec::new(), sign_pubs: HashMap::new(), commanders: Vec::new(), categories: HashMap::new() };
+            for (name, ch) in members {
+                w.add(name, ch);
+            }
+            w
+        }
+
+        fn chan(&self, id: &str) -> Channel {
+            let category_id = self.categories.get(id).cloned().unwrap_or_else(|| "cat".into());
+            Channel { id: id.into(), category_id, kind: ChannelKind::Voice, name: id.into(), position: 0, e2e: false }
+        }
+
+        fn add(&mut self, name: &str, ch: &str) {
+            let identity = Identity::generate();
+            self.sign_pubs.insert(name.into(), identity.sign_pub());
+            let (mut core, msg) = VoiceCore::start(&identity, name.into(), &self.chan(ch), self.t);
+            let ClientMsg::VoiceJoin { sid, kem_pub, kem_sig, .. } = msg else { panic!("not a join") };
+            let index = 100 + self.nodes.len() as u16;
+            let session = VoiceSession { sid: sid.clone(), key_c2s: String::new(), key_s2c: String::new(), udp_port: 0, index };
+            let secret = VoiceSecretInfo { epoch: epoch(1, 0), secret: B64.encode([3u8; 32]) };
+            let sign_pubs = &self.sign_pubs;
+            let out = core.on_joined(&identity, &session, &[], Some(&secret), &|u| sign_pubs.get(u).copied(), self.t);
+            self.nodes.push(WNode {
+                user: name.into(),
+                identity,
+                core,
+                channel: ch.into(),
+                sid,
+                index,
+                kem_pub,
+                kem_sig,
+                events: Vec::new(),
+                plays: Vec::new(),
+                controls: Vec::new(),
+                frames: Vec::new(),
+                bitrates: 0,
+            });
+            let i = self.nodes.len() - 1;
+            self.absorb(i, out);
+        }
+
+        fn i(&self, name: &str) -> usize {
+            self.nodes.iter().position(|n| n.user == name).unwrap_or_else(|| panic!("no node {name}"))
+        }
+
+        fn n(&mut self, name: &str) -> &mut WNode {
+            let i = self.i(name);
+            &mut self.nodes[i]
+        }
+
+        fn absorb(&mut self, i: usize, outs: Vec<Out>) {
+            let n = &mut self.nodes[i];
+            for o in outs {
+                match o {
+                    Out::Control(c) => n.controls.push(c),
+                    Out::Frame(f) => n.frames.push(f),
+                    Out::Play { user_id, opus } => n.plays.push((user_id, opus)),
+                    Out::Event(e) => n.events.push(e),
+                    Out::Bitrate(_) => n.bitrates += 1,
+                }
+            }
+        }
+
+        /// `about` as the server describes it, with or without its keys.
+        fn member(&self, about: &str, kind: WhisperKind, remote: bool) -> VoiceTargetMember {
+            let n = &self.nodes[self.i(about)];
+            let remote = remote.then(|| VoiceRemote { index: n.index, channel_id: n.channel.clone(), kem_pub: n.kem_pub.clone(), kem_sig: n.kem_sig.clone() });
+            VoiceTargetMember { user_id: n.user.clone(), sid: n.sid.clone(), kind, remote }
+        }
+
+        fn deliver(&mut self, to: &str, msg: ServerMsg) {
+            let (i, t) = (self.i(to), self.t);
+            let sign_pubs = &self.sign_pubs;
+            let n = &mut self.nodes[i];
+            let out = n.core.on_server(&n.identity, &msg, &|u| sign_pubs.get(u).copied(), t);
+            self.absorb(i, out);
+        }
+
+        /// The channel list as the server shows it to everyone.
+        fn states(&self) -> Vec<VoiceStateInfo> {
+            self.nodes
+                .iter()
+                .map(|n| VoiceStateInfo { user_id: n.user.clone(), channel_id: n.channel.clone(), muted: false, deafened: false, commander: self.commanders.contains(&n.user) })
+                .collect()
+        }
+
+        /// Hands `name` the snapshot view.
+        fn show(&mut self, name: &str) {
+            let (i, t) = (self.i(name), self.t);
+            let voice = self.states();
+            let mut ids: Vec<Id> = self.nodes.iter().map(|n| n.channel.clone()).collect();
+            ids.sort();
+            ids.dedup();
+            let channels: Vec<Channel> = ids.iter().map(|c| self.chan(c)).collect();
+            let n = &mut self.nodes[i];
+            let out = n.core.set_view(&n.identity, &voice, &channels, t);
+            self.absorb(i, out);
+        }
+
+        fn set_list(&mut self, name: &str, slot: u8, channels: &[&str], users: &[&str]) {
+            let (i, t) = (self.i(name), self.t);
+            let n = &mut self.nodes[i];
+            let out = n.core.set_list(&n.identity, slot, channels.iter().map(|s| s.to_string()).collect(), users.iter().map(|s| s.to_string()).collect(), t);
+            self.absorb(i, out);
+        }
+
+        /// The server's answer to a list: the whole target.
+        fn target(&mut self, sender: &str, slot: u8, members: Vec<VoiceTargetMember>) {
+            self.deliver(sender, ServerMsg::VoiceTarget { req: Some(1), slot, members, dropped: vec![] });
+        }
+
+        /// Tells `to` that `from` has it in target `slot`.
+        fn source(&mut self, to: &str, from: &str, slot: u8, kind: WhisperKind, on: bool) {
+            let from = self.member(from, kind, on);
+            self.deliver(to, ServerMsg::VoiceSource { slot, from, on });
+        }
+
+        /// Takes the key messages `from` has produced so far.
+        fn keys(&mut self, from: &str) -> Vec<VoiceKeyOut> {
+            let n = self.n(from);
+            let mut keys = Vec::new();
+            n.controls.retain(|c| match c {
+                ClientMsg::VoiceKeys { keys: k } => {
+                    keys.extend(k.iter().cloned());
+                    false
+                }
+                _ => true,
+            });
+            keys
+        }
+
+        /// Relays them as the server would; returns how many there were.
+        fn relay_keys(&mut self, from: &str) -> usize {
+            let keys = self.keys(from);
+            self.give(from, keys)
+        }
+
+        /// Delivers key messages of `from` taken earlier.
+        fn give(&mut self, from: &str, keys: Vec<VoiceKeyOut>) -> usize {
+            let n = keys.len();
+            for k in keys {
+                if self.nodes.iter().any(|x| x.user == k.to) {
+                    let to = k.to.clone();
+                    self.deliver(&to, ServerMsg::VoiceKey { from: from.into(), slot: k.slot, epoch: k.epoch, kem: k.kem, wrapped: k.wrapped, sig: k.sig });
+                }
+            }
+            n
+        }
+
+        /// One captured frame of `from` for `slot`, delivered to every
+        /// name in `to`; false if the core sent nothing.
+        fn say(&mut self, from: &str, slot: u8, opus: &[u8], to: &[&str]) -> bool {
+            let (i, t) = (self.i(from), self.t);
+            let out = self.nodes[i].core.on_opus_to(slot, opus, t);
+            let idx = self.nodes[i].index;
+            let mut sent = false;
+            for o in &out {
+                let Out::Frame(body) = o else { continue };
+                sent = true;
+                let Some(Body::Frame { target, inner }) = parse_body(body) else { panic!("not a frame body") };
+                assert_eq!(target, slot, "a frame never goes to another slot than the one asked for");
+                let mut ib = Vec::new();
+                encode_inner(&inner, &mut ib);
+                for name in to {
+                    let j = self.i(name);
+                    for b in pack_bundles(std::iter::once((idx, target, ib.as_slice())), MAX_BODY) {
+                        let got = self.nodes[j].core.on_body(&b, t);
+                        self.absorb(j, got);
+                    }
+                }
+            }
+            self.absorb(i, out);
+            sent
+        }
+
+        /// 20 ms ticks for `d`; `from` whispers a frame on `slot` to `to` each tick.
+        fn run(&mut self, d: Duration, speaking: Option<(&str, u8, &[&str])>) {
+            for n in 0..(d.as_millis() / TICK.as_millis()) {
+                self.t += TICK;
+                if let Some((from, slot, to)) = speaking {
+                    self.say(from, slot, format!("f{n}").as_bytes(), to);
+                }
+                for i in 0..self.nodes.len() {
+                    let t = self.t;
+                    let n = &mut self.nodes[i];
+                    let out = n.core.tick(&n.identity, t);
+                    self.absorb(i, out);
+                }
+            }
+        }
+
+        fn heard(&mut self, listener: &str, speaker: &str) -> usize {
+            self.n(listener).plays.iter().filter(|(u, o)| u == speaker && o.is_some()).count()
+        }
+
+        /// The last `Target` event of `slot`: (user, kind, held).
+        fn target_of(&mut self, name: &str, slot: u8) -> Vec<(Id, WhisperKind, Option<String>)> {
+            self.n(name)
+                .events
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    VoiceEvent::Target { slot: s, recipients, .. } if *s == slot => Some(recipients.iter().map(|r| (r.user_id.clone(), r.kind, r.held.clone())).collect()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no Target event for slot {slot}"))
+        }
+
+        fn whisper_events(&mut self, name: &str) -> Vec<(Id, WhisperKind, bool)> {
+            self.n(name).events.iter().filter_map(|e| if let VoiceEvent::Whisper { user_id, kind, on } = e { Some((user_id.clone(), *kind, *on)) } else { None }).collect()
+        }
+
+        /// `a` whispers directly to `b` on `slot`: list, view, target,
+        /// source and keys, as an honest server would arrange it.
+        fn direct(&mut self, a: &str, b: &str, slot: u8) {
+            self.set_list(a, slot, &[], &[b]);
+            self.show(a);
+            self.show(b);
+            let m = self.member(b, Direct, true);
+            self.target(a, slot, vec![m]);
+            self.source(b, a, slot, Direct, true);
+            self.relay_keys(a);
+        }
+    }
+
+    fn released(user: &str, kind: WhisperKind) -> (Id, WhisperKind, Option<String>) {
+        (user.into(), kind, None)
+    }
+
+    fn held(user: &str, kind: WhisperKind, why: &str) -> (Id, WhisperKind, Option<String>) {
+        (user.into(), kind, Some(why.into()))
+    }
+
+    #[test]
+    fn list_is_announced_after_join_and_again_after_rejoin() {
+        let identity = Identity::generate();
+        let t = Instant::now();
+        let ch = Channel { id: CH.into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e: false };
+        let lists = |out: &[Out]| -> Vec<(u8, Vec<Id>, Vec<Id>)> {
+            out.iter().filter_map(|o| if let Out::Control(ClientMsg::VoiceTargetSet { slot, channels, users }) = o { Some((*slot, channels.clone(), users.clone())) } else { None }).collect()
+        };
+        for _session in 0..2 {
+            // A rejoin is a new core that is given the same lists.
+            let (mut core, join) = VoiceCore::start(&identity, "me".into(), &ch, t);
+            let ClientMsg::VoiceJoin { sid, .. } = join else { panic!() };
+            // Before the join is answered nothing is sent.
+            assert!(core.set_list(&identity, 2, vec!["h".into()], vec![], t).is_empty());
+            assert!(core.set_list(&identity, 1, vec![], vec!["b".into()], t).is_empty());
+            assert!(core.set_list(&identity, 0, vec![], vec!["b".into()], t).is_empty(), "slot 0 is no list");
+            assert!(core.set_list(&identity, 9, vec![], vec!["b".into()], t).is_empty(), "nor is the circle");
+            let session = VoiceSession { sid, key_c2s: String::new(), key_s2c: String::new(), udp_port: 0, index: 1 };
+            let secret = VoiceSecretInfo { epoch: epoch(1, 0), secret: B64.encode([3u8; 32]) };
+            let out = core.on_joined(&identity, &session, &[], Some(&secret), &|_| None, t);
+            assert!(matches!(out[0], Out::Event(VoiceEvent::Joined { .. })), "the part-2 outputs come first");
+            assert_eq!(lists(&out), vec![(1, vec![], vec!["b".to_string()]), (2, vec!["h".to_string()], vec![])]);
+            // Once joined a change goes out at once; an empty one deletes.
+            assert_eq!(lists(&core.set_list(&identity, 1, vec![], vec!["c".into()], t)), vec![(1, vec![], vec!["c".to_string()])]);
+            assert_eq!(lists(&core.set_list(&identity, 2, vec![], vec![], t)), vec![(2, vec![], vec![])]);
+        }
+    }
+
+    #[test]
+    fn keys_go_out_before_the_first_frame() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2")]);
+        w.set_list("a", 1, &[], &["b"]);
+        w.show("a");
+        let m = w.member("b", Direct, true);
+        w.target("a", 1, vec![m]);
+        assert_eq!(w.target_of("a", 1), vec![released("b", Direct)]);
+        let keys = w.keys("a");
+        assert_eq!(keys.len(), 1, "distributed with the target, not at the first key press");
+        assert_eq!((keys[0].to.as_str(), keys[0].slot), ("b", 1));
+        assert!(keys[0].kem.is_some());
+        assert!(w.n("a").frames.is_empty());
+    }
+
+    #[test]
+    fn whisper_plays_and_is_reported_with_its_kind() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2"), ("c", "h2")]);
+        w.direct("a", "b", 1);
+        assert!(w.say("a", 1, b"eins", &["b", "c"]));
+        w.run(ms(200), Some(("a", 1, &["b", "c"])));
+        assert!(w.heard("b", "a") >= 5);
+        assert_eq!(w.whisper_events("b"), vec![("a".to_string(), Direct, true)], "reported once");
+        // Someone the frames are delivered to without being a recipient hears nothing.
+        assert_eq!(w.heard("c", "a"), 0);
+        assert!(w.whisper_events("c").is_empty());
+        // Silence ends the display after the hold.
+        w.run(WHISPER_HOLD + ms(60), None);
+        assert_eq!(w.whisper_events("b"), vec![("a".to_string(), Direct, true), ("a".to_string(), Direct, false)]);
+        // The source goes: nothing more is played.
+        w.source("b", "a", 1, Direct, false);
+        let before = w.heard("b", "a");
+        w.run(ms(100), Some(("a", 1, &["b"])));
+        assert_eq!(w.heard("b", "a"), before);
+    }
+
+    #[test]
+    fn whisper_does_not_touch_slot_0_speaking() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2")]);
+        w.direct("a", "b", 1);
+        w.run(ms(300), Some(("a", 1, &["b"])));
+        assert!(w.heard("b", "a") > 0);
+        let n = w.n("b");
+        assert!(!n.events.iter().any(|e| matches!(e, VoiceEvent::Speaking { .. } | VoiceEvent::Peer { .. } | VoiceEvent::KeyMissing { .. })), "{:?}", n.events);
+        assert_eq!(n.bitrates, 0, "the bitrate ladder counts channel speakers only");
+        // The sender's own channel got nothing, and its channel key still works.
+        assert!(w.n("a").frames.iter().all(|f| matches!(parse_body(f), Some(Body::Frame { target: 1, .. }))));
+        assert!(w.say("a", 0, b"kanal", &[]));
+        assert!(matches!(parse_body(w.n("a").frames.last().unwrap()), Some(Body::Frame { target: 0, inner }) if !inner.e2e));
+    }
+
+    #[test]
+    fn nothing_is_sealed_for_an_empty_target() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2")]);
+        // The channel has a key (the server's secret); no whisper slot may fall back to it.
+        assert!(w.say("a", 0, b"kanal", &[]));
+        let sent = w.n("a").frames.len();
+        // No list at all, a slot that does not exist.
+        for slot in [1, 5, 9, 10, 200] {
+            assert!(!w.say("a", slot, b"x", &["b"]), "slot {slot}");
+        }
+        // A list whose target is empty.
+        w.set_list("a", 1, &[], &["b"]);
+        w.show("a");
+        w.target("a", 1, vec![]);
+        assert!(!w.say("a", 1, b"x", &["b"]));
+        // A target whose only recipient is held back.
+        w.set_list("a", 2, &[], &["c"]);
+        let m = w.member("b", Direct, true);
+        w.target("a", 2, vec![m]);
+        assert_eq!(w.target_of("a", 2), vec![held("b", Direct, HELD_NOT_LISTED)]);
+        assert!(!w.say("a", 2, b"x", &["b"]));
+        // A target that lost its recipient.
+        let m = w.member("b", Direct, true);
+        w.target("a", 1, vec![m.clone()]);
+        assert!(w.say("a", 1, b"x", &["b"]));
+        w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 1, member: m, on: false });
+        assert!(w.target_of("a", 1).is_empty());
+        assert!(!w.say("a", 1, b"x", &["b"]));
+        // A deleted list.
+        let m = w.member("b", Direct, true);
+        w.target("a", 1, vec![m]);
+        w.set_list("a", 1, &[], &[]);
+        assert!(!w.say("a", 1, b"x", &["b"]), "cut off before the server answers");
+        assert_eq!(w.n("a").frames.len(), sent + 1, "exactly the one whisper frame, and none of it into the channel");
+    }
+
+    #[test]
+    fn an_injected_recipient_shows_in_the_target_event() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2"), ("x", "h3")]);
+        w.set_list("a", 1, &[], &["b"]);
+        w.show("a");
+        // The server answers with one recipient more than the list explains.
+        let members = vec![w.member("b", Direct, true), w.member("x", Direct, true)];
+        w.target("a", 1, members);
+        assert_eq!(w.target_of("a", 1), vec![released("b", Direct), held("x", Direct, HELD_NOT_LISTED)]);
+        // Shown, but not keyed: no key message exists for it.
+        let keys = w.keys("a");
+        assert!(keys.iter().all(|k| k.to == "b"), "{:?}", keys.iter().map(|k| &k.to).collect::<Vec<_>>());
+        // The server names it again, and as part of an announcement: still held.
+        let again = w.member("x", Direct, true);
+        w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 1, member: again, on: true });
+        let as_announce = w.member("x", Announce, false);
+        w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 1, member: as_announce, on: true });
+        assert_eq!(w.target_of("a", 1), vec![released("b", Direct), held("x", Announce, HELD_NOT_IN_CHANNEL)]);
+        assert!(w.keys("a").is_empty());
+        // Even told that A is its source, and handed every frame, it hears nothing.
+        w.source("x", "a", 1, Direct, true);
+        w.source("b", "a", 1, Direct, true);
+        w.give("a", keys);
+        w.run(ms(200), Some(("a", 1, &["b", "x"])));
+        assert_eq!(w.heard("x", "a"), 0);
+        assert!(w.heard("b", "a") > 0);
+        // Key requests of the held one are not answered either.
+        w.deliver("a", ServerMsg::VoiceKeyRequested { by: "x".into(), slot: 1 });
+        assert!(w.keys("a").is_empty());
+    }
+
+    #[test]
+    fn a_person_list_keys_only_the_chosen() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2"), ("c", "h2"), ("d", "h2")]);
+        w.set_list("a", 1, &[], &["b", "c"]);
+        w.show("a");
+        // The server claims the whole channel is in the target.
+        let members = vec![w.member("b", Direct, true), w.member("c", Announce, true), w.member("d", Announce, true)];
+        w.target("a", 1, members);
+        assert_eq!(w.target_of("a", 1), vec![released("b", Direct), held("c", Announce, HELD_NOT_IN_CHANNEL), held("d", Announce, HELD_NOT_IN_CHANNEL)]);
+        let to: Vec<Id> = w.keys("a").into_iter().map(|k| k.to).collect();
+        assert_eq!(to, vec!["b".to_string()], "a list of persons reaches the persons it names, as persons");
+    }
+
+    #[test]
+    fn held_back_recipient_is_released_when_it_becomes_explainable() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2"), ("x", "h3")]);
+        w.set_list("a", 1, &["h2"], &[]);
+        w.show("a");
+        let members = vec![w.member("b", Announce, true), w.member("x", Announce, true)];
+        w.target("a", 1, members);
+        assert_eq!(w.target_of("a", 1), vec![released("b", Announce), held("x", Announce, HELD_NOT_IN_CHANNEL)]);
+        assert!(w.keys("a").iter().all(|k| k.to == "b"));
+        // The channel list now shows X in the listed channel.
+        let st = VoiceStateInfo { user_id: "x".into(), channel_id: "h2".into(), muted: false, deafened: false, commander: false };
+        w.deliver("a", ServerMsg::VoiceState { user_id: "x".into(), state: Some(st) });
+        assert_eq!(w.target_of("a", 1), vec![released("b", Announce), released("x", Announce)]);
+        let keys = w.keys("a");
+        assert!(keys.iter().any(|k| k.to == "x"), "released: now it gets the key");
+        // The user changes the list: who it no longer explains is cut off at once.
+        w.set_list("a", 1, &[], &["b"]);
+        assert_eq!(w.target_of("a", 1), vec![held("b", Announce, HELD_NOT_IN_CHANNEL), held("x", Announce, HELD_NOT_IN_CHANNEL)]);
+        assert!(!w.say("a", 1, b"x", &["b", "x"]));
+        // The channel list shows B leaving the channel while it is listed again.
+        w.set_list("a", 1, &["h2"], &[]);
+        assert_eq!(w.target_of("a", 1), vec![released("b", Announce), released("x", Announce)]);
+        w.deliver("a", ServerMsg::VoiceState { user_id: "b".into(), state: None });
+        assert_eq!(w.target_of("a", 1), vec![held("b", Announce, HELD_NOT_IN_CHANNEL), released("x", Announce)]);
+    }
+
+    #[test]
+    fn nobody_is_keyed_before_the_snapshot() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2"), ("c", "h2")]);
+        w.set_list("a", 1, &["h2"], &["b"]);
+        // The target arrives before the channel list (a reconnect).
+        let members = vec![w.member("b", Direct, true), w.member("c", Announce, true)];
+        w.target("a", 1, members);
+        assert_eq!(w.target_of("a", 1), vec![held("b", Direct, HELD_NO_VIEW), held("c", Announce, HELD_NO_VIEW)]);
+        assert!(w.keys("a").is_empty());
+        assert!(!w.say("a", 1, b"x", &["b", "c"]));
+        w.show("a");
+        assert_eq!(w.target_of("a", 1), vec![released("b", Direct), released("c", Announce)]);
+        assert_eq!(w.keys("a").len(), 2);
+        assert!(w.say("a", 1, b"x", &[]));
+    }
+
+    #[test]
+    fn kind_change_needs_a_matching_key() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2")]);
+        w.set_list("a", 1, &["h2"], &["b"]);
+        w.show("a");
+        w.show("b");
+        let m = w.member("b", Direct, true);
+        w.target("a", 1, vec![m]);
+        w.source("b", "a", 1, Direct, true);
+        w.relay_keys("a");
+        w.run(ms(100), Some(("a", 1, &["b"])));
+        let direct = w.heard("b", "a");
+        assert!(direct > 0);
+        // The server now says: announcement (same sessions). B hears of it first.
+        w.source("b", "a", 1, Announce, true);
+        w.run(ms(100), Some(("a", 1, &["b"])));
+        assert_eq!(w.heard("b", "a"), direct, "nothing opens under the key signed for the other kind");
+        // A hears of it and re-keys the slot for the new kind.
+        let m = w.member("b", Announce, false);
+        w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 1, member: m, on: true });
+        assert_eq!(w.target_of("a", 1), vec![released("b", Announce)]);
+        assert_eq!(w.relay_keys("a"), 1);
+        w.run(ms(700), Some(("a", 1, &["b"])));
+        assert!(w.heard("b", "a") > direct, "audio resumes without anyone doing anything");
+        assert!(w.whisper_events("b").contains(&("a".to_string(), Announce, true)));
+        // The gap was far below three seconds: nothing was reported missing.
+        assert!(!w.n("b").events.iter().any(|e| matches!(e, VoiceEvent::WhisperKeyMissing { .. })));
+    }
+
+    #[test]
+    fn leaves_are_bundled_into_one_rotation() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2"), ("c", "h2"), ("d", "h2")]);
+        w.set_list("a", 1, &[], &["b", "c", "d"]);
+        w.show("a");
+        let members = vec![w.member("b", Direct, true), w.member("c", Direct, true), w.member("d", Direct, true)];
+        w.target("a", 1, members);
+        for n in ["b", "c", "d"] {
+            w.show(n);
+            w.source(n, "a", 1, Direct, true);
+        }
+        let first = w.keys("a");
+        let first_epoch = first[0].epoch;
+        for k in first {
+            let to = k.to.clone();
+            w.deliver(&to, ServerMsg::VoiceKey { from: "a".into(), slot: 1, epoch: k.epoch, kem: k.kem, wrapped: k.wrapped, sig: k.sig });
+        }
+        w.run(ms(100), Some(("a", 1, &["b", "c", "d"])));
+        // B and C leave the target one second apart. They are not told
+        // (the worst case): they keep their keys.
+        let gone_b = w.member("b", Direct, false);
+        w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 1, member: gone_b, on: false });
+        w.run(Duration::from_secs(1), None);
+        let gone_c = w.member("c", Direct, false);
+        w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 1, member: gone_c, on: false });
+        assert_eq!(w.target_of("a", 1), vec![released("d", Direct)]);
+        // Until the debounce ends nothing is re-keyed.
+        w.run(WHISPER_REKEY_AFTER_LEAVE - Duration::from_secs(1) - ms(100), None);
+        assert!(w.keys("a").is_empty());
+        w.run(ms(200), None);
+        let rotated = w.keys("a");
+        assert_eq!(rotated.len(), 1, "one rotation for both leaves");
+        assert_eq!(rotated[0].to, "d");
+        assert!(gen_of(rotated[0].epoch) > gen_of(first_epoch));
+        let k = rotated[0].clone();
+        w.deliver("d", ServerMsg::VoiceKey { from: "a".into(), slot: 1, epoch: k.epoch, kem: k.kem, wrapped: k.wrapped, sig: k.sig });
+        // Once the new key is in use, those who left open nothing even if
+        // the server keeps handing them the frames.
+        w.run(ms(700), Some(("a", 1, &["d"])));
+        let (b, c, d) = (w.heard("b", "a"), w.heard("c", "a"), w.heard("d", "a"));
+        w.run(ms(300), Some(("a", 1, &["b", "c", "d"])));
+        assert_eq!((w.heard("b", "a"), w.heard("c", "a")), (b, c));
+        assert!(w.heard("d", "a") > d);
+        w.run(Duration::from_secs(6), None);
+        assert!(w.keys("a").is_empty(), "and no second rotation follows");
+    }
+
+    #[test]
+    fn missing_whisper_key_is_requested_with_its_slot_and_reported() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2")]);
+        w.set_list("a", 3, &[], &["b"]);
+        w.show("a");
+        w.show("b");
+        let m = w.member("b", Direct, true);
+        w.target("a", 3, vec![m]);
+        w.source("b", "a", 3, Direct, true);
+        // The key message is lost.
+        assert_eq!(w.keys("a").len(), 1);
+        w.run(KEY_REQUEST_AFTER - ms(200), Some(("a", 3, &["b"])));
+        assert!(!w.n("b").events.iter().any(|e| matches!(e, VoiceEvent::WhisperKeyMissing { .. })), "not before three seconds");
+        w.run(ms(400), Some(("a", 3, &["b"])));
+        let request = ClientMsg::VoiceKeyRequest { from: "a".into(), slot: 3 };
+        assert_eq!(w.n("b").controls.iter().filter(|c| **c == request).count(), 1);
+        assert!(w.n("b").events.contains(&VoiceEvent::WhisperKeyMissing { user_id: "a".into(), kind: Direct, missing: true }));
+        assert_eq!(w.heard("b", "a"), 0);
+        // The sender answers with the key and the key exchange again.
+        w.deliver("a", ServerMsg::VoiceKeyRequested { by: "b".into(), slot: 3 });
+        let answer = w.keys("a");
+        assert!(!answer.is_empty() && answer.iter().all(|k| k.slot == 3 && k.kem.is_some()));
+        // A second request right away costs nothing more.
+        w.deliver("a", ServerMsg::VoiceKeyRequested { by: "b".into(), slot: 3 });
+        assert!(w.keys("a").is_empty());
+        for k in answer {
+            w.deliver("b", ServerMsg::VoiceKey { from: "a".into(), slot: 3, epoch: k.epoch, kem: k.kem, wrapped: k.wrapped, sig: k.sig });
+        }
+        w.run(ms(200), Some(("a", 3, &["b"])));
+        assert!(w.heard("b", "a") > 0);
+        assert!(w.n("b").events.contains(&VoiceEvent::WhisperKeyMissing { user_id: "a".into(), kind: Direct, missing: false }));
+        // A request of someone who is no recipient is not answered.
+        w.deliver("a", ServerMsg::VoiceKeyRequested { by: "c".into(), slot: 3 });
+        w.deliver("a", ServerMsg::VoiceKeyRequested { by: "b".into(), slot: 4 });
+        assert!(w.keys("a").is_empty());
+    }
+
+    #[test]
+    fn command_whisper_from_a_non_commander_is_not_played() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2"), ("o", "h9")]);
+        w.categories.insert("h9".into(), "other".into());
+        w.commanders = vec!["a".into(), "b".into(), "o".into()];
+        w.show("a");
+        w.show("b");
+        // The circle arrives whole; a commander of another category is not explained.
+        let circle = vec![w.member("b", Command, true), w.member("o", Command, true)];
+        w.deliver("a", ServerMsg::VoiceTarget { req: None, slot: 9, members: circle, dropped: vec![] });
+        assert_eq!(w.target_of("a", 9), vec![released("b", Command), held("o", Command, HELD_NOT_COMMANDER)]);
+        w.source("b", "a", 9, Command, true);
+        w.relay_keys("a");
+        w.run(ms(100), Some(("a", 9, &["b"])));
+        let heard = w.heard("b", "a");
+        assert!(heard > 0);
+        assert!(w.whisper_events("b").contains(&("a".to_string(), Command, true)));
+        // B's channel list says A is no commander any more.
+        let plain = VoiceStateInfo { user_id: "a".into(), channel_id: "h1".into(), muted: false, deafened: false, commander: false };
+        w.deliver("b", ServerMsg::VoiceState { user_id: "a".into(), state: Some(plain) });
+        w.run(ms(200), Some(("a", 9, &["b"])));
+        assert_eq!(w.heard("b", "a"), heard, "dropped: not a commander of my category");
+        // And A's own list says B is none: B is held back, the circle is empty for A.
+        let plain = VoiceStateInfo { user_id: "b".into(), channel_id: "h2".into(), muted: false, deafened: false, commander: false };
+        w.deliver("a", ServerMsg::VoiceState { user_id: "b".into(), state: Some(plain) });
+        assert_eq!(w.target_of("a", 9), vec![held("b", Command, HELD_NOT_COMMANDER), held("o", Command, HELD_NOT_COMMANDER)]);
+        assert!(!w.say("a", 9, b"x", &["b"]));
+        // A list kind has no place in the circle, nor the circle's kind in a list.
+        let wrong = w.member("b", Direct, false);
+        w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 9, member: wrong, on: true });
+        assert_eq!(w.target_of("a", 9)[0], held("b", Direct, HELD_WRONG_KIND));
+    }
+
+    #[test]
+    fn blocked_direct_whisper_is_dropped_even_if_delivered() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2")]);
+        w.n("b").core.set_blocked("a", true);
+        w.set_list("a", 1, &[], &["b"]);
+        w.set_list("a", 2, &["h2"], &[]);
+        w.show("a");
+        w.show("b");
+        // A server that ignores the block delivers everything.
+        let m = w.member("b", Direct, true);
+        w.target("a", 1, vec![m]);
+        let m = w.member("b", Announce, false);
+        w.target("a", 2, vec![m]);
+        w.source("b", "a", 1, Direct, true);
+        w.source("b", "a", 2, Announce, true);
+        assert_eq!(w.relay_keys("a"), 2);
+        w.run(Duration::from_secs(4), Some(("a", 1, &["b"])));
+        assert_eq!(w.heard("b", "a"), 0);
+        assert!(w.whisper_events("b").is_empty());
+        let n = w.n("b");
+        assert!(!n.controls.iter().any(|c| matches!(c, ClientMsg::VoiceKeyRequest { .. })), "no key is asked for either");
+        assert!(!n.events.iter().any(|e| matches!(e, VoiceEvent::WhisperKeyMissing { .. })));
+        // An announcement of the same member is not a direct whisper.
+        w.run(ms(100), Some(("a", 2, &["b"])));
+        assert!(w.heard("b", "a") > 0);
+        assert_eq!(w.whisper_events("b"), vec![("a".to_string(), Announce, true)]);
+        // The server's own `WhisperBlock` answer sets the same switch.
+        w.deliver("b", ServerMsg::WhisperBlock { req: 1, user_id: "a".into(), on: false });
+        w.deliver("b", ServerMsg::WhisperBlock { req: 2, user_id: "a".into(), on: true });
+        let before = w.heard("b", "a");
+        w.run(ms(100), Some(("a", 1, &["b"])));
+        assert_eq!(w.heard("b", "a"), before);
+    }
+
+    #[test]
+    fn unknown_sid_without_remote_is_ignored() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2")]);
+        w.set_list("a", 1, &[], &["b"]);
+        w.show("a");
+        w.show("b");
+        // A recipient named without its keys, never seen before: unusable.
+        let m = w.member("b", Direct, false);
+        w.target("a", 1, vec![m]);
+        assert_eq!(w.target_of("a", 1), vec![held("b", Direct, HELD_UNUSABLE)]);
+        assert!(w.keys("a").is_empty());
+        // A source named the same way is no source.
+        let from = w.member("a", Direct, false);
+        w.deliver("b", ServerMsg::VoiceSource { slot: 1, from, on: true });
+        // With the keys it works, and a later mention by sid alone is enough.
+        let m = w.member("b", Direct, true);
+        w.target("a", 1, vec![m]);
+        assert_eq!(w.relay_keys("a"), 1);
+        w.run(ms(100), Some(("a", 1, &["b"])));
+        assert_eq!(w.heard("b", "a"), 0, "B never accepted A as a source");
+        w.source("b", "a", 1, Direct, true);
+        let m = w.member("b", Direct, false);
+        w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 1, member: m, on: true });
+        assert_eq!(w.target_of("a", 1), vec![released("b", Direct)]);
+        // A known sid under another user's name is refused.
+        let mut liar = w.member("b", Direct, false);
+        liar.user_id = "c".into();
+        w.deliver("a", ServerMsg::VoiceTargetPeer { slot: 1, member: liar, on: true });
+        assert!(w.target_of("a", 1).contains(&held("c", Direct, HELD_UNUSABLE)));
+    }
+
+    #[test]
+    fn remote_with_a_bad_kem_signature_is_refused() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2")]);
+        w.set_list("a", 1, &[], &["b"]);
+        w.show("a");
+        w.show("b");
+        // A bent signature.
+        let mut m = w.member("b", Direct, true);
+        let mut sig = B64.decode(&m.remote.as_ref().unwrap().kem_sig).unwrap();
+        sig[0] ^= 1;
+        m.remote.as_mut().unwrap().kem_sig = B64.encode(sig);
+        w.target("a", 1, vec![m]);
+        assert_eq!(w.target_of("a", 1), vec![held("b", Direct, HELD_UNUSABLE)]);
+        // The server's own KEM key in place of B's.
+        let mut m = w.member("b", Direct, true);
+        m.remote.as_mut().unwrap().kem_pub = B64.encode(SessionKem::generate().public());
+        w.target("a", 1, vec![m]);
+        assert_eq!(w.target_of("a", 1), vec![held("b", Direct, HELD_UNUSABLE)]);
+        // A true key, but claimed for another channel than it was signed for.
+        let mut m = w.member("b", Direct, true);
+        m.remote.as_mut().unwrap().channel_id = "h1".into();
+        w.target("a", 1, vec![m]);
+        assert_eq!(w.target_of("a", 1), vec![held("b", Direct, HELD_UNUSABLE)]);
+        assert!(w.keys("a").is_empty(), "no key ever went to a session that did not verify");
+        // The same as a source: not accepted, nothing plays.
+        let mut from = w.member("a", Direct, true);
+        from.remote.as_mut().unwrap().kem_pub = B64.encode(SessionKem::generate().public());
+        w.deliver("b", ServerMsg::VoiceSource { slot: 1, from, on: true });
+        let m = w.member("b", Direct, true);
+        w.target("a", 1, vec![m]);
+        w.relay_keys("a");
+        w.run(ms(100), Some(("a", 1, &["b"])));
+        assert_eq!(w.heard("b", "a"), 0);
+        // A member the connection has no identity key for cannot be verified at all.
+        w.sign_pubs.remove("b");
+        let mut w2 = W::new(&[("a", "h1")]);
+        w2.set_list("a", 1, &[], &["b"]);
+        w2.show("a");
+        let m = w.member("b", Direct, true);
+        w2.target("a", 1, vec![m]);
+        assert_eq!(w2.target_of("a", 1), vec![held("b", Direct, HELD_UNUSABLE)]);
+    }
+
+    #[test]
+    fn a_channel_peer_that_leaves_is_no_recipient_and_no_source() {
+        // Two members in one end-to-end channel whisper to each other on a slot.
+        let mut net = Net::with(true, &["a", "b"]);
+        let (ia, ib) = (net.i("a"), net.i("b"));
+        let t = net.t;
+        let voice: Vec<VoiceStateInfo> = ["a", "b"].iter().map(|u| VoiceStateInfo { user_id: u.to_string(), channel_id: CH.into(), muted: false, deafened: false, commander: false }).collect();
+        let b_member = VoiceTargetMember { user_id: "b".into(), sid: net.nodes[ib].info.sid.clone(), kind: Direct, remote: None };
+        let a = &mut net.nodes[ia];
+        let _ = a.core.set_list(&a.identity, 1, vec![], vec!["b".into()], t);
+        let _ = a.core.set_view(&a.identity, &voice, &[channel(true)], t);
+        let sign_pubs = net.sign_pubs.clone();
+        let out = a.core.on_server(&a.identity, &ServerMsg::VoiceTarget { req: Some(1), slot: 1, members: vec![b_member], dropped: vec![] }, &|u| sign_pubs.get(u).copied(), t);
+        // A channel peer is known by its sid: no remote needed, and the
+        // pair key of the channel is reused (no key exchange in the message
+        // beyond the cached ciphertext).
+        let target = out.iter().find_map(|o| if let Out::Event(VoiceEvent::Target { recipients, .. }) = o { Some(recipients.clone()) } else { None }).unwrap();
+        assert_eq!(target, vec![TargetRecipient { user_id: "b".into(), kind: Direct, held: None }]);
+        assert!(out.iter().any(|o| matches!(o, Out::Control(ClientMsg::VoiceKeys { keys }) if keys.iter().all(|k| k.to == "b" && k.slot == 1))));
+        assert!(!a.core.on_opus_to(1, b"x", t).is_empty());
+        // B leaves the channel: the whisper target is empty at once.
+        let out = a.core.on_server(&a.identity, &ServerMsg::VoicePeerLeft { user_id: "b".into() }, &|u| sign_pubs.get(u).copied(), t);
+        assert!(out.iter().any(|o| matches!(o, Out::Event(VoiceEvent::Target { slot: 1, recipients, .. }) if recipients.is_empty())), "{out:?}");
+        assert!(a.core.on_opus_to(1, b"x", t).is_empty());
     }
 }

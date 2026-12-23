@@ -31,7 +31,6 @@
 //!   announced source.
 
 #![allow(clippy::result_unit_err)] // `Result<(), ()>` is the interface the callers were specified against.
-#![cfg_attr(not(test), allow(dead_code))] // The whisper side is driven by `VoiceCore` from Task 9 on; remove then.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -721,6 +720,7 @@ impl KeyRing {
     }
 
     /// Whether a session of this user is known (channel peer or remote).
+    #[cfg(test)]
     pub fn knows(&self, user_id: &str) -> bool {
         self.peers.contains_key(user_id)
     }
