@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use singularity_client::conn::ConnectError;
 use singularity_client::keystore::MemKeystore;
-use singularity_client::manager::{ConnState, Manager, ServerView, SgError};
+use singularity_client::manager::{ClientEvent, ConnState, Manager, ServerView, SgError, WhisperList};
+use singularity_client::voice::{VoiceEvent, VoiceIo};
 use singularity_protocol::{ChannelKind, ClientMsg, ServerMsg, Snapshot};
 
 const USAGE: &str = "\
@@ -31,6 +32,25 @@ commands:
   snapshot        print the snapshot of the single server in the vault
   leave           leave the single server in the vault (removes this member on the
                   server and the vault entry); prints {\"left\":\"<server_id>\"}
+  voice           --channel <voice channel name> --secs <S>
+                  [--send channel | direct:<name>[,<name>…] | announce:<channel>[,…] | circle]
+                  [--send-after <s>] [--commander true] [--appoint <name>[,<name>…]]
+                  [--block <name>] [--unblock <name>]
+                  a headless member in a voice channel for S seconds, with the
+                  real voice core but no audio device. --send transmits a frame
+                  every 20 ms from --send-after (default 4) to one second
+                  before the end: into the channel, to a whisper list of
+                  persons or of channels (slot 1), or to the command circle.
+                  --commander takes the commander status of the channel,
+                  --appoint makes other members (already in voice) commanders,
+                  --block / --unblock sets my block of that member's direct
+                  whisper. Members and channels named here are waited for up
+                  to 15 s. Prints {name,channel,udp,sent,heard,whispers,
+                  key_missing,targets,commander,left}: heard = frames played
+                  per speaker name, whispers = who whispered to me and how,
+                  targets = per slot everyone my whisper reached at some
+                  point of the run (released) and everyone who was held
+                  back (with the reason)
   status          print {server_id,server_name,conn,members,categories,channels,
                   has_owner,saved,channel_e2e,voice}; exit 0 only when the server
                   is Online (channel_e2e: [{name,e2e}] per voice channel; voice:
@@ -87,6 +107,7 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "create-category" => &["name"],
         "create-channel" => &["category", "kind", "name"],
         "set-e2e" => &["channel", "on"],
+        "voice" => &["channel", "secs", "send", "send-after", "commander", "appoint", "block", "unblock"],
         "snapshot" | "status" | "leave" => &[],
         _ => return None,
     })
@@ -173,9 +194,228 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<(), Failure> {
     Ok(())
 }
 
+/// What `voice --send` transmits to.
+enum SendTo {
+    Channel,
+    Direct(Vec<String>),
+    Announce(Vec<String>),
+    Circle,
+}
+
+fn parse_send(v: &str) -> Result<SendTo, Failure> {
+    let names = |s: &str| -> Vec<String> { s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect() };
+    match v.split_once(':') {
+        None if v == "channel" => Ok(SendTo::Channel),
+        None if v == "circle" => Ok(SendTo::Circle),
+        Some(("direct", rest)) if !names(rest).is_empty() => Ok(SendTo::Direct(names(rest))),
+        Some(("announce", rest)) if !names(rest).is_empty() => Ok(SendTo::Announce(names(rest))),
+        _ => usage(format!("--send must be channel, direct:<names>, announce:<channels> or circle, not {v:?}")),
+    }
+}
+
+const NAME_WAIT: Duration = Duration::from_secs(15);
+/// The whisper list `voice --send direct:/announce:` uses.
+const SMOKE_SLOT: u8 = 1;
+const CIRCLE_SLOT: u8 = 9;
+
+async fn member_id(m: &Manager, name: &str) -> Result<String, Failure> {
+    let v = wait_view(m, NAME_WAIT, &format!("member {name:?}"), |v| v.snapshot.as_ref().is_some_and(|s| s.members.iter().any(|x| x.name == name))).await?;
+    Ok(snap(&v).members.iter().find(|x| x.name == name).map(|x| x.user_id.clone()).unwrap_or_default())
+}
+
+async fn voice_channel_id(m: &Manager, name: &str) -> Result<String, Failure> {
+    let is = |s: &Snapshot| s.channels.iter().any(|c| c.kind == ChannelKind::Voice && c.name == name);
+    let v = wait_view(m, NAME_WAIT, &format!("voice channel {name:?}"), |v| v.snapshot.as_ref().is_some_and(is)).await?;
+    Ok(snap(&v).channels.iter().find(|c| c.kind == ChannelKind::Voice && c.name == name).map(|c| c.id.clone()).unwrap_or_default())
+}
+
+fn server_err(e: SgError) -> Failure {
+    match e {
+        SgError::Server { code, text } => Failure::Run(format!("server refused: {code} ({text})")),
+        e => e.into(),
+    }
+}
+
+/// `voice`: a headless member in a voice channel. Everything goes through
+/// the `Manager`, as in the app; only the audio device is missing.
+async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<ClientEvent>, sid: &str, args: &Args) -> Result<(), Failure> {
+    let channel = args.need("channel")?.to_string();
+    let secs: u64 = args.need("secs")?.parse().ok().filter(|s| (2..=600).contains(s)).ok_or_else(|| Failure::Usage("--secs must be 2..=600".into()))?;
+    let send_after: u64 = match args.opt("send-after") {
+        None => 4,
+        Some(v) => v.parse().map_err(|_| Failure::Usage("--send-after must be a number of seconds".into()))?,
+    };
+    let send = args.opt("send").map(parse_send).transpose()?;
+    let commander = match args.opt("commander") {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(other) => return usage(format!("--commander must be true or false, not {other:?}")),
+    };
+    let me = m.state().first().map(|v| v.user_id.clone()).unwrap_or_default();
+    let name_of = |m: &Manager, id: &str| -> String {
+        m.state().first().and_then(|v| v.snapshot.as_ref().and_then(|s| s.members.iter().find(|x| x.user_id == id).map(|x| x.name.clone()))).unwrap_or_else(|| id.to_string())
+    };
+
+    for (opt, on) in [("block", true), ("unblock", false)] {
+        if let Some(name) = args.opt(opt) {
+            let id = member_id(m, name).await?;
+            m.whisper_block(sid, &id, on).await.map_err(server_err)?;
+        }
+    }
+
+    let channel_id = voice_channel_id(m, &channel).await?;
+    let (opus_tx, opus_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (play_tx, mut played) = tokio::sync::mpsc::unbounded_channel();
+    let io = VoiceIo { opus_rx, play_tx, bitrate: Arc::new(std::sync::atomic::AtomicU32::new(0)) };
+    m.voice_join(sid, &channel_id, io).await.map_err(server_err)?;
+
+    if commander {
+        m.voice_commander(sid, &me, true).await.map_err(server_err)?;
+    }
+    if let Some(names) = args.opt("appoint") {
+        for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            let id = member_id(m, name).await?;
+            // The server appoints only someone who is in voice.
+            wait_view(m, NAME_WAIT, &format!("{name:?} to be in voice"), |v| v.snapshot.as_ref().is_some_and(|s| s.voice.iter().any(|x| x.user_id == id))).await?;
+            m.voice_commander(sid, &id, true).await.map_err(server_err)?;
+        }
+    }
+    let slot = match &send {
+        None => None,
+        Some(SendTo::Channel) => Some(0u8),
+        Some(SendTo::Circle) => Some(CIRCLE_SLOT),
+        Some(SendTo::Direct(names)) => {
+            let mut users = Vec::new();
+            for n in names {
+                users.push(member_id(m, n).await?);
+            }
+            m.voice_set_lists(sid, vec![WhisperList { slot: SMOKE_SLOT, channels: vec![], users }]).await.map_err(server_err)?;
+            Some(SMOKE_SLOT)
+        }
+        Some(SendTo::Announce(names)) => {
+            let mut channels = Vec::new();
+            for n in names {
+                channels.push(voice_channel_id(m, n).await?);
+            }
+            m.voice_set_lists(sid, vec![WhisperList { slot: SMOKE_SLOT, channels, users: vec![] }]).await.map_err(server_err)?;
+            Some(SMOKE_SLOT)
+        }
+    };
+
+    let start = Instant::now();
+    let end = start + Duration::from_secs(secs);
+    let (send_from, send_until) = (start + Duration::from_secs(send_after), end - Duration::from_secs(1));
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    let mut sent = 0u64;
+    let mut heard: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut whispers: Vec<serde_json::Value> = Vec::new();
+    let mut key_missing: Vec<String> = Vec::new();
+    // Per slot: everyone released at some point, everyone held back at
+    // some point (name -> reason), dropped channels. Not the last state:
+    // that is empty again once the listeners have left.
+    type Reached = (std::collections::BTreeSet<String>, std::collections::BTreeMap<String, String>, Vec<String>);
+    let mut targets: std::collections::BTreeMap<u8, Reached> = std::collections::BTreeMap::new();
+    let mut udp: Option<bool> = None;
+    let mut left: Option<String> = None;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(end.into()) => break,
+            _ = tick.tick() => {
+                let now = Instant::now();
+                if let Some(slot) = slot {
+                    if now >= send_from && now < send_until {
+                        // `slot ‖ opus`: 60 bytes standing in for an Opus frame.
+                        let mut item = vec![slot];
+                        item.extend_from_slice(&[0x5a; 60]);
+                        let _ = opus_tx.send(bytes::Bytes::from(item));
+                        sent += 1;
+                    }
+                }
+            }
+            p = played.recv() => {
+                if let Some((user, opus)) = p {
+                    if !opus.is_empty() {
+                        *heard.entry(name_of(m, &user)).or_insert(0) += 1;
+                    }
+                }
+            }
+            e = events.recv() => {
+                let Some(ClientEvent::Voice { ev, .. }) = e else { continue };
+                match ev {
+                    VoiceEvent::Transport { udp: u } => udp = Some(u),
+                    VoiceEvent::Left { reason } => {
+                        left = Some(reason);
+                        break;
+                    }
+                    VoiceEvent::Whisper { user_id, kind, on: true } => {
+                        let w = serde_json::json!({ "from": name_of(m, &user_id), "kind": kind });
+                        if !whispers.contains(&w) {
+                            whispers.push(w);
+                        }
+                    }
+                    VoiceEvent::WhisperKeyMissing { user_id, missing: true, .. } => {
+                        let n = name_of(m, &user_id);
+                        if !key_missing.contains(&n) {
+                            key_missing.push(n);
+                        }
+                    }
+                    VoiceEvent::Target { slot, recipients, dropped } => {
+                        let t = targets.entry(slot).or_default();
+                        for r in &recipients {
+                            let name = name_of(m, &r.user_id);
+                            match &r.held {
+                                None => {
+                                    t.0.insert(name);
+                                }
+                                Some(why) => {
+                                    t.1.insert(name, why.clone());
+                                }
+                            }
+                        }
+                        t.2 = dropped;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let am_commander = m.state().first().and_then(|v| v.snapshot.as_ref().map(|s| s.voice.iter().any(|x| x.user_id == me && x.commander))).unwrap_or(false);
+    let my_name = name_of(m, &me);
+    if left.is_none() {
+        m.voice_leave(sid).await?;
+    }
+    print_json(&serde_json::json!({
+        "name": my_name,
+        "channel": channel,
+        "udp": udp,
+        "sent": sent,
+        "heard": heard,
+        "whispers": whispers,
+        "key_missing": key_missing,
+        "targets": targets
+            .iter()
+            .map(|(slot, (released, held, dropped))| {
+                let held: Vec<serde_json::Value> = held.iter().map(|(name, why)| serde_json::json!({ "name": name, "why": why })).collect();
+                (slot.to_string(), serde_json::json!({ "released": released, "held": held, "dropped": dropped }))
+            })
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
+        "commander": am_commander,
+        "left": left,
+    }))
+}
+
 async fn run(args: Args) -> Result<(), Failure> {
     std::fs::create_dir_all(&args.dir)?;
-    let m = Manager::new(args.dir.clone(), Arc::new(MemKeystore::new(false)), Arc::new(|_| {}));
+    // Only `voice` looks at the events; the other commands poll the view.
+    let (ev_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let sink: singularity_client::manager::Sink = if args.cmd == "voice" {
+        Arc::new(move |e| {
+            let _ = ev_tx.send(e);
+        })
+    } else {
+        Arc::new(|_| {})
+    };
+    let m = Manager::new(args.dir.clone(), Arc::new(MemKeystore::new(false)), sink);
     if m.vault_status().exists {
         m.vault_unlock(Some(&args.pass), false).await?;
     } else {
@@ -240,6 +480,7 @@ async fn run(args: Args) -> Result<(), Failure> {
             })
             .await?;
         }
+        "voice" => return voice(&m, &mut events, &sid, &args).await,
         "leave" => {
             m.leave(&sid).await?;
             return print_json(&serde_json::json!({ "left": sid }));
