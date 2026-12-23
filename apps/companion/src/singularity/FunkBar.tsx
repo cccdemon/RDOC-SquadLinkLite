@@ -12,6 +12,7 @@ import {
   COMMAND_SLOT,
   NOBODY_REACHABLE,
   STANDARD_BLOCKED_TEXT,
+  TRUST_FAILED_TEXT,
   WHISPER_FOOTER,
   WHISPER_LISTS_MAX,
   clampPeerVol,
@@ -110,6 +111,10 @@ export function FunkBar(props: {
   /** Sending into the channel is blocked by that switch until I agree. */
   channelBlocked: boolean;
   onAllowStandard(): void;
+  /** The voice core has not confirmed the whisper setup shown here: the
+   *  whisper buttons are off. `whisperFailed`: handing it over failed. */
+  whisperOff: boolean;
+  whisperFailed: boolean;
 }) {
   const { funk, audio } = props;
   const status = funkStatusLabel(funk);
@@ -120,7 +125,7 @@ export function FunkBar(props: {
   // commander key is held the voice goes to that target and not here.
   const live = !audio.micMuted && audio.transmitting && (audio.target === 0 || audio.target === null);
   const unlisted = unlistedNotice(props.unlistedCount, funk.e2e);
-  const holdOff = audio.micMuted || funk.state !== "in";
+  const holdOff = audio.micMuted || funk.state !== "in" || props.whisperOff;
   const sendingTo = (slot: number) => (audio.target === slot ? sendingLabel(slot, props.lists) : null);
 
   return (
@@ -224,6 +229,11 @@ export function FunkBar(props: {
           <button type="button" className="btn sm" onClick={props.onAllowStandard}>
             In diesem Kanal trotzdem senden
           </button>
+        </div>
+      )}
+      {props.whisperFailed && funk.state === "in" && (
+        <div className="sg-notice warn" role="alert">
+          {TRUST_FAILED_TEXT}
         </div>
       )}
       {funk.lossBad && <div className="sg-notice warn">Leitung reicht nicht, Stimmen setzen aus.</div>}

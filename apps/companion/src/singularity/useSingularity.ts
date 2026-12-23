@@ -10,6 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   funkReducer,
+  readE2eOnly,
   reduce,
   voiceCurrentGone,
   voiceLeftText,
@@ -44,6 +45,10 @@ export interface Singularity {
   leaveFunk(): Promise<void>;
   dismissFunkNotice(index: number): void;
   dismissCommanderLost(): void;
+  /** The shell confirmed my agreement to send in the standard mode. */
+  funkStandardAllowed(): void;
+  /** The shell answered a hand-over of the whisper setup. */
+  funkTrustAck(distrusted: string[]): void;
   /** Why the last voice session ended without my doing (`voiceLeftText`). */
   funkEnded: string | null;
   clearFunkEnded(): void;
@@ -179,7 +184,9 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
         // audio devices once per session.
         if (prev) await call("sg_voice_leave").catch(() => {});
         if (joinSeq.current !== seq) return;
-        await call("sg_voice_join", { serverId, channelId, ...storedDevices() });
+        // "Nur E2E senden" goes along: the session starts locked, the voice
+        // core enforces it from the first frame.
+        await call("sg_voice_join", { serverId, channelId, ...storedDevices(), e2eOnly: readE2eOnly(serverId) });
         if (joinSeq.current !== seq) {
           // Left while the join was on its way: undo it, and only then let
           // the next join start.
@@ -214,6 +221,8 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
 
   const dismissFunkNotice = useCallback((index: number) => dispatchFunk({ t: "dismiss_notice", index }), [dispatchFunk]);
   const dismissCommanderLost = useCallback(() => dispatchFunk({ t: "dismiss_commander_lost" }), [dispatchFunk]);
+  const funkStandardAllowed = useCallback(() => dispatchFunk({ t: "standard_allowed" }), [dispatchFunk]);
+  const funkTrustAck = useCallback((distrusted: string[]) => dispatchFunk({ t: "trust_ack", distrusted }), [dispatchFunk]);
   const clearFunkEnded = useCallback(() => setFunkEnded(null), []);
 
   useEffect(() => {
@@ -277,6 +286,8 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
     leaveFunk,
     dismissFunkNotice,
     dismissCommanderLost,
+    funkStandardAllowed,
+    funkTrustAck,
     funkEnded,
     clearFunkEnded,
   };

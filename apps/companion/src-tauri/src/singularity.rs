@@ -571,6 +571,8 @@ fn leave_after_failed_join(e: &SgError) -> bool {
 /// `Left` reason (else `"offline"`) of a session that ended before this
 /// returned. A Funk session that already runs is left first: switching
 /// channels is one call. Resolves as soon as the server accepted the session.
+/// `e2e_only` is the UI's "Nur E2E senden" for this server: the session
+/// starts with it (see `sg_voice_set_e2e_only`).
 ///
 /// Contract with the UI: while this call is in flight the UI drops every
 /// voice event except `joined` / `mode_changed` of the target channel and
@@ -586,9 +588,17 @@ pub async fn sg_voice_join(
     channel_id: String,
     input_device: Option<String>,
     output_device: Option<String>,
+    e2e_only: bool,
 ) -> Result<(), String> {
     let (input, output) = voice_join_args(&server_id, &channel_id, input_device, output_device)?;
     let m = mgr(&app).await?;
+    // Before the session exists: it starts with the switch as the UI has
+    // it. A join that asks for the lock does not go on without it.
+    if let Err(e) = m.voice_set_e2e_only(&server_id, e2e_only).await {
+        if e2e_only {
+            return Err(err_string(&e));
+        }
+    }
     let st = app_state(&app)?;
     // Held until the Funk is stored (lock rule in funk.rs).
     let _owner = st.audio_owner.lock().await;
@@ -719,40 +729,106 @@ fn valid_whisper_lists(lists: &[WhisperListIn]) -> bool {
         })
 }
 
-/// Bound on the distrusted set the webview may send.
-const MAX_DISTRUSTED: usize = 1024;
+/// One expected fingerprint of a hand-over: the member and the
+/// fingerprint the user chose or confirmed it with.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ExpectedIn {
+    pub user: String,
+    pub fingerprint: String,
+}
+
+/// At most `MAX_EXPECTED` entries, each a well-formed id and a fingerprint
+/// of hex digits and spaces (at most 64 characters, at least one digit).
+fn valid_expected(expected: &[ExpectedIn]) -> bool {
+    let fp_ok = |f: &str| f.len() <= 64 && f.chars().all(|c| c.is_ascii_hexdigit() || c == ' ') && f.chars().any(|c| c.is_ascii_hexdigit());
+    expected.len() <= singularity_client::manager::MAX_EXPECTED && expected.iter().all(|e| valid_id(&e.user) && fp_ok(&e.fingerprint))
+}
 
 /// `None` (stop), 0 (own channel), 1..=8 (whisper list), 9 (command circle).
 fn valid_transmit_slot(slot: Option<u8>) -> bool {
     slot.is_none_or(|s| s <= 9)
 }
 
-/// Async worker: replaces all whisper lists of the running voice session
-/// (a slot that is not named is deleted). Nothing to do without a session.
+/// Async worker: hands the voice session on `server_id` the user's whole
+/// whisper setup in one step: all lists (a slot that is not named is
+/// deleted) and the fingerprints the user expects of the persons in them
+/// and of its confirmed contacts. The client core checks those against its
+/// own member list and answers with what is in force (`rev`, and the
+/// members held back as `distrusted`).
+///
+/// Errors: `"not-in-voice"` unless the running Funk session is on
+/// `server_id`; `"stale"` for a `rev` that is not newer than the one in
+/// force (nothing changes); `"invalid"` for a setup that does not validate.
+/// After `"invalid"` the session releases no whisper key until a valid
+/// hand-over: what the UI shows and what is in force never drift apart
+/// silently.
 #[tauri::command]
-pub async fn sg_voice_set_lists(app: AppHandle, lists: Vec<WhisperListIn>) -> Result<(), String> {
+pub async fn sg_voice_set_trust(
+    app: AppHandle,
+    server_id: String,
+    rev: u64,
+    lists: Vec<WhisperListIn>,
+    expected: Vec<ExpectedIn>,
+) -> Result<singularity_client::manager::TrustAck, String> {
+    use singularity_client::manager::{TrustSpec, WhisperList};
     state(&app)?;
-    if !valid_whisper_lists(&lists) {
-        return Err("invalid".into());
+    if !valid_server_id(&server_id) {
+        return Err(bad("server-id"));
     }
     let st = app_state(&app)?;
-    let Some((server, _)) = crate::funk::current(&st) else { return Ok(()) };
-    let lists = lists.into_iter().map(|l| singularity_client::manager::WhisperList { slot: l.slot, channels: l.channels, users: l.users }).collect();
-    mgr(&app).await?.voice_set_lists(&server, lists).await.map_err(|e| err_string(&e))
+    if crate::funk::current(&st).is_none_or(|(server, _)| server != server_id) {
+        return Err("not-in-voice".into());
+    }
+    let m = mgr(&app).await?;
+    if !valid_whisper_lists(&lists) || !valid_expected(&expected) {
+        // Refused by the core as well, which then holds everything back.
+        let _ = m.voice_set_trust(&server_id, TrustSpec::unreadable(rev)).await;
+        return Err("invalid".into());
+    }
+    let spec = TrustSpec {
+        rev,
+        lists: lists.into_iter().map(|l| WhisperList { slot: l.slot, channels: l.channels, users: l.users }).collect(),
+        expected: expected.into_iter().map(|e| (e.user, e.fingerprint)).collect(),
+    };
+    m.voice_set_trust(&server_id, spec).await.map_err(|e| match e {
+        SgError::Server { code, .. } => code,
+        SgError::Other(_) => "invalid".into(),
+        e => err_string(&e),
+    })
 }
 
-/// Async worker: replaces the set of members of the running voice session's
-/// server whose confirmed fingerprint has changed. They get no whisper key
-/// until confirmed again. Nothing to do without a session.
+/// Async worker: switches "send end-to-end only" for `server_id`. The
+/// client core keeps it (also without a voice session) and enforces it
+/// itself: with it on, nothing is sent into a channel in the standard mode
+/// until `sg_voice_allow_standard`. The lock is reported as the voice event
+/// `channel_lock`.
 #[tauri::command]
-pub async fn sg_voice_set_distrusted(app: AppHandle, users: Vec<String>) -> Result<(), String> {
+pub async fn sg_voice_set_e2e_only(app: AppHandle, server_id: String, on: bool) -> Result<(), String> {
     state(&app)?;
-    if users.len() > MAX_DISTRUSTED || !users.iter().all(|u| valid_id(u)) {
-        return Err("invalid".into());
+    if !valid_server_id(&server_id) {
+        return Err(bad("server-id"));
+    }
+    mgr(&app).await?.voice_set_e2e_only(&server_id, on).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: the user agrees to send into `channel_id` of `server_id`
+/// although it runs in the standard mode. Holds for the running voice
+/// session and its current mode only. `"not-in-voice"` unless the running
+/// Funk session is in exactly that channel.
+#[tauri::command]
+pub async fn sg_voice_allow_standard(app: AppHandle, server_id: String, channel_id: String) -> Result<(), String> {
+    state(&app)?;
+    if !valid_server_id(&server_id) {
+        return Err(bad("server-id"));
+    }
+    if !valid_id(&channel_id) {
+        return Err(bad("channel-id"));
     }
     let st = app_state(&app)?;
-    let Some((server, _)) = crate::funk::current(&st) else { return Ok(()) };
-    mgr(&app).await?.voice_set_distrusted(&server, users).await.map_err(|e| err_string(&e))
+    if crate::funk::current(&st) != Some((server_id.clone(), channel_id.clone())) {
+        return Err("not-in-voice".into());
+    }
+    mgr(&app).await?.voice_allow_standard(&server_id, &channel_id).await.map_err(|e| err_string(&e))
 }
 
 /// Sync, no lock but the session's own: which target the captured voice
@@ -1136,6 +1212,21 @@ mod tests {
         assert!(!valid_whisper_lists(&with(vec!["c", "c"], vec![])), "a channel twice");
         assert!(!valid_whisper_lists(&with(vec![], vec!["u", "u"])), "a person twice");
         assert!(valid_whisper_lists(&with(vec!["x"], vec!["x"])), "a channel and a person may share an id string");
+    }
+
+    #[test]
+    fn expected_fingerprints_are_validated() {
+        let e = |user: &str, fp: &str| ExpectedIn { user: user.into(), fingerprint: fp.into() };
+        assert!(valid_expected(&[]));
+        assert!(valid_expected(&[e("u", "4F2A 91C0 77DE B318 0A5C"), e("u", "4f2a91c077deb3180a5c"), e("v", "0")]), "a member may be named twice");
+        for bad in ["", " ", "4F2G", "4F2A-91C0", &"A".repeat(65), "4F2A\n"] {
+            assert!(!valid_expected(&[e("u", bad)]), "{bad:?}");
+        }
+        assert!(!valid_expected(&[e("", "AB")]));
+        assert!(!valid_expected(&[e(&"x".repeat(MAX_ID + 1), "AB")]));
+        let many = |n: usize| (0..n).map(|i| e(&format!("u{i}"), "AB")).collect::<Vec<_>>();
+        assert!(valid_expected(&many(singularity_client::manager::MAX_EXPECTED)));
+        assert!(!valid_expected(&many(singularity_client::manager::MAX_EXPECTED + 1)));
     }
 
     #[test]

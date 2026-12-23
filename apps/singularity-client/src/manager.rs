@@ -282,6 +282,15 @@ pub struct TrustSpec {
     pub expected: Vec<(String, String)>,
 }
 
+impl TrustSpec {
+    /// Stands for a hand-over that could not be read at all (the caller's
+    /// own check refused it): `voice_set_trust` refuses it too and, like
+    /// for every broken hand-over, leaves nothing in force.
+    pub fn unreadable(rev: u64) -> TrustSpec {
+        TrustSpec { rev, lists: Vec::new(), expected: vec![(String::new(), String::new())] }
+    }
+}
+
 /// What is in force after a `TrustSpec` was taken over: its revision and
 /// the members that do not show an expected fingerprint right now (they
 /// get no whisper key).

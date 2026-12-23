@@ -256,7 +256,14 @@ export type VoiceEvent =
   | { t: "whisper_key_missing"; user_id: string; kind: WhisperKind; missing: boolean }
   /** I was commander when the connection dropped and could not take the
    *  status again; `taken`: the channel has another commander. */
-  | { t: "commander_lost"; taken: boolean };
+  | { t: "commander_lost"; taken: boolean }
+  /** "Nur E2E senden" locks (or no longer locks) sending into my channel:
+   *  while locked the voice core itself drops every channel frame. */
+  | { t: "channel_lock"; locked: boolean }
+  /** The whisper setup of revision `rev` is in force; `distrusted` do not
+   *  show the fingerprint I expect and get no whisper key. Sent when the
+   *  member list changes that set. */
+  | { t: "trust"; rev: number; distrusted: string[] };
 
 export type ClientEvent =
   | { t: "vault"; status: VaultStatus }
@@ -765,6 +772,12 @@ export interface Funk {
   whispers: FunkWhisper[];
   /** The commander status could not be taken again after a reconnect. */
   commanderLost: "taken" | "refused" | null;
+  /** What the voice core last reported about its send lock ("Nur E2E
+   *  senden"); null: nothing yet for this session. */
+  locked: boolean | null;
+  /** Members the voice core holds back because they do not show the
+   *  fingerprint I expect, as it last reported them. */
+  distrusted: string[];
 }
 
 export interface FunkRecipient {
@@ -800,7 +813,11 @@ export type FunkAction =
   | { t: "removed"; serverId: string }
   /** The user closed the notice at `index` of `notices`. */
   | { t: "dismiss_notice"; index: number }
-  | { t: "dismiss_commander_lost" };
+  | { t: "dismiss_commander_lost" }
+  /** `sg_voice_allow_standard` succeeded: the core sends into the channel. */
+  | { t: "standard_allowed" }
+  /** `sg_voice_set_trust` was answered: who the core holds back. */
+  | { t: "trust_ack"; distrusted: string[] };
 
 const NOTICES_MAX = 5;
 
@@ -830,6 +847,7 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
         speaking: {}, keyMissing: {}, lossBad: false, e2e: kept ? kept.e2e : null, notices: kept ? kept.notices : [],
         peers: kept ? kept.peers : {},
         targets: kept ? kept.targets : {}, whispers: kept ? kept.whispers : [], commanderLost: kept ? kept.commanderLost : null,
+        locked: kept ? kept.locked : null, distrusted: kept ? kept.distrusted : [],
       };
     }
     case "restore":
@@ -845,6 +863,10 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       return { ...f, notices: f.notices.filter((_, i) => i !== a.index) };
     case "dismiss_commander_lost":
       return f && f.commanderLost !== null ? { ...f, commanderLost: null } : f;
+    case "standard_allowed":
+      return f && f.locked !== false ? { ...f, locked: false } : f;
+    case "trust_ack":
+      return f ? { ...f, distrusted: a.distrusted } : f;
     case "voice": {
       if (!f || f.serverId !== a.serverId) return f;
       // Events carry no session identity: while a join is on its way they may
@@ -862,6 +884,9 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
         if ((e.t === "target" || e.t === "whisper" || e.t === "whisper_key_missing" || e.t === "commander_lost") && f.e2e !== null) {
           return whisperEvent(f, e);
         }
+        // So do its lock and its trust report.
+        if (e.t === "channel_lock" && f.e2e !== null) return { ...f, locked: e.locked };
+        if (e.t === "trust" && f.e2e !== null) return { ...f, distrusted: e.distrusted };
         if (e.t === "mode_changed" && e.channel_id === f.channelId && f.e2e !== null) {
           return {
             ...f,
@@ -878,16 +903,21 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
           // The lists are announced again by the new session; its `target`
           // events rebuild what they reach. A `commander_lost` belongs to
           // the rejoin and arrives after this.
-          return { ...f, state: "in", channelId: ev.channel_id, speaking: {}, keyMissing: {}, e2e: ev.e2e, peers: {}, targets: {}, whispers: [] };
+          // A new core reports its lock itself, right after this.
+          return { ...f, state: "in", channelId: ev.channel_id, speaking: {}, keyMissing: {}, e2e: ev.e2e, peers: {}, targets: {}, whispers: [], locked: null };
         case "left":
           return null;
         case "interrupted":
-          return { ...f, state: "interrupted", speaking: {}, e2e: null, udp: null, lossBad: false, peers: {}, targets: {}, whispers: [] };
+          return { ...f, state: "interrupted", speaking: {}, e2e: null, udp: null, lossBad: false, peers: {}, targets: {}, whispers: [], locked: null };
         case "target":
         case "whisper":
         case "whisper_key_missing":
         case "commander_lost":
           return whisperEvent(f, ev);
+        case "channel_lock":
+          return { ...f, locked: ev.locked };
+        case "trust":
+          return { ...f, distrusted: ev.distrusted };
         case "transport":
           return { ...f, udp: ev.udp };
         case "speaking":
@@ -918,7 +948,9 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
   }
 }
 
-const NO_WHISPER: Pick<Funk, "targets" | "whispers" | "commanderLost"> = { targets: {}, whispers: [], commanderLost: null };
+const NO_WHISPER: Pick<Funk, "targets" | "whispers" | "commanderLost" | "locked" | "distrusted"> = {
+  targets: {}, whispers: [], commanderLost: null, locked: null, distrusted: [],
+};
 
 type WhisperEvent = Extract<VoiceEvent, { t: "target" | "whisper" | "whisper_key_missing" | "commander_lost" }>;
 
@@ -1040,10 +1072,51 @@ export function freeSlot(lists: WhisperList[]): number | null {
   return null;
 }
 
-/** What `sg_voice_set_lists` takes: every list, without the local parts. */
+/** The lists as the shell takes them: without the local parts. */
 export function listsForShell(lists: WhisperList[]): { slot: number; channels: string[]; users: string[] }[] {
   return lists.map((l) => ({ slot: l.slot, channels: l.channels, users: l.users }));
 }
+
+/** What `sg_voice_set_trust` takes besides the server and a revision: the
+ *  lists and, in one piece with them, every fingerprint I expect: the one
+ *  each person of a list was chosen with and the one I confirmed a contact
+ *  with. The voice core compares them with the member list it holds itself;
+ *  nothing here says who is trusted. Sorted, so equal setups are equal. */
+export function trustForShell(
+  lists: WhisperList[],
+  confirmed: Confirmed,
+): { lists: ReturnType<typeof listsForShell>; expected: { user: string; fingerprint: string }[] } {
+  const seen = new Set<string>();
+  const expected: { user: string; fingerprint: string }[] = [];
+  const add = (user: string, fingerprint: string) => {
+    const k = `${user}\n${fingerprint}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    expected.push({ user, fingerprint });
+  };
+  for (const l of lists) {
+    for (const id of l.users) {
+      const pin = l.pins[id];
+      if (pin !== undefined) add(id, pin);
+    }
+  }
+  for (const id of Object.keys(confirmed)) add(id, confirmed[id]);
+  expected.sort((a, b) => (a.user === b.user ? a.fingerprint.localeCompare(b.fingerprint) : a.user < b.user ? -1 : 1));
+  return { lists: listsForShell(lists), expected };
+}
+
+/** A revision for the next hand-over of the whisper setup: always above
+ *  `last`, and above every earlier run of the app (the shell outlives a
+ *  reloaded webview and refuses what is not newer). */
+export function nextTrustRev(last: number, now: number): number {
+  return Math.max(last + 1, Math.floor(now));
+}
+
+/** Whisper keys and buttons work only while the core has confirmed the
+ *  setup the UI shows. */
+export const TRUST_PENDING_TEXT = "Deine Flüsterlisten werden übergeben. Flüstern ist so lange gesperrt.";
+export const TRUST_FAILED_TEXT =
+  "Deine Flüsterlisten konnten nicht an den Funk übergeben werden. Flüstern ist gesperrt, bis das gelingt.";
 
 export interface ListEntry {
   id: string;
@@ -1140,6 +1213,8 @@ export function heldText(code: string): string {
       return "nicht freigegeben: laut Kanalliste kein Commander deiner Kategorie";
     case "changed":
       return "nicht freigegeben: Fingerabdruck hat sich seit deiner Bestätigung geändert";
+    case "no-trust":
+      return "nicht freigegeben: deine Flüsterlisten sind noch nicht bestätigt";
     default:
       return "nicht freigegeben: vom Server genannt, aber nicht in deiner Liste";
   }
@@ -1297,22 +1372,26 @@ export function e2eOnlyKey(serverId: string): string {
   return `sa.sg.e2eonly.${serverId}`;
 }
 
-/** What the user agreed to send into in the standard mode: this channel of
- *  this server, until the app restarts. */
-export function standardConsentKey(f: Pick<Funk, "serverId" | "channelId">): string {
-  return `${f.serverId}/${f.channelId}`;
+/** Whether "Nur E2E senden" is on for `serverId` (stored per server). */
+export function readE2eOnly(serverId: string): boolean {
+  try {
+    return localStorage.getItem(e2eOnlyKey(serverId)) === "1";
+  } catch {
+    return false;
+  }
 }
 
-/** With "Nur E2E senden" on: whether sending into my channel is blocked
- *  until I agree. It is whenever the voice core does not report the
- *  encrypted mode for it (standard, or not known yet: while joining and
- *  after an interruption) and I have not agreed for exactly this channel.
- *  A mode switch to standard, a reconnect and a channel switch all end up
- *  here again; the transport (UDP or fallback) plays no part. */
-export function standardBlocked(f: Funk | null, e2eOnly: boolean, consented: string | null): boolean {
+/** With "Nur E2E senden" on: whether sending into my channel is blocked.
+ *  The voice core decides and enforces that (`f.locked`, from its
+ *  `channel_lock` events); this is what the bar shows. Before the core's
+ *  first report for a session (while joining, after an interruption, after
+ *  a reloaded webview) the channel counts as blocked unless it is known to
+ *  run in the encrypted mode. An agreement lives in the core, for one
+ *  session and one mode. */
+export function standardBlocked(f: Funk | null, e2eOnly: boolean): boolean {
   if (!f || !e2eOnly) return false;
   if (f.e2e === true) return false;
-  return consented !== standardConsentKey(f);
+  return f.locked !== false;
 }
 
 export const STANDARD_BLOCKED_TEXT =
