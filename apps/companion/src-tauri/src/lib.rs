@@ -1811,6 +1811,11 @@ pub fn run() {
             singularity::sg_text_edit,
             singularity::sg_text_delete,
             singularity::sg_text_history,
+            singularity::sg_file_pick,
+            singularity::sg_file_forget,
+            singularity::sg_file_upload,
+            singularity::sg_file_image,
+            singularity::sg_file_save,
             singularity::sg_voice_current
         ])
         .run(tauri::generate_context!())

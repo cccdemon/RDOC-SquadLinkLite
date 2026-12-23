@@ -6,10 +6,10 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
-- **Singularity-Protokoll 5 (Text und Antworten): Server und Client
+- **Singularity-Protokoll 6 (Text, Antworten, Dateien): Server und Client
   gemeinsam aktualisieren.** Mit den Textkanälen ändert sich das Protokoll
   erneut; ein Server oder Client mit einem älteren Protokoll wird beim
-  Verbinden abgewiesen. Die Datenbank geht beim ersten Start auf Schema 5,
+  Verbinden abgewiesen. Die Datenbank geht beim ersten Start auf Schema 6,
   wieder nur in eine Richtung: vorher das Daten-Volume sichern.
 - **Singularity-Protokoll 3: Server und Client gemeinsam aktualisieren.**
   Ein Singularity-Server und ein Client mit unterschiedlicher Version
@@ -39,6 +39,15 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   als die Adresse, zeigt subraum die Adresse vorher an. Kanäle mit
   Ungelesenem sind markiert. **Text kann der Betreiber des Servers lesen**;
   das steht über jedem Verlauf.
+- **Server-Modus: Dateien, Bilder und GIFs.** „Datei anhängen“ unter dem
+  Eingabefeld hängt bis zu zehn Dateien an eine Nachricht, in Textkanälen
+  und im Chat eines Funkkanals. Bilder (PNG, JPEG, WebP) und GIFs bis 10 MB
+  erscheinen direkt im Verlauf, GIFs laufen; ein Klick vergrößert. Alles
+  andere steht als Zeile mit „Herunterladen“ da und wird nie von subraum
+  geöffnet. Ob etwas ein Bild ist, entscheidet der Inhalt der Datei, nicht
+  ihr Name. Ab Werk sind 25 MB je Datei erlaubt. **Auch Dateien kann der
+  Betreiber des Servers lesen.** Wird die Nachricht gelöscht, löscht der
+  Server ihre Dateien.
 - **Server-Modus: Auf eine Nachricht antworten.** „Antworten“ an einer
   Nachricht hängt deine nächste Nachricht an sie: Über der Antwort steht,
   wem und worauf du antwortest, und ein Klick springt dorthin. Wird die

@@ -106,12 +106,32 @@ grep -qE '"text":"ich auch","reply":\{"id":"'"$ID2"'"' <<<"$H" || fail "the hist
 if OUT="$(sg Cem say --channel Log --text 'x' --reply nope 2>&1)"; then fail "a reply to a message that does not exist was taken: $OUT"; fi
 ok "an answer carries the id, the author and the beginning of the answered message"
 
+echo "== a file goes from one member to another =="
+# 300 KiB of random bytes behind a PNG signature, written into Bert's vault dir.
+mkdir -p "$WORK/Bert" "$WORK/Cem"
+{ printf '\x89PNG\r\n\x1a\n'; head -c 307200 /dev/urandom; } > "$WORK/Bert/bild.png"
+F1="$(sg Bert say --channel Log --text 'siehe Bild' --file /vault/bild.png)" || fail "Bert could not send a file: $F1"
+FID="$(printf '%s' "$F1" | sed -nE 's/.*"files":\[\{"id":"([^"]+)".*/\1/p')"
+[ -n "$FID" ] || fail "the message carries no file: $F1"
+grep -qE '"files":\[\{"id":"[^"]+","name":"bild.png","size":307208,"image":"image/png"\}\]' <<<"$F1" || fail "name, size or type of the file are wrong: $F1"
+sg Cem fetch --channel Log --file "$FID" --out /vault/geholt.png >/dev/null || fail "Cem could not fetch the file"
+cmp -s "$WORK/Bert/bild.png" "$WORK/Cem/geholt.png" || fail "the fetched file differs from the sent one"
+ok "a file arrives byte for byte, recognised as a picture by its content"
+STORED="$("$DOCKER" exec "$P-$SRV" sh -c "head -c 8 /data/files/$FID | od -An -tx1 | tr -d ' \n'")"
+[ -n "$STORED" ] && [ "$STORED" != "89504e470d0a1a0a" ] || fail "the file lies unsealed on the server's disk ($STORED)"
+ok "on the server's disk the file is sealed"
+sg Bert unsay --channel Log --id "$(printf '%s' "$F1" | sed -nE 's/.*"origin":"[^"]+","id":"([^"]+)".*/\1/p')" >/dev/null || fail "Bert could not delete the message with the file"
+if OUT="$(sg Cem fetch --channel Log --file "$FID" --out /vault/weg.png 2>&1)"; then fail "the file of a deleted message was still served: $OUT"; fi
+for _ in $(seq 1 20); do "$DOCKER" exec "$P-$SRV" test -e "/data/files/$FID" || break; sleep 0.5; done
+"$DOCKER" exec "$P-$SRV" test -e "/data/files/$FID" && fail "the file of a deleted message is still on the server's disk"
+ok "deleting the message removes the file from the server"
+
 echo "== hostile text is stored as written =="
 EVIL='<script>alert(1)</script> [x](javascript:alert(1)) **fett**'
 M3="$(sg Cem say --channel Log --text "$EVIL")" || fail "Cem could not write"
 H="$(sg Anna history --channel Log --limit 1)"
 grep -qF '<script>alert(1)</script> [x](javascript:alert(1)) **fett**' <<<"$H" || fail "the text came back changed: $H"
-grep -qF '"more":true' <<<"$H" || fail "a page of one out of four does not report more: $H"
+grep -qF '"more":true' <<<"$H" || fail "a page of one out of five does not report more: $H"
 ok "the server neither interprets nor rewrites message text"
 
 echo "== the chat of a voice channel =="
@@ -152,7 +172,7 @@ H="$(sg Cem history --channel Log)" || fail "Cem could not read after the restar
 grep -qF '"text":"verstanden"' <<<"$H" && grep -qF '<script>alert(1)</script>' <<<"$H" || fail "the history did not survive: $H"
 grep -qF 'Lage unruhig' <<<"$H" && fail "the deleted text came back after the restart: $H"
 M4="$(sg Bert say --channel Log --text 'wieder da')"
-[ "$(field "$M4" seq)" = "5" ] || fail "the sequence did not go on at 5: $M4"
+[ "$(field "$M4" seq)" = "6" ] || fail "the sequence did not go on at 6: $M4"
 H="$(sg Anna history --channel Bruecke)"
 grep -qF 'wer kommt in den Funk?' <<<"$H" || fail "the voice channel's chat did not survive: $H"
 ok "history, deletion and numbering survive a server restart"

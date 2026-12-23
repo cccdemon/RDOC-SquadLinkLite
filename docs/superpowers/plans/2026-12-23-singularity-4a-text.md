@@ -143,3 +143,16 @@ pub text_heads: Vec<TextHead>,                  // only channels with messages
 - [x] Checks: protocol 51, server 298 + 4, client 279 + 30, src-tauri 124, vitest 304, clippy clean, `e2e/text.sh` 11 checks.
 - [x] Rollout of protocol 5 to LXC 115, on the user's word ("ja auf 115 ausrollen"), 2026-12-23 22:35 UTC: image `subraum-singularity:text-ad7b1c7` (also `latest`), built on LXC 103 from `git archive ad7b1c7`. Volume saved before the switch to `/root/backups/singularity-data-20261223-223556.tgz`; the previous image is tagged `before-reply-20261223-223556` (= `text-a212824`). Checked: same server id, `healthz` 200, a headless member logged in with protocol 5 and read an (empty) history. Not checked: writing and replying on that server, voice after the switch. The matching app build is `test-build/0.4.0-text-ad7b1c7`; `0.4.0-text-b22b29f` (protocol 4) no longer connects.
 - Not seen by anyone: the UI.
+
+## Addendum 2026-12-24: part 4b, files (user: "4b und 4c bauen")
+
+Built without a plan file of its own; what exists and what does not:
+
+- [x] Protocol **6**: `FileInfo`, `Message.files`, `MsgSend.files`, `FileBegin`, `FileGet`, `FileTicket`; `clean_file_name`, `sniff_image`, `clean_text_with_files`.
+- [x] Server: schema **6** (`files`), `files.rs` (sealed on disk with HKDF(`DATA_KEY`, file id) + ChaCha20-Poly1305, one-time tickets, `PUT /files/up/<token>`, `GET /files/dl/<token>`, sweeper), store (`file_begin` with the limits, `file_stored`, attach in `post_message`, rows deleted with the message, `sweep_files`), `FILE_MAX_MB` (default 25, at most 512), `FILES_MAX_GB` (default 10).
+- [x] Client core: `files.rs` (hyper client over the pinned or web-PKI connection; `want` and `try-lock` were added to the lockfile), `Manager::file_upload` / `file_download`, `sg-smoke say --file`, `fetch`.
+- [x] Shell: `sg_file_pick` (paths stay in Rust, the webview gets handles), `sg_file_forget`, `sg_file_upload`, `sg_file_image` (re-checks the bytes are a picture), `sg_file_save`; CSP `img-src` gains `blob:`.
+- [x] UI: "Datei anhängen", picked files above the composer, upload with the message (each file once, a retry goes on where it stopped), pictures and GIFs inline (click enlarges), other files as a row with "Herunterladen".
+- [x] Checks: protocol 54, server 309 + 4, client 282 + 30, src-tauri 125, vitest 308, clippy clean, `e2e/text.sh` 14 checks (300 KiB file byte for byte, sealed on disk, gone after deletion).
+- Deviations from the spec: a file is held in memory whole on both sides instead of being streamed in pieces (hence the 512 MB ceiling); no limit per member; no drag and drop and no paste from the clipboard yet; no "GIFs automatisch abspielen" setting (GIFs always play); the download address is not derived from a Caddy-specific path, it needs `/files/` forwarded like `/ws` (the test server's Caddy forwards everything).
+- Not seen by anyone: the UI. Not rolled out: LXC 115 runs protocol 5.

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 5;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 6;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -29,6 +29,13 @@ pub const MAX_TEXT_CHARS: usize = 4000;
 pub const MAX_PAGE_MESSAGES: usize = 50;
 /// Serialized size a history page stays below (a WebSocket frame holds 64 KiB).
 pub const MAX_PAGE_BYTES: usize = 48 * 1024;
+/// Files one message may carry.
+pub const MAX_MESSAGE_FILES: usize = 10;
+/// Characters of a file name as it is stored and shown.
+pub const MAX_FILE_NAME_CHARS: usize = 120;
+/// An image the client shows inside the history is at most this large;
+/// anything bigger is offered for download like any other file.
+pub const MAX_INLINE_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 /// Characters of the excerpt a reply carries of the message it answers.
 pub const MAX_EXCERPT_CHARS: usize = 140;
 /// Hex characters of the nonce a client sends with a message (16 bytes).
@@ -260,6 +267,22 @@ pub struct Message {
     pub text: Option<String>,
     /// The message this one answers, in the same channel; `None`: no reply.
     pub reply: Option<ReplyInfo>,
+    /// The files attached to it, in the order they were named. Empty once
+    /// the message is deleted (the server deletes them).
+    pub files: Vec<FileInfo>,
+}
+
+/// A file attached to a message. The server can read it, like the text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileInfo {
+    pub id: Id,
+    /// As cleaned by `clean_file_name`.
+    pub name: String,
+    pub size: u64,
+    /// `Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")` when
+    /// the server recognised the content as such an image by its first
+    /// bytes (never by the name or by what the uploader claimed).
+    pub image: Option<String>,
 }
 
 /// What a reply carries of the message it answers, as that message was
@@ -339,7 +362,16 @@ pub enum ClientMsg {
     /// random bytes as hex; the same nonce of the same author again returns
     /// the stored message instead of a second one. Answered with `MsgSent`.
     /// `reply_to`: the id of a message of the same channel this one answers.
-    MsgSend { channel_id: Id, nonce: String, text: String, reply_to: Option<Id> },
+    /// `files`: ids of files I uploaded into this channel and attached to
+    /// nothing yet; with at least one the text may be empty.
+    MsgSend { channel_id: Id, nonce: String, text: String, reply_to: Option<Id>, files: Vec<Id> },
+    /// Announces an upload into `channel_id` (needs `ATTACH`). Answered
+    /// with `FileTicket`: the bytes go by `PUT /files/up/<token>` within a
+    /// few minutes, exactly `size` of them.
+    FileBegin { channel_id: Id, name: String, size: u64 },
+    /// Asks to read a file of a message of `channel_id`. Answered with
+    /// `FileTicket`: `GET /files/dl/<token>`, once, within a few minutes.
+    FileGet { channel_id: Id, file_id: Id },
     /// Replaces the text of my own message. Answered with `Ok`.
     MsgEdit { channel_id: Id, id: Id, text: String },
     /// Deletes my own message, or anyone's with `MANAGE_MESSAGES`.
@@ -412,6 +444,9 @@ pub enum ServerMsg {
     MsgPosted { message: Message },
     /// A message was edited or deleted (`text: None`).
     MsgChanged { message: Message },
+    /// Answer to `FileBegin` and `FileGet`: a one-time token for the HTTP
+    /// path of the same server. It names one file and one direction.
+    FileTicket { req: u32, file_id: Id, token: String },
     /// Answer to `MsgHistory`: ascending by `seq`; `more`: older ones exist.
     MsgPage { req: u32, channel_id: Id, messages: Vec<Message>, more: bool },
 }
@@ -512,6 +547,59 @@ pub fn clean_text(raw: &str) -> Option<String> {
         return None;
     }
     Some(t.to_string())
+}
+
+/// The text of a message that carries files: like `clean_text`, but it may
+/// be empty.
+pub fn clean_text_with_files(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return Some(String::new());
+    }
+    clean_text(raw)
+}
+
+/// A file name as it is stored and shown: the last path component (both
+/// separators), without control and bidi-override characters, trimmed,
+/// without leading dots, at most `MAX_FILE_NAME_CHARS` characters (the
+/// extension survives the cut). `None` if nothing is left.
+pub fn clean_file_name(raw: &str) -> Option<String> {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let kept: String = last
+        .chars()
+        .filter(|c| !c.is_control() && !('\u{202A}'..='\u{202E}').contains(c) && !('\u{2066}'..='\u{2069}').contains(c))
+        .collect();
+    let name = kept.trim().trim_start_matches('.').trim();
+    if name.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= MAX_FILE_NAME_CHARS {
+        return Some(name.to_string());
+    }
+    // Keep a short extension when the name is cut.
+    let ext: Vec<char> = match name.rfind('.') {
+        Some(i) if name[i..].chars().count() <= 12 => name[i..].chars().collect(),
+        _ => Vec::new(),
+    };
+    let mut out: String = chars[..MAX_FILE_NAME_CHARS - ext.len()].iter().collect();
+    out.extend(ext);
+    Some(out)
+}
+
+/// The image type of content that starts with `head`, by its magic bytes:
+/// PNG, JPEG, GIF or WebP. Everything else, SVG included, is no image here.
+pub fn sniff_image(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 /// The beginning of `text` for a reply's quote line: whitespace runs
@@ -670,8 +758,8 @@ mod tests {
             ClientMsg::VoiceTargetSet { slot: 8, channels: vec![], users: vec![] },
             ClientMsg::VoiceCommander { user_id: "u".into(), on: true },
             ClientMsg::SetWhisperBlock { user_id: "u".into(), on: false },
-            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into(), reply_to: None },
-            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into(), reply_to: Some("m1".into()) },
+            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into(), reply_to: None, files: vec![] },
+            ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".repeat(16), text: "hallo".into(), reply_to: Some("m1".into()), files: vec!["f1".into()] },
             ClientMsg::MsgEdit { channel_id: "c".into(), id: "m".into(), text: "neu".into() },
             ClientMsg::MsgDelete { channel_id: "c".into(), id: "m".into() },
             ClientMsg::MsgHistory { channel_id: "c".into(), before: Some(7), limit: 50 },
@@ -804,7 +892,7 @@ mod tests {
     }
 
     fn message(seq: u64, text: Option<&str>) -> Message {
-        Message { origin: "srv".into(), id: format!("m{seq}"), channel_id: "ch1".into(), seq, author: "a".into(), at: 1_700_000_000_000, edited_at: None, text: text.map(String::from), reply: None }
+        Message { origin: "srv".into(), id: format!("m{seq}"), channel_id: "ch1".into(), seq, author: "a".into(), at: 1_700_000_000_000, edited_at: None, text: text.map(String::from), reply: None, files: vec![] }
     }
 
     #[test]
@@ -821,14 +909,30 @@ mod tests {
         }
         assert_eq!(
             serde_json::to_string(&ServerMsg::MsgPosted { message: message(3, Some("x")) }).unwrap(),
-            r#"{"t":"msg_posted","message":{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1700000000000,"edited_at":null,"text":"x","reply":null}}"#
+            r#"{"t":"msg_posted","message":{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1700000000000,"edited_at":null,"text":"x","reply":null,"files":[]}}"#
         );
         let answer = Message { reply: Some(ReplyInfo { id: "m3".into(), seq: 3, author: "a".into(), excerpt: Some("x".into()) }), ..message(4, Some("y")) };
         let s = serde_json::to_string(&ServerMsg::MsgPosted { message: answer.clone() }).unwrap();
-        assert!(s.ends_with(r#""reply":{"id":"m3","seq":3,"author":"a","excerpt":"x"}}}"#), "{s}");
+        assert!(s.ends_with(r#""reply":{"id":"m3","seq":3,"author":"a","excerpt":"x"},"files":[]}}"#), "{s}");
         assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), ServerMsg::MsgPosted { message: answer });
-        let f = ClientFrame { req: 3, msg: ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".into(), text: "x".into(), reply_to: Some("m3".into()) } };
-        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":3,"t":"msg_send","channel_id":"c","nonce":"00","text":"x","reply_to":"m3"}"#);
+        let f = ClientFrame { req: 3, msg: ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".into(), text: "x".into(), reply_to: Some("m3".into()), files: vec!["f1".into()] } };
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":3,"t":"msg_send","channel_id":"c","nonce":"00","text":"x","reply_to":"m3","files":["f1"]}"#);
+        // A send without its file list does not parse (no shims).
+        assert!(serde_json::from_str::<ClientFrame>(r#"{"req":1,"t":"msg_send","channel_id":"c","nonce":"00","text":"x","reply_to":null}"#).is_err());
+        for msg in [
+            ClientMsg::FileBegin { channel_id: "c".into(), name: "bild.png".into(), size: 1234 },
+            ClientMsg::FileGet { channel_id: "c".into(), file_id: "f1".into() },
+        ] {
+            let f = ClientFrame { req: 1, msg };
+            let s = serde_json::to_string(&f).unwrap();
+            assert_eq!(serde_json::from_str::<ClientFrame>(&s).unwrap(), f, "{s}");
+        }
+        let t = ServerMsg::FileTicket { req: 2, file_id: "f1".into(), token: "tok".into() };
+        assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"t":"file_ticket","req":2,"file_id":"f1","token":"tok"}"#);
+        let with_file = Message { files: vec![FileInfo { id: "f1".into(), name: "bild.png".into(), size: 9, image: Some("image/png".into()) }], ..message(5, Some("")) };
+        let s = serde_json::to_string(&with_file).unwrap();
+        assert!(s.ends_with(r#""files":[{"id":"f1","name":"bild.png","size":9,"image":"image/png"}]}"#), "{s}");
+        assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         let f = ClientFrame { req: 2, msg: ClientMsg::MsgHistory { channel_id: "c".into(), before: None, limit: 50 } };
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":2,"t":"msg_history","channel_id":"c","before":null,"limit":50}"#);
         // No shims: a message without its nonce does not parse.
@@ -847,6 +951,52 @@ mod tests {
         assert!(clean_text(&"ä".repeat(MAX_TEXT_CHARS)).is_some());
         assert!(clean_text(&"ä".repeat(MAX_TEXT_CHARS + 1)).is_none());
         assert!(clean_text(&format!("  {}  ", "x".repeat(MAX_TEXT_CHARS))).is_some());
+    }
+
+    #[test]
+    fn file_names_are_reduced_to_a_plain_name() {
+        for (raw, want) in [
+            ("bild.png", "bild.png"),
+            ("  Bericht 2026.pdf  ", "Bericht 2026.pdf"),
+            ("/etc/passwd", "passwd"),
+            ("C:\\Users\\x\\geheim.txt", "geheim.txt"),
+            ("../../../boot.ini", "boot.ini"),
+            ("..hidden", "hidden"),
+            (".bashrc", "bashrc"),
+            ("a\u{0}b\u{202E}gnp.exe", "abgnp.exe"),
+            ("ordner/", ""),
+        ] {
+            assert_eq!(clean_file_name(raw).unwrap_or_default(), want, "{raw:?}");
+        }
+        for bad in ["", "   ", "...", "/", "\\", "\u{0}"] {
+            assert_eq!(clean_file_name(bad), None, "{bad:?}");
+        }
+        let long = format!("{}.tar.gz", "ä".repeat(300));
+        let cut = clean_file_name(&long).unwrap();
+        assert_eq!(cut.chars().count(), MAX_FILE_NAME_CHARS);
+        assert!(cut.ends_with(".gz"));
+        assert_eq!(clean_file_name(&"x".repeat(MAX_FILE_NAME_CHARS)).unwrap().len(), MAX_FILE_NAME_CHARS);
+    }
+
+    #[test]
+    fn images_are_recognised_by_their_first_bytes_only() {
+        assert_eq!(sniff_image(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), Some("image/png"));
+        assert_eq!(sniff_image(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10]), Some("image/jpeg"));
+        assert_eq!(sniff_image(b"GIF89a\x01\0"), Some("image/gif"));
+        assert_eq!(sniff_image(b"GIF87a"), Some("image/gif"));
+        assert_eq!(sniff_image(b"RIFF\x10\0\0\0WEBPVP8 "), Some("image/webp"));
+        for no in [&b""[..], b"GIF", b"RIFF\x10\0\0\0WAVE", b"<svg xmlns=", b"<html>", b"%PDF-1.7", b"MZ\x90\0", b"\x89PN"] {
+            assert_eq!(sniff_image(no), None, "{no:?}");
+        }
+    }
+
+    #[test]
+    fn text_with_files_may_be_empty() {
+        assert_eq!(clean_text_with_files("").as_deref(), Some(""));
+        assert_eq!(clean_text_with_files("  \n ").as_deref(), Some(""));
+        assert_eq!(clean_text_with_files(" hier ").as_deref(), Some("hier"));
+        assert_eq!(clean_text_with_files("a\u{0}b"), None);
+        assert_eq!(clean_text_with_files(&"x".repeat(MAX_TEXT_CHARS + 1)), None);
     }
 
     #[test]
@@ -887,7 +1037,7 @@ mod tests {
 
     #[test]
     fn version_and_perm_bits_part_4() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 5);
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 6);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
         assert_eq!(perm::MANAGE_MESSAGES, 131072);

@@ -7,9 +7,9 @@ use std::fmt;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use singularity_protocol::{
-    clean_name, clean_text, excerpt_of, perm, valid_text_nonce, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
+    clean_file_name, clean_name, clean_text, clean_text_with_files, excerpt_of, perm, valid_text_nonce, FileInfo, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
-    KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_PAGE_BYTES, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN,
+    KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN,
 };
 
 use crate::codes::{hash_code, new_invite_code, password_matches};
@@ -700,7 +700,23 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         edited_at: r.get(6)?,
         text: r.get(7)?,
         reply,
+        // Filled in by `with_files`.
+        files: Vec::new(),
     })
+}
+
+/// The files of a message, in the order they were attached.
+fn files_of(c: &Connection, origin: &str, id: &str) -> R<Vec<FileInfo>> {
+    let mut s = c.prepare("SELECT id, name, size, image FROM files WHERE message_origin = ?1 AND message_id = ?2 AND state = 'attached' ORDER BY position")?;
+    let rows = s
+        .query_map(params![origin, id], |r| Ok(FileInfo { id: r.get(0)?, name: r.get(1)?, size: r.get::<_, i64>(2)? as u64, image: r.get(3)? }))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn with_files(c: &Connection, mut m: Message) -> R<Message> {
+    m.files = files_of(c, &m.origin, &m.id)?;
+    Ok(m)
 }
 
 /// The channel if messages can live in it: a text channel, or a voice
@@ -738,8 +754,25 @@ pub fn may_text(c: &Connection, user: &str, channel_id: &str, write: bool) -> R<
 /// one was edited since), and `Invalid` if it names another channel.
 /// `reply_to`: the id of a message of the same channel that this one
 /// answers; `NotFound` if there is none or it was deleted.
-pub fn post_message(c: &mut Connection, author: &str, channel_id: &str, nonce: &str, text: &str, reply_to: Option<&str>, at: i64) -> R<(Message, bool)> {
-    let text = clean_text(text).ok_or(StoreError::Invalid)?;
+/// `files`: ids of files the author uploaded into this channel, stored
+/// completely and attached to nothing yet (`NotFound` otherwise; `Invalid`
+/// for more than `MAX_MESSAGE_FILES` or a file named twice). With files
+/// the text may be empty.
+#[allow(clippy::too_many_arguments)]
+pub fn post_message(
+    c: &mut Connection,
+    author: &str,
+    channel_id: &str,
+    nonce: &str,
+    text: &str,
+    reply_to: Option<&str>,
+    files: &[String],
+    at: i64,
+) -> R<(Message, bool)> {
+    let text = if files.is_empty() { clean_text(text) } else { clean_text_with_files(text) }.ok_or(StoreError::Invalid)?;
+    if files.len() > MAX_MESSAGE_FILES || files.iter().enumerate().any(|(i, f)| files[..i].contains(f)) {
+        return Err(StoreError::Invalid);
+    }
     if !valid_text_nonce(nonce) {
         return Err(StoreError::Invalid);
     }
@@ -747,7 +780,10 @@ pub fn post_message(c: &mut Connection, author: &str, channel_id: &str, nonce: &
     may_text(&tx, author, channel_id, true)?;
     let before = tx.query_row(&format!("{MESSAGE_FROM} WHERE m.author = ?1 AND m.nonce = ?2"), params![author, nonce], message_row).optional()?;
     if let Some(m) = before {
-        return if m.channel_id == channel_id { Ok((m, false)) } else { Err(StoreError::Invalid) };
+        return if m.channel_id == channel_id { Ok((with_files(&tx, m)?, false)) } else { Err(StoreError::Invalid) };
+    }
+    if !files.is_empty() && perms_of(&tx, author)? & perm::ATTACH == 0 {
+        return Err(StoreError::Forbidden);
     }
     let origin = meta_get(&tx, "server_id")?.ok_or_else(|| bad_value("no server id"))?;
     let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE channel_id = ?1", params![channel_id], |r| r.get(0))?;
@@ -764,23 +800,41 @@ pub fn post_message(c: &mut Connection, author: &str, channel_id: &str, nonce: &
         "INSERT INTO messages (origin, id, channel_id, seq, author, at, text, nonce, reply_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![origin, id, channel_id, seq, author, at, text, nonce, reply.as_ref().map(|r| r.id.as_str())],
     )?;
+    for (position, file) in files.iter().enumerate() {
+        let taken = tx.execute(
+            "UPDATE files SET state = 'attached', message_origin = ?1, message_id = ?2, position = ?3 \
+             WHERE id = ?4 AND state = 'ready' AND uploader = ?5 AND channel_id = ?6",
+            params![origin, id, position as i64, file, author, channel_id],
+        )?;
+        if taken != 1 {
+            // Dropping the transaction takes the message back with it.
+            return Err(StoreError::NotFound);
+        }
+    }
+    let attached = files_of(&tx, &origin, &id)?;
     tx.commit()?;
-    Ok((Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply }, true))
+    Ok((
+        Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply, files: attached },
+        true,
+    ))
 }
 
 fn get_message(c: &Connection, channel_id: &str, id: &str) -> R<Message> {
-    c.query_row(&format!("{MESSAGE_FROM} WHERE m.channel_id = ?1 AND m.id = ?2"), params![channel_id, id], message_row)
+    let m = c
+        .query_row(&format!("{MESSAGE_FROM} WHERE m.channel_id = ?1 AND m.id = ?2"), params![channel_id, id], message_row)
         .optional()?
-        .ok_or(StoreError::NotFound)
+        .ok_or(StoreError::NotFound)?;
+    with_files(c, m)
 }
 
 /// Replaces the text of `user`'s own message. `NotFound` for an unknown or
 /// deleted message, `Forbidden` for another member's.
 pub fn edit_message(c: &mut Connection, user: &str, channel_id: &str, id: &str, text: &str, at: i64) -> R<Message> {
-    let text = clean_text(text).ok_or(StoreError::Invalid)?;
     let tx = begin(c)?;
     may_text(&tx, user, channel_id, true)?;
     let mut m = get_message(&tx, channel_id, id)?;
+    // A message that carries files may lose all its text.
+    let text = if m.files.is_empty() { clean_text(text) } else { clean_text_with_files(text) }.ok_or(StoreError::Invalid)?;
     if m.text.is_none() {
         return Err(StoreError::NotFound);
     }
@@ -818,6 +872,9 @@ pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str
     }
     tx.execute("UPDATE messages SET text = NULL, edited_at = ?1 WHERE origin = ?2 AND id = ?3", params![at, m.origin, m.id])?;
     tx.execute("UPDATE message_events SET text = NULL WHERE origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
+    // Its files go with it: the rows here, the bytes with the next sweep.
+    tx.execute("DELETE FROM files WHERE message_origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
+    m.files.clear();
     tx.execute(
         "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, 'delete', ?3, ?4, NULL)",
         params![m.origin, m.id, at, user],
@@ -837,6 +894,7 @@ pub fn history(c: &Connection, user: &str, channel_id: &str, before: Option<u64>
     let before = before.map_or(i64::MAX, |b| b.min(i64::MAX as u64) as i64);
     let mut s = c.prepare(&format!("{MESSAGE_FROM} WHERE m.channel_id = ?1 AND m.seq < ?2 ORDER BY m.seq DESC LIMIT ?3"))?;
     let newest_first = s.query_map(params![channel_id, before, limit as i64], message_row)?.collect::<Result<Vec<_>, _>>()?;
+    let newest_first = newest_first.into_iter().map(|m| with_files(c, m)).collect::<R<Vec<_>>>()?;
     let mut page = cut_page(newest_first, MAX_PAGE_BYTES);
     page.reverse();
     let more = match page.first() {
@@ -855,12 +913,93 @@ fn cut_page(messages: Vec<Message>, max_bytes: usize) -> Vec<Message> {
         // Field names and punctuation: a generous fixed share per message.
         let json_len = |t: &String| serde_json::to_string(t).map_or(t.len() * 6, |s| s.len());
         used += 300 + m.text.as_ref().map_or(0, json_len) + m.reply.as_ref().and_then(|r| r.excerpt.as_ref()).map_or(0, json_len);
+        used += m.files.iter().map(|f| 120 + json_len(&f.name)).sum::<usize>();
         if used > max_bytes && !out.is_empty() {
             break;
         }
         out.push(m);
     }
     out
+}
+
+// ------------------------------------------------------------------ files
+
+/// Unattached files one member may have announced at a time.
+pub const MAX_OPEN_UPLOADS: i64 = 20;
+
+/// Announces an upload of `user` into `channel_id` and returns the new
+/// file's id. Needs the right to write there and `ATTACH`. `Invalid` for a
+/// name that cleans to nothing or a size of 0; `Limit` for a file above
+/// `max_file`, when all files together would exceed `max_total`, or with
+/// too many unfinished uploads.
+#[allow(clippy::too_many_arguments)]
+pub fn file_begin(c: &mut Connection, user: &str, channel_id: &str, name: &str, size: u64, max_file: u64, max_total: u64, now: i64) -> R<String> {
+    let name = clean_file_name(name).ok_or(StoreError::Invalid)?;
+    if size == 0 {
+        return Err(StoreError::Invalid);
+    }
+    if size > max_file {
+        return Err(StoreError::Limit);
+    }
+    let tx = begin(c)?;
+    may_text(&tx, user, channel_id, true)?;
+    if perms_of(&tx, user)? & perm::ATTACH == 0 {
+        return Err(StoreError::Forbidden);
+    }
+    let open: i64 = tx.query_row("SELECT count(*) FROM files WHERE uploader = ?1 AND state != 'attached'", params![user], |r| r.get(0))?;
+    let stored: i64 = tx.query_row("SELECT COALESCE(SUM(size), 0) FROM files", [], |r| r.get(0))?;
+    if open >= MAX_OPEN_UPLOADS || (stored as u64).saturating_add(size) > max_total {
+        return Err(StoreError::Limit);
+    }
+    let id = new_id();
+    tx.execute(
+        "INSERT INTO files (id, channel_id, uploader, name, size, created_at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending')",
+        params![id, channel_id, user, name, size as i64, now],
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// The bytes of an announced file are on disk: it can be attached now.
+/// `NotFound` unless it is still waiting for them.
+pub fn file_stored(c: &mut Connection, id: &str, image: Option<&str>) -> R<()> {
+    let n = c.execute("UPDATE files SET state = 'ready', image = ?2 WHERE id = ?1 AND state = 'pending'", params![id, image])?;
+    if n == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::NotFound)
+    }
+}
+
+/// Checks that `user` may read `file_id` as a file of a message of
+/// `channel_id`.
+pub fn file_for_download(c: &Connection, user: &str, channel_id: &str, file_id: &str) -> R<()> {
+    may_text(c, user, channel_id, false)?;
+    let found: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM files WHERE id = ?1 AND channel_id = ?2 AND state = 'attached')",
+        params![file_id, channel_id],
+        |r| r.get(0),
+    )?;
+    if found {
+        Ok(())
+    } else {
+        Err(StoreError::NotFound)
+    }
+}
+
+/// Removes the rows of files that were announced before `older_than`
+/// (unix seconds) and never attached, and returns the ids of every file
+/// that still has a row: what may stay on disk.
+pub fn sweep_files(c: &mut Connection, older_than: i64) -> R<std::collections::HashSet<String>> {
+    let tx = begin(c)?;
+    tx.execute("DELETE FROM files WHERE state != 'attached' AND created_at < ?1", params![older_than])?;
+    let keep = {
+        let mut s = tx.prepare("SELECT id FROM files")?;
+        let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<std::collections::HashSet<_>, _>>()?;
+        rows
+    };
+    tx.commit()?;
+    Ok(keep)
 }
 
 /// The newest sequence number of every channel that has messages.
@@ -1363,13 +1502,13 @@ mod tests {
         let origin = server_meta(&c).unwrap().server_id;
         for n in 1..=5u32 {
             let who = if n % 2 == 0 { &a } else { &b };
-            let (m, new) = post_message(&mut c, &who.user_id, &log.id, &nonce(n), &format!(" Nr {n} "), None, 1000 + n as i64).unwrap();
+            let (m, new) = post_message(&mut c, &who.user_id, &log.id, &nonce(n), &format!(" Nr {n} "), None, &[], 1000 + n as i64).unwrap();
             assert!(new);
             assert_eq!((m.seq, m.text.as_deref(), m.at, m.edited_at), (n as u64, Some(format!("Nr {n}").as_str()), 1000 + n as i64, None));
             assert_eq!((m.origin.as_str(), m.channel_id.as_str(), m.author.as_str()), (origin.as_str(), log.id.as_str(), who.user_id.as_str()));
         }
         // The chat of a voice channel counts on its own.
-        let (m, _) = post_message(&mut c, &a.user_id, &funk.id, &nonce(100), "im Funk", None, 1).unwrap();
+        let (m, _) = post_message(&mut c, &a.user_id, &funk.id, &nonce(100), "im Funk", None, &[], 1).unwrap();
         assert_eq!(m.seq, 1);
         assert_eq!(text_heads(&c).unwrap().iter().map(|h| h.last_seq).sum::<u64>(), 6);
         let ids: std::collections::HashSet<String> = history(&c, &a.user_id, &log.id, None, 50).unwrap().0.into_iter().map(|m| m.id).collect();
@@ -1380,15 +1519,15 @@ mod tests {
     fn a_repeated_nonce_returns_the_first_message() {
         let (_d, mut c) = db();
         let (a, b, log, funk) = text_world(&mut c);
-        let (first, new) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "eins", None, 1).unwrap();
+        let (first, new) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "eins", None, &[], 1).unwrap();
         assert!(new);
-        let (again, new) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "anderer Text", None, 2).unwrap();
+        let (again, new) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "anderer Text", None, &[], 2).unwrap();
         assert!(!new);
         assert_eq!(again, first);
         assert_eq!(count(&c, "messages"), 1);
         // Another author may use the same nonce; the same author not in another channel.
-        assert!(post_message(&mut c, &b.user_id, &log.id, &nonce(1), "zwei", None, 3).unwrap().1);
-        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(1), "x", None, 4), Err(StoreError::Invalid)));
+        assert!(post_message(&mut c, &b.user_id, &log.id, &nonce(1), "zwei", None, &[], 3).unwrap().1);
+        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(1), "x", None, &[], 4), Err(StoreError::Invalid)));
     }
 
     #[test]
@@ -1398,16 +1537,16 @@ mod tests {
         let cat = create_category(&mut c, "F").unwrap();
         let forum = create_channel(&mut c, &cat.id, ChannelKind::Forum, "Forum").unwrap();
         for text in ["", "   ", &"x".repeat(4001), "a\u{0}b"] {
-            assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), text, None, 1), Err(StoreError::Invalid)), "{text:?}");
+            assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), text, None, &[], 1), Err(StoreError::Invalid)), "{text:?}");
         }
         for bad in ["", "abc", &"G".repeat(32)] {
-            assert!(matches!(post_message(&mut c, &a.user_id, &log.id, bad, "x", None, 1), Err(StoreError::Invalid)), "{bad:?}");
+            assert!(matches!(post_message(&mut c, &a.user_id, &log.id, bad, "x", None, &[], 1), Err(StoreError::Invalid)), "{bad:?}");
         }
-        assert!(matches!(post_message(&mut c, &a.user_id, &forum.id, &nonce(1), "x", None, 1), Err(StoreError::Invalid)));
-        assert!(matches!(post_message(&mut c, &a.user_id, "nope", &nonce(1), "x", None, 1), Err(StoreError::NotFound)));
-        assert!(matches!(post_message(&mut c, "ghost", &log.id, &nonce(1), "x", None, 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &forum.id, &nonce(1), "x", None, &[], 1), Err(StoreError::Invalid)));
+        assert!(matches!(post_message(&mut c, &a.user_id, "nope", &nonce(1), "x", None, &[], 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, "ghost", &log.id, &nonce(1), "x", None, &[], 1), Err(StoreError::NotFound)));
         leave(&mut c, &a.user_id, 5).unwrap();
-        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, 1), Err(StoreError::Left)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], 1), Err(StoreError::Left)));
         assert_eq!(count(&c, "messages"), 0);
     }
 
@@ -1418,12 +1557,12 @@ mod tests {
         use singularity_protocol::perm::*;
         // Without WRITE: reading yes, writing no.
         set_member_perms(&c, SEE_CHANNEL | JOIN);
-        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, 1), Err(StoreError::Forbidden)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], 1), Err(StoreError::Forbidden)));
         assert!(history(&c, &a.user_id, &log.id, None, 50).is_ok());
         // The chat of a voice channel belongs to who may enter it.
         set_member_perms(&c, SEE_CHANNEL | WRITE);
-        assert!(post_message(&mut c, &a.user_id, &log.id, &nonce(2), "x", None, 1).is_ok());
-        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(3), "x", None, 1), Err(StoreError::Forbidden)));
+        assert!(post_message(&mut c, &a.user_id, &log.id, &nonce(2), "x", None, &[], 1).is_ok());
+        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(3), "x", None, &[], 1), Err(StoreError::Forbidden)));
         assert!(matches!(history(&c, &a.user_id, &funk.id, None, 50), Err(StoreError::Forbidden)));
         // Without SEE_CHANNEL nothing, and no heads in the snapshot.
         set_member_perms(&c, WRITE | JOIN);
@@ -1440,7 +1579,7 @@ mod tests {
     fn only_the_author_edits_and_a_deletion_erases_the_text() {
         let (_d, mut c) = db();
         let (a, b, log, _funk) = text_world(&mut c);
-        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "geheim eins", None, 10).unwrap();
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "geheim eins", None, &[], 10).unwrap();
         assert!(matches!(edit_message(&mut c, &b.user_id, &log.id, &m.id, "x", 11), Err(StoreError::Forbidden)));
         assert!(matches!(edit_message(&mut c, &a.user_id, &log.id, "nope", "x", 11), Err(StoreError::NotFound)));
         assert!(matches!(edit_message(&mut c, &a.user_id, &log.id, &m.id, "  ", 11), Err(StoreError::Invalid)));
@@ -1460,7 +1599,7 @@ mod tests {
         let kinds: Vec<String> = c.prepare("SELECT kind FROM message_events ORDER BY n").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(kinds, ["edit", "delete"]);
         // The entry stays: the next message is number 2, and the page shows the hole.
-        assert_eq!(post_message(&mut c, &b.user_id, &log.id, &nonce(2), "weiter", None, 20).unwrap().0.seq, 2);
+        assert_eq!(post_message(&mut c, &b.user_id, &log.id, &nonce(2), "weiter", None, &[], 20).unwrap().0.seq, 2);
         let (page, more) = history(&c, &b.user_id, &log.id, None, 50).unwrap();
         assert_eq!(page.iter().map(|m| (m.seq, m.text.is_some())).collect::<Vec<_>>(), vec![(1, false), (2, true)]);
         assert!(!more);
@@ -1471,7 +1610,7 @@ mod tests {
         let (_d, mut c) = db();
         let (a, b, log, _funk) = text_world(&mut c);
         claim_owner_for_test(&mut c, &b.user_id);
-        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "weg damit", None, 1).unwrap();
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "weg damit", None, &[], 1).unwrap();
         assert!(matches!(edit_message(&mut c, &b.user_id, &log.id, &m.id, "x", 2), Err(StoreError::Forbidden)), "editing stays the author's");
         assert_eq!(delete_message(&mut c, &b.user_id, &log.id, &m.id, 3).unwrap().text, None);
     }
@@ -1485,7 +1624,7 @@ mod tests {
         let (_d, mut c) = db();
         let (a, _b, log, _funk) = text_world(&mut c);
         for n in 1..=120u32 {
-            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &format!("m{n}"), None, n as i64).unwrap();
+            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &format!("m{n}"), None, &[], n as i64).unwrap();
         }
         let seqs = |p: &[Message]| p.iter().map(|m| m.seq).collect::<Vec<_>>();
         let (p1, more) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
@@ -1506,7 +1645,7 @@ mod tests {
         // 4000 backslashes: two bytes each as JSON.
         let long = "\\".repeat(4000);
         for n in 1..=20u32 {
-            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &long, None, n as i64).unwrap();
+            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &long, None, &[], n as i64).unwrap();
         }
         let (page, more) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
         assert!(more);
@@ -1523,19 +1662,19 @@ mod tests {
     fn a_reply_names_the_message_it_answers_and_follows_its_changes() {
         let (_d, mut c) = db();
         let (a, b, log, funk) = text_world(&mut c);
-        let (first, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "Wer übernimmt\n die Wache?", None, 1).unwrap();
+        let (first, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "Wer übernimmt\n die Wache?", None, &[], 1).unwrap();
         assert_eq!(first.reply, None);
-        let (answer, new) = post_message(&mut c, &b.user_id, &log.id, &nonce(2), "ich", Some(&first.id), 2).unwrap();
+        let (answer, new) = post_message(&mut c, &b.user_id, &log.id, &nonce(2), "ich", Some(&first.id), &[], 2).unwrap();
         assert!(new);
         let want = ReplyInfo { id: first.id.clone(), seq: 1, author: a.user_id.clone(), excerpt: Some("Wer übernimmt die Wache?".into()) };
         assert_eq!(answer.reply, Some(want.clone()));
         // A reply to a reply is a reply like any other.
-        let (third, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(3), "danke", Some(&answer.id), 3).unwrap();
+        let (third, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(3), "danke", Some(&answer.id), &[], 3).unwrap();
         assert_eq!(third.reply.as_ref().map(|r| (r.seq, r.excerpt.as_deref())), Some((2, Some("ich"))));
         // The history carries the same, and a repeated nonce returns it too.
         let (page, _) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
         assert_eq!(page.iter().map(|m| m.reply.as_ref().map(|r| r.seq)).collect::<Vec<_>>(), vec![None, Some(1), Some(2)]);
-        assert_eq!(post_message(&mut c, &b.user_id, &log.id, &nonce(2), "ich", Some(&first.id), 9).unwrap().0, answer);
+        assert_eq!(post_message(&mut c, &b.user_id, &log.id, &nonce(2), "ich", Some(&first.id), &[], 9).unwrap().0, answer);
         // The answered message is edited: every later read quotes the new text.
         edit_message(&mut c, &a.user_id, &log.id, &first.id, "Wer übernimmt den Nordturm?", 4).unwrap();
         let (page, _) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
@@ -1546,23 +1685,152 @@ mod tests {
         assert_eq!(page[1].reply, Some(ReplyInfo { excerpt: None, ..want }));
         assert_eq!(page[1].text.as_deref(), Some("ich"));
         // What cannot be answered: a deleted message, an unknown one, one of another channel.
-        assert!(matches!(post_message(&mut c, &b.user_id, &log.id, &nonce(4), "x", Some(&first.id), 6), Err(StoreError::NotFound)));
-        assert!(matches!(post_message(&mut c, &b.user_id, &log.id, &nonce(5), "x", Some("nope"), 6), Err(StoreError::NotFound)));
-        assert!(matches!(post_message(&mut c, &b.user_id, &funk.id, &nonce(6), "x", Some(&answer.id), 6), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &b.user_id, &log.id, &nonce(4), "x", Some(&first.id), &[], 6), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &b.user_id, &log.id, &nonce(5), "x", Some("nope"), &[], 6), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &b.user_id, &funk.id, &nonce(6), "x", Some(&answer.id), &[], 6), Err(StoreError::NotFound)));
         // A long text is quoted as one short line.
-        let (long, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(7), &"wort ".repeat(100), None, 7).unwrap();
-        let (r, _) = post_message(&mut c, &b.user_id, &log.id, &nonce(8), "ok", Some(&long.id), 8).unwrap();
+        let (long, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(7), &"wort ".repeat(100), None, &[], 7).unwrap();
+        let (r, _) = post_message(&mut c, &b.user_id, &log.id, &nonce(8), "ok", Some(&long.id), &[], 8).unwrap();
         let ex = r.reply.unwrap().excerpt.unwrap();
         assert!(ex.chars().count() == singularity_protocol::MAX_EXCERPT_CHARS && ex.ends_with('…'));
+    }
+
+    const MB: u64 = 1024 * 1024;
+
+    /// Announces a file and marks it stored, as an upload does.
+    fn ready_file(c: &mut Connection, user: &str, channel: &str, name: &str, size: u64, image: Option<&str>) -> String {
+        let id = file_begin(c, user, channel, name, size, 25 * MB, 100 * MB, 100).unwrap();
+        file_stored(c, &id, image).unwrap();
+        id
+    }
+
+    #[test]
+    fn files_are_announced_stored_attached_and_read() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let pic = ready_file(&mut c, &a.user_id, &log.id, "/tmp/../Bild.png", 2048, Some("image/png"));
+        let doc = ready_file(&mut c, &a.user_id, &log.id, "Bericht.pdf", 9000, None);
+        // A file alone is a message; the text may be empty then.
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "  ", None, &[pic.clone(), doc.clone()], 1).unwrap();
+        assert_eq!(m.text.as_deref(), Some(""));
+        assert_eq!(
+            m.files,
+            vec![
+                FileInfo { id: pic.clone(), name: "Bild.png".into(), size: 2048, image: Some("image/png".into()) },
+                FileInfo { id: doc.clone(), name: "Bericht.pdf".into(), size: 9000, image: None },
+            ]
+        );
+        // The history carries them, in the order they were named; a repeated nonce too.
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].files, m.files);
+        assert_eq!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], 9).unwrap().0, m);
+        // Whoever may read the channel may fetch them, as files of that channel only.
+        assert!(file_for_download(&c, &b.user_id, &log.id, &pic).is_ok());
+        assert!(matches!(file_for_download(&c, &b.user_id, &funk.id, &pic), Err(StoreError::NotFound)));
+        assert!(matches!(file_for_download(&c, &b.user_id, &log.id, "nope"), Err(StoreError::NotFound)));
+        set_member_perms(&c, 0);
+        assert!(matches!(file_for_download(&c, &b.user_id, &log.id, &pic), Err(StoreError::Forbidden)));
+        set_member_perms(&c, perm::MEMBER_DEFAULT);
+        // Without files the text may not be empty; with them it may be edited away.
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(2), " ", None, &[], 2), Err(StoreError::Invalid)));
+        assert_eq!(edit_message(&mut c, &a.user_id, &log.id, &m.id, "", 3).unwrap().text.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_file_is_attached_once_by_its_uploader_in_its_channel() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let f = ready_file(&mut c, &a.user_id, &log.id, "a.txt", 10, None);
+        let pending = file_begin(&mut c, &a.user_id, &log.id, "b.txt", 10, MB, 10 * MB, 100).unwrap();
+        // Another member's file, a file of another channel, one whose bytes never came, an unknown one.
+        assert!(matches!(post_message(&mut c, &b.user_id, &log.id, &nonce(1), "x", None, std::slice::from_ref(&f), 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(2), "x", None, std::slice::from_ref(&f), 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(3), "x", None, std::slice::from_ref(&pending), 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(4), "x", None, &["nope".into()], 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(5), "x", None, &[f.clone(), f.clone()], 1), Err(StoreError::Invalid)));
+        assert_eq!(count(&c, "messages"), 0, "a refused attachment leaves no message behind");
+        // Once, and then it belongs to that message.
+        assert_eq!(post_message(&mut c, &a.user_id, &log.id, &nonce(6), "x", None, std::slice::from_ref(&f), 1).unwrap().0.files.len(), 1);
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(7), "y", None, std::slice::from_ref(&f), 2), Err(StoreError::NotFound)));
+        // More than ten files on one message are refused.
+        let many: Vec<String> = (0..11).map(|i| ready_file(&mut c, &a.user_id, &log.id, &format!("f{i}"), 1, None)).collect();
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(8), "x", None, &many, 3), Err(StoreError::Invalid)));
+        assert_eq!(post_message(&mut c, &a.user_id, &log.id, &nonce(9), "x", None, &many[..10], 3).unwrap().0.files.len(), 10);
+        // Without ATTACH: no announcement and no attachment.
+        set_member_perms(&c, perm::SEE_CHANNEL | perm::WRITE);
+        assert!(matches!(file_begin(&mut c, &a.user_id, &log.id, "c.txt", 1, MB, 10 * MB, 100), Err(StoreError::Forbidden)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(10), "x", None, &many[10..], 4), Err(StoreError::Forbidden)));
+    }
+
+    #[test]
+    fn upload_limits_are_enforced_when_the_file_is_announced() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let begin = |c: &mut Connection, who: &Member, name: &str, size: u64| file_begin(c, &who.user_id, &log.id, name, size, 10 * MB, 25 * MB, 100);
+        assert!(matches!(begin(&mut c, &a, "x", 0), Err(StoreError::Invalid)));
+        assert!(matches!(begin(&mut c, &a, "///", 5), Err(StoreError::Invalid)));
+        assert!(matches!(begin(&mut c, &a, "x", 10 * MB + 1), Err(StoreError::Limit)));
+        // 10 + 10 fit into 25, a third 10 does not, whoever asks; 5 still do.
+        begin(&mut c, &a, "eins", 10 * MB).unwrap();
+        begin(&mut c, &b, "zwei", 10 * MB).unwrap();
+        assert!(matches!(begin(&mut c, &b, "drei", 10 * MB), Err(StoreError::Limit)));
+        begin(&mut c, &b, "klein", 5 * MB).unwrap();
+        assert!(matches!(begin(&mut c, &a, "noch eins", 1), Err(StoreError::Limit)));
+        // A file is stored once; a second "stored" for it is refused.
+        let (_d2, mut c2) = db();
+        let (a2, _b2, log2, _f2) = text_world(&mut c2);
+        let id = file_begin(&mut c2, &a2.user_id, &log2.id, "x", 1, MB, MB, 100).unwrap();
+        file_stored(&mut c2, &id, None).unwrap();
+        assert!(matches!(file_stored(&mut c2, &id, None), Err(StoreError::NotFound)));
+        assert!(matches!(file_stored(&mut c2, "nope", None), Err(StoreError::NotFound)));
+        // At most MAX_OPEN_UPLOADS unfinished ones per member.
+        for i in 1..MAX_OPEN_UPLOADS {
+            file_begin(&mut c2, &a2.user_id, &log2.id, &format!("f{i}"), 1, MB, 100 * MB, 100).unwrap();
+        }
+        assert!(matches!(file_begin(&mut c2, &a2.user_id, &log2.id, "zu viel", 1, MB, 100 * MB, 100), Err(StoreError::Limit)));
+    }
+
+    #[test]
+    fn files_go_with_their_message_their_channel_and_when_nobody_attaches_them() {
+        let (_d, mut c) = db();
+        let (a, _b, log, funk) = text_world(&mut c);
+        let kept = ready_file(&mut c, &a.user_id, &log.id, "bleibt", 1, None);
+        let gone = ready_file(&mut c, &a.user_id, &log.id, "geht", 1, None);
+        let in_funk = ready_file(&mut c, &a.user_id, &funk.id, "im Funk", 1, None);
+        let never = ready_file(&mut c, &a.user_id, &log.id, "nie angehängt", 1, None);
+        post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, std::slice::from_ref(&kept), 1).unwrap();
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(2), "y", None, std::slice::from_ref(&gone), 2).unwrap();
+        post_message(&mut c, &a.user_id, &funk.id, &nonce(3), "z", None, std::slice::from_ref(&in_funk), 3).unwrap();
+        let ids = |c: &mut Connection, older_than: i64| {
+            let mut v: Vec<String> = sweep_files(c, older_than).unwrap().into_iter().collect();
+            v.sort();
+            v
+        };
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        // Nothing is old enough yet (they were announced at second 100).
+        assert_eq!(ids(&mut c, 100), sorted(vec![kept.clone(), gone.clone(), in_funk.clone(), never.clone()]));
+        // The message is deleted: its file's row is gone at once, and it is no longer served.
+        let d = delete_message(&mut c, &a.user_id, &log.id, &m.id, 4).unwrap();
+        assert!(d.files.is_empty());
+        assert!(matches!(file_for_download(&c, &a.user_id, &log.id, &gone), Err(StoreError::NotFound)));
+        assert_eq!(ids(&mut c, 100), sorted(vec![kept.clone(), in_funk.clone(), never.clone()]));
+        // The channel is deleted: its files' rows go with it.
+        delete_channel(&mut c, &funk.id).unwrap();
+        assert_eq!(ids(&mut c, 100), sorted(vec![kept.clone(), never.clone()]));
+        // Later: what was never attached goes; what a message carries stays for good.
+        assert_eq!(ids(&mut c, 101), vec![kept.clone()]);
+        assert_eq!(ids(&mut c, i64::MAX), vec![kept]);
     }
 
     #[test]
     fn deleting_a_channel_deletes_its_messages() {
         let (_d, mut c) = db();
         let (a, _b, log, funk) = text_world(&mut c);
-        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, 1).unwrap();
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], 1).unwrap();
         edit_message(&mut c, &a.user_id, &log.id, &m.id, "y", 2).unwrap();
-        post_message(&mut c, &a.user_id, &funk.id, &nonce(2), "z", None, 3).unwrap();
+        post_message(&mut c, &a.user_id, &funk.id, &nonce(2), "z", None, &[], 3).unwrap();
         delete_channel(&mut c, &log.id).unwrap();
         assert_eq!((count(&c, "messages"), count(&c, "message_events")), (1, 0));
         assert_eq!(text_heads(&c).unwrap(), vec![TextHead { channel_id: funk.id, last_seq: 1 }]);

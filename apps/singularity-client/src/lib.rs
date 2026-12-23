@@ -1,6 +1,7 @@
 //! Singularity client core: identities, the encrypted vault, the OS keystore,
 //! the server connection and the manager that ties them together.
 pub mod conn;
+pub mod files;
 pub mod identity;
 pub(crate) mod kem;
 pub mod keystore;

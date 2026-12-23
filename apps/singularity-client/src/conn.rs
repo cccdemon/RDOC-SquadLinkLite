@@ -175,7 +175,7 @@ const PER_ADDRESS: Duration = Duration::from_secs(2);
 /// record with no IPv6 route behind it). The OS connect timeout on such an
 /// address is far longer than [`CONNECT_TIMEOUT`], so each address gets
 /// [`PER_ADDRESS`] and the next one is tried.
-async fn dial(url: &str) -> Result<TcpStream, String> {
+pub(crate) async fn dial(url: &str) -> Result<TcpStream, String> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let req = url.into_client_request().map_err(|e| e.to_string())?;
     let uri = req.uri();

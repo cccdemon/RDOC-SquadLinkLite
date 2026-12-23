@@ -27,6 +27,9 @@ pub struct Config {
     pub voice_send_batch: usize,
     /// Seconds between two lines of voice send counters in the log; 0 = none.
     pub voice_stats_secs: u64,
+    /// Bytes one attached file may have, and all stored files together.
+    pub file_max_bytes: u64,
+    pub files_max_bytes: u64,
     pub tls: TlsMode,
     pub server_password: Option<String>,
     pub data_key: Option<String>,
@@ -44,6 +47,8 @@ pub struct RawEnv<'a> {
     pub voice_channel_max: Option<&'a str>,
     pub voice_send_batch: Option<&'a str>,
     pub voice_stats_secs: Option<&'a str>,
+    pub file_max_mb: Option<&'a str>,
+    pub files_max_gb: Option<&'a str>,
     pub tls_cert: Option<&'a str>,
     pub tls_key: Option<&'a str>,
     pub tls_san: Option<&'a str>,
@@ -119,6 +124,21 @@ fn voice_stats_secs(v: Option<&str>) -> Result<u64> {
     }
 }
 
+pub const DEFAULT_FILE_MAX_MB: u64 = 25;
+pub const DEFAULT_FILES_MAX_GB: u64 = 10;
+
+/// A whole number within `range`, or the default when unset.
+fn bounded(name: &str, v: Option<&str>, default: u64, range: std::ops::RangeInclusive<u64>) -> Result<u64> {
+    match set(v) {
+        None => Ok(default),
+        Some(s) => s
+            .parse::<u64>()
+            .ok()
+            .filter(|n| range.contains(n))
+            .ok_or_else(|| anyhow!("{name} must be a number from {} to {}: {s:?}", range.start(), range.end())),
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Config> {
         let get = |k: &str| std::env::var(k).ok();
@@ -129,6 +149,7 @@ impl Config {
         let (data_key, allow_plaintext_data) = (get("DATA_KEY"), get("ALLOW_PLAINTEXT_DATA"));
         let trusted_proxies = get("TRUSTED_PROXIES");
         let (voice_send_batch, voice_stats_secs) = (get("VOICE_SEND_BATCH"), get("VOICE_STATS_SECS"));
+        let (file_max_mb, files_max_gb) = (get("FILE_MAX_MB"), get("FILES_MAX_GB"));
         Self::from_values(RawEnv {
             data_dir: data_dir.as_deref(),
             port: port.as_deref(),
@@ -137,6 +158,8 @@ impl Config {
             voice_channel_max: voice_channel_max.as_deref(),
             voice_send_batch: voice_send_batch.as_deref(),
             voice_stats_secs: voice_stats_secs.as_deref(),
+            file_max_mb: file_max_mb.as_deref(),
+            files_max_gb: files_max_gb.as_deref(),
             tls_cert: tls_cert.as_deref(),
             tls_key: tls_key.as_deref(),
             tls_san: tls_san.as_deref(),
@@ -200,6 +223,9 @@ Set DATA_KEY=<at least 16 characters>, or ALLOW_PLAINTEXT_DATA=1 for local dev o
             voice_channel_max: voice_channel_max(raw.voice_channel_max)?,
             voice_send_batch: voice_send_batch(raw.voice_send_batch)?,
             voice_stats_secs: voice_stats_secs(raw.voice_stats_secs)?,
+            // A whole file is held in memory while it is sealed: 512 MB is the ceiling.
+            file_max_bytes: bounded("FILE_MAX_MB", raw.file_max_mb, DEFAULT_FILE_MAX_MB, 1..=512)? * 1024 * 1024,
+            files_max_bytes: bounded("FILES_MAX_GB", raw.files_max_gb, DEFAULT_FILES_MAX_GB, 1..=100_000)? * 1024 * 1024 * 1024,
             tls,
             server_password: set(raw.server_password).map(String::from),
             data_key,
@@ -221,6 +247,8 @@ mod tests {
             voice_channel_max: None,
             voice_send_batch: None,
             voice_stats_secs: None,
+            file_max_mb: None,
+            files_max_gb: None,
             tls_cert: None,
             tls_key: None,
             tls_san: None,
@@ -274,6 +302,22 @@ mod tests {
         for bad in ["3601", "-1", "x"] {
             let e = Config::from_values(RawEnv { voice_stats_secs: Some(bad), ..raw() }).err().unwrap().to_string();
             assert!(e.contains("VOICE_STATS_SECS"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn file_limits_are_validated() {
+        let c = Config::from_values(raw()).unwrap();
+        assert_eq!((c.file_max_bytes, c.files_max_bytes), (25 << 20, 10 << 30));
+        let c = Config::from_values(RawEnv { file_max_mb: Some("100"), files_max_gb: Some("2"), ..raw() }).unwrap();
+        assert_eq!((c.file_max_bytes, c.files_max_bytes), (100 << 20, 2 << 30));
+        for bad in ["0", "513", "-1", "x", "2.5"] {
+            let e = Config::from_values(RawEnv { file_max_mb: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("FILE_MAX_MB"), "{bad}: {e}");
+        }
+        for bad in ["0", "100001", "x"] {
+            let e = Config::from_values(RawEnv { files_max_gb: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("FILES_MAX_GB"), "{bad}: {e}");
         }
     }
 

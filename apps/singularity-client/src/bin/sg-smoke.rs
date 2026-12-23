@@ -29,10 +29,13 @@ commands:
   create-channel  --category <category name> --kind voice|text|forum --name <name>
   set-e2e         --channel <voice channel name> --on true|false
                   switch the channel's voice end-to-end encryption
-  say             --channel <text or voice channel name> --text <text> [--reply <message id>]
+  say             --channel <text or voice channel name> --text <text> [--reply <message id>] [--file <path>]
                   write a message (the server can read it), with --reply as an
-                  answer to a message of that channel; prints the stored
+                  answer to a message of that channel, with --file with that
+                  file attached (uploaded first); prints the stored
                   message {origin,id,channel_id,seq,author,at,edited_at,text,reply}
+  fetch           --channel <name> --file <file id> --out <path>
+                  download a file of a message; prints {\"bytes\":n}
   history         --channel <name> [--limit <n>]
                   print {messages,more}: the newest messages, oldest first
   edit            --channel <name> --id <message id> --text <text>
@@ -120,7 +123,8 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "create-channel" => &["category", "kind", "name"],
         "set-e2e" => &["channel", "on"],
         "voice" => &["channel", "secs", "send", "send-after", "commander", "appoint", "block", "unblock", "echo"],
-        "say" => &["channel", "text", "reply"],
+        "say" => &["channel", "text", "reply", "file"],
+        "fetch" => &["channel", "file", "out"],
         "history" => &["channel", "limit"],
         "edit" => &["channel", "id", "text"],
         "unsay" => &["channel", "id"],
@@ -588,7 +592,7 @@ async fn run(args: Args) -> Result<(), Failure> {
             })
             .await?;
         }
-        "say" | "history" | "edit" | "unsay" => {
+        "say" | "history" | "edit" | "unsay" | "fetch" => {
             let name = args.need("channel")?.to_string();
             // A text channel, or a voice channel (its chat).
             let Some(channel) = snap(&v).channels.iter().find(|c| c.kind != ChannelKind::Forum && c.name == name) else {
@@ -598,7 +602,18 @@ async fn run(args: Args) -> Result<(), Failure> {
             match args.cmd.as_str() {
                 "say" => {
                     let nonce = Manager::new_text_nonce();
-                    print_json(&m.text_send(&sid, &ch, &nonce, args.need("text")?, args.opt("reply")).await.map_err(server_err)?)?;
+                    let mut files = Vec::new();
+                    if let Some(path) = args.opt("file") {
+                        let bytes = std::fs::read(path).map_err(|e| Failure::Run(format!("reading {path}: {e}")))?;
+                        files.push(m.file_upload(&sid, &ch, path, bytes).await.map_err(server_err)?);
+                    }
+                    print_json(&m.text_send(&sid, &ch, &nonce, args.need("text")?, args.opt("reply"), &files).await.map_err(server_err)?)?;
+                }
+                "fetch" => {
+                    let bytes = m.file_download(&sid, &ch, args.need("file")?, singularity_client::files::MAX_TRANSFER_BYTES).await.map_err(server_err)?;
+                    let out = args.need("out")?;
+                    std::fs::write(out, &bytes).map_err(|e| Failure::Run(format!("writing {out}: {e}")))?;
+                    print_json(&serde_json::json!({ "bytes": bytes.len() }))?;
                 }
                 "history" => {
                     let limit = match args.opt("limit") {

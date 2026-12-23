@@ -245,6 +245,8 @@ pub(crate) struct AppState {
     pub limits: Limits,
     /// Every authenticated connection's [`command_burst`], from the config.
     pub command_burst: f64,
+    /// Attached files: storage, limits and the HTTP tickets.
+    pub files: Arc<crate::files::Files>,
     /// Flips to true on shutdown; every socket task watches it.
     pub shutdown: watch::Receiver<bool>,
     /// Dropped with the state; `Running::shutdown` waits for that.
@@ -291,9 +293,15 @@ impl Hooks {
     }
 }
 
-/// Every route: `GET /ws` (upgrade), `GET /healthz`.
+/// Every route: `GET /ws` (upgrade), `GET /healthz`, and the two file
+/// paths, which do nothing without a one-time ticket from the WebSocket.
 pub(crate) fn router(state: Arc<AppState>) -> Router {
-    Router::new().route("/ws", get(ws_handler)).route("/healthz", get(|| async { "ok" })).with_state(state)
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/files/up/:token", axum::routing::put(crate::files::upload))
+        .route("/files/dl/:token", get(crate::files::download))
+        .with_state(state)
 }
 
 /// Real client IP. X-Forwarded-For is trusted only when the socket peer is
@@ -1014,7 +1022,9 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         ClientMsg::VoiceTargetSet { slot, channels, users } => voice_target_set(st, s, req, slot, channels, users).await,
         ClientMsg::VoiceCommander { user_id, on } => voice_commander(st, s, req, user_id, on).await,
         ClientMsg::SetWhisperBlock { user_id, on } => set_whisper_block(st, s, req, user_id, on).await,
-        ClientMsg::MsgSend { channel_id, nonce, text, reply_to } => msg_send(st, s, req, channel_id, nonce, text, reply_to).await,
+        ClientMsg::MsgSend { channel_id, nonce, text, reply_to, files } => msg_send(st, s, req, channel_id, nonce, text, reply_to, files).await,
+        ClientMsg::FileBegin { channel_id, name, size } => file_begin(st, s, req, channel_id, name, size).await,
+        ClientMsg::FileGet { channel_id, file_id } => file_get(st, s, req, channel_id, file_id).await,
         ClientMsg::MsgEdit { channel_id, id, text } => msg_change(st, s, req, channel_id, id, Some(text)).await,
         ClientMsg::MsgDelete { channel_id, id } => msg_change(st, s, req, channel_id, id, None).await,
         ClientMsg::MsgHistory { channel_id, before, limit } => msg_history(st, s, req, channel_id, before, limit).await,
@@ -1133,6 +1143,8 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::MsgEdit { .. }
         | ClientMsg::MsgDelete { .. }
         | ClientMsg::MsgHistory { .. }
+        | ClientMsg::FileBegin { .. }
+        | ClientMsg::FileGet { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     };
@@ -1199,6 +1211,8 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::MsgEdit { .. }
         | ClientMsg::MsgDelete { .. }
         | ClientMsg::MsgHistory { .. }
+        | ClientMsg::FileBegin { .. }
+        | ClientMsg::FileGet { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => return Err(StoreError::Invalid),
     })
@@ -1500,17 +1514,19 @@ const SIG_LEN: usize = 64;
 /// sender gets `MsgSent`, every other member that may read the channel
 /// `MsgPosted`. Under `mutate`, so everyone sees messages in the order of
 /// their sequence numbers.
-async fn msg_send(st: &AppState, s: &mut Session, req: u32, channel_id: Id, nonce: String, text: String, reply_to: Option<Id>) {
+#[allow(clippy::too_many_arguments)]
+async fn msg_send(st: &AppState, s: &mut Session, req: u32, channel_id: Id, nonce: String, text: String, reply_to: Option<Id>, files: Vec<Id>) {
     if !s.texts.take(Instant::now()) {
         return s.reply(error(Some(req), ERR_LIMIT, "too many messages, slow down"));
     }
-    if channel_id.is_empty() || channel_id.len() > MAX_ID_LEN || reply_to.as_ref().is_some_and(|r| r.is_empty() || r.len() > MAX_ID_LEN) {
+    let id_ok = |id: &Id| !id.is_empty() && id.len() <= MAX_ID_LEN;
+    if !id_ok(&channel_id) || reply_to.as_ref().is_some_and(|r| !id_ok(r)) || files.len() > singularity_protocol::MAX_MESSAGE_FILES || !files.iter().all(id_ok) {
         return s.reply(error(Some(req), ERR_INVALID, "malformed id"));
     }
     let _order = st.mutate.lock().await;
     let author = s.user_id.clone();
     let stored = store_call(st, move |c| {
-        let (m, new) = store::post_message(c, &author, &channel_id, &nonce, &text, reply_to.as_deref(), unix_now_ms())?;
+        let (m, new) = store::post_message(c, &author, &channel_id, &nonce, &text, reply_to.as_deref(), &files, unix_now_ms())?;
         // A repeated nonce answers the sender only: the others have it.
         let readers = if new { text_readers(c, &m)? } else { Vec::new() };
         Ok((m, readers))
@@ -1561,6 +1577,46 @@ async fn msg_change(st: &AppState, s: &mut Session, req: u32, channel_id: Id, id
             for user in &readers {
                 st.hub.send_to(user, ServerMsg::MsgChanged { message: message.clone() });
             }
+            // A deleted message's files leave the disk now, not in a minute.
+            if message.text.is_none() {
+                st.files.sweep_now.notify_one();
+            }
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// `FileBegin`: announces an upload and answers with the ticket for it.
+/// Counts against the text rate, so tickets cannot be minted in bulk.
+async fn file_begin(st: &AppState, s: &mut Session, req: u32, channel_id: Id, name: String, size: u64) {
+    if !s.texts.take(Instant::now()) {
+        return s.reply(error(Some(req), ERR_LIMIT, "too many uploads, slow down"));
+    }
+    if channel_id.is_empty() || channel_id.len() > MAX_ID_LEN || name.len() > 1024 {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed upload"));
+    }
+    let (user, max_file, max_total) = (s.user_id.clone(), st.files.max_file, st.files.max_total);
+    match store_call(st, move |c| store::file_begin(c, &user, &channel_id, &name, size, max_file, max_total, unix_now())).await {
+        Ok(file_id) => {
+            let token = st.files.mint(crate::files::Ticket::Up { file_id: file_id.clone(), size }, Instant::now());
+            s.reply(ServerMsg::FileTicket { req, file_id, token });
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// `FileGet`: a ticket to read one file of a message, for a member that
+/// may read the channel.
+async fn file_get(st: &AppState, s: &Session, req: u32, channel_id: Id, file_id: Id) {
+    let id_ok = |id: &Id| !id.is_empty() && id.len() <= MAX_ID_LEN;
+    if !id_ok(&channel_id) || !id_ok(&file_id) {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed id"));
+    }
+    let (user, fid) = (s.user_id.clone(), file_id.clone());
+    match store_call(st, move |c| store::file_for_download(c, &user, &channel_id, &fid)).await {
+        Ok(()) => {
+            let token = st.files.mint(crate::files::Ticket::Down { file_id: file_id.clone() }, Instant::now());
+            s.reply(ServerMsg::FileTicket { req, file_id, token });
         }
         Err(e) => s.fail(req, e),
     }
@@ -4161,7 +4217,7 @@ pub(crate) mod tests {
 
     /// Sends a text and returns the stored message from `MsgSent`.
     async fn say(c: &mut TestClient, channel: &str, n: u32, text: &str) -> TextMessage {
-        let req = c.send(ClientMsg::MsgSend { channel_id: channel.into(), nonce: nonce(n), text: text.into(), reply_to: None }).await;
+        let req = c.send(ClientMsg::MsgSend { channel_id: channel.into(), nonce: nonce(n), text: text.into(), reply_to: None, files: vec![] }).await;
         match until(c, |m| matches!(m, ServerMsg::MsgSent { req: r, .. } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await {
             ServerMsg::MsgSent { message, .. } => message,
             other => panic!("{other:?}"),
@@ -4233,7 +4289,7 @@ pub(crate) mod tests {
         let first = say(&mut w.m[0].0, &log, 1, "Wer übernimmt die Wache?").await;
         posted(w.m[1].0.next().await);
         posted(w.o.next().await);
-        let send = |reply: &str, n: u32| ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(n), text: "ich".into(), reply_to: Some(reply.into()) };
+        let send = |reply: &str, n: u32| ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(n), text: "ich".into(), reply_to: Some(reply.into()), files: vec![] };
         let req = w.m[1].0.send(send(&first.id, 1)).await;
         let answer = match w.m[1].0.next().await {
             ServerMsg::MsgSent { req: r, message } if r == req => message,
@@ -4296,7 +4352,7 @@ pub(crate) mod tests {
         let (run, _d) = spawn(None).await;
         let mut w = world(&run, &["A"]).await;
         let log = w.text.id.clone();
-        let send = |channel: &str, n: &str, text: &str| ClientMsg::MsgSend { channel_id: channel.into(), nonce: n.into(), text: text.into(), reply_to: None };
+        let send = |channel: &str, n: &str, text: &str| ClientMsg::MsgSend { channel_id: channel.into(), nonce: n.into(), text: text.into(), reply_to: None, files: vec![] };
         assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(1), "   ")).await), ERR_INVALID);
         assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(1), &"x".repeat(4001))).await), ERR_INVALID);
         assert_eq!(code(&ask(&mut w.m[0].0, send(&log, "kurz", "x")).await), ERR_INVALID);
@@ -4327,7 +4383,7 @@ pub(crate) mod tests {
         let mut w = world(&run, &["A", "B"]).await;
         let log = w.text.id.clone();
         run.db().call(|c| Ok(c.execute("UPDATE roles SET perms = ?1 WHERE id = 'member'", [(perm::SEE_CHANNEL | perm::JOIN) as i64])?)).await.unwrap();
-        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: "x".into(), reply_to: None }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: "x".into(), reply_to: None, files: vec![] }).await), ERR_FORBIDDEN);
         // The owner writes; members that may see the channel read it.
         let m = say(&mut w.o, &log, 1, "nur lesen").await;
         assert_eq!(posted(w.m[0].0.next().await), m);
@@ -4361,6 +4417,128 @@ pub(crate) mod tests {
         // The sequence goes on where it was.
         assert_eq!(say(&mut o, &log.id, 2, "danach").await.seq, 2);
         run2.shutdown().await;
+    }
+
+    // --- files ---
+
+    /// One HTTP/1.1 request to the test server over a fresh connection:
+    /// (status, response headers in lower case, body).
+    async fn http(run: &Running, method: &str, path: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", run.addr.port())).await.unwrap();
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
+        s.write_all(head.as_bytes()).await.unwrap();
+        s.write_all(body).await.unwrap();
+        let mut raw = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut raw)).await.expect("no HTTP answer");
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("no header end");
+        let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
+        let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, head, raw[split + 4..].to_vec())
+    }
+
+    /// Announces a file and returns (file id, upload token).
+    async fn begin(c: &mut TestClient, channel: &str, name: &str, size: u64) -> (String, String) {
+        let req = c.send(ClientMsg::FileBegin { channel_id: channel.into(), name: name.into(), size }).await;
+        match until(c, |m| matches!(m, ServerMsg::FileTicket { req: r, .. } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await {
+            ServerMsg::FileTicket { file_id, token, .. } => (file_id, token),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn ticket(c: &mut TestClient, channel: &str, file: &str) -> ServerMsg {
+        let req = c.send(ClientMsg::FileGet { channel_id: channel.into(), file_id: file.into() }).await;
+        until(c, |m| matches!(m, ServerMsg::FileTicket { req: r, .. } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR and some more bytes that are not a real picture";
+
+    #[tokio::test]
+    async fn a_file_travels_from_one_member_to_another_and_goes_with_its_message() {
+        let (run, d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let (file, up) = begin(&mut w.m[0].0, &log, "C:\\Bilder\\Lage.png", PNG.len() as u64).await;
+        // Nothing can be fetched or attached before the bytes are there.
+        assert_eq!(code(&ticket(&mut w.m[1].0, &log, &file).await), ERR_NOT_FOUND);
+        let (status, _, _) = http(&run, "PUT", &format!("/files/up/{up}"), PNG).await;
+        assert_eq!(status, 204);
+        // The ticket worked once.
+        assert_eq!(http(&run, "PUT", &format!("/files/up/{up}"), PNG).await.0, 404);
+        let req = w.m[0].0.send(ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: String::new(), reply_to: None, files: vec![file.clone()] }).await;
+        let sent = match w.m[0].0.next().await {
+            ServerMsg::MsgSent { req: r, message } if r == req => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(sent.text.as_deref(), Some(""));
+        assert_eq!(sent.files.len(), 1);
+        let f = &sent.files[0];
+        assert_eq!((f.id.as_str(), f.name.as_str(), f.size, f.image.as_deref()), (file.as_str(), "Lage.png", PNG.len() as u64, Some("image/png")));
+        assert_eq!(posted(w.m[1].0.next().await), sent);
+        // B fetches it: the same bytes, as an attachment of an opaque type.
+        let token = match ticket(&mut w.m[1].0, &log, &file).await {
+            ServerMsg::FileTicket { token, file_id, .. } => {
+                assert_eq!(file_id, file);
+                token
+            }
+            other => panic!("{other:?}"),
+        };
+        let (status, head, body) = http(&run, "GET", &format!("/files/dl/{token}"), b"").await;
+        assert_eq!((status, body.as_slice()), (200, PNG));
+        assert!(head.contains("content-type: application/octet-stream") && head.contains("content-disposition: attachment") && head.contains("x-content-type-options: nosniff"), "{head}");
+        assert_eq!(http(&run, "GET", &format!("/files/dl/{token}"), b"").await.0, 404, "once");
+        // An upload token is no download token and the other way round.
+        let (_, up2) = begin(&mut w.m[0].0, &log, "x", 3).await;
+        assert_eq!(http(&run, "GET", &format!("/files/dl/{up2}"), b"").await.0, 404);
+        // On disk the content is sealed.
+        let on_disk = std::fs::read(d.path().join("files").join(&file)).unwrap();
+        assert!(!on_disk.windows(4).any(|x| x == b"IHDR"));
+        // The message is deleted: no ticket any more, and the bytes leave the disk.
+        assert!(is_ok(&ask(&mut w.m[0].0, ClientMsg::MsgDelete { channel_id: log.clone(), id: sent.id.clone() }).await));
+        assert_eq!(code(&ticket(&mut w.m[1].0, &log, &file).await), ERR_NOT_FOUND);
+        let t0 = std::time::Instant::now();
+        while d.path().join("files").join(&file).exists() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the deleted file is still on disk");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_are_bounded_and_need_a_ticket() {
+        let (run, d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let log = w.text.id.clone();
+        assert_eq!(http(&run, "PUT", "/files/up/nope", b"x").await.0, 404);
+        assert_eq!(http(&run, "GET", "/files/dl/nope", b"").await.0, 404);
+        assert_eq!(http(&run, "GET", &format!("/files/dl/{}", "0".repeat(64)), b"").await.0, 404);
+        // Too few and too many bytes: nothing is stored, and the ticket is used up.
+        let (short, up) = begin(&mut w.m[0].0, &log, "kurz", 10).await;
+        assert_eq!(http(&run, "PUT", &format!("/files/up/{up}"), b"abc").await.0, 400);
+        let (long, up) = begin(&mut w.m[0].0, &log, "lang", 3).await;
+        assert_eq!(http(&run, "PUT", &format!("/files/up/{up}"), b"abcdefgh").await.0, 413);
+        for id in [&short, &long] {
+            assert!(!d.path().join("files").join(id).exists());
+            let send = ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(7), text: "x".into(), reply_to: None, files: vec![(*id).clone()] };
+            assert_eq!(code(&ask(&mut w.m[0].0, send).await), ERR_NOT_FOUND);
+        }
+        // What the announcement refuses.
+        let begin_code = |name: &str, size: u64| ClientMsg::FileBegin { channel_id: log.clone(), name: name.into(), size };
+        // (The burst of five announcements per second is used up by now.)
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(code(&ask(&mut w.m[0].0, begin_code("x", 0)).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[0].0, begin_code("x", (25 << 20) + 1)).await), ERR_LIMIT);
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::FileBegin { channel_id: "nope".into(), name: "x".into(), size: 1 }).await), ERR_NOT_FOUND);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::FileGet { channel_id: log.clone(), file_id: "nope".into() }).await), ERR_NOT_FOUND);
+        // A text file that claims to be a picture is no image.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (fake, up) = begin(&mut w.m[0].0, &log, "bild.png", 5).await;
+        assert_eq!(http(&run, "PUT", &format!("/files/up/{up}"), b"<svg>").await.0, 204);
+        let req = w.m[0].0.send(ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(8), text: "x".into(), reply_to: None, files: vec![fake] }).await;
+        match until(&mut w.m[0].0, |m| matches!(m, ServerMsg::MsgSent { req: r, .. } if *r == req)).await {
+            ServerMsg::MsgSent { message, .. } => assert_eq!(message.files[0].image, None),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

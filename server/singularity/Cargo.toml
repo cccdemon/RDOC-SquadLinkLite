@@ -48,6 +48,9 @@ socket2 = "0.6"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ipnet = "2"
 zeroize = "1"
+# Files at rest are sealed like the client's vault (both already in the tree).
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
 
 # `sendmmsg` for the batched voice send path (already in the tree).
 [target.'cfg(target_os = "linux")'.dependencies]

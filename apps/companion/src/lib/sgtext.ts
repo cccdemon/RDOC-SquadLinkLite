@@ -18,6 +18,61 @@ export interface TextMessage {
   text: string | null;
   /** The message this one answers (same channel); null: no reply. */
   reply: ReplyInfo | null;
+  /** The files attached to it; empty once it is deleted. */
+  files: FileInfo[];
+}
+
+/** A file attached to a message. The server can read it, like the text. */
+export interface FileInfo {
+  id: string;
+  name: string;
+  size: number;
+  /** "image/png" | "image/jpeg" | "image/gif" | "image/webp" when the
+   *  server recognised the content as such an image; null otherwise. */
+  image: string | null;
+}
+
+export const MESSAGE_FILES_MAX = 10;
+/** Images up to this size are shown inside the history. */
+export const INLINE_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/** Whether the view shows this file as a picture: one of the four image
+ *  types and small enough. Everything else is a row with a download. */
+export function showsInline(f: FileInfo): boolean {
+  return f.image !== null && IMAGE_TYPES.includes(f.image) && f.size > 0 && f.size <= INLINE_IMAGE_MAX_BYTES;
+}
+
+/** "812 B", "3,4 kB", "12 MB", "1,2 GB" (decimal comma, as in German). */
+export function sizeLabel(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "–";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ["kB", "MB", "GB", "TB"];
+  let v = bytes / 1024;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) {
+    v /= 1024;
+    u++;
+  }
+  const text = v >= 10 ? String(Math.round(v)) : v.toFixed(1).replace(".", ",");
+  return `${text} ${units[u]}`;
+}
+
+/** A file the user picked for the next message (the shell keeps its path
+ *  under `handle`), and its file id once it is uploaded. */
+export interface PickedFile {
+  handle: string;
+  name: string;
+  size: number;
+  id: string | null;
+}
+
+/** What the composer may send: a valid text, or files with no text or a
+ *  valid one. */
+export function canSend(text: string, files: number): boolean {
+  const c = textCount(text);
+  if (files > MESSAGE_FILES_MAX) return false;
+  return files > 0 ? c.chars === 0 || c.ok : c.ok;
 }
 
 /** What a reply carries of the message it answers. */
@@ -243,6 +298,8 @@ export interface PendingText {
   text: string;
   /** The id of the message it answers. */
   replyTo: string | null;
+  /** Its files; each is uploaded once, then only named. */
+  files: PickedFile[];
   state: "sending" | "failed";
   /** Error code of the last attempt. */
   code: string | null;
@@ -251,7 +308,7 @@ export interface PendingText {
 /** Whether a failed send may be tried again with the same nonce (the
  *  server may or may not have stored it) or is refused for good. */
 export function retryable(code: string): boolean {
-  return code === "offline" || code === "timeout" || code === "limit";
+  return code === "offline" || code === "timeout" || code === "limit" || code === "transfer";
 }
 
 export function textErrorText(code: string): string {
@@ -259,7 +316,7 @@ export function textErrorText(code: string): string {
     case "forbidden":
       return "Du darfst hier nicht schreiben.";
     case "limit":
-      return "Zu viele Nachrichten in kurzer Zeit. Gleich noch einmal versuchen.";
+      return "Zu viel in kurzer Zeit, die Datei ist zu groß oder der Speicher des Servers ist voll.";
     case "offline":
     case "timeout":
       return "Der Server ist nicht erreichbar. Die Nachricht wurde nicht bestätigt.";
@@ -267,6 +324,12 @@ export function textErrorText(code: string): string {
       return "Diesen Kanal oder diese Nachricht gibt es nicht mehr.";
     case "invalid":
       return "Diese Nachricht nimmt der Server nicht an (leer, zu lang oder mit unzulässigen Zeichen).";
+    case "transfer":
+      return "Die Datei konnte nicht übertragen werden.";
+    case "file-read":
+      return "Die Datei lässt sich nicht mehr lesen.";
+    case "file-write":
+      return "Die Datei konnte nicht gespeichert werden.";
     default:
       return "Das hat nicht geklappt.";
   }

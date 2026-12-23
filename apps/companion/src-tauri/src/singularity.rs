@@ -61,6 +61,10 @@ pub struct Sg {
     init: watch::Receiver<Init>,
     import_path: Mutex<Option<PathBuf>>,
     kdf: Arc<Flight>,
+    /// Files the user chose in `sg_file_pick`, by a random handle. The
+    /// paths never leave Rust: the webview can only name a handle, so it
+    /// cannot make the shell read a file the user did not pick.
+    picked: Mutex<std::collections::HashMap<String, PathBuf>>,
 }
 
 impl Sg {
@@ -125,7 +129,7 @@ fn build_manager(dir: PathBuf, keystore: Arc<dyn Keystore>, sink: Sink) -> Resul
 #[cfg_attr(mobile, allow(dead_code))]
 pub fn install(app: &AppHandle) {
     let (tx, rx) = watch::channel(Init::Pending);
-    app.manage(Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()) });
+    app.manage(Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()), picked: Mutex::new(std::collections::HashMap::new()) });
     let app = app.clone();
     // Voice events also feed the Funk teardown task (funk.rs, "Session
     // lifecycle"). The sink runs under the Manager's voice lock, so it only
@@ -233,6 +237,8 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // Text goes through `sg_text_*`: the manager makes the nonce and
         // keeps the history.
         MsgSend { .. } | MsgEdit { .. } | MsgDelete { .. } | MsgHistory { .. } => false,
+        // Files go through `sg_file_*` (a ticket is of no use to the webview).
+        FileBegin { .. } | FileGet { .. } => false,
         SetVoiceEncryption { channel_id, .. } => valid_id(channel_id),
         Ping | ListInvites => true,
         ClaimOwner { code } => (1..=128).contains(&code.len()),
@@ -911,16 +917,174 @@ pub async fn sg_text_send(
     nonce: String,
     text: String,
     reply_to: Option<String>,
+    files: Vec<String>,
 ) -> Result<singularity_protocol::Message, String> {
     state(&app)?;
+    // With files the text may be empty; otherwise it must be a message.
+    let text_ok = if files.is_empty() { valid_text(&text) } else { text.trim().is_empty() || valid_text(&text) };
     if !valid_text_target(&server_id, &channel_id)
         || !singularity_protocol::valid_text_nonce(&nonce)
-        || !valid_text(&text)
+        || !text_ok
         || reply_to.as_deref().is_some_and(|r| !valid_id(r))
+        || !valid_file_ids(&files)
     {
         return Err("invalid".into());
     }
-    mgr(&app).await?.text_send(&server_id, &channel_id, &nonce, &text, reply_to.as_deref()).await.map_err(|e| err_string(&e))
+    mgr(&app).await?.text_send(&server_id, &channel_id, &nonce, &text, reply_to.as_deref(), &files).await.map_err(|e| err_string(&e))
+}
+
+/// At most ten file ids, each well-formed and named once.
+fn valid_file_ids(files: &[String]) -> bool {
+    files.len() <= singularity_protocol::MAX_MESSAGE_FILES && files.iter().enumerate().all(|(i, f)| valid_id(f) && !files[..i].contains(f))
+}
+
+/// One file the user picked: the handle to name it by, and what the UI
+/// shows. Never its path.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PickedFile {
+    pub handle: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// Files picked and not yet uploaded that the shell remembers at most.
+const MAX_PICKED: usize = 64;
+
+#[cfg(desktop)]
+fn pick_files(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
+    let picked = app.dialog().file().set_title("subraum").blocking_pick_files().unwrap_or_default();
+    picked.into_iter().map(|p| p.into_path().map_err(|e| format!("error:{e}"))).collect()
+}
+
+#[cfg(not(desktop))]
+fn pick_files(_app: &AppHandle) -> Result<Vec<PathBuf>, String> {
+    Err(UNAVAILABLE.to_string())
+}
+
+#[cfg(desktop)]
+fn pick_save_as(app: &AppHandle, name: &str) -> Result<Option<PathBuf>, String> {
+    let picked = app.dialog().file().set_title("subraum").set_file_name(name).blocking_save_file();
+    picked.map(|p| p.into_path().map_err(|e| format!("error:{e}"))).transpose()
+}
+
+#[cfg(not(desktop))]
+fn pick_save_as(_app: &AppHandle, _name: &str) -> Result<Option<PathBuf>, String> {
+    Err(UNAVAILABLE.to_string())
+}
+
+/// Opens the native file dialog and remembers what the user chose. Returns
+/// at most ten files as `{ handle, name, size }`; an empty list = cancelled.
+/// Directories and files that cannot be read are left out.
+#[tauri::command]
+pub async fn sg_file_pick(app: AppHandle) -> Result<Vec<PickedFile>, String> {
+    mgr(&app).await?;
+    let a2 = app.clone();
+    let paths = tauri::async_runtime::spawn_blocking(move || pick_files(&a2)).await.map_err(|e| format!("error:{e}"))??;
+    let sg = state(&app)?;
+    let mut out = Vec::new();
+    let mut picked = sg.picked.lock().unwrap_or_else(|e| e.into_inner());
+    for path in paths.into_iter().take(singularity_protocol::MAX_MESSAGE_FILES) {
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        if picked.len() >= MAX_PICKED {
+            picked.clear();
+        }
+        let handle = singularity_client::manager::Manager::new_text_nonce();
+        out.push(PickedFile { handle: handle.clone(), name: file_name_of(&path), size: meta.len() });
+        picked.insert(handle, path);
+    }
+    Ok(out)
+}
+
+/// Forgets a picked file (the user removed it from the message).
+#[tauri::command]
+pub fn sg_file_forget(app: AppHandle, handle: String) -> Result<(), String> {
+    state(&app)?.picked.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    Ok(())
+}
+
+/// Async worker: uploads the picked file `handle` into `channel_id` and
+/// returns its file id, to be named in `sg_text_send` within a few minutes.
+/// `"invalid"` for an unknown handle (each uploads once) or bad ids,
+/// `"file-read"` if the file cannot be read any more, otherwise the
+/// manager's code (`"forbidden"`, `"limit"`, `"offline"`, …).
+#[tauri::command]
+pub async fn sg_file_upload(app: AppHandle, server_id: String, channel_id: String, handle: String) -> Result<String, String> {
+    let sg = state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) {
+        return Err("invalid".into());
+    }
+    // The handle is forgotten only once the upload succeeded, so a failed
+    // one can be tried again without picking the file a second time.
+    let Some(path) = sg.picked.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned() else { return Err("invalid".into()) };
+    let m = mgr(&app).await?;
+    let name = file_name_of(&path);
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let size = std::fs::metadata(&path).map_err(|_| "file-read".to_string())?.len();
+        if size == 0 || size > singularity_client::files::MAX_TRANSFER_BYTES {
+            return Err("limit".to_string());
+        }
+        std::fs::read(&path).map_err(|_| "file-read".to_string())
+    })
+    .await
+    .map_err(|e| format!("error:{e}"))??;
+    let id = m.file_upload(&server_id, &channel_id, &name, bytes).await.map_err(|e| match e {
+        SgError::Other(_) => "transfer".to_string(),
+        e => err_string(&e),
+    })?;
+    state(&app)?.picked.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    Ok(id)
+}
+
+/// Async worker: the bytes of an image attached to a message, for the
+/// history view (the webview cannot reach a server itself). Only what this
+/// client itself recognises as PNG, JPEG, GIF or WebP by its first bytes,
+/// and at most `MAX_INLINE_IMAGE_BYTES`: what a server claims about a file
+/// is not believed. `"invalid"` otherwise.
+#[tauri::command]
+pub async fn sg_file_image(app: AppHandle, server_id: String, channel_id: String, file_id: String) -> Result<tauri::ipc::Response, String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) || !valid_id(&file_id) {
+        return Err("invalid".into());
+    }
+    let bytes = mgr(&app)
+        .await?
+        .file_download(&server_id, &channel_id, &file_id, singularity_protocol::MAX_INLINE_IMAGE_BYTES)
+        .await
+        .map_err(|e| match e {
+            SgError::Other(_) => "transfer".to_string(),
+            e => err_string(&e),
+        })?;
+    if singularity_protocol::sniff_image(&bytes[..bytes.len().min(16)]).is_none() {
+        return Err("invalid".into());
+    }
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Async worker: saves a file of a message where the user says. Asks with
+/// the native save dialog (the cleaned `name` as the suggestion); the shell
+/// never opens or runs what it wrote. `false` = cancelled.
+#[tauri::command]
+pub async fn sg_file_save(app: AppHandle, server_id: String, channel_id: String, file_id: String, name: String) -> Result<bool, String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) || !valid_id(&file_id) || name.len() > 1024 {
+        return Err("invalid".into());
+    }
+    let suggested = singularity_protocol::clean_file_name(&name).unwrap_or_else(|| "datei".to_string());
+    let m = mgr(&app).await?;
+    let a2 = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || pick_save_as(&a2, &suggested)).await.map_err(|e| format!("error:{e}"))??;
+    let Some(path) = picked else { return Ok(false) };
+    let bytes = m.file_download(&server_id, &channel_id, &file_id, singularity_client::files::MAX_TRANSFER_BYTES).await.map_err(|e| match e {
+        SgError::Other(_) => "transfer".to_string(),
+        e => err_string(&e),
+    })?;
+    tauri::async_runtime::spawn_blocking(move || std::fs::write(&path, bytes).map_err(|_| "file-write".to_string()))
+        .await
+        .map_err(|e| format!("error:{e}"))??;
+    Ok(true)
 }
 
 /// Async worker: replaces the text of my own message.
@@ -1318,6 +1482,17 @@ mod tests {
     }
 
     #[test]
+    fn attached_file_ids_are_validated() {
+        let ids = |n: usize| (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>();
+        assert!(valid_file_ids(&[]));
+        assert!(valid_file_ids(&ids(10)));
+        assert!(!valid_file_ids(&ids(11)));
+        assert!(!valid_file_ids(&["a".into(), "a".into()]));
+        assert!(!valid_file_ids(&["".into()]));
+        assert!(!valid_file_ids(&["x".repeat(MAX_ID + 1)]));
+    }
+
+    #[test]
     fn message_texts_are_validated() {
         assert!(valid_text("hallo"));
         assert!(valid_text("  zwei\nZeilen\tmit Tab  "));
@@ -1434,7 +1609,7 @@ mod tests {
     fn absent_or_failed_state_is_unavailable() {
         assert_eq!(futures::executor::block_on(mgr_of(None)).err().as_deref(), Some(UNAVAILABLE));
         let (_tx, rx) = watch::channel(Init::Failed);
-        let sg = Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()) };
+        let sg = Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()), picked: Mutex::new(std::collections::HashMap::new()) };
         assert_eq!(futures::executor::block_on(mgr_of(Some(&sg))).err().as_deref(), Some(UNAVAILABLE));
     }
 

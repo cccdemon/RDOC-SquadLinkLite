@@ -1082,6 +1082,9 @@ impl Manager {
                 | ClientMsg::MsgEdit { .. }
                 | ClientMsg::MsgDelete { .. }
                 | ClientMsg::MsgHistory { .. }
+                // Files have their own calls (`file_*`).
+                | ClientMsg::FileBegin { .. }
+                | ClientMsg::FileGet { .. }
         ) {
             return Err(other("not allowed"));
         }
@@ -1276,18 +1279,60 @@ impl Manager {
     /// server answers with the message it stored the first time instead of
     /// a second one. The others get the message as a `Delta` (`MsgPosted`);
     /// the sender's own `Delta` is the `MsgSent` answer. `reply_to`: the id
-    /// of a message of the same channel that this one answers.
-    pub async fn text_send(&self, server_id: &str, channel_id: &str, nonce: &str, text: &str, reply_to: Option<&str>) -> Result<Message, SgError> {
+    /// of a message of the same channel that this one answers. `files`:
+    /// ids from `file_upload` into this channel; with at least one the
+    /// text may be empty.
+    pub async fn text_send(&self, server_id: &str, channel_id: &str, nonce: &str, text: &str, reply_to: Option<&str>, files: &[String]) -> Result<Message, SgError> {
         self.check_unlocked()?;
-        let text = clean_text(text).ok_or_else(|| other("invalid text"))?;
+        let text = if files.is_empty() { clean_text(text) } else { singularity_protocol::clean_text_with_files(text) }.ok_or_else(|| other("invalid text"))?;
         if !valid_text_nonce(nonce) {
             return Err(other("invalid nonce"));
         }
-        let msg = ClientMsg::MsgSend { channel_id: channel_id.to_string(), nonce: nonce.to_string(), text, reply_to: reply_to.map(String::from) };
+        let msg = ClientMsg::MsgSend { channel_id: channel_id.to_string(), nonce: nonce.to_string(), text, reply_to: reply_to.map(String::from), files: files.to_vec() };
         match self.send_request(server_id, msg).await? {
             ServerMsg::MsgSent { message, .. } => Ok(message),
             m => Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
         }
+    }
+
+    /// The address and the certificate pin of `server_id`, for the file
+    /// transfers (the same rule as its control connection).
+    fn transfer_target(&self, server_id: &str) -> Result<(String, Option<String>), SgError> {
+        self.state().into_iter().find(|v| v.server_id == server_id).map(|v| (v.url, v.cert_sha256)).ok_or_else(|| other("unknown server"))
+    }
+
+    /// Uploads `bytes` as a file named `name` into `channel_id` and returns
+    /// its id, to be named in a `text_send` within a few minutes (the
+    /// server removes what no message carries). The server can read the
+    /// file. Refused by the server: `forbidden` (no right to attach),
+    /// `limit` (too large, storage full, too many unfinished uploads),
+    /// `invalid` (empty, or no usable name).
+    pub async fn file_upload(&self, server_id: &str, channel_id: &str, name: &str, bytes: Vec<u8>) -> Result<String, SgError> {
+        self.check_unlocked()?;
+        if bytes.is_empty() || bytes.len() as u64 > crate::files::MAX_TRANSFER_BYTES {
+            return Err(other("invalid file size"));
+        }
+        let (url, pin) = self.transfer_target(server_id)?;
+        let begin = ClientMsg::FileBegin { channel_id: channel_id.to_string(), name: name.to_string(), size: bytes.len() as u64 };
+        let (file_id, token) = match self.send_request(server_id, begin).await? {
+            ServerMsg::FileTicket { file_id, token, .. } => (file_id, token),
+            m => return Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        };
+        crate::files::put(&url, pin.as_deref(), &token, bytes).await.map_err(SgError::Other)?;
+        Ok(file_id)
+    }
+
+    /// Fetches the content of a file of a message of `channel_id`. An
+    /// answer longer than `max` bytes is an error.
+    pub async fn file_download(&self, server_id: &str, channel_id: &str, file_id: &str, max: u64) -> Result<Vec<u8>, SgError> {
+        self.check_unlocked()?;
+        let (url, pin) = self.transfer_target(server_id)?;
+        let get = ClientMsg::FileGet { channel_id: channel_id.to_string(), file_id: file_id.to_string() };
+        let token = match self.send_request(server_id, get).await? {
+            ServerMsg::FileTicket { token, .. } => token,
+            m => return Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        };
+        crate::files::get(&url, pin.as_deref(), &token, max.min(crate::files::MAX_TRANSFER_BYTES)).await.map_err(SgError::Other)
     }
 
     /// Replaces the text of my own message. Everyone that may read the
@@ -2417,7 +2462,8 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
         | ServerMsg::Pong { req }
         | ServerMsg::WhisperBlock { req, .. }
         | ServerMsg::MsgSent { req, .. }
-        | ServerMsg::MsgPage { req, .. } => Some(*req),
+        | ServerMsg::MsgPage { req, .. }
+        | ServerMsg::FileTicket { req, .. } => Some(*req),
         ServerMsg::Error { req, .. } => *req,
         _ => None,
     }
@@ -5191,7 +5237,7 @@ mod tests {
         let ch = f.chans[0].clone();
         let nonce = Manager::new_text_nonce();
         assert!(valid_text_nonce(&nonce) && nonce != Manager::new_text_nonce());
-        let m = f.a.m.text_send(&f.id, &ch, &nonce, "  Lage ruhig  ", None).await.unwrap();
+        let m = f.a.m.text_send(&f.id, &ch, &nonce, "  Lage ruhig  ", None, &[]).await.unwrap();
         assert_eq!(m.reply, None);
         assert_eq!((m.seq, m.text.as_deref(), m.author.as_str()), (1, Some("Lage ruhig"), f.a_id.as_str()));
         // B is told, A gets its own answer as the delta, and both snapshots know the head.
@@ -5204,20 +5250,34 @@ mod tests {
             assert_eq!(heads, vec![singularity_protocol::TextHead { channel_id: ch.clone(), last_seq: 1 }]);
         }
         // The same nonce again is the same message.
-        assert_eq!(f.a.m.text_send(&f.id, &ch, &nonce, "noch mal", None).await.unwrap(), m);
+        assert_eq!(f.a.m.text_send(&f.id, &ch, &nonce, "noch mal", None, &[]).await.unwrap(), m);
         // B answers that message: everyone gets the answer with what it answers.
-        let answer = f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "verstanden", Some(&m.id)).await.unwrap();
+        let answer = f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "verstanden", Some(&m.id), &[]).await.unwrap();
         let reply = answer.reply.clone().unwrap();
         assert_eq!((reply.id.as_str(), reply.seq, reply.author.as_str(), reply.excerpt.as_deref()), (m.id.as_str(), 1, f.a_id.as_str(), Some("Lage ruhig")));
         let got = wait_for(&mut f.a.rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgPosted { .. }))).await;
         assert!(matches!(delta_text(&got), Some(ServerMsg::MsgPosted { message }) if *message == answer));
-        assert!(matches!(f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "x", Some("nope")).await, Err(SgError::Server { code, .. }) if code == "not-found"));
+        assert!(matches!(f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "x", Some("nope"), &[]).await, Err(SgError::Server { code, .. }) if code == "not-found"));
         f.b.m.text_delete(&f.id, &ch, &answer.id).await.unwrap();
+        // A file: B uploads, attaches it to a message without text, A fetches the same bytes.
+        let content = b"\x89PNG\r\n\x1a\n and the rest of a picture".to_vec();
+        let file = f.b.m.file_upload(&f.id, &ch, "/home/b/Lage.png", content.clone()).await.unwrap();
+        let carrier = f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "", None, std::slice::from_ref(&file)).await.unwrap();
+        assert_eq!(carrier.files.len(), 1);
+        assert_eq!((carrier.files[0].name.as_str(), carrier.files[0].size, carrier.files[0].image.as_deref()), ("Lage.png", content.len() as u64, Some("image/png")));
+        assert_eq!(f.a.m.file_download(&f.id, &ch, &file, 1 << 20).await.unwrap(), content);
+        // A bound below the file's size is an error, not half a file.
+        assert!(f.a.m.file_download(&f.id, &ch, &file, 10).await.is_err());
+        assert!(matches!(f.a.m.file_download(&f.id, &ch, "nope", 1 << 20).await, Err(SgError::Server { code, .. }) if code == "not-found"));
+        assert!(f.a.m.file_upload(&f.id, &ch, "leer", Vec::new()).await.is_err());
+        assert!(f.a.m.request(&f.id, ClientMsg::FileGet { channel_id: ch.clone(), file_id: file.clone() }).await.is_err());
+        f.b.m.text_delete(&f.id, &ch, &carrier.id).await.unwrap();
+        assert!(matches!(f.a.m.file_download(&f.id, &ch, &file, 1 << 20).await, Err(SgError::Server { code, .. }) if code == "not-found"));
         let page = f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap();
-        assert_eq!((page.messages[0].clone(), page.messages.len(), page.more), (m.clone(), 2, false));
+        assert_eq!((page.messages[0].clone(), page.messages.len(), page.more), (m.clone(), 3, false));
         // Local checks answer before anything is sent.
-        assert!(f.a.m.text_send(&f.id, &ch, &nonce, "   ", None).await.is_err());
-        assert!(f.a.m.text_send(&f.id, &ch, "kurz", "x", None).await.is_err());
+        assert!(f.a.m.text_send(&f.id, &ch, &nonce, "   ", None, &[]).await.is_err());
+        assert!(f.a.m.text_send(&f.id, &ch, "kurz", "x", None, &[]).await.is_err());
         assert!(f.a.m.text_edit(&f.id, &ch, &m.id, "").await.is_err());
         // The plain request path does not carry text.
         assert!(f.a.m.request(&f.id, ClientMsg::MsgHistory { channel_id: ch.clone(), before: None, limit: 1 }).await.is_err());
@@ -5234,7 +5294,7 @@ mod tests {
         f.run = server_at(sd.path(), port, false).await;
         wait_for(&mut f.b.rx, 20, |_| f.b.m.state()[0].conn == ConnState::Online).await;
         let page = f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap();
-        assert_eq!(page.messages.iter().map(|m| m.text.as_deref()).collect::<Vec<_>>(), vec![Some("Lage unruhig"), None]);
+        assert_eq!(page.messages.iter().map(|m| m.text.as_deref()).collect::<Vec<_>>(), vec![Some("Lage unruhig"), None, None]);
         // Delete: the text is gone for everyone.
         wait_for(&mut f.a.rx, 20, |_| f.a.m.state()[0].conn == ConnState::Online).await;
         f.a.m.text_delete(&f.id, &ch, &m.id).await.unwrap();

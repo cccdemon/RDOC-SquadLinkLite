@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   EXCERPT_MAX_CHARS,
+  INLINE_IMAGE_MAX_BYTES,
+  MESSAGE_FILES_MAX,
+  canSend,
+  showsInline,
+  sizeLabel,
   TEXT_E2E_FUNK_NOTICE,
   TEXT_KEEP,
   excerptOf,
@@ -32,6 +37,7 @@ const msg = (seq: number, text: string | null = `m${seq}`, channel = "c1"): Text
   edited_at: null,
   text,
   reply: null,
+  files: [],
 });
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i));
 const seqs = (s: TextState, c = "c1") => s[c].messages.map((m) => m.seq);
@@ -150,6 +156,44 @@ describe("replies", () => {
     expect(s.c1.messages[1].reply?.excerpt).toBeNull();
     // A change that touches nothing loaded changes nothing.
     expect(textReducer(s, { t: "message", message: msg(4, "x") })).toBe(s);
+  });
+});
+
+describe("files", () => {
+  const file = (image: string | null, size: number) => ({ id: "f", name: "x", size, image });
+  it("only real picture types below the size limit are shown inline", () => {
+    for (const t of ["image/png", "image/jpeg", "image/gif", "image/webp"]) expect(showsInline(file(t, 1000)), t).toBe(true);
+    expect(showsInline(file(null, 1000))).toBe(false);
+    expect(showsInline(file("image/svg+xml", 1000))).toBe(false);
+    expect(showsInline(file("text/html", 1000))).toBe(false);
+    expect(showsInline(file("image/png", INLINE_IMAGE_MAX_BYTES))).toBe(true);
+    expect(showsInline(file("image/png", INLINE_IMAGE_MAX_BYTES + 1))).toBe(false);
+    expect(showsInline(file("image/png", 0))).toBe(false);
+  });
+  it("sizes read like a person would say them", () => {
+    expect(sizeLabel(0)).toBe("0 B");
+    expect(sizeLabel(812)).toBe("812 B");
+    expect(sizeLabel(1024)).toBe("1,0 kB");
+    expect(sizeLabel(3482)).toBe("3,4 kB");
+    expect(sizeLabel(12 * 1024 * 1024)).toBe("12 MB");
+    expect(sizeLabel(1.25 * 1024 ** 3)).toBe("1,3 GB");
+    expect(sizeLabel(-1)).toBe("–");
+    expect(sizeLabel(NaN)).toBe("–");
+  });
+  it("a message needs a text or a file", () => {
+    expect(canSend("hallo", 0)).toBe(true);
+    expect(canSend("  ", 0)).toBe(false);
+    expect(canSend("  ", 1)).toBe(true);
+    expect(canSend("mit Text", 3)).toBe(true);
+    expect(canSend("x".repeat(4001), 1)).toBe(false);
+    expect(canSend("", MESSAGE_FILES_MAX)).toBe(true);
+    expect(canSend("", MESSAGE_FILES_MAX + 1)).toBe(false);
+  });
+  it("texts for the new failures", () => {
+    expect(textErrorText("transfer")).toContain("übertragen");
+    expect(textErrorText("file-read")).toContain("lesen");
+    expect(retryable("transfer")).toBe(true);
+    expect(retryable("file-read")).toBe(false);
   });
 });
 

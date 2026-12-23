@@ -14,17 +14,22 @@ import {
   TEXT_MAX_CHARS,
   TEXT_OPERATOR_NOTICE,
   TEXT_PAGE,
+  canSend,
   composerKey,
   excerptOf,
   dayKey,
   dayLabel,
   olderBound,
   retryable,
+  showsInline,
+  sizeLabel,
   textCount,
   textErrorText,
   timeLabel,
   type ChannelText,
+  type FileInfo,
   type PendingText,
+  type PickedFile,
   type TextAction,
   type TextMessage,
 } from "../lib/sgtext";
@@ -86,6 +91,67 @@ function Markdown({ text, onLink }: { text: string; onLink: OnLink }) {
   );
 }
 
+/** A picture or GIF of a message. The bytes come from the shell (the
+ *  webview reaches no server itself) and are shown from a blob address
+ *  that dies with this element. If they do not load, or are not the
+ *  picture the server claimed, the file is offered like any other. */
+function InlineImage(props: { serverId: string; channelId: string; file: FileInfo; call: Call; onSave(): void }) {
+  const { serverId, channelId, file, call } = props;
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [big, setBig] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    let made: string | null = null;
+    call<ArrayBuffer>("sg_file_image", { serverId, channelId, fileId: file.id })
+      .then((buf) => {
+        if (!alive) return;
+        made = URL.createObjectURL(new Blob([buf], { type: file.image ?? "application/octet-stream" }));
+        setUrl(made);
+      })
+      .catch(() => {
+        if (alive) setFailed(true);
+      });
+    return () => {
+      alive = false;
+      if (made !== null) URL.revokeObjectURL(made);
+    };
+  }, [serverId, channelId, file.id, file.image, call]);
+  if (failed) return <FileRow file={file} onSave={props.onSave} note="Bild konnte nicht geladen werden" />;
+  return (
+    <div className="sg-timgwrap">
+      {url === null ? (
+        <div className="sg-timgload sg-dim">Lade Bild …</div>
+      ) : (
+        <button type="button" className={`sg-timgbtn${big ? " big" : ""}`} onClick={() => setBig((b) => !b)} title={big ? "Verkleinern" : "Vergrößern"}>
+          <img className="sg-timg" src={url} alt={file.name} onError={() => setFailed(true)} />
+        </button>
+      )}
+      <div className="sg-tfilemeta">
+        <bdi className="sg-mono">{file.name}</bdi>
+        <span className="sg-dim">{sizeLabel(file.size)}</span>
+        <button type="button" className="sg-link" onClick={props.onSave}>
+          Speichern
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function FileRow(props: { file: FileInfo; onSave(): void; note?: string }) {
+  return (
+    <div className="sg-tfile">
+      <span className="sg-kind">DATEI</span>
+      <bdi className="sg-mono sg-tfilename">{props.file.name}</bdi>
+      <span className="sg-dim">{sizeLabel(props.file.size)}</span>
+      {props.note && <span className="sg-dim">{props.note}</span>}
+      <button type="button" className="sg-link" onClick={props.onSave}>
+        Herunterladen
+      </button>
+    </div>
+  );
+}
+
 export function TextView(props: {
   serverId: string;
   channel: Channel;
@@ -131,6 +197,8 @@ export function TextView(props: {
   // The message the next one answers.
   const [replyTo, setReplyTo] = useState<TextMessage | null>(null);
   const [flash, setFlash] = useState<number | null>(null);
+  // Files picked for the next message.
+  const [picked, setPicked] = useState<PickedFile[]>([]);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const [deleteAsk, setDeleteAsk] = useState<string | null>(null);
   const [linkAsk, setLinkAsk] = useState<{ href: string; shown: string } | null>(null);
@@ -158,41 +226,68 @@ export function TextView(props: {
     if (lastSeq !== null) onReadRef.current(lastSeq);
   }, [lastSeq]);
 
-  const attempt = (p: PendingText) => {
-    call<TextMessage>("sg_text_send", { serverId, channelId: p.channelId, nonce: p.nonce, text: p.text, replyTo: p.replyTo })
-      .then((m) => {
-        setPending((ps) => ps.filter((x) => x.nonce !== p.nonce));
-        dispatchRef.current({ t: "message", message: m });
-      })
-      .catch((e: unknown) => {
-        const code = asCode(e);
-        setPending((ps) => ps.map((x) => (x.nonce === p.nonce ? { ...x, state: "failed", code } : x)));
-      });
+  // Uploads what is not uploaded yet (each file once), then sends the
+  // message that names the files. A retry goes on where it stopped.
+  const attempt = async (p: PendingText) => {
+    const files = p.files.map((f) => ({ ...f }));
+    try {
+      for (const f of files) {
+        if (f.id !== null) continue;
+        f.id = await call<string>("sg_file_upload", { serverId, channelId: p.channelId, handle: f.handle });
+        const done = files.map((x) => ({ ...x }));
+        setPending((ps) => ps.map((x) => (x.nonce === p.nonce ? { ...x, files: done } : x)));
+      }
+      const ids = files.map((f) => f.id as string);
+      const m = await call<TextMessage>("sg_text_send", { serverId, channelId: p.channelId, nonce: p.nonce, text: p.text, replyTo: p.replyTo, files: ids });
+      setPending((ps) => ps.filter((x) => x.nonce !== p.nonce));
+      dispatchRef.current({ t: "message", message: m });
+    } catch (e: unknown) {
+      const code = asCode(e);
+      setPending((ps) => ps.map((x) => (x.nonce === p.nonce ? { ...x, files, state: "failed", code } : x)));
+    }
+  };
+  const pickFiles = () => {
+    setErr(null);
+    call<{ handle: string; name: string; size: number }[]>("sg_file_pick")
+      .then((got) => setPicked((cur) => [...cur, ...got.map((g) => ({ ...g, id: null }))].slice(0, 10)))
+      .catch((e: unknown) => setErr(asCode(e)));
+  };
+  const unpick = (handle: string) => {
+    setPicked((cur) => cur.filter((f) => f.handle !== handle));
+    call<void>("sg_file_forget", { handle }).catch(() => {});
+  };
+  const saveFile = (f: FileInfo) => {
+    setErr(null);
+    call<boolean>("sg_file_save", { serverId, channelId, fileId: f.id, name: f.name }).catch((e: unknown) => setErr(asCode(e)));
   };
   const send = () => {
-    if (!textCount(draft).ok) return;
+    if (!canSend(draft, picked.length)) return;
     const text = draft;
     const answering = replyTo;
+    const files = picked;
     setDraft("");
     setReplyTo(null);
+    setPicked([]);
     setErr(null);
     stick.current = true;
     call<string>("sg_text_nonce")
       .then((nonce) => {
-        const p: PendingText = { nonce, channelId, text, replyTo: answering ? answering.id : null, state: "sending", code: null };
+        const p: PendingText = { nonce, channelId, text, replyTo: answering ? answering.id : null, files, state: "sending", code: null };
         setPending((ps) => [...ps, p]);
-        attempt(p);
+        void attempt(p);
       })
       .catch((e: unknown) => {
         // Nothing was sent: the text goes back into the field.
         setDraft(text);
         setReplyTo(answering);
+        setPicked(files);
         setErr(asCode(e));
       });
   };
   const retry = (p: PendingText) => {
-    setPending((ps) => ps.map((x) => (x.nonce === p.nonce ? { ...x, state: "sending", code: null } : x)));
-    attempt(p);
+    const again: PendingText = { ...p, state: "sending", code: null };
+    setPending((ps) => ps.map((x) => (x.nonce === p.nonce ? again : x)));
+    void attempt(again);
   };
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (composerKey({ key: e.key, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing }) === "send") {
@@ -245,6 +340,7 @@ export function TextView(props: {
   const need = PERM.SEE_CHANNEL | PERM.WRITE | (voice ? PERM.JOIN : 0);
   const canWrite = (props.perms & need) === need;
   const canManage = (props.perms & PERM.MANAGE_MESSAGES) !== 0;
+  const canAttach = (props.perms & PERM.ATTACH) !== 0;
   const nameOf = (userId: string) => props.snapshot.members.find((m) => m.user_id === userId)?.name ?? null;
   const now = Date.now();
   const count = textCount(draft);
@@ -350,7 +446,14 @@ export function TextView(props: {
                     </div>
                   </div>
                 ) : (
-                  <Markdown text={m.text ?? ""} onLink={onLink} />
+                  m.text !== "" && <Markdown text={m.text ?? ""} onLink={onLink} />
+                )}
+                {m.files.map((f) =>
+                  showsInline(f) ? (
+                    <InlineImage key={f.id} serverId={serverId} channelId={channelId} file={f} call={call} onSave={() => saveFile(f)} />
+                  ) : (
+                    <FileRow key={f.id} file={f} onSave={() => saveFile(f)} />
+                  ),
                 )}
               </div>
             </div>
@@ -372,8 +475,11 @@ export function TextView(props: {
                     className="sg-link"
                     onClick={() => {
                       setPending((ps) => ps.filter((x) => x.nonce !== p.nonce));
-                      // Not lost: back into the field if that is empty.
+                      // Not lost: back into the field if that is empty. Its
+                      // files are dropped; what was uploaded, the server
+                      // removes by itself.
                       setDraft((d) => (d === "" ? p.text : d));
+                      for (const f of p.files) call<void>("sg_file_forget", { handle: f.handle }).catch(() => {});
                     }}
                   >
                     Verwerfen
@@ -381,9 +487,20 @@ export function TextView(props: {
                 </span>
               )}
             </div>
-            <div className="sg-tbody">
-              <p>{p.text}</p>
-            </div>
+            {p.text.trim() !== "" && (
+              <div className="sg-tbody">
+                <p>{p.text}</p>
+              </div>
+            )}
+            {p.files.map((f) => (
+              <div key={f.handle} className="sg-tfile">
+                <span className="sg-kind">DATEI</span>
+                <bdi className="sg-mono sg-tfilename">{f.name}</bdi>
+                <span className="sg-dim">
+                  {sizeLabel(f.size)} · {f.id !== null ? "hochgeladen" : p.state === "sending" ? "wird hochgeladen …" : "nicht hochgeladen"}
+                </span>
+              </div>
+            ))}
           </div>
         ))}
       </div>
@@ -442,11 +559,32 @@ export function TextView(props: {
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={onKey}
           />
+          {picked.length > 0 && (
+            <div className="sg-tpicked" aria-label="Angehängte Dateien">
+              {picked.map((f) => (
+                <span key={f.handle} className="sg-tfile">
+                  <span className="sg-kind">DATEI</span>
+                  <bdi className="sg-mono sg-tfilename">{f.name}</bdi>
+                  <span className="sg-dim">{sizeLabel(f.size)}</span>
+                  <button type="button" className="sg-link" aria-label={`${f.name} entfernen`} onClick={() => unpick(f.handle)}>
+                    Entfernen
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           <div className="sg-tcomposerow">
-            <span className={`sg-mono sg-dim${count.chars > TEXT_MAX_CHARS ? " bad" : ""}`}>
-              {count.chars > TEXT_MAX_CHARS - 500 ? `${count.chars} / ${TEXT_MAX_CHARS}` : ""}
+            <span className="sg-btnrow">
+              {canAttach && (
+                <button type="button" className="btn alt sm" disabled={!online || picked.length >= 10} title="Dateien anhängen (höchstens zehn)" onClick={pickFiles}>
+                  Datei anhängen
+                </button>
+              )}
+              <span className={`sg-mono sg-dim${count.chars > TEXT_MAX_CHARS ? " bad" : ""}`}>
+                {count.chars > TEXT_MAX_CHARS - 500 ? `${count.chars} / ${TEXT_MAX_CHARS}` : ""}
+              </span>
             </span>
-            <button type="button" className="btn sm" disabled={!online || !count.ok} onClick={send}>
+            <button type="button" className="btn sm" disabled={!online || !canSend(draft, picked.length)} onClick={send}>
               Senden
             </button>
           </div>

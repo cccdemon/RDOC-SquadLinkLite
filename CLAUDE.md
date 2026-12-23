@@ -80,15 +80,15 @@ no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-23): init 144,
-singularity-protocol 51, subraum-singularity 298 + 4 (with `test-hooks`, as
-`test-all.sh` runs it), singularity-client 279 + 30 (sg-load),
-src-tauri 124; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
+singularity-protocol 54, subraum-singularity 309 + 4 (with `test-hooks`, as
+`test-all.sh` runs it), singularity-client 282 + 30 (sg-load),
+src-tauri 125; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 304). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 308). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -372,8 +372,8 @@ selection and mic gain versus a webview-based client).
   `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (5 on branch `feat/singularity-fluestern`
-  since replies were added on 2026-12-23; 2 on `main`; what the test
+  `SINGULARITY_PROTOCOL_VERSION` (6 on branch `feat/singularity-fluestern`
+  since files were added on 2026-12-24; 2 on `main`; what the test
   server LXC 115 runs is in the newest rollout note of
   `docs/superpowers/plans/2026-12-23-singularity-4a-text.md`. An app build
   in `test-build/` only connects to a server of exactly its protocol),
@@ -501,8 +501,21 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   deletions are stored as events (`message_events`), for the federation of
   part 7; a deletion erases every stored copy of the text. Spec and plan:
   `docs/superpowers/specs/2026-12-23-singularity-4-text-design.md`,
-  `plans/2026-12-23-singularity-4a-text.md` (4b files, 4c link preview,
-  GIF search and search are not built).
+  `plans/2026-12-23-singularity-4a-text.md`.
+- **Singularity files (part 4b) rules:** the webview never reaches a
+  server and never names a path: files are picked in Rust and named by a
+  handle (`sg_file_pick`), sent and fetched by the client core over HTTP
+  with the control connection's certificate rule
+  (`apps/singularity-client/src/files.rs`), authorised by one-time tickets
+  from the WebSocket (`server/singularity/src/files.rs`). Whether a file
+  is a picture is decided by its first bytes (`sniff_image`), on the
+  server at upload and again in the shell before bytes reach the webview
+  (`sg_file_image`); only PNG, JPEG, GIF and WebP up to 10 MB are shown,
+  everything else is download-only and never opened. On the server a file
+  is sealed with a key derived from `DATA_KEY` and held in memory whole
+  while it is transferred (`FILE_MAX_MB` ≤ 512, four transfers at a time).
+  Not built: 4c (link preview, KLIPY GIF search, search), drag and drop,
+  paste from the clipboard, the "play GIFs" setting.
 - **A display name never identifies a whisper target** (user rule, 2026-12-23):
   names only help choosing. A whisper list stores user ids and pins each
   person's fingerprint (`WhisperList.pins`); a person that shows another

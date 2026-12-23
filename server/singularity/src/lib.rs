@@ -4,6 +4,7 @@
 pub mod codes;
 pub mod config;
 pub mod db;
+pub mod files;
 pub mod hub;
 pub mod store;
 pub mod throttle;
@@ -240,12 +241,15 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         mutate: tokio::sync::Mutex::new(()),
         limits,
         command_burst: ws::command_burst(cfg.voice_channel_max),
+        files: Arc::new(files::Files::new(&cfg.data_dir, cfg.data_key.clone(), cfg.file_max_bytes, cfg.files_max_bytes).context("creating the files directory")?),
         shutdown: stop_rx,
         _alive: alive_tx,
         #[cfg(test)]
         hooks: hooks.clone(),
     });
     spawn_rotation(state.clone());
+    // Ends with the shutdown signal; holds the state only that long.
+    tokio::spawn(files::sweep_loop(state.clone()));
     let (fatal, voice_fatal) = watch::channel(None);
     let router = VoiceRouter::new(voice.clone(), Arc::new(udp)).with_send(cfg.voice_send_batch, cfg.voice_stats_secs);
     if router.send_batch() != cfg.voice_send_batch {
@@ -338,6 +342,8 @@ pub(crate) mod test_util {
             voice_channel_max: 100,
             voice_send_batch: std::env::var("SG_TEST_SEND_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
             voice_stats_secs: 0,
+            file_max_bytes: 25 << 20,
+            files_max_bytes: 10 << 30,
             tls: TlsMode::Plain,
             server_password: password.map(String::from),
             data_key: Some("0123456789abcdef".into()),

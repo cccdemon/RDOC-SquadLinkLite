@@ -6,6 +6,17 @@ Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
 mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
 Teil 4) ist für den Betreiber lesbar.
 
+**Update (Teil 4b, Dateien):** Protokoll 6, Schema 6. Angehängte Dateien
+liegen im Daten-Volume unter `files/`, jede mit einem aus `DATA_KEY`
+abgeleiteten Schlüssel versiegelt; ohne `DATA_KEY` (nur Entwicklung) liegen
+sie offen. **Der Betreiber kann sie lesen**, so wie den Text. Das Volume
+wächst jetzt mit den Dateien (`FILES_MAX_GB`), und eine Sicherung braucht
+Datenbank und `files/` vom selben Zeitpunkt. Dateien, die an keiner
+Nachricht hängen, räumt der Server nach 15 Minuten weg; Dateien gelöschter
+Nachrichten und gelöschter Kanäle sofort bzw. binnen einer Minute. Hinter
+einem Reverse-Proxy müssen die Pfade `/files/…` wie `/ws` an den Server
+gehen, und der Proxy darf Uploads bis `FILE_MAX_MB` nicht kürzen.
+
 **Update (Teil 4a, Text):** Das Singularity-Protokoll ist jetzt Version 5,
 die Datenbank Schema 5 (Schema 4 brachte die Nachrichten, Schema 5 die
 Antworten auf eine Nachricht). Auch dieser Schritt geht nur in eine Richtung: vorher
@@ -127,6 +138,8 @@ direkt (`VOICE_PUBLIC_PORT`, Standard 8443). Er muss von außen erreichbar sein
 | `VOICE_PORT` | wie `PORT` | UDP-Port für Funk; `0` ist ein Startfehler |
 | `VOICE_PUBLIC_PORT` | wie `VOICE_PORT` | UDP-Port, wie Clients ihn von außen sehen; nur setzen, wenn er außen anders heißt; `0` ist ein Startfehler |
 | `VOICE_CHANNEL_MAX` | `100` | Höchstzahl Personen pro Funk-Kanal, 2 bis 1000; alles andere ist ein Startfehler |
+| `FILE_MAX_MB` | `25` | Größte Datei, die ein Mitglied an eine Nachricht hängen darf, 1 bis 512 MB. Eine Datei steht beim Speichern und Ausliefern ganz im Arbeitsspeicher, höchstens vier Übertragungen laufen gleichzeitig: Der Server braucht dafür bis zu viermal diesen Wert an RAM |
+| `FILES_MAX_GB` | `10` | Speicher für alle angehängten Dateien zusammen, 1 bis 100000 GB. Ist er voll, lehnt der Server neue Dateien ab |
 | `VOICE_SEND_BATCH` | `1` | Wie viele Funk-Pakete der Server dem Betriebssystem pro Aufruf übergibt, 1 bis 64. `1` sendet einzeln. Mehr bündelt (nur Linux, sonst wird einzeln gesendet und das beim Start gemeldet). An Paketen, Empfängern und Bandbreite ändert das nichts. Experimentell, der Nutzen ist noch nicht gemessen |
 | `VOICE_STATS_SECS` | `0` | Schreibt alle so viele Sekunden (bis 3600) eine Zeile Funk-Zähler ins Log; `0` schreibt keine |
 | `TLS_CERT`, `TLS_KEY` | leer | eigenes Zertifikat, nur zusammen; die Dateien müssen für uid 10001 lesbar sein |
