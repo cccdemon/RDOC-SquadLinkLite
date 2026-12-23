@@ -93,6 +93,8 @@ Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regr
 
 **Stand 22.12.2026:** Behoben. `control.json` wird in eine nur für den Besitzer angelegte Datei (Unix 0600) geschrieben und per Umbenennen ersetzt; eine zu offene Datei eines älteren Builds wird ersetzt statt weiterbenutzt. Tests `discovery_file_is_private_also_when_it_replaces_an_open_one`, `the_token_of_an_earlier_start_is_refused`. Geprüft in einem Hilfs-Crate mit der Lock-Datei der App (22 Tests grün, clippy sauber), weil `src-tauri` auf diesem Zweig bis Aufgabe 12 des Flüster-Plans nicht baut; der Lauf im echten Crate und der Plugin-Test nach Neustart stehen damit noch aus. Windows: keine eigene ACL gesetzt – die Datei erbt die des Benutzerprofils; das ist dokumentiert, aber nicht auf Windows gemessen.
 
+**Stand 23.12.2026:** Jetzt auch im echten Crate geprüft: `cargo test` in `apps/companion/src-tauri` nativ auf macOS, 112 Tests grün (die 22 der Steuer-API darunter), clippy sauber. Offen bleibt der Test mit dem echten Stream-Deck-Plugin nach einem Neustart der App.
+
 ### SUB-04 | Mittel | Unbegrenzte Warteschlange für Singularity-Steuernachrichten
 
 `server/singularity/src/ws.rs:645` legt für jede angemeldete Verbindung einen unbegrenzten Kanal an. Antworten und Ereignisse aus `server/singularity/src/hub.rs:39` teilen sich diesen Pfad. Das Sendetimeout in `ws.rs:280` begrenzt einen einzelnen Schreibvorgang. Bei dauerhaft langsamer Abnahme kann der Rückstand trotzdem wachsen. Die Sprachwarteschlange ist separat begrenzt (`voice_udp.rs:93`). Siehe [Tokio zur Speichergrenze](https://docs.rs/tokio/latest/tokio/sync/mpsc/fn.unbounded_channel.html).
@@ -110,6 +112,8 @@ Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regr
 - [ ] Mit kontrollierter Uhr die PIN-Auflösung und den erneuten WebSocket-Beitritt vor und nach Ablauf sowie nach Neustart getrennt testen.
 
 **Stand 22.12.2026:** Entschieden: Der Ablauf beschränkt nur die Auflösung von Link und PIN (solange jemand im Raum ist, 5 Minuten danach, höchstens 24 Stunden). Das Raumtoken läuft nicht ab; wer Raum und Token schon hat, kann wieder beitreten. Integrationsräume und angepinnte Direktlinks hängen daran. Der Zugang endet für alle, wenn `ROOM_AUTH_SECRET` wechselt. Die Oberfläche sagt das jetzt neben der PIN; im Code steht die Entscheidung an `auth::check`, Test `a_room_token_does_not_expire_and_is_bound_to_room_and_secret`. Die bestehenden Tests in `sessions.rs` decken den Ablauf der PIN-Auflösung ab. Ein Test des erneuten WebSocket-Beitritts nach Ablauf und nach Neustart fehlt noch; der Frontend-Build ist auf dem Notebook nicht gelaufen.
+
+**Stand 23.12.2026:** Der Frontend-Build ist nachgeholt: `pnpm build` (Typprüfung und Build) und 208 Vitest-Tests grün.
 
 ### SUB-06 | Mittel, Topologie prüfen | Gemeinsames IP-Limit im Proxybetrieb
 
@@ -137,6 +141,8 @@ Alle Punkte sind offen. Pro ID die genannten Randbedingungen prüfen, einen Regr
 - [x] Tests für stille Verbindungen, abgelaufene Anmeldung, zu große Nachrichten und Wiederverbindung mit dem Plugin ergänzen.
 
 **Stand 22.12.2026:** Behoben. Höchstens 16 gleichzeitige Verbindungen, eine gemeinsame Frist von 5 s für WebSocket-Aufbau und Anmeldung, Frame- und Nachrichtenlimit (4096 Bytes) schon im Decoder, begrenzte Ausgangsschlange (32) und Schreib-Timeout – ein Client, der nicht liest, wird getrennt. Tests: `a_silent_connection_is_closed_at_the_deadline`, `auth_after_the_deadline_comes_too_late`, `an_oversized_message_is_refused_before_and_after_auth`, `connections_over_the_cap_are_dropped_and_slots_come_back`, `a_client_that_does_not_read_is_dropped_not_queued_for`. Gleiche Einschränkung wie SUB-03: im Hilfs-Crate geprüft, Wiederverbindung mit dem echten Plugin noch nicht.
+
+**Stand 23.12.2026:** Wie SUB-03: im echten Crate nativ auf macOS geprüft, 112 Tests grün, clippy sauber.
 
 ## Prüfrahmen
 
