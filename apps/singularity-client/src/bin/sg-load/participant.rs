@@ -262,7 +262,10 @@ pub async fn run(
                 seq = seq.wrapping_add(1);
                 part.on_sent(&s.window, t);
                 bump(shared.progress, &mut live_sent, &shared.live.sent);
-                let _ = opus_tx.send(Bytes::from(frame(plan.number, seq, t, &mut rng)));
+                // `slot ‖ opus`: the load goes into the own channel.
+                let mut item = vec![singularity_protocol::voice::TARGET_CHANNEL];
+                item.extend_from_slice(&frame(plan.number, seq, t, &mut rng));
+                let _ = opus_tx.send(Bytes::from(item));
             },
             _ = keepalive.tick() => {
                 req += 1;

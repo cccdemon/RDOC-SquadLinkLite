@@ -1566,6 +1566,13 @@ fn voice_only(m: &ServerMsg) -> bool {
             | ServerMsg::VoiceKeyRequested { .. }
             | ServerMsg::VoiceModeChanged { .. }
             | ServerMsg::VoiceEnded { .. }
+            // Whisper targets and sources: the UI gets the voice core's
+            // `Target` and `Whisper` events instead, which say who is
+            // actually released and heard.
+            | ServerMsg::VoiceTarget { .. }
+            | ServerMsg::VoiceTargetPeer { .. }
+            | ServerMsg::VoiceTargetDropped { .. }
+            | ServerMsg::VoiceSource { .. }
     )
 }
 
@@ -1582,7 +1589,24 @@ fn of_accepted_session(m: &ServerMsg) -> bool {
             | ServerMsg::VoiceKey { .. }
             | ServerMsg::VoiceKeyRequested { .. }
             | ServerMsg::VoiceEnded { .. }
+            | ServerMsg::VoiceTarget { .. }
+            | ServerMsg::VoiceTargetPeer { .. }
+            | ServerMsg::VoiceTargetDropped { .. }
+            | ServerMsg::VoiceSource { .. }
     )
+}
+
+/// Hands a freshly joined voice session what the snapshot knows: the
+/// channel list (who is where, who is commander, the categories) and the
+/// member's own block list. Without the first no whisper recipient can be
+/// explained, so none would get a key.
+fn brief_voice(driver: &mut VoiceDriver, shared: &Shared) {
+    let v = lock(&shared.view);
+    let Some(s) = v.snapshot.as_ref() else { return };
+    driver.set_view(&s.voice, &s.channels);
+    for user in &s.whisper_blocks {
+        driver.set_blocked(user, true);
+    }
 }
 
 /// Ends the voice session for good: driver, core, identity and audio side
@@ -1717,6 +1741,7 @@ fn voice_message(msg: &ServerMsg, voice: &mut Voice, shared: &Shared, outbox: &m
                 }
                 return true;
             }
+            brief_voice(&mut a.driver, shared);
             // Before the caller's `Ok`: it may use the session at once.
             shared.set_voice(&a.channel_id);
             if let Some((_, Some(reply))) = a.join.take() {
@@ -3244,8 +3269,11 @@ mod tests {
         (VoiceIo { opus_rx, play_tx, bitrate: bitrate.clone() }, Audio { opus_tx, played, bitrate })
     }
 
+    /// A captured frame for the own channel: `slot 0 ‖ opus`.
     fn opus() -> Bytes {
-        Bytes::from(vec![7u8; 60])
+        let mut v = vec![0u8];
+        v.extend_from_slice(&[7u8; 60]);
+        Bytes::from(v)
     }
 
     fn is_voice(e: &ClientEvent, pred: impl Fn(&VoiceEvent) -> bool) -> bool {
@@ -3367,7 +3395,7 @@ mod tests {
             assert!(!o.is_empty(), "no frame was lost on loopback");
             got.push(o);
         }
-        assert!(got.iter().all(|o| *o == opus()));
+        assert!(got.iter().all(|o| o[..] == opus()[1..]), "played without the slot byte");
         hear(&au_b, &mut au_a, &f.b_id, 3).await;
         assert!(none_within(&mut f.a.rx, 300, |e| is_voice(e, |v| matches!(v, VoiceEvent::Transport { udp: false }))).await);
         f.run.shutdown().await;
