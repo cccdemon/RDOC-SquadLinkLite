@@ -541,6 +541,7 @@ export function ServerShell(props: {
         vault={vault}
         call={call}
         funk={funk && funk.serverId === sid ? funk : null}
+        sending={inVoice && audio.target !== null}
         unlisted={funk && funk.serverId === sid ? unlisted.now : []}
         onVoice={(channelId) => onVoice(sid, channelId)}
         onPeerVolume={(userId, percent) => onPeerVolume(sid, userId, percent)}

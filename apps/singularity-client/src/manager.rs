@@ -4731,6 +4731,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commander_can_be_taken_again_after_a_channel_switch() {
+        let (mut f, _dir) = funk().await;
+        let (_au_a, _au_b) = two_channels(&mut f).await;
+        let commander = |f: &Funk| f.a.m.state()[0].snapshot.as_ref().is_some_and(|s| s.voice.iter().any(|v| v.user_id == f.a_id && v.commander));
+        f.a.m.voice_commander(&f.id, &f.a_id, true).await.unwrap();
+        let t0 = std::time::Instant::now();
+        while !commander(&f) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the status was not taken");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The app switches channels by leaving and joining.
+        f.a.m.voice_leave(&f.id).await.unwrap();
+        let (io, _au) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[1], io).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, joined).await;
+        // The status belongs to the channel it was taken in: gone, without a notice.
+        let t0 = std::time::Instant::now();
+        while commander(&f) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the snapshot still shows the old status");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Taking it in the new channel works at once.
+        f.a.m.voice_commander(&f.id, &f.a_id, true).await.unwrap();
+        let t0 = std::time::Instant::now();
+        while !commander(&f) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the status was not taken in the new channel");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_refused_restore_is_reported() {
         let port = free_port();
         let sd = tempfile::tempdir().unwrap();
