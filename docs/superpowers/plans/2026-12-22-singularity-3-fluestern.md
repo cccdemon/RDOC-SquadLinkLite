@@ -599,3 +599,9 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
   - [ ] Wi-Fi off/on while whispering: after the rejoin the lists work again without opening the editor.
   - [ ] An E2E channel and a standard channel in one list: both hear the announcement.
 - [ ] **Step 5:** Report the measured numbers and any failed checklist item to the user before anything is tagged.
+
+**Rolled out 2026-12-23 (the user allowed it that day).** LXC 115 (`singularity.raumdock.org`) runs `subraum-singularity:fluestern-eb8711e` (also `latest`), built on LXC 103 from `git archive eb8711e` with the repo's Dockerfile and handed over inside the Proxmox host (`docker save | docker load`); LXC 115 itself cannot build (2 cores, 2 GB). Before the switch the server was stopped and the data volume saved to `/root/backups/singularity-data-20261223-095720.tgz`; the image it ran (`main-6a2afb9`, part 2) is still there, also tagged `before-fluestern-20261223-095720`. Schema 3 is one-way: going back means that image **and** that backup.
+- Checked: same server id, no restart, `/healthz` 200 through Caddy; two headless members joined from the notebook over the internet (protocol 3, existing data intact: 1 member, 2 categories, 5 channels), whispered directly across two channels (436 of 450 frames heard, kind `direct`, keys released to exactly the listed member) and left the server again.
+- **Not checked: UDP.** Both probes ran on the WebSocket fallback (`udp: false`). The host forwards UDP 8443 to LXC 115 (DNAT rule present), so this is probably the probes' path (containers behind Docker Desktop on a phone hotspot), but nobody has seen UDP work against this deployment with part 3 yet.
+- Not done: the load measurement of this task and the manual checklist. The server's own `VoiceTargetSet` etc. are live; clients of part 2 are refused there from now on.
+
