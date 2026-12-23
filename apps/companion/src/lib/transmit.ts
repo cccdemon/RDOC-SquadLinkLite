@@ -81,10 +81,16 @@ export function isTransmitting(s: TxState): boolean {
  *  whisper list, 9 the command circle. One target at a time: a held whisper
  *  or commander key wins over PTT and latch, and of several the last
  *  pressed; releasing it falls back to the one still held, then to the
- *  channel if PTT is held or latched. A muted mic sends nowhere. */
-export function transmitTarget(s: TxState, micMuted: boolean): number | null {
+ *  channel if PTT is held or latched. A muted mic sends nowhere.
+ *
+ *  `channelBlocked`: the own channel must not be sent into right now ("Nur
+ *  E2E senden" while the channel runs in the standard mode and the user has
+ *  not agreed). PTT and latch then send nowhere; a whisper is end-to-end
+ *  whatever the channel's mode and is not affected. */
+export function transmitTarget(s: TxState, micMuted: boolean, channelBlocked = false): number | null {
   if (micMuted) return null;
   if (s.whisper.length > 0) return s.whisper[s.whisper.length - 1];
+  if (channelBlocked) return null;
   return s.held || s.latched ? SLOT_CHANNEL : null;
 }
 

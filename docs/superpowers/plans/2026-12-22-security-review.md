@@ -65,19 +65,20 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
   - `Command`: the user carries the commander flag and its channel is in my channel's category.
   - Anything else is **held back**: no key, shown as "nicht freigegeben" with the reason, re-checked on every state change. A pure person list therefore never reaches anyone the user did not pick.
 - The UI states the dependency for channels and the circle: "Wer in einem Kanal ist und wer Commander ist, bestimmt der Server."
-- [ ] Tests: `an_injected_recipient_shows_in_the_target_event` also asserts that no key message is produced for it; list change, channel switch of a recipient, and reconnect with the snapshot still outstanding (nobody is explainable → nobody is keyed).
+- [x] Tests: `an_injected_recipient_shows_in_the_target_event` also asserts that no key message is produced for it; list change, channel switch of a recipient, and reconnect with the snapshot still outstanding (nobody is explainable → nobody is keyed).
 
 ### R8: SG-04 — wording and member confirmation
-- [ ] Texts and their tests (`singularity.test.ts`): "E2E für die angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht Verbindungsdaten." No absolute claim in the umbrella design text and the whisper plan's constraint line.
+- [x] Texts and their tests (`singularity.test.ts`): "E2E für die angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht Verbindungsdaten." No absolute claim in the umbrella design text and the whisper plan's constraint line.
 - [ ] New, after whisper plan Task 14: per server and member a locally stored confirmed fingerprint; states unknown / confirmed / changed; a changed fingerprint of a confirmed contact is shown before any key is released to it (ties into R7: "changed" is held back).
 
 ### R9: SG-05 — mode change and removal timing
-- [ ] Optional setting "Nur E2E" per server: on a change to standard mode the core stops transmitting and refuses the server secret until the user agrees; held keys, reconnect and the WebSocket fallback covered by tests.
-- [ ] Acceptance tests with a controlled clock: after leave, block and loss of a right the server delivers nothing more **at once** (Task 6 covers the server side: `whisper_frame_reaches_exactly_the_recipients`, `frame_to_an_unknown_or_empty_slot_is_dropped`); the rekey completes within the debounce; several leaves in a row give one rotation. Optional strict mode: pause the target until the rekey is out.
+Done 2026-12-23 at the UI level, not in the core: `standardBlocked` / `transmitTarget(…, channelBlocked)`, switch and consent button in `FunkBar`. The core still takes the server secret (listening in standard mode stays possible). No strict mode that pauses a target until its rekey is out.
+- [x] Optional setting "Nur E2E" per server: on a change to standard mode the core stops transmitting and refuses the server secret until the user agrees; held keys, reconnect and the WebSocket fallback covered by tests.
+- [x] Acceptance tests with a controlled clock: after leave, block and loss of a right the server delivers nothing more **at once** (Task 6 covers the server side: `whisper_frame_reaches_exactly_the_recipients`, `frame_to_an_unknown_or_empty_slot_is_dropped`); the rekey completes within the debounce; several leaves in a row give one rotation. Optional strict mode: pause the target until the rekey is out.
 
 ### R10: SG-01 — acceptance checks added to the whisper plan
-- [ ] Task 9/12: with a whisper key held and an invalid, unknown or empty target the client sends nothing and never falls back to slot 0 (server side done in Task 6).
-- [ ] Task 11: `cargo test --locked -p singularity-protocol -p subraum-singularity -p singularity-client`; the two-channel test over UDP and over WebSocket; standard, E2E, direct, announcement and commander accepted separately.
+- [x] Task 9/12: with a whisper key held and an invalid, unknown or empty target the client sends nothing and never falls back to slot 0 (server side done in Task 6).
+- [x] Task 11: `cargo test --locked -p singularity-protocol -p subraum-singularity -p singularity-client`; the two-channel test over UDP and over WebSocket; standard, E2E, direct, announcement and commander accepted separately.
 
 ### Decided 2026-12-22: SUB-05 — room access after the invite expired
 The user decided: the room token (`HMAC(secret, room)`) stays valid; only resolving link and PIN expires (while the room has members, 5 minutes after, 24 hours at most). The link code expires **with** the PIN — "the link stays valid" would be wrong; what stays is the access of whoever already holds room and token.

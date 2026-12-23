@@ -296,7 +296,10 @@ export default function App() {
     talkKeys: { id: string; code: string }[];
     /** Who whispers to me, as ready-made lines (for the overlay). */
     whispers: string[];
+    /** "Nur E2E senden": the own channel must not be sent into right now. */
+    channelBlocked: boolean;
   } | null>(null);
+  const funkBlocked = funkInfo?.channelBlocked ?? false;
   const funkChannel = funkInfo?.channel ?? null;
   // For handlers registered once: in Funk the shell's transmit is driven by
   // the transmit intent alone (the effect below), with its target.
@@ -1072,7 +1075,7 @@ export default function App() {
       // Funk counts as connected for controllers; its channel is shown.
       connected: connected || funkChannel !== null,
       // In Funk the mesh engine never sends; the transmit intent does.
-      transmitting: controlTransmitting(funkChannel !== null, isTransmitting(tx), micMuted, transmitting),
+      transmitting: controlTransmitting(funkChannel !== null, funkChannel !== null ? transmitTarget(tx, micMuted, funkBlocked) !== null : isTransmitting(tx), micMuted, transmitting),
       mic_muted: micMuted,
       deafened: deaf,
       channel: funkChannel ?? myChannel,
@@ -1082,7 +1085,7 @@ export default function App() {
     };
     invoke("control_state", { snapshot: snapshotRef.current }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, transmitting, tx, micMuted, deaf, myChannel, sessionChannels, participants, masterVol, rotating, funkChannel]);
+  }, [connected, transmitting, tx, micMuted, deaf, myChannel, sessionChannels, participants, masterVol, rotating, funkChannel, funkBlocked]);
   useEffect(() => {
     const off = listen("ctl-refresh", () => {
       invoke("control_state", { snapshot: snapshotRef.current }).catch(() => {});
@@ -1132,8 +1135,8 @@ export default function App() {
   // drops it); it never falls back to the channel.
   useEffect(() => {
     if (funkChannel === null) return;
-    invoke("sg_voice_transmit_slot", { slot: transmitTarget(tx, micMuted) }).catch(() => {});
-  }, [tx, micMuted, funkChannel]);
+    invoke("sg_voice_transmit_slot", { slot: transmitTarget(tx, micMuted, funkBlocked) }).catch(() => {});
+  }, [tx, micMuted, funkChannel, funkBlocked]);
   useEffect(() => {
     const offKey = listen<{ id: string; down: boolean }>("talk-key", (e) => {
       const { id, down } = e.payload;
@@ -1939,7 +1942,7 @@ PIN: ${sessionInfo.pin}`);
           latched: tx.latched,
           pttDown,
           pttUp,
-          target: transmitTarget(tx, micMuted),
+          target: transmitTarget(tx, micMuted, funkBlocked),
           whisperDown,
           whisperUp,
           keys: {

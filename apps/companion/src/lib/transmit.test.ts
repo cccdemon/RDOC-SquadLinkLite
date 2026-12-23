@@ -91,6 +91,16 @@ describe("transmitTarget", () => {
     expect(transmitTarget(s, false)).toBe(5);
     expect(transmitTarget(transmitIntent(s, { t: "whisper_up", slot: 5 }), false)).toBeNull();
   });
+  it("a blocked channel sends nowhere, held, latched or after a whisper ends; a whisper still sends", () => {
+    expect(transmitTarget(run({ t: "down" }), false, true)).toBeNull();
+    expect(transmitTarget(run({ t: "down" }, { t: "latch" }, { t: "up" }), false, true)).toBeNull();
+    const s = run({ t: "down" }, { t: "whisper_down", slot: 2 });
+    expect(transmitTarget(s, false, true)).toBe(2);
+    // Releasing the whisper does not fall back into the blocked channel.
+    expect(transmitTarget(transmitIntent(s, { t: "whisper_up", slot: 2 }), false, true)).toBeNull();
+    // Unblocked again (the user agreed), the held PTT sends.
+    expect(transmitTarget(run({ t: "down" }), false, false)).toBe(0);
+  });
   it("slots outside 1..9 and releases of keys that are not held change nothing", () => {
     for (const slot of [0, 10, -1, 1.5, NaN]) {
       expect(transmitIntent(TX_IDLE, { t: "whisper_down", slot })).toBe(TX_IDLE);

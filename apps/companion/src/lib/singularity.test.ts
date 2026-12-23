@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   CMD_KEY_STORAGE,
   COMMAND_SLOT,
+  STANDARD_BLOCKED_TEXT,
+  e2eOnlyKey,
+  standardBlocked,
+  standardConsentKey,
   GONE_TAG,
   NOBODY_REACHABLE,
   SERVER_DECIDES,
@@ -1157,5 +1161,52 @@ describe("whisper texts and menus", () => {
     const before = s;
     expect(applyDelta(s, { t: "voice_target", req: null, slot: 9, members: [], dropped: [] })).toBe(before);
     expect(applyDelta(s, { t: "voice_target_dropped", slot: 1, dropped: [] })).toBe(before);
+  });
+});
+
+describe("Nur E2E senden", () => {
+  const funk = (over: Partial<Funk>): Funk => ({
+    ...funkReducer(funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf), { t: "commit", serverId: "S", channelId: "h1" }, nameOf)!,
+    ...over,
+  });
+  it("storage key and consent key", () => {
+    expect(e2eOnlyKey("S1")).toBe("sa.sg.e2eonly.S1");
+    expect(standardConsentKey({ serverId: "S", channelId: "h1" })).toBe("S/h1");
+    expect(STANDARD_BLOCKED_TEXT).toContain("Standard-Modus");
+  });
+  it("off, or outside Funk, nothing is blocked", () => {
+    expect(standardBlocked(null, true, null)).toBe(false);
+    expect(standardBlocked(funk({ e2e: false }), false, null)).toBe(false);
+  });
+  it("an encrypted channel is never blocked", () => {
+    expect(standardBlocked(funk({ e2e: true }), true, null)).toBe(false);
+  });
+  it("a standard channel is blocked until I agree for exactly that channel", () => {
+    const f = funk({ e2e: false });
+    expect(standardBlocked(f, true, null)).toBe(true);
+    expect(standardBlocked(f, true, "S/h2")).toBe(true);
+    expect(standardBlocked(f, true, "T/h1")).toBe(true);
+    expect(standardBlocked(f, true, "S/h1")).toBe(false);
+  });
+  it("a switch of the mode to standard blocks at once; back to encrypted frees it", () => {
+    let f: Funk | null = funk({ e2e: true });
+    expect(standardBlocked(f, true, null)).toBe(false);
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "mode_changed", channel_id: "h1", e2e: false, by: "b" } }, nameOf);
+    expect(standardBlocked(f, true, null)).toBe(true);
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "mode_changed", channel_id: "h1", e2e: true, by: "b" } }, nameOf);
+    expect(standardBlocked(f, true, null)).toBe(false);
+  });
+  it("while the mode is not known (joining, interrupted) it stays blocked, and a reconnect asks nothing new for the same channel", () => {
+    let f: Funk | null = funk({ e2e: false });
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "interrupted" } }, nameOf);
+    expect(f!.e2e).toBeNull();
+    expect(standardBlocked(f, true, null)).toBe(true);
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "joined", channel_id: "h1", e2e: false } }, nameOf);
+    expect(standardBlocked(f, true, null)).toBe(true);
+    // Agreed before the interruption for this channel: still agreed after it.
+    expect(standardBlocked(f, true, "S/h1")).toBe(false);
+    // Another channel of the same server needs its own agreement.
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "joined", channel_id: "h2", e2e: false } }, nameOf);
+    expect(standardBlocked(f, true, "S/h1")).toBe(true);
   });
 });

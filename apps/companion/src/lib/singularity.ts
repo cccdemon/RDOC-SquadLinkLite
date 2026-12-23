@@ -1198,6 +1198,34 @@ export function blockItem(blocks: string[], me: string, userId: string): { label
   return blocks.includes(userId) ? { label: "Flüstern wieder erlauben", on: false } : { label: "Flüstern blockieren", on: true };
 }
 
+// ------------------------------------------------------------- "Nur E2E senden"
+
+/** localStorage key of the per-server switch "Nur E2E senden". */
+export function e2eOnlyKey(serverId: string): string {
+  return `sa.sg.e2eonly.${serverId}`;
+}
+
+/** What the user agreed to send into in the standard mode: this channel of
+ *  this server, until the app restarts. */
+export function standardConsentKey(f: Pick<Funk, "serverId" | "channelId">): string {
+  return `${f.serverId}/${f.channelId}`;
+}
+
+/** With "Nur E2E senden" on: whether sending into my channel is blocked
+ *  until I agree. It is whenever the voice core does not report the
+ *  encrypted mode for it (standard, or not known yet: while joining and
+ *  after an interruption) and I have not agreed for exactly this channel.
+ *  A mode switch to standard, a reconnect and a channel switch all end up
+ *  here again; the transport (UDP or fallback) plays no part. */
+export function standardBlocked(f: Funk | null, e2eOnly: boolean, consented: string | null): boolean {
+  if (!f || !e2eOnly) return false;
+  if (f.e2e === true) return false;
+  return consented !== standardConsentKey(f);
+}
+
+export const STANDARD_BLOCKED_TEXT =
+  "Dieser Kanal läuft im Standard-Modus: Der Server kann mithören. „Nur E2E senden“ ist an, deshalb sendest du hier nicht.";
+
 /** Transport word for the "Im Funk" bar. */
 export function funkStatusLabel(f: Funk): "UDP" | "Rückfall" | "Verbinde…" | "Unterbrochen" {
   if (f.state === "interrupted") return "Unterbrochen";
