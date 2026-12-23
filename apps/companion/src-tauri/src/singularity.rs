@@ -695,6 +695,9 @@ fn valid_whisper_lists(lists: &[WhisperListIn]) -> bool {
         })
 }
 
+/// Bound on the distrusted set the webview may send.
+const MAX_DISTRUSTED: usize = 1024;
+
 /// `None` (stop), 0 (own channel), 1..=8 (whisper list), 9 (command circle).
 fn valid_transmit_slot(slot: Option<u8>) -> bool {
     slot.is_none_or(|s| s <= 9)
@@ -712,6 +715,20 @@ pub async fn sg_voice_set_lists(app: AppHandle, lists: Vec<WhisperListIn>) -> Re
     let Some((server, _)) = crate::funk::current(&st) else { return Ok(()) };
     let lists = lists.into_iter().map(|l| singularity_client::manager::WhisperList { slot: l.slot, channels: l.channels, users: l.users }).collect();
     mgr(&app).await?.voice_set_lists(&server, lists).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: replaces the set of members of the running voice session's
+/// server whose confirmed fingerprint has changed. They get no whisper key
+/// until confirmed again. Nothing to do without a session.
+#[tauri::command]
+pub async fn sg_voice_set_distrusted(app: AppHandle, users: Vec<String>) -> Result<(), String> {
+    state(&app)?;
+    if users.len() > MAX_DISTRUSTED || !users.iter().all(|u| valid_id(u)) {
+        return Err("invalid".into());
+    }
+    let st = app_state(&app)?;
+    let Some((server, _)) = crate::funk::current(&st) else { return Ok(()) };
+    mgr(&app).await?.voice_set_distrusted(&server, users).await.map_err(|e| err_string(&e))
 }
 
 /// Sync, no lock but the session's own: which target the captured voice

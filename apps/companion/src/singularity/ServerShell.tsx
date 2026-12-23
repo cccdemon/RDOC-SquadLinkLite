@@ -12,6 +12,8 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
   CMD_KEY_STORAGE,
+  confirmedKey,
+  distrustedUsers,
   e2eOnlyKey,
   errorText,
   freeSlot,
@@ -19,6 +21,7 @@ import {
   funkTalkKeys,
   isCommander,
   listsForShell,
+  loadConfirmed,
   loadWhisperLists,
   longHidden,
   nextHiddenDue,
@@ -30,7 +33,9 @@ import {
   unlistedPeers,
   whisperLine,
   whisperListsKey,
+  type Confirmed,
   type Funk,
+  type Member,
   type WhisperList,
   type ServerLink,
   type ServerView as View,
@@ -39,6 +44,7 @@ import {
 import { AddServerDialog } from "./AddServerDialog";
 import { FunkBar, readPeerVol, storePeerVol } from "./FunkBar";
 import { WhisperEditor, type WhisperKeys } from "./WhisperEditor";
+import { keyOf, useFingerprints } from "./MemberList";
 import { VaultDialog } from "./VaultDialog";
 import { ServerView } from "./ServerView";
 import { ErrorLine, Modal, asCode, isBusy, useAlive } from "./common";
@@ -128,6 +134,14 @@ export interface ShellAudio {
   ): void;
 }
 
+function readConfirmed(serverId: string): Confirmed {
+  try {
+    return loadConfirmed(localStorage.getItem(confirmedKey(serverId)));
+  } catch {
+    return {};
+  }
+}
+
 function readE2eOnly(serverId: string): boolean {
   try {
     return localStorage.getItem(e2eOnlyKey(serverId)) === "1";
@@ -135,6 +149,8 @@ function readE2eOnly(serverId: string): boolean {
     return false;
   }
 }
+
+const NO_MEMBERS: Member[] = [];
 
 function readLists(serverId: string): WhisperList[] {
   try {
@@ -382,6 +398,39 @@ export function ServerShell(props: {
   const funkSnapshot = funkView?.snapshot ?? null;
   const amCommander = !!(funkSnapshot && meId && isCommander(funkSnapshot, meId));
   const nameOf = (userId: string) => funkSnapshot?.members.find((m) => m.user_id === userId)?.name ?? shortId(userId);
+  // Confirmed contacts: who I confirmed by fingerprint, per server and on
+  // this device. A confirmed member that shows other keys now gets no
+  // whisper key from my voice session until I confirm the new ones.
+  const [confirmedRev, setConfirmedRev] = useState(0);
+  const confirm = (serverId: string, userId: string, fingerprint: string | null) => {
+    const next = { ...readConfirmed(serverId) };
+    if (fingerprint === null) delete next[userId];
+    else next[userId] = fingerprint;
+    try {
+      localStorage.setItem(confirmedKey(serverId), JSON.stringify(next));
+    } catch {
+      /* ignore */
+    }
+    setConfirmedRev((n) => n + 1);
+  };
+  const funkMembers = funkSnapshot?.members ?? NO_MEMBERS;
+  const funkFps = useFingerprints(funkMembers);
+  const distrustedJson = JSON.stringify(
+    funkServer === null
+      ? []
+      : distrustedUsers(readConfirmed(funkServer), (id) => {
+          const m = funkMembers.find((x) => x.user_id === id);
+          const fp = m ? funkFps.get(keyOf(m)) : undefined;
+          // A member that is gone, or whose fingerprint is not computed
+          // yet or does not compute, is not trusted.
+          return fp && fp !== "—" ? fp : null;
+        }),
+  );
+  useEffect(() => {
+    if (!inVoice) return;
+    call("sg_voice_set_distrusted", { users: JSON.parse(distrustedJson) }).catch(() => {});
+    // `confirmedRev`: a confirmation changes what the storage holds.
+  }, [inVoice, distrustedJson, confirmedRev, call]);
   const talkKeysJson = JSON.stringify(inVoice ? funkTalkKeys(lists, cmdKey, amCommander) : []);
   const whisperLines = (funk?.whispers ?? []).map((w) => whisperLine(nameOf(w.userId), w.kind, w.keyMissing && !w.active));
   const whisperLinesJson = JSON.stringify(whisperLines);
@@ -467,6 +516,8 @@ export function ServerShell(props: {
         unlisted={funk && funk.serverId === sid ? unlisted.now : []}
         onVoice={(channelId) => onVoice(sid, channelId)}
         onPeerVolume={(userId, percent) => onPeerVolume(sid, userId, percent)}
+        confirmed={readConfirmed(sid)}
+        onConfirm={(userId, fingerprint) => confirm(sid, userId, fingerprint)}
       />
     );
   }

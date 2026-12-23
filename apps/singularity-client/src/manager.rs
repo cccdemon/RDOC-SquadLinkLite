@@ -255,6 +255,7 @@ enum Cmd {
     VoiceLeave { reply: oneshot::Sender<Result<(), SgError>> },
     VoiceSetState { muted: bool, deafened: bool, reply: oneshot::Sender<Result<(), SgError>> },
     VoiceSetLists { lists: Vec<WhisperList>, reply: oneshot::Sender<Result<(), SgError>> },
+    VoiceSetDistrusted { users: Vec<String>, reply: oneshot::Sender<Result<(), SgError>> },
     Stop,
 }
 
@@ -1117,6 +1118,28 @@ impl Manager {
         tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))
     }
 
+    /// Replaces the set of members of `server_id` the user no longer
+    /// trusts: it had confirmed their fingerprint and the keys the server
+    /// shows for them now are different. They get no whisper key from the
+    /// voice session (shown as held back, reason `changed`) until the set
+    /// says otherwise. Kept for the session like the lists. `NotInVoice`
+    /// without a session, `VoiceBusy` if it is on another server.
+    pub async fn voice_set_distrusted(&self, server_id: &str, users: Vec<String>) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        match lock(&self.inner.voice).as_ref() {
+            None => return Err(SgError::NotInVoice),
+            Some((s, _)) if s != server_id => return Err(SgError::VoiceBusy),
+            Some(_) => {}
+        }
+        let tx = self.sender(server_id)?;
+        let (reply, rx) = oneshot::channel();
+        let call = async {
+            tx.send(Cmd::VoiceSetDistrusted { users, reply }).await.map_err(|_| SgError::Offline)?;
+            rx.await.unwrap_or(Err(SgError::Offline))
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))
+    }
+
     /// Takes or gives up the commander status of my voice channel (my own
     /// id), or appoints or removes another member (needs
     /// `MANAGE_COMMANDERS`). The server's refusal comes back as
@@ -1606,6 +1629,8 @@ struct WhisperMemo {
     lists: BTreeMap<u8, (Vec<String>, Vec<String>)>,
     /// The server showed me as my channel's commander.
     commander: bool,
+    /// Members whose confirmed identity has changed (no whisper key).
+    distrusted: Vec<String>,
 }
 
 impl WhisperMemo {
@@ -1635,6 +1660,8 @@ impl WhisperMemo {
     /// Hands a new session's driver every list (it announces them once the
     /// server accepted the join).
     fn brief(&self, driver: &mut VoiceDriver) {
+        // First who is not trusted, then the lists that could reach them.
+        driver.set_distrusted(&self.distrusted);
         for (slot, (channels, users)) in &self.lists {
             driver.set_list(*slot, channels.clone(), users.clone());
         }
@@ -1953,7 +1980,18 @@ fn idle_cmd(c: Option<Cmd>, voice: &mut Voice, shared: &Shared) -> bool {
             let _ = reply.send(r);
             true
         }
-                Some(Cmd::VoiceJoin { reply, .. }) => {
+                Some(Cmd::VoiceSetDistrusted { users, reply }) => {
+            let r = match voice {
+                Voice::Interrupted { whisper, .. } => {
+                    whisper.distrusted = users;
+                    Ok(())
+                }
+                _ => Err(SgError::Offline),
+            };
+            let _ = reply.send(r);
+            true
+        }
+        Some(Cmd::VoiceJoin { reply, .. }) => {
             let _ = reply.send(Err(SgError::Offline));
             true
         }
@@ -2324,12 +2362,12 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                             // The lists are the user's and go along into the
                             // next channel of this server; the commander
                             // status ends with the channel.
-                            let lists = match voice {
-                                Voice::Active(a) => std::mem::take(&mut a.whisper.lists),
-                                Voice::Interrupted { whisper, .. } => std::mem::take(&mut whisper.lists),
-                                Voice::None => BTreeMap::new(),
+                            let (lists, distrusted) = match voice {
+                                Voice::Active(a) => (std::mem::take(&mut a.whisper.lists), std::mem::take(&mut a.whisper.distrusted)),
+                                Voice::Interrupted { whisper, .. } => (std::mem::take(&mut whisper.lists), std::mem::take(&mut whisper.distrusted)),
+                                Voice::None => (BTreeMap::new(), Vec::new()),
                             };
-                            let whisper = WhisperMemo { lists, commander: false };
+                            let whisper = WhisperMemo { lists, commander: false, distrusted };
                             list_reqs.clear();
                             list_retry.clear();
                             list_retried.clear();
@@ -2391,6 +2429,22 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                                     list_retry.remove(&slot);
                                 }
                             }));
+                            continue;
+                        }
+                        Some(Cmd::VoiceSetDistrusted { users, reply }) => {
+                            let res = match voice {
+                                Voice::Active(a) => {
+                                    a.driver.set_distrusted(&users);
+                                    a.whisper.distrusted = users;
+                                    Ok(())
+                                }
+                                Voice::Interrupted { whisper, .. } => {
+                                    whisper.distrusted = users;
+                                    Ok(())
+                                }
+                                Voice::None => Err(SgError::NotInVoice),
+                            };
+                            let _ = reply.send(res);
                             continue;
                         }
                         Some(Cmd::VoiceSetState { muted, deafened, reply }) => match voice {
@@ -4724,6 +4778,13 @@ mod tests {
         // Allowed again: A's target has B back and the whisper returns.
         f.b.m.whisper_block(&f.id, &f.a_id, false).await.unwrap();
         assert!(f.b.m.state()[0].snapshot.as_ref().unwrap().whisper_blocks.is_empty());
+        wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
+        hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
+        // A contact whose confirmed identity changed gets no key: held back
+        // with the reason, and released again once the set is cleared.
+        f.a.m.voice_set_distrusted(&f.id, vec![f.b_id.clone()]).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, |e| matches!(e, VoiceEvent::Target { slot: 1, recipients, .. } if recipients.iter().any(|r| r.user_id == f.b_id && r.held.as_deref() == Some("changed")))).await;
+        f.a.m.voice_set_distrusted(&f.id, vec![]).await.unwrap();
         wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
         hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
         // The plain request path does not take these messages.

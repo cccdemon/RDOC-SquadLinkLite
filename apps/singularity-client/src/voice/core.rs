@@ -59,6 +59,9 @@ pub const HELD_NOT_IN_CHANNEL: &str = "not-in-channel";
 pub const HELD_NOT_COMMANDER: &str = "not-commander";
 /// A kind that does not belong to this slot.
 pub const HELD_WRONG_KIND: &str = "wrong-kind";
+/// The user confirmed this member's identity once, and its keys are not
+/// the confirmed ones any more.
+pub const HELD_CHANGED: &str = "changed";
 /// A speaker is active while a frame of it opened within this time.
 const SPEAKING_HOLD: Duration = Duration::from_millis(500);
 const LOSS_WINDOW: Duration = Duration::from_secs(5);
@@ -291,6 +294,9 @@ pub struct VoiceCore {
     /// `None` until the snapshot was handed in (`set_view`).
     view: Option<View>,
     blocked: HashSet<Id>,
+    /// Members whose identity the user had confirmed and whose keys have
+    /// changed since: they get no whisper key until confirmed again.
+    distrusted: HashSet<Id>,
 }
 
 impl VoiceCore {
@@ -331,6 +337,7 @@ impl VoiceCore {
             by_remote_index: HashMap::new(),
             view: None,
             blocked: HashSet::new(),
+            distrusted: HashSet::new(),
         };
         (core, join)
     }
@@ -426,6 +433,23 @@ impl VoiceCore {
         self.view = Some(view);
         let mut out = Vec::new();
         self.sync_all(identity, now, &mut out);
+        out
+    }
+
+    /// Replaces the set of members the user no longer trusts: it had
+    /// confirmed their identity (fingerprint) and the keys the server shows
+    /// for them now are different ones. They are held back from every
+    /// whisper target at once, with `HELD_CHANGED`, until the set says
+    /// otherwise.
+    pub fn set_distrusted(&mut self, identity: &Identity, users: &[Id], now: Instant) -> Vec<Out> {
+        let next: HashSet<Id> = users.iter().cloned().collect();
+        let mut out = Vec::new();
+        if next != self.distrusted {
+            self.distrusted = next;
+            if self.phase == Phase::Joined {
+                self.sync_all(identity, now, &mut out);
+            }
+        }
         out
     }
 
@@ -1045,6 +1069,9 @@ impl VoiceCore {
     fn hold_reason(&self, slot: u8, user: &str, m: &Member) -> Option<&'static str> {
         if !m.usable {
             return Some(HELD_UNUSABLE);
+        }
+        if self.distrusted.contains(user) {
+            return Some(HELD_CHANGED);
         }
         let Some(view) = &self.view else {
             return Some(HELD_NO_VIEW);
@@ -2971,6 +2998,44 @@ mod tests {
         assert_eq!(w.target_of("a", 1), vec![released("b", Announce), released("x", Announce)]);
         w.deliver("a", ServerMsg::VoiceState { user_id: "b".into(), state: None });
         assert_eq!(w.target_of("a", 1), vec![held("b", Announce, HELD_NOT_IN_CHANNEL), released("x", Announce)]);
+    }
+
+    #[test]
+    fn a_contact_whose_confirmed_identity_changed_is_held_back() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2"), ("c", "h2")]);
+        w.set_list("a", 1, &["h2"], &["b"]);
+        w.show("a");
+        w.show("b");
+        // B's keys are not the ones A once confirmed: told before the target arrives.
+        let (i, t) = (w.i("a"), w.t);
+        let n = &mut w.nodes[i];
+        assert!(n.core.set_distrusted(&n.identity, &["b".to_string()], t).is_empty());
+        let members = vec![w.member("b", Direct, true), w.member("c", Announce, true)];
+        w.target("a", 1, members);
+        assert_eq!(w.target_of("a", 1), vec![held("b", Direct, HELD_CHANGED), released("c", Announce)]);
+        assert!(w.keys("a").iter().all(|k| k.to == "c"), "no key for the changed identity");
+        w.source("b", "a", 1, Direct, true);
+        w.run(ms(200), Some(("a", 1, &["b"])));
+        assert_eq!(w.heard("b", "a"), 0);
+        // Confirmed again: released, keyed, audible.
+        let n = &mut w.nodes[i];
+        let out = n.core.set_distrusted(&n.identity, &[], w.t);
+        w.absorb(i, out);
+        assert_eq!(w.target_of("a", 1), vec![released("b", Direct), released("c", Announce)]);
+        assert!(w.relay_keys("a") >= 1);
+        w.run(ms(200), Some(("a", 1, &["b"])));
+        assert!(w.heard("b", "a") > 0);
+        // Marked while already a recipient: cut off at once, the slot re-keys later.
+        let n = &mut w.nodes[i];
+        let out = n.core.set_distrusted(&n.identity, &["b".to_string()], w.t);
+        w.absorb(i, out);
+        assert_eq!(w.target_of("a", 1)[0], held("b", Direct, HELD_CHANGED));
+        let before = w.heard("b", "a");
+        w.run(Duration::from_secs(7), Some(("a", 1, &["b", "c"])));
+        assert!(w.heard("b", "a") <= before + 300, "at most what was sealed under the old key until the rotation");
+        let after_rotation = w.heard("b", "a");
+        w.run(ms(500), Some(("a", 1, &["b", "c"])));
+        assert_eq!(w.heard("b", "a"), after_rotation, "the rotated key never went to the changed identity");
     }
 
     #[test]

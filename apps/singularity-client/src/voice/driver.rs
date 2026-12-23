@@ -370,6 +370,15 @@ impl VoiceDriver {
         self.handle(outs);
     }
 
+    /// Replaces the set of members whose confirmed identity has changed:
+    /// they get no whisper key until the user confirms them again.
+    pub fn set_distrusted(&mut self, users: &[Id]) {
+        let now = Instant::now();
+        let Some(core) = self.core.as_mut() else { return };
+        let outs = core.set_distrusted(&self.identity, users, now);
+        self.handle(outs);
+    }
+
     /// Blocks or allows the direct whisper of `user` on this session.
     pub fn set_blocked(&mut self, user: &str, on: bool) {
         if let Some(core) = self.core.as_mut() {

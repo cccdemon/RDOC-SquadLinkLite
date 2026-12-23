@@ -69,7 +69,9 @@ Source: `Securityfindings.md` (repo root). Every finding was checked against the
 
 ### R8: SG-04 — wording and member confirmation
 - [x] Texts and their tests (`singularity.test.ts`): "E2E für die angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht Verbindungsdaten." No absolute claim in the umbrella design text and the whisper plan's constraint line.
-- [ ] New, after whisper plan Task 14: per server and member a locally stored confirmed fingerprint; states unknown / confirmed / changed; a changed fingerprint of a confirmed contact is shown before any key is released to it (ties into R7: "changed" is held back).
+- [x] New, after whisper plan Task 14: per server and member a locally stored confirmed fingerprint; states unknown / confirmed / changed; a changed fingerprint of a confirmed contact is shown before any key is released to it (ties into R7: "changed" is held back).
+
+Done 2026-12-23: `HELD_CHANGED` in the core (`set_distrusted`), `Manager::voice_set_distrusted`, `sg_voice_set_distrusted`, frontend `trustOf` / `distrustedUsers` / `MemberList` badges and menu. Whisper keys only; the channel key of an E2E channel still goes to every channel peer.
 
 ### R9: SG-05 — mode change and removal timing
 Done 2026-12-23 at the UI level, not in the core: `standardBlocked` / `transmitTarget(…, channelBlocked)`, switch and consent button in `FunkBar`. The core still takes the server secret (listening in standard mode stays possible). No strict mode that pauses a target until its rekey is out.

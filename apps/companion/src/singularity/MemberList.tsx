@@ -5,18 +5,18 @@
 // anyone but myself offers to block or allow that member's direct whisper.
 
 import { useEffect, useRef, useState } from "react";
-import { blockItem, fingerprintOf, type Member, type Snapshot } from "../lib/singularity";
+import { TRUST_BADGE, blockItem, fingerprintOf, trustItem, trustOf, type Confirmed, type Member, type Snapshot } from "../lib/singularity";
 import { Menu, type MenuItem } from "./common";
 
 const NO_FP = "—";
 
-function keyOf(m: Member): string {
+export function keyOf(m: Member): string {
   return `${m.sign_pub}|${m.kem_pub}`;
 }
 
 /** Fingerprints by key pair, computed once each. A pair that does not decode
  *  gets "—" instead of breaking the list. */
-function useFingerprints(members: Member[]): Map<string, string> {
+export function useFingerprints(members: Member[]): Map<string, string> {
   const cache = useRef(new Map<string, string>());
   const [, bump] = useState(0);
   // Mount-wide, not per run: a result that lands after the member list
@@ -46,7 +46,21 @@ function useFingerprints(members: Member[]): Map<string, string> {
   return cache.current;
 }
 
-export function MemberList({ snapshot, me, onBlock }: { snapshot: Snapshot; me: string; onBlock(userId: string, on: boolean): void }) {
+export function MemberList({
+  snapshot,
+  me,
+  onBlock,
+  confirmed,
+  onConfirm,
+}: {
+  snapshot: Snapshot;
+  me: string;
+  onBlock(userId: string, on: boolean): void;
+  /** The fingerprints I confirmed on this server (kept on this device). */
+  confirmed: Confirmed;
+  /** Confirms `fingerprint` for the member, or forgets it (`null`). */
+  onConfirm(userId: string, fingerprint: string | null): void;
+}) {
   const fps = useFingerprints(snapshot.members);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[]; label: string } | null>(null);
   const blocks = snapshot.whisper_blocks;
@@ -70,10 +84,17 @@ export function MemberList({ snapshot, me, onBlock }: { snapshot: Snapshot; me: 
           key={m.user_id}
           className={`peer sg-member${m.online ? "" : " off"}`}
           onContextMenu={(e) => {
+            if (m.user_id === me) return;
+            const fp = fps.get(keyOf(m)) || null;
+            const usable = fp !== null && fp !== NO_FP ? fp : null;
+            const items: MenuItem[] = trustItem(trustOf(confirmed, m.user_id, usable))
+              .filter((i) => !i.confirm || usable !== null)
+              .map((i) => ({ label: i.label, onSelect: () => onConfirm(m.user_id, i.confirm ? usable : null) }));
             const b = blockItem(blocks, me, m.user_id);
-            if (!b) return;
+            if (b) items.push({ label: b.label, onSelect: () => onBlock(m.user_id, b.on) });
+            if (items.length === 0) return;
             e.preventDefault();
-            setMenu({ at: { x: e.clientX, y: e.clientY }, label: m.name, items: [{ label: b.label, onSelect: () => onBlock(m.user_id, b.on) }] });
+            setMenu({ at: { x: e.clientX, y: e.clientY }, label: m.name, items });
           }}
         >
           <span className={`talk${m.online ? " on" : ""}`} title={m.online ? "Online" : "Offline"} aria-label={m.online ? "Online" : "Offline"} />
@@ -88,6 +109,12 @@ export function MemberList({ snapshot, me, onBlock }: { snapshot: Snapshot; me: 
           )}
           {m.roles.includes("owner") && <span className="badge sg-role">BESITZER</span>}
           {blocks.includes(m.user_id) && <span className="badge sg-vc">FLÜSTERN BLOCKIERT</span>}
+          {(() => {
+            const fp = fps.get(keyOf(m)) || null;
+            const t = trustOf(confirmed, m.user_id, fp !== null && fp !== NO_FP ? fp : null);
+            const badge = TRUST_BADGE[t];
+            return badge ? <span className={`badge ${t === "changed" ? "sg-changed" : "sg-role"}`}>{badge}</span> : null;
+          })()}
           <span className="sg-mfp">{fps.get(keyOf(m)) || "…"}</span>
         </div>
       ))}

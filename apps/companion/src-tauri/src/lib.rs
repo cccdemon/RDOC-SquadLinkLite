@@ -1739,6 +1739,7 @@ pub fn run() {
             singularity::sg_voice_leave,
             singularity::sg_voice_set_state,
             singularity::sg_voice_set_lists,
+            singularity::sg_voice_set_distrusted,
             singularity::sg_voice_transmit_slot,
             singularity::sg_voice_commander,
             singularity::sg_whisper_block,

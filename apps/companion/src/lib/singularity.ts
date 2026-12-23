@@ -1127,6 +1127,8 @@ export function heldText(code: string): string {
       return "nicht freigegeben: Kanalliste noch nicht geladen";
     case "not-commander":
       return "nicht freigegeben: laut Kanalliste kein Commander deiner Kategorie";
+    case "changed":
+      return "nicht freigegeben: Fingerabdruck hat sich seit deiner Bestätigung geändert";
     default:
       return "nicht freigegeben: vom Server genannt, aber nicht in deiner Liste";
   }
@@ -1197,6 +1199,85 @@ export function blockItem(blocks: string[], me: string, userId: string): { label
   if (userId === me) return null;
   return blocks.includes(userId) ? { label: "Flüstern wieder erlauben", on: false } : { label: "Flüstern blockieren", on: true };
 }
+
+// ------------------------------------------------------- confirmed contacts
+
+/** localStorage key of the fingerprints I confirmed on a server. */
+export function confirmedKey(serverId: string): string {
+  return `sa.sg.confirmed.${serverId}`;
+}
+
+/** user id -> the fingerprint I confirmed for that member (compared out of
+ *  band). Kept on this device only. */
+export type Confirmed = Record<string, string>;
+
+export function loadConfirmed(raw: string | null): Confirmed {
+  if (raw === null) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+  const out: Confirmed = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (k !== "" && k.length <= 64 && typeof v === "string" && v !== "" && v.length <= 128) out[k] = v;
+  }
+  return out;
+}
+
+/** `unknown`: never confirmed. `confirmed`: the member shows the
+ *  fingerprint I confirmed. `changed`: it shows another one. `checking`:
+ *  confirmed once, and the current fingerprint is not computed yet. */
+export type Trust = "unknown" | "confirmed" | "changed" | "checking";
+
+/** `current`: the member's fingerprint as computed from the keys the server
+ *  shows now; null while that is not known. */
+export function trustOf(confirmed: Confirmed, userId: string, current: string | null): Trust {
+  const was = Object.prototype.hasOwnProperty.call(confirmed, userId) ? confirmed[userId] : undefined;
+  if (was === undefined) return "unknown";
+  if (current === null) return "checking";
+  return was === current ? "confirmed" : "changed";
+}
+
+/** The members that get no whisper key: confirmed once and not (yet) shown
+ *  with that fingerprint. Never confirmed members are not in it. */
+export function distrustedUsers(confirmed: Confirmed, current: (userId: string) => string | null): string[] {
+  return Object.keys(confirmed)
+    .filter((id) => {
+      const t = trustOf(confirmed, id, current(id));
+      return t === "changed" || t === "checking";
+    })
+    .sort();
+}
+
+export const TRUST_BADGE: Record<Trust, string | null> = {
+  unknown: null,
+  confirmed: "BESTÄTIGT",
+  changed: "GEÄNDERT",
+  checking: null,
+};
+
+/** The fingerprint entry of a member's menu; `confirm: false` forgets it. */
+export function trustItem(t: Trust): { label: string; confirm: boolean }[] {
+  switch (t) {
+    case "unknown":
+      return [{ label: "Fingerabdruck bestätigen", confirm: true }];
+    case "confirmed":
+      return [{ label: "Bestätigung aufheben", confirm: false }];
+    case "changed":
+      return [
+        { label: "Neuen Fingerabdruck bestätigen", confirm: true },
+        { label: "Bestätigung aufheben", confirm: false },
+      ];
+    case "checking":
+      return [];
+  }
+}
+
+export const TRUST_CHANGED_TEXT =
+  "Der Fingerabdruck dieses Mitglieds ist nicht mehr der, den du bestätigt hast. Es bekommt keine Flüster-Schlüssel, bis du den neuen bestätigst.";
 
 // ------------------------------------------------------------- "Nur E2E senden"
 
