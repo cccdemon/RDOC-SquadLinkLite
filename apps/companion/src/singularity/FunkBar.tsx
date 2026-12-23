@@ -200,7 +200,7 @@ export function FunkBar(props: {
             disabled={props.lists.length >= WHISPER_LISTS_MAX}
             onClick={() => props.onEditList(null)}
           >
-            +
+            + Flüsterliste
           </button>
         </div>
         <span className="sg-whisperhint">{WHISPER_FOOTER}</span>

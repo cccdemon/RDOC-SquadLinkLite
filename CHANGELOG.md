@@ -127,6 +127,7 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   Funk, und die Sende-Anzeige stimmt auch im Funk.
   Details: `deploy/singularity/README.md`.
 - **Tasten auf macOS und Linux.** Sprechtaste, Kanalwechsel, Kanal- und Flüstertasten lassen sich jetzt auch dort belegen. Sie wirken, solange das subraum-Fenster im Vordergrund ist; Maus- und Gamepad-Tasten und Tasten bei laufendem Spiel im Vordergrund gibt es weiterhin nur unter Windows. Bisher wartete „Neu belegen“ dort endlos auf einen Tastendruck.
+- **Einstellungen im Server-Bereich.** Das Zahnrad-Menü eines Servers hat den Eintrag „Einstellungen“; dort steht ein Abschnitt „Flüstern und Führungskreis“ mit den Flüsterlisten, ihren Tasten und der Taste für den Führungskreis. Der Knopf für eine neue Liste in der Funk-Leiste heißt jetzt „+ Flüsterliste“.
 - **Server-Verbindung trotz totem IPv6-Eintrag.** Hat ein Server eine IPv6-Adresse im DNS, die nicht erreichbar ist, probiert die App nach 2 Sekunden die nächste Adresse, statt nach 10 Sekunden mit „no answer“ aufzugeben.
 
 ### Geändert
