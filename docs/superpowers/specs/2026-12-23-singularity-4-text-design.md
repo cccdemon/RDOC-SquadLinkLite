@@ -204,7 +204,9 @@ benutzbar und getestet.
 - Im Verlauf steht am GIF der Hinweis auf den Anbieter, soweit dessen
   Bedingungen ihn verlangen.
 - Eine Einstellung „GIFs automatisch abspielen“ im Client, Standard an.
-- **Vor dem Bauen zu prüfen:** welcher Anbieter (Verfügbarkeit seiner
+- **Anbieter: KLIPY (Torsten, 2026-12-23).**
+- **Vor dem Bauen zu prüfen:** KLIPYs Schnittstelle und Bedingungen
+  anhand der aktuellen Dokumentation, nicht aus dem Gedächtnis (Verfügbarkeit seiner
   Schnittstelle, Bedingungen für das Zwischenspeichern und für
   nicht-kommerzielle Nutzung, Pflicht zur Namensnennung) und der Text der
   Datenschutzerklärung: Suchbegriffe gehen an den Betreiber des Servers und
@@ -306,8 +308,9 @@ Getroffen von Torsten am 2026-12-23:
 
 1. **Funkkanal-Chat:** dauerhaft. Lesen und schreiben darf jeder, der den
    Kanal betreten darf; der Verlauf bleibt.
-4. **GIFs:** mit GIF-Suche bei einem Anbieter. Umgesetzt über den eigenen
-   Server, damit kein Mitglied den Anbieter direkt anspricht (Claude).
+4. **GIFs:** mit GIF-Suche bei einem Anbieter, und zwar KLIPY. Umgesetzt
+   über den eigenen Server, damit kein Mitglied den Anbieter direkt
+   anspricht (Claude).
 6. **Linkvorschau:** Der Server ruft ab, mit Vorschaubild, ab Werk an.
 8. **Reihenfolge:** 4a, 4b, 4c. Die Bildschirmfreigabe (Teil 8) kommt
    danach und braucht einen eigenen Entwurf.
