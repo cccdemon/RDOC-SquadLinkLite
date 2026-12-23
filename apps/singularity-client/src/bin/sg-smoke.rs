@@ -35,7 +35,7 @@ commands:
   voice           --channel <voice channel name> --secs <S>
                   [--send channel | direct:<name>[,<name>…] | announce:<channel>[,…] | circle]
                   [--send-after <s>] [--commander true] [--appoint <name>[,<name>…]]
-                  [--block <name>] [--unblock <name>]
+                  [--block <name>] [--unblock <name>] [--echo true]
                   a headless member in a voice channel for S seconds, with the
                   real voice core but no audio device. --send transmits a frame
                   every 20 ms from --send-after (default 4) to one second
@@ -44,7 +44,9 @@ commands:
                   --commander takes the commander status of the channel,
                   --appoint makes other members (already in voice) commanders,
                   --block / --unblock sets my block of that member's direct
-                  whisper. A member is named by display name or, when that
+                  whisper. --echo whispers every frame I hear back to its
+                  speaker two seconds later (real audio: the speaker hears
+                  itself). A member is named by display name or, when that
                   is not unique, as fp:<fingerprint prefix>. Members and
                   channels named here are waited for up to 15 s. Prints {name,channel,udp,sent,heard,whispers,
                   key_missing,targets,commander,left}: heard = frames played
@@ -108,7 +110,7 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "create-category" => &["name"],
         "create-channel" => &["category", "kind", "name"],
         "set-e2e" => &["channel", "on"],
-        "voice" => &["channel", "secs", "send", "send-after", "commander", "appoint", "block", "unblock"],
+        "voice" => &["channel", "secs", "send", "send-after", "commander", "appoint", "block", "unblock", "echo"],
         "snapshot" | "status" | "leave" => &[],
         _ => return None,
     })
@@ -217,6 +219,9 @@ fn parse_send(v: &str) -> Result<SendTo, Failure> {
 const NAME_WAIT: Duration = Duration::from_secs(15);
 /// The whisper list `voice --send direct:/announce:` uses.
 const SMOKE_SLOT: u8 = 1;
+/// The whisper list `--echo` answers on.
+const ECHO_SLOT: u8 = 2;
+const ECHO_DELAY: Duration = Duration::from_secs(2);
 const CIRCLE_SLOT: u8 = 9;
 
 /// The fingerprint of a snapshot member, as the app shows it.
@@ -280,6 +285,11 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
         Some("true") => true,
         Some(other) => return usage(format!("--commander must be true or false, not {other:?}")),
     };
+    let echo = match args.opt("echo") {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(other) => return usage(format!("--echo must be true or false, not {other:?}")),
+    };
     let me = m.state().first().map(|v| v.user_id.clone()).unwrap_or_default();
     let name_of = |m: &Manager, id: &str| -> String {
         m.state().first().and_then(|v| v.snapshot.as_ref().and_then(|s| s.members.iter().find(|x| x.user_id == id).map(|x| x.name.clone()))).unwrap_or_else(|| id.to_string())
@@ -309,6 +319,8 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
             m.voice_commander(sid, &id, true).await.map_err(server_err)?;
         }
     }
+    // The lists `--send` set; `--echo` adds its own to them.
+    let mut base_lists: Vec<WhisperList> = Vec::new();
     let slot = match &send {
         None => None,
         Some(SendTo::Channel) => Some(0u8),
@@ -318,7 +330,8 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
             for n in names {
                 users.push(member_id(m, n).await?);
             }
-            m.voice_set_lists(sid, vec![WhisperList { slot: SMOKE_SLOT, channels: vec![], users }]).await.map_err(server_err)?;
+            base_lists.push(WhisperList { slot: SMOKE_SLOT, channels: vec![], users });
+            m.voice_set_lists(sid, base_lists.clone()).await.map_err(server_err)?;
             Some(SMOKE_SLOT)
         }
         Some(SendTo::Announce(names)) => {
@@ -326,7 +339,8 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
             for n in names {
                 channels.push(voice_channel_id(m, n).await?);
             }
-            m.voice_set_lists(sid, vec![WhisperList { slot: SMOKE_SLOT, channels, users: vec![] }]).await.map_err(server_err)?;
+            base_lists.push(WhisperList { slot: SMOKE_SLOT, channels, users: vec![] });
+            m.voice_set_lists(sid, base_lists.clone()).await.map_err(server_err)?;
             Some(SMOKE_SLOT)
         }
     };
@@ -336,6 +350,9 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
     let (send_from, send_until) = (start + Duration::from_secs(send_after), end - Duration::from_secs(1));
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     let mut sent = 0u64;
+    let mut echoed = 0u64;
+    let mut echo_to: Vec<String> = Vec::new();
+    let mut echo_q: std::collections::VecDeque<(Instant, bytes::Bytes)> = std::collections::VecDeque::new();
     let mut heard: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     let mut whispers: Vec<serde_json::Value> = Vec::new();
     let mut key_missing: Vec<String> = Vec::new();
@@ -351,6 +368,14 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
             _ = tokio::time::sleep_until(end.into()) => break,
             _ = tick.tick() => {
                 let now = Instant::now();
+                if echo_q.front().is_some_and(|(due, _)| *due <= now) {
+                    if let Some((_, opus)) = echo_q.pop_front() {
+                        let mut item = vec![ECHO_SLOT];
+                        item.extend_from_slice(&opus);
+                        let _ = opus_tx.send(bytes::Bytes::from(item));
+                        echoed += 1;
+                    }
+                }
                 if let Some(slot) = slot {
                     if now >= send_from && now < send_until {
                         // `slot ‖ opus`: 60 bytes standing in for an Opus frame.
@@ -365,6 +390,16 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
                 if let Some((user, opus)) = p {
                     if !opus.is_empty() {
                         *heard.entry(name_of(m, &user)).or_insert(0) += 1;
+                        if echo {
+                            if !echo_to.contains(&user) {
+                                echo_to.push(user.clone());
+                                let mut lists = base_lists.clone();
+                                lists.push(WhisperList { slot: ECHO_SLOT, channels: vec![], users: echo_to.clone() });
+                                // A refusal (rate limit) leaves the echo silent, nothing else.
+                                let _ = m.voice_set_lists(sid, lists).await;
+                            }
+                            echo_q.push_back((Instant::now() + ECHO_DELAY, opus));
+                        }
                     }
                 }
             }
@@ -418,6 +453,7 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
         "channel": channel,
         "udp": udp,
         "sent": sent,
+        "echoed": echoed,
         "heard": heard,
         "whispers": whispers,
         "key_missing": key_missing,
