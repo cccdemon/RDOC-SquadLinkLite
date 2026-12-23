@@ -476,6 +476,11 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 
 **Added by the security review (R10):** the gate for this task is `cargo test --locked -p singularity-protocol -p subraum-singularity -p singularity-client`, then the two-channel run in `e2e/singularity.sh` over UDP **and** over the WebSocket fallback, accepting standard Funk, E2E Funk, direct whisper, announcement and commander circle each on its own. The script already takes the owner code from the `owner-code` subcommand and fails if the server log contains one (SG-02); that part has not run yet.
 
+**Partly done 2026-12-23, by another route than planned.** The user asked for a virtual multi-member test (no second machine), so the end-to-end check came first and uses the smoke client instead of the load tool:
+- `sg-smoke voice` (new): a headless member in a voice channel through the real `Manager` and voice core, with `--send channel|direct:<names>|announce:<channels>|circle`, `--commander`, `--appoint`, `--block`, `--unblock`; prints who it heard, how it was told, and who its own core released keys to.
+- **`e2e/whisper.sh` (new)**: a server and up to five members, each in its own container, over real UDP and, on a second server whose voice port is unreachable, over the WebSocket fallback. 72 checks, all green on 2026-12-23 (`IMG=subraum-rust-local bash e2e/whisper.sh`): direct whisper, announcement into two channels, a member without the right, blocking and unblocking, the command circle (same category only, silent without the status), the own channel next to it, and the user's four five-person cases (three whisper among themselves and two hear nothing; two whisper and three hear nothing; five in five channels all whisper to all; two talk in their channel while three spread over other channels whisper).
+- Still open from the list above: the `sg-load --whisper` runs (load figures for whispering), `sg-smoke commander` / `whisper-block` as separate commands (covered by `voice --commander/--appoint/--block`), and the whisper section in `e2e/singularity.sh` (that script and `e2e/test-all.sh` need the full `subraum-test` image; `e2e/whisper.sh` is not wired into `test-all.sh` or CI yet).
+
 ### Task 12: Tauri shell — commands, transmit slot, keys
 
 **Files:**
