@@ -18,6 +18,8 @@ import {
   e2eOnlyKey,
   errorText,
   freeSlot,
+  WHISPER_MODE_LABEL,
+  whisperMode,
   funkEndsTransmit,
   funkTalkKeys,
   isCommander,
@@ -622,7 +624,7 @@ export function ServerShell(props: {
                 {lists.map((l) => (
                   <div key={l.slot} className="pttrow">
                     <span className="pttcur">
-                      <bdi>{l.name}</bdi> · Taste: {l.key ?? "keine"}
+                      <bdi>{l.name}</bdi> · {WHISPER_MODE_LABEL[whisperMode(l)]} · Taste: {l.key ?? "keine"}
                     </span>
                     <button
                       type="button"

@@ -1488,3 +1488,26 @@ export function parsePeerVol(raw: string | null): number | null {
   const n = Number(raw);
   return raw.trim() === "" || !Number.isFinite(n) ? null : clampPeerVol(n);
 }
+
+// ---------------------------------------------------------- whisper modes
+
+/** A whisper list has one of two modes: to persons ("group") or into
+ *  channels ("room"). */
+export type WhisperMode = "group" | "room";
+
+export const WHISPER_MODE_LABEL: Record<WhisperMode, string> = { group: "Gruppe", room: "Raum" };
+export const WHISPER_MODE_HINT: Record<WhisperMode, string> = {
+  group: "Von dir an einzelne Personen, egal in welchem Kanal sie sind.",
+  room: "Von dir in einen oder mehrere Kanäle: Alle dort hören dich.",
+};
+
+/** The mode a stored list is in. A list from before the modes may hold
+ *  both; it counts as "room" only when it names no person. */
+export function whisperMode(l: Pick<WhisperList, "channels" | "users">): WhisperMode {
+  return l.channels.length > 0 && l.users.length === 0 ? "room" : "group";
+}
+
+/** What a list of `mode` keeps: persons or channels, never both. */
+export function modeEntries(mode: WhisperMode, channels: string[], users: string[]): { channels: string[]; users: string[] } {
+  return mode === "room" ? { channels, users: [] } : { channels: [], users };
+}

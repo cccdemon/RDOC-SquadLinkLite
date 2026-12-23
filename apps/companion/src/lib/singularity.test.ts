@@ -1253,3 +1253,19 @@ describe("confirmed contacts", () => {
     expect(trustItem("checking")).toEqual([]);
   });
 });
+
+import { modeEntries as _modeEntries, whisperMode as _whisperMode } from "./singularity";
+
+describe("whisper modes", () => {
+  it("a list of channels only is a room list, everything else a group list", () => {
+    expect(_whisperMode({ channels: ["c"], users: [] })).toBe("room");
+    expect(_whisperMode({ channels: [], users: ["u"] })).toBe("group");
+    expect(_whisperMode({ channels: [], users: [] })).toBe("group");
+    // A list from before the modes that holds both.
+    expect(_whisperMode({ channels: ["c"], users: ["u"] })).toBe("group");
+  });
+  it("a mode keeps its own kind of entry only", () => {
+    expect(_modeEntries("group", ["c"], ["u"])).toEqual({ channels: [], users: ["u"] });
+    expect(_modeEntries("room", ["c"], ["u"])).toEqual({ channels: ["c"], users: [] });
+  });
+});
