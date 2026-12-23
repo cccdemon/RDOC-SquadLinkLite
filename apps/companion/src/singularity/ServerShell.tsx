@@ -19,6 +19,8 @@ import {
   errorText,
   freeSlot,
   pinMismatches,
+  PERM,
+  permsOf,
   WHISPER_MODE_LABEL,
   whisperMode,
   funkEndsTransmit,
@@ -420,6 +422,7 @@ export function ServerShell(props: {
   };
   const funkSnapshot = funkView?.snapshot ?? null;
   const amCommander = !!(funkSnapshot && meId && isCommander(funkSnapshot, meId));
+  const mayCommand = !!(funkSnapshot && meId && permsOf(funkSnapshot, meId) & PERM.CHANNEL_COMMANDER);
   const nameOf = (userId: string) => funkSnapshot?.members.find((m) => m.user_id === userId)?.name ?? shortId(userId);
   // Confirmed contacts: who I confirmed by fingerprint, per server and on
   // this device. A confirmed member that shows other keys now gets no
@@ -684,10 +687,25 @@ export function ServerShell(props: {
                     Taste belegen
                   </button>
                 </div>
+                <div className="pttrow">
+                  <span className="pttcur">{amCommander ? "Du bist Commander dieses Kanals." : "Du bist kein Commander."}</span>
+                  {(amCommander || mayCommand) && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => {
+                        if (funkServer === null || !meId) return;
+                        call("sg_voice_commander", { serverId: funkServer, userId: meId, on: !amCommander }).catch((e) => setVoiceErr(asCode(e)));
+                      }}
+                    >
+                      {amCommander ? "Commander abgeben" : "Commander werden"}
+                    </button>
+                  )}
+                </div>
                 <div className="sub2">
-                  {amCommander
-                    ? "Du bist Commander dieses Kanals."
-                    : "Du bist kein Commander. Commander wirst du im Kanalbaum: bei deinem Namen im Funk-Kanal auf ⋯ und „Commander werden“. Andere ernennst du dort mit „Zum Commander machen“. Beides braucht das passende Recht auf dem Server."}
+                  {mayCommand
+                    ? "Dasselbe geht im Kanalbaum: Rechtsklick auf deinen Namen im Funk-Kanal. Andere ernennst du dort mit „Zum Commander machen“, wenn du das Recht dazu hast."
+                    : "Dir fehlt auf diesem Server das Recht „Kanal-Commander“. Der Besitzer vergibt es über eine Rolle; ein anderer Commander-Verwalter kann dich im Kanalbaum per Rechtsklick auf deinen Namen ernennen."}
                 </div>
               </>
             )}
