@@ -358,6 +358,42 @@ Was das heißt und was nicht:
   über den WebSocket-Rückfall. 100 Teilnehmer über das Internet wurden nicht
   gemessen.
 
+#### Mit Flüstern (Protokoll 3)
+
+Gemessen am 2026-12-23 mit dem Stand, der Flüstern und Führungskreis enthält
+(Image `fluestern-eb8711e`), auf demselben LXC-Container (2 Kerne, 2 GB RAM).
+Der Lastgenerator lief in einem eigenen Container auf demselben Rechner, jeder
+Lauf 300 Sekunden, alle Teilnehmer über UDP. Die ersten beiden Spalten
+wiederholen die Messung von oben. Die dritte ist eine Durchsage: 250
+Teilnehmer in fünf Kanälen zu je 50, **einer** sendet an die 249 anderen,
+dazu 2 Unbeteiligte in einem Kanal, den die Durchsage nicht nennt.
+
+| | 100 senden, Standard | 100 senden, Ende-zu-Ende | Durchsage an 249 |
+| --- | --- | --- | --- |
+| Zustellung (schlechtestes Paar Hörer/Sprecher) | 100 % | 100 % | 100 % |
+| Verzögerung p50 / p99 / Maximum | 15,5 / 21,1 / 69,8 ms | 9,4 / 14,5 / 43,1 ms | 9,4 / 11,1 / 23,9 ms |
+| Rückfälle auf WebSocket, Duplikate, falsch zugeordnet | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| Frames bei Unbeteiligten | – | – | 0 |
+| CPU des Servers (100 % = ein Kern), Median / Spitze | 51 % / 60 % | 51 % / 68 % | 13 % / 91 % |
+| Arbeitsspeicher des Servers, Spitze | 70 MiB | 68 MiB | 86 MiB |
+| Ausgehend am Server | 463 Mbit/s, 49 700 Pakete/s | 463 Mbit/s, 49 700 Pakete/s | 23 Mbit/s, 12 600 Pakete/s |
+| Eingehend am Server | 7,2 Mbit/s, 5 030 Pakete/s | 7,7 Mbit/s, 5 060 Pakete/s | 0,25 Mbit/s, 300 Pakete/s |
+
+- Der Umbau für das Flüstern hat den vollen Kanal nicht teurer gemacht: CPU
+  und Leitung liegen auf dem Stand der Messung oben.
+- Eine Durchsage an 249 Hörer kostet etwa ein Achtel eines Kerns. Die Spitze
+  von 91 % ist der Augenblick, in dem alle 252 Teilnehmer gleichzeitig
+  beitreten; danach lag die Last durchgehend bei 12 bis 14 %.
+- Der Sender hat seine Flüsterschlüssel an genau die 249 Empfänger
+  freigegeben, die beiden Unbeteiligten haben nichts gehört.
+- Der Arbeitsspeicher ist höher als oben, weil ein Server alle drei Läufe
+  hintereinander getragen hat: Frisch gestartet belegte er 4 MiB, nach dem
+  ersten vollen Kanal 68 MiB, und diesen Wert hielt er auch im Leerlauf. Über
+  die drei Läufe ist er nicht weiter gewachsen. Ob der Server den Speicher
+  nach einer Lastspitze wieder freigeben könnte, wurde nicht untersucht.
+- Netzwerkwerte sind Mittel über den ganzen Lauf samt Beitritt, gelesen aus
+  den Zählern der Netzwerkkarte des Servers.
+
 ## Wartung
 
 - Beim Start schreibt der Server `voice on udp <Adresse>, clients are told port
