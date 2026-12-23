@@ -351,8 +351,8 @@ selection and mic gain versus a webview-based client).
   `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (currently 3 on the whisper branch, 2 on
-  `main` and on the test server LXC 115), matched exactly via
+  `SINGULARITY_PROTOCOL_VERSION` (currently 3 on the whisper branch and on
+  the test server LXC 115, 2 on `main`), matched exactly via
   `Hello { proto }` and independent of the mesh `PROTOCOL_VERSION` in
   `crates/protocol` — bumping one never implies the other. Same no-shims rule:
   no `#[serde(default)]` on wire types.
