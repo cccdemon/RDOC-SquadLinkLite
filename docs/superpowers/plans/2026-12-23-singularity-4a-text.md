@@ -203,3 +203,5 @@ User, 2026-12-24: "Rechtesystem: Kick/Bann, Create Channels, Delete Messages, De
 - Known limit: SHA-256 is a fast hash; a slow one (argon2) would need a new dependency. Guessing is bounded by the per-IP throttle.
 - Not seen by anyone: the dialog.
 
+
+> **Rolled out 2026-12-24, 23:11 UTC** (standing permission for LXC 115): `subraum-singularity:pw-d4ac8b5` (also `latest`), protocol 10 / schema 9. Volume saved before the switch to `/root/backups/singularity-data-20261224-231148.tgz`; the previous image is tagged `before-pw-20261224-231148` (= `mod-ebf1cc9`). Checked: same server id, `healthz` 200, a headless member logged in with protocol 10. Not checked there: setting a password. Matching app: `test-build/0.5.0-pw-d4ac8b5`. The source went to the build box in verified pieces (`scratchpad/up.sh`), a single stream broke on the slow line.
