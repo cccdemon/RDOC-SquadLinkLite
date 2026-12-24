@@ -80,7 +80,7 @@ no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-23): init 144,
-singularity-protocol 57, subraum-singularity 326 + 4 (with `test-hooks`, as
+singularity-protocol 60, subraum-singularity 330 + 4 (with `test-hooks`, as
 `test-all.sh` runs it), singularity-client 282 + 30 (sg-load),
 src-tauri 125; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
@@ -88,7 +88,7 @@ tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 321). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 332). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -372,8 +372,8 @@ selection and mic gain versus a webview-based client).
   `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (8 on branch `feat/singularity-fluestern`
-  since search, link previews and GIF references were added on 2026-12-24; 2 on `main`; what the test
+  `SINGULARITY_PROTOCOL_VERSION` (9 on branch `feat/singularity-fluestern`
+  since roles with a rank, kick, ban and moving members were added on 2026-12-24; 2 on `main`; what the test
   server LXC 115 runs is in the newest rollout note of
   `docs/superpowers/plans/2026-12-23-singularity-4a-text.md`. An app build
   in `test-build/` only connects to a server of exactly its protocol),
@@ -529,6 +529,23 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   (`GifRef`), checked by `gif_ok` on the server, in the shell and again in
   the UI (`src/lib/gifs.ts`) before an address reaches an `<img>`. KLIPY's
   ad items are never rendered. The CSP lists exactly those four hosts.
+- **Singularity moderation rules:** every role has a `rank`; a member
+  acts only on members and roles strictly below its own highest rank and
+  never hands out a right it does not hold (`may_shape_role`, `rank_of`).
+  The checks live in the store functions, inside the transaction that
+  makes the change (`store.rs`, section "moderation": `above`, `actor`),
+  not in `ws.rs` and never in the UI alone (`src/lib/moderation.ts` only
+  decides what is offered). The owner role is never edited, given or taken
+  by a command (only the owner code makes owners); built-in roles keep
+  their rank. A ban names the member's key (`bans.sign_pub`), never its
+  name; a kick is a forced departure (`left_at`), the key may register
+  again. `VoiceMove` ends the member's voice session on the server and
+  tells its client where to join (`VoiceMoved`), so a client that ignores
+  it is out of the old channel all the same. Each of these writes a line
+  to `audit`. Not built: muting by a moderator (`MUTE_MEMBERS` has no
+  command), rights per channel (`channel_overrides` is unused), IP bans.
+  The server password already exists (`SERVER_PASSWORD`, asked at
+  registration together with the invite).
 - **A display name never identifies a whisper target** (user rule, 2026-12-23):
   names only help choosing. A whisper list stores user ids and pins each
   person's fingerprint (`WhisperList.pins`); a person that shows another

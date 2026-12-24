@@ -174,3 +174,18 @@ Checked: same server id `ee4f2d30…`, `healthz` 200 through Caddy, a headless t
 
 The app version is 0.5.0 since `f05d59d`; the matching build is `test-build/0.5.0-text-f05d59d`. Builds of protocol 5 and older no longer connect to LXC 115.
 
+## Addendum 2026-12-24: roles, moderation, moving members (user requirement)
+
+User, 2026-12-24: "Rechtesystem: Kick/Bann, Create Channels, Delete Messages, Delete Channels, Serverpassword, Invite Generieren", "user durch die Kanäle verschieben", "Moderatorrollen", "Verschieben der Kanäle via Drag and Drop". Not part of the text design; built without a spec of its own.
+
+- [x] Protocol **9**: `Role.rank`, `rank_of`, `may_shape_role`, `clean_reason`, perms `MOVE_MEMBERS` and `VIEW_AUDIT`, commands `CreateRole`, `UpdateRole`, `DeleteRole`, `SetMemberRoles`, `Kick`, `Ban`, `Unban`, `ListBans`, `ListAudit`, `VoiceMove`; events `RoleUpserted`, `RoleDeleted`, `VoiceMoved`; terminal errors `kicked`, `banned`.
+- [x] Schema **9**: `roles.rank`, built-in roles `admin` (rank 900, all rights) and `moderator` (rank 500, `MODERATOR_DEFAULT`), tables `bans` (by key) and `audit`.
+- [x] Server: store functions with the rank rule inside the transaction, `moderate` in `ws.rs`, `Hub::member_removed`.
+- [x] Shell: shape checks in `valid_request`. Client core: the new replies are routed; the commands go through the plain `request`.
+- [x] UI: member context menu (roles, kick, ban, move), `Moderation.tsx` (roles of a member, kick and ban with a reason, move, role editor, ban list, log), server menu entries, role name next to a member, a member can be dragged from one voice channel onto another; the app follows `VoiceMoved` with an ordinary join.
+- [x] `dragDropEnabled: false` on the main window: Tauri's own file-drop handling kept HTML drag events from the webview, so the channel tree's drag and drop (built in part 1) could not work in the app.
+- [x] Checks: protocol 60, server 330 + 4, client 282 + 30, src-tauri 125, vitest 332, clippy clean in both roots.
+- What already existed and needed nothing: creating and deleting channels (`MANAGE_CHANNELS`), deleting foreign messages (`MANAGE_MESSAGES`), invites (`MANAGE_INVITES`), the server password (`SERVER_PASSWORD`, a start setting of the operator, not changeable from the app).
+- Not built: muting by a moderator, rights per channel or category, IP bans, changing the server password from the app, transferring ownership.
+- Not seen by anyone: any of this UI, and whether drag and drop now works in the app window.
+

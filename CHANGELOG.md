@@ -6,10 +6,11 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
-- **Singularity-Protokoll 8 (Text, Antworten, Dateien, Suche, Vorschau,
-  GIFs): Server und Client gemeinsam aktualisieren.** Mit den Textkanälen ändert sich das Protokoll
+- **Singularity-Protokoll 9 (Text, Antworten, Dateien, Suche, Vorschau,
+  GIFs, Moderation): Server und Client gemeinsam aktualisieren.** Mit den Textkanälen
+  und der Moderation ändert sich das Protokoll
   erneut; ein Server oder Client mit einem älteren Protokoll wird beim
-  Verbinden abgewiesen. Die Datenbank geht beim ersten Start auf Schema 8,
+  Verbinden abgewiesen. Die Datenbank geht beim ersten Start auf Schema 9,
   wieder nur in eine Richtung: vorher das Daten-Volume sichern.
 - **Singularity-Protokoll 3: Server und Client gemeinsam aktualisieren.**
   Ein Singularity-Server und ein Client mit unterschiedlicher Version
@@ -30,6 +31,23 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Server-Modus: Rollen und Moderation.** Rollen haben jetzt einen Rang.
+  Wer höher steht, kann Mitglieder darunter entfernen (Kick), bannen, in
+  einen anderen Funkkanal verschieben und ihnen Rollen geben oder nehmen;
+  gegen Gleichrangige und Höhere geht nichts davon, und niemand vergibt ein
+  Recht, das er selbst nicht hat. Zwei Rollen sind fertig dabei: Admin und
+  Moderator. Eigene Rollen legst du im Server-Menü unter „Rollen“ an. Die
+  Aktionen stehen im Rechtsklick-Menü eines Mitglieds; ein Mitglied in einem
+  Funkkanal lässt sich auch mit der Maus in einen anderen ziehen.
+- **Server-Modus: Bann nach Schlüssel.** Ein Bann sperrt die Identität
+  (den Schlüssel) eines Mitglieds, nicht den Namen: Ein neuer Anzeigename
+  hilft nicht, eine neue Einladung auch nicht. Die Bannliste zeigt den
+  Fingerprint und hebt einen Bann wieder auf. Eine IP-Sperre gibt es nicht.
+- **Server-Modus: Moderationsprotokoll.** Wer wen entfernt, gebannt oder
+  verschoben hat, welche Rollen sich geändert haben und wer eine fremde
+  Nachricht gelöscht hat, steht im Server-Menü unter „Moderationsprotokoll“
+  (eigenes Recht).
+- **GIF-Suche sucht beim Tippen.** Kein Klick auf „Suchen“ mehr nötig.
 - **Server-Modus: Textkanäle.** In einem Kanal mit dem Schild TEXT kannst
   du schreiben und den Verlauf lesen; er bleibt über Neustarts erhalten.
   Eigene Nachrichten lassen sich bearbeiten und löschen, Besitzer können

@@ -6,6 +6,11 @@ Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
 mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
 Teil 4) ist für den Betreiber lesbar.
 
+**Update (Rollen und Moderation):** Protokoll 9, Schema 9. Die Umstellung
+legt die Rollen „Admin“ und „Moderator“ an und gibt jeder Rolle einen Rang;
+vorhandene Mitglieder behalten ihre Rollen. Vorher das Daten-Volume sichern,
+ein Zurück gibt es nur mit der Sicherung.
+
 **Update (Teil 4c, Suche, Linkvorschau, GIF-Suche):** Protokoll 8, Schema 8.
 Mit `LINK_PREVIEW=1` (Vorgabe) baut der Server selbst Verbindungen ins
 Internet auf: zu den Seiten, auf die Mitglieder verlinken. Er braucht dafür
