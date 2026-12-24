@@ -95,6 +95,85 @@ export interface PickedFile {
   id: string | null;
 }
 
+// ------------------------------------------------- dropped and pasted files
+
+/** The largest file the webview hands to the shell (`sg_file_take`); the
+ *  shell enforces the same number. Larger files go through the file dialog,
+ *  where the bytes never pass the webview. */
+export const TAKE_MAX_BYTES = 64 * 1024 * 1024;
+/** Header of `sg_file_take` that carries the file name. */
+export const TAKE_NAME_HEADER = "sg-file-name";
+
+/** The name as it travels in the header: percent-encoded UTF-8 (a header
+ *  holds no raw non-ASCII text), cut so that it stays far below the
+ *  shell's bound. The shell cleans it again. */
+export function takeNameHeader(name: string): string {
+  return encodeURIComponent(Array.from(name).slice(0, 200).join(""));
+}
+
+/** Whether a drag carries files. The channel tree's own drags carry
+ *  `text/plain` only and are none of the text view's business. */
+export function isFileDrag(types: ArrayLike<string> | null | undefined): boolean {
+  return types ? Array.from(types).includes("Files") : false;
+}
+
+/** Whether a paste attaches its files instead of inserting text. Office
+ *  programs put a picture of copied cells or text next to the text itself
+ *  (plain text together with HTML or RTF): that stays a text paste. */
+export function pasteAttaches(types: ArrayLike<string> | null | undefined, files: number): boolean {
+  if (files <= 0) return false;
+  const t = types ? Array.from(types) : [];
+  return !(t.includes("text/plain") && (t.includes("text/html") || t.includes("text/rtf")));
+}
+
+/** The image type of content that starts with `head`, by its first bytes;
+ *  the same rule as `sniff_image` in singularity-protocol. */
+export function sniffImage(head: Uint8Array): string | null {
+  const starts = (sig: number[]) => head.length >= sig.length && sig.every((b, i) => head[i] === b);
+  const ascii = (from: number, text: string) => head.length >= from + text.length && Array.from(text).every((c, i) => head[from + i] === c.charCodeAt(0));
+  if (starts([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (starts([0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (ascii(0, "GIF87a") || ascii(0, "GIF89a")) return "image/gif";
+  if (ascii(0, "RIFF") && ascii(8, "WEBP")) return "image/webp";
+  return null;
+}
+
+const IMAGE_EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
+/** What a webview calls clipboard content that has no file behind it. */
+const GENERIC_PASTE_NAME = /^image\.(png|jpe?g|gif|webp|tiff?|bmp)$/i;
+
+/** The name of a pasted file: its own, or "Einfügung-<date>-<time>" with
+ *  the ending of what its first bytes say it is (never of the type the
+ *  webview reports) when it has none or only the webview's stand-in. */
+export function pastedName(name: string, head: Uint8Array, now: Date): string {
+  const own = name.trim();
+  if (own !== "" && !GENERIC_PASTE_NAME.test(own)) return own;
+  const stamp = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}-${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
+  return `Einfügung-${stamp}.${IMAGE_EXT[sniffImage(head) ?? ""] ?? "bin"}`;
+}
+
+/** How many of `offered` files still fit into a message that already has
+ *  `held` (attached or being read), and how many are left out. */
+export function takeRoom(held: number, offered: number): { take: number; left: number } {
+  const take = Math.max(0, Math.min(offered, MESSAGE_FILES_MAX - held));
+  return { take, left: Math.max(0, offered) - take };
+}
+
+/** Why I cannot attach a file here right now, as an error code of
+ *  `textErrorText`; null = I can. */
+export function attachBlock(canWrite: boolean, canAttach: boolean, online: boolean): string | null {
+  if (!canWrite) return "forbidden";
+  if (!canAttach) return "attach-forbidden";
+  if (!online) return "attach-offline";
+  return null;
+}
+
+/** Why the webview does not hand a file of this size to the shell. */
+export function takeSizeBlock(size: number): string | null {
+  if (size <= 0) return "file-empty";
+  return size > TAKE_MAX_BYTES ? "take-limit" : null;
+}
+
 /** What the composer may send: a valid text, or files with no text or a
  *  valid one. */
 export function canSend(text: string, files: number): boolean {
@@ -358,6 +437,16 @@ export function textErrorText(code: string): string {
       return "Die Datei lässt sich nicht mehr lesen.";
     case "file-write":
       return "Die Datei konnte nicht gespeichert werden.";
+    case "attach-forbidden":
+      return "Du darfst in diesem Kanal keine Dateien anhängen.";
+    case "attach-offline":
+      return "Der Server ist nicht erreichbar.";
+    case "file-empty":
+      return "Leere Dateien und Ordner lassen sich nicht anhängen.";
+    case "take-limit":
+      return "Zu groß zum Ablegen oder Einfügen (höchstens 64 MB je Datei). Größere Dateien nimmt „Datei anhängen“.";
+    case "take-many":
+      return "Höchstens zehn Dateien pro Nachricht. Die übrigen wurden nicht angehängt.";
     default:
       return "Das hat nicht geklappt.";
   }

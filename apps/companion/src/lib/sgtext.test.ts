@@ -25,6 +25,15 @@ import {
   textReducer,
   timeLabel,
   unreadChannels,
+  TAKE_MAX_BYTES,
+  attachBlock,
+  isFileDrag,
+  pasteAttaches,
+  pastedName,
+  sniffImage,
+  takeNameHeader,
+  takeRoom,
+  takeSizeBlock,
   type TextMessage,
   type TextState,
 } from "./sgtext";
@@ -290,5 +299,78 @@ describe("time", () => {
     expect(dayLabel(at(2026, 12, 22, 23, 59), now)).toBe("Gestern");
     expect(dayLabel(at(2026, 12, 21, 12, 0), now)).toBe("21.12.2026");
     expect(dayKey(at(2026, 1, 5, 12, 0))).toBe("2026-01-05");
+  });
+});
+
+describe("dropped and pasted files", () => {
+  const bytes = (...xs: (number | string)[]) => new Uint8Array(xs.flatMap((x) => (typeof x === "number" ? [x] : Array.from(x).map((c) => c.charCodeAt(0)))));
+  const png = bytes(0x89, "PNG\r\n", 0x1a, "\n", 0, 0, 0, 13, "IHDR");
+  it("a file drag is one that carries Files", () => {
+    expect(isFileDrag(["Files"])).toBe(true);
+    expect(isFileDrag(["text/uri-list", "Files"])).toBe(true);
+    expect(isFileDrag(["text/plain"])).toBe(false);
+    expect(isFileDrag([])).toBe(false);
+    expect(isFileDrag(null)).toBe(false);
+    expect(isFileDrag({ length: 1, 0: "Files" })).toBe(true);
+  });
+  it("a paste attaches files unless it is text from an office program", () => {
+    expect(pasteAttaches(["Files"], 1)).toBe(true);
+    expect(pasteAttaches(["text/html", "Files"], 1)).toBe(true);
+    expect(pasteAttaches(["text/plain", "Files"], 1)).toBe(true);
+    expect(pasteAttaches(["text/plain", "text/html", "Files"], 1)).toBe(false);
+    expect(pasteAttaches(["text/plain", "text/rtf", "Files"], 1)).toBe(false);
+    expect(pasteAttaches(["text/plain"], 0)).toBe(false);
+    expect(pasteAttaches(null, 2)).toBe(true);
+  });
+  it("sniffs the four image types by their first bytes", () => {
+    expect(sniffImage(png)).toBe("image/png");
+    expect(sniffImage(bytes(0xff, 0xd8, 0xff, 0xe0, 0, 0x10))).toBe("image/jpeg");
+    expect(sniffImage(bytes("GIF89a", 1, 0))).toBe("image/gif");
+    expect(sniffImage(bytes("GIF87a"))).toBe("image/gif");
+    expect(sniffImage(bytes("RIFF", 0x10, 0, 0, 0, "WEBPVP8 "))).toBe("image/webp");
+    for (const no of [bytes(), bytes("<svg xmlns"), bytes("RIFF", 0, 0, 0, 0, "WAVE"), bytes("RIFF", 0, 0, 0, 0, "WEB"), bytes(0x89, "PN"), bytes("GIF88a"), bytes("%PDF-1.7")]) {
+      expect(sniffImage(no)).toBeNull();
+    }
+  });
+  it("names a paste without a name by time and sniffed type", () => {
+    const now = new Date(2026, 11, 24, 9, 5, 7);
+    expect(pastedName("", png, now)).toBe("Einfügung-2026-12-24-090507.png");
+    expect(pastedName("image.png", bytes(0xff, 0xd8, 0xff), now)).toBe("Einfügung-2026-12-24-090507.jpg");
+    expect(pastedName("  ", bytes("GIF89a"), now)).toBe("Einfügung-2026-12-24-090507.gif");
+    expect(pastedName("Image.TIFF", bytes("II*", 0), now)).toBe("Einfügung-2026-12-24-090507.bin");
+    expect(pastedName("", bytes("%PDF"), now)).toBe("Einfügung-2026-12-24-090507.bin");
+    // A real name is kept, whatever the content is.
+    expect(pastedName("Plan.pdf", png, now)).toBe("Plan.pdf");
+    expect(pastedName("image2.png", png, now)).toBe("image2.png");
+  });
+  it("takes only what still fits into the message", () => {
+    expect(takeRoom(0, 3)).toEqual({ take: 3, left: 0 });
+    expect(takeRoom(8, 5)).toEqual({ take: 2, left: 3 });
+    expect(takeRoom(MESSAGE_FILES_MAX, 1)).toEqual({ take: 0, left: 1 });
+    expect(takeRoom(12, 2)).toEqual({ take: 0, left: 2 });
+    expect(takeRoom(0, 0)).toEqual({ take: 0, left: 0 });
+    expect(takeRoom(0, 25)).toEqual({ take: 10, left: 15 });
+  });
+  it("says why nothing can be attached", () => {
+    expect(attachBlock(true, true, true)).toBeNull();
+    expect(attachBlock(false, true, true)).toBe("forbidden");
+    expect(attachBlock(true, false, true)).toBe("attach-forbidden");
+    expect(attachBlock(true, true, false)).toBe("attach-offline");
+    expect(attachBlock(false, false, false)).toBe("forbidden");
+    for (const code of ["attach-forbidden", "attach-offline", "file-empty", "take-limit", "take-many"]) {
+      expect(textErrorText(code)).not.toBe(textErrorText("?"));
+    }
+  });
+  it("bounds what goes through the webview", () => {
+    expect(takeSizeBlock(0)).toBe("file-empty");
+    expect(takeSizeBlock(1)).toBeNull();
+    expect(takeSizeBlock(TAKE_MAX_BYTES)).toBeNull();
+    expect(takeSizeBlock(TAKE_MAX_BYTES + 1)).toBe("take-limit");
+  });
+  it("puts the name into a header as ASCII", () => {
+    expect(takeNameHeader("Einfügung 1.png")).toBe("Einf%C3%BCgung%201.png");
+    expect(takeNameHeader("a/b\\c\n")).toBe("a%2Fb%5Cc%0A");
+    expect(takeNameHeader("ü".repeat(500))).toBe("%C3%BC".repeat(200));
+    expect(/^[\x21-\x7e]*$/.test(takeNameHeader("😀 日本.txt"))).toBe(true);
   });
 });
