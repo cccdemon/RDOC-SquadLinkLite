@@ -124,6 +124,8 @@ struct Entry {
     /// The others have been told this user is online. Carried over on a
     /// supersede, so exactly one connection per stay owes the announcement.
     announced: bool,
+    /// The address this connection came from, once its task has said so.
+    ip: Option<String>,
 }
 
 #[derive(Default)]
@@ -181,8 +183,21 @@ impl Hub {
         g.next += 1;
         let id = g.next;
         let announced = g.conns.get(user_id).is_some_and(|e| e.announced);
-        let old = g.conns.insert(user_id.to_string(), Entry { id, tx, announced }).map(|e| e.tx);
+        let old = g.conns.insert(user_id.to_string(), Entry { id, tx, announced, ip: None }).map(|e| e.tx);
         (id, old)
+    }
+
+    /// Notes the address connection `id` came from, if it is still current.
+    pub fn set_ip(&self, user_id: &str, id: ConnId, ip: &str) {
+        if let Some(e) = self.inner.lock().unwrap().conns.get_mut(user_id).filter(|e| e.id == id) {
+            e.ip = Some(ip.to_string());
+        }
+    }
+
+    /// The address the user is connected from right now; `None` when it is
+    /// not connected. Nothing is kept once the connection is gone.
+    pub fn ip_of(&self, user_id: &str) -> Option<String> {
+        self.inner.lock().unwrap().conns.get(user_id).and_then(|e| e.ip.clone())
     }
 
     /// Sends `msg` to everyone else if `id` is still the current connection
@@ -470,7 +485,7 @@ mod tests {
     }
 
     fn member(id: &str) -> Member {
-        Member { user_id: id.into(), name: id.into(), sign_pub: String::new(), kem_pub: String::new(), online: false, roles: vec![] }
+        Member { user_id: id.into(), name: id.into(), sign_pub: String::new(), kem_pub: String::new(), online: false, roles: vec![], server_muted: false }
     }
 
     fn upserted_online(rx: &mut Inbox) -> bool {
@@ -598,7 +613,7 @@ mod tests {
         let (tx_a, mut a_rx) = chan();
         hub.attach("w", tx_w);
         let (a1, _) = hub.attach("a", tx_a);
-        let member = |online| Member { user_id: "a".into(), name: "A".into(), sign_pub: String::new(), kem_pub: String::new(), online, roles: vec![] };
+        let member = |online| Member { user_id: "a".into(), name: "A".into(), sign_pub: String::new(), kem_pub: String::new(), online, roles: vec![], server_muted: false };
         let online_of = |m: ServerMsg| match m {
             ServerMsg::MemberUpserted { member } => member.online,
             other => panic!("{other:?}"),

@@ -227,6 +227,8 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     let voice = VoiceHub::new(cfg.voice_channel_max, public_port);
     // Blocks apply from the first whisper list on; nobody is in voice yet.
     voice.load_blocks(db.call(|c| Ok(store::all_whisper_blocks(c)?)).await?);
+    // A moderator's mute outlives a restart.
+    voice.load_server_mutes(db.call(|c| Ok(store::server_muted(c)?)).await?);
     #[cfg(feature = "test-hooks")]
     let voice_hooks = voice.hooks().clone();
     #[cfg(test)]
@@ -426,6 +428,21 @@ pub(crate) mod test_util {
         let mut kem_pub = vec![0u8; KEM_PUB_LEN];
         rand::rngs::OsRng.fill_bytes(&mut kem_pub);
         TestClient { ws, sign: new_key(), kem_pub, req: 0 }
+    }
+
+    /// Like [`hello`], from a client the server takes to be at `ip`: the
+    /// test socket comes from loopback, whose `X-Forwarded-For` is believed.
+    pub async fn hello_from(run: &Running, ip: &str) -> (TestClient, Ch) {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = run.local_url().into_client_request().unwrap();
+        request.headers_mut().insert("x-forwarded-for", ip.parse().unwrap());
+        let (ws, _) = connect_async(request).await.unwrap();
+        let mut kem_pub = vec![0u8; KEM_PUB_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut kem_pub);
+        let mut c = TestClient { ws, sign: new_key(), kem_pub, req: 0 };
+        c.send(ClientMsg::Hello { proto: SINGULARITY_PROTOCOL_VERSION }).await;
+        let ch = c.challenge().await;
+        (c, ch)
     }
 
     /// Connects, sends `Hello`, reads the `Challenge`.

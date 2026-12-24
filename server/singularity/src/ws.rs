@@ -328,6 +328,55 @@ pub(crate) fn client_ip(headers: &HeaderMap, peer: SocketAddr, trusted: &[IpNet]
     peer_ip.to_string()
 }
 
+/// How a ban names the address `ip`: an IPv4 address as it is, an IPv6
+/// address as its /64 (one household or one host holds a whole /64, so a
+/// single address would be left behind in a moment). `None` if `ip` is no
+/// address.
+pub(crate) fn address_key(ip: &str) -> Option<String> {
+    match ip.parse::<std::net::IpAddr>().ok()?.to_canonical() {
+        std::net::IpAddr::V4(a) => Some(a.to_string()),
+        std::net::IpAddr::V6(a) => {
+            let s = a.segments();
+            Some(format!("{}/64", std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0)))
+        }
+    }
+}
+
+/// What an address ban of a member connected from `ip` stores, or `None`
+/// when that address must never be banned: loopback and the operator's
+/// proxies (`trusted`). Everyone behind the proxy would share such a ban.
+/// For IPv6 the whole /64 must be free of them.
+pub(crate) fn ban_address(ip: &str, trusted: &[IpNet]) -> Option<String> {
+    let addr = ip.parse::<std::net::IpAddr>().ok()?.to_canonical();
+    if addr.is_loopback() || addr.is_unspecified() || trusted.iter().any(|n| n.contains(&addr)) {
+        return None;
+    }
+    let key = address_key(ip)?;
+    if let std::net::IpAddr::V6(_) = addr {
+        let net: IpNet = key.parse().ok()?;
+        let loopback = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        if net.contains(&loopback) || trusted.iter().any(|n| net.contains(n) || n.contains(&net)) {
+            return None;
+        }
+    }
+    Some(key)
+}
+
+/// `Some(code)` when a connection from `ip` must not register or log in:
+/// `banned` when a ban blocks the address, `invalid` when that could not
+/// be read (refused rather than let through).
+async fn address_refused(st: &AppState, ip: &str) -> Option<&'static str> {
+    let key = address_key(ip)?;
+    match st.db.call(move |c| Ok(store::address_banned(c, &key)?)).await {
+        Ok(false) => None,
+        Ok(true) => Some(ERR_BANNED),
+        Err(e) => {
+            tracing::warn!("reading address bans: {e:#}");
+            Some(ERR_INVALID)
+        }
+    }
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(st): State<Arc<AppState>>,
@@ -505,6 +554,10 @@ async fn handshake(conn: &mut Conn, st: &AppState, ip: &str) -> Option<Joined> {
         let req = Some(frame.req);
         match frame.msg {
             ClientMsg::Login { user_id, sig } => {
+                if let Some(code) = address_refused(st, ip).await {
+                    conn.refuse(req, code, "this address is banned from this server").await;
+                    return None;
+                }
                 return match login(st, &meta, &nonce, user_id, &sig).await {
                     Ok(user_id) => Some(Joined::LoggedIn(user_id)),
                     Err(code) => {
@@ -516,6 +569,10 @@ async fn handshake(conn: &mut Conn, st: &AppState, ip: &str) -> Option<Joined> {
             ClientMsg::Register { invite, password, name, sign_pub, kem_pub, sig } => {
                 if st.throttle.blocked(ip, Instant::now()) {
                     conn.refuse(req, ERR_TOO_MANY_ATTEMPTS, "too many failed attempts").await;
+                    return None;
+                }
+                if let Some(code) = address_refused(st, ip).await {
+                    conn.refuse(req, code, "this address is banned from this server").await;
                     return None;
                 }
                 let attempt = Registration { invite, password, name, sign_pub, kem_pub, sig };
@@ -726,6 +783,8 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     Hooks::pass(&st.hooks.before_attach).await;
     let (tx, mut rx) = outbox(st.limits.conn_queue_max);
     let (conn_id, old) = st.hub.attach(&user_id, tx.clone());
+    // Known only while connected: a ban "with the address" reads it here.
+    st.hub.set_ip(&user_id, conn_id, ip);
     if let Some(old) = old {
         // Always under `mutate`: the old connection may be inside a
         // `VoiceJoin` right now. That join either finished (and is ended
@@ -1048,13 +1107,16 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         | ClientMsg::Unban { .. }
         | ClientMsg::ListBans
         | ClientMsg::ListAudit
-        | ClientMsg::VoiceMove { .. }) => moderate(st, s, req, msg).await,
+        | ClientMsg::VoiceMove { .. }
+        | ClientMsg::VoiceServerMute { .. }
+        | ClientMsg::TransferOwner { .. }) => moderate(st, s, req, msg).await,
         msg => mutate(st, s, req, msg).await,
     }
     Flow::Continue
 }
 
-/// Roles, kick, ban, moving a member and the moderation log. Permission
+/// Roles, kick, ban, mute, moving a member, handing over ownership and
+/// the moderation log. Permission
 /// and rank are checked by the store inside the transaction that makes
 /// the change, so a role taken away in the same moment cannot be used.
 async fn moderate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
@@ -1115,8 +1177,42 @@ async fn moderate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
                 Err(e) => s.fail(req, e),
             }
         }
-        ClientMsg::Kick { user_id, reason } => remove_member(st, s, req, user_id, false, reason).await,
-        ClientMsg::Ban { user_id, reason } => remove_member(st, s, req, user_id, true, reason).await,
+        ClientMsg::Kick { user_id, reason } => remove_member(st, s, req, user_id, false, None, reason).await,
+        ClientMsg::Ban { user_id, reason, ip } => {
+            // The address is the one of the member's connection at this
+            // moment. Offline there is none, and none is ever stored for
+            // a member that is not being banned.
+            let addr = if ip { st.hub.ip_of(&user_id).and_then(|a| ban_address(&a, &st.trusted_proxies)) } else { None };
+            remove_member(st, s, req, user_id, true, addr, reason).await
+        }
+        ClientMsg::VoiceServerMute { user_id, on } => {
+            let target = user_id.clone();
+            match store_call(st, move |c| store::set_server_mute(c, &me, &user_id, on, now)).await {
+                Ok(m) => {
+                    // From here on the voice plane drops the member's frames.
+                    let state = st.voice.set_server_mute(&target, on);
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast_member(m);
+                    if let Some(state) = state {
+                        st.hub.broadcast(&ServerMsg::VoiceState { user_id: target, state: Some(state) });
+                    }
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::TransferOwner { user_id } => {
+            let target = user_id.clone();
+            match store_call(st, move |c| store::transfer_owner(c, &me, &user_id, now)).await {
+                Ok((old, new)) => {
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast_member(new);
+                    st.hub.broadcast_member(old);
+                    refresh_voice_perms(st, &target).await;
+                    refresh_voice_perms(st, &s.user_id).await;
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
         ClientMsg::Unban { id } => match store_call(st, move |c| store::unban(c, &me, &id, now)).await {
             Ok(()) => s.reply(ServerMsg::Ok { req }),
             Err(e) => s.fail(req, e),
@@ -1155,9 +1251,9 @@ async fn moderate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
 
 /// Kick or ban: like a departure for everyone else; the member's own
 /// connection gets a terminal error and closes. Caller holds `st.mutate`.
-async fn remove_member(st: &AppState, s: &Session, req: u32, target: Id, ban: bool, reason: String) {
+async fn remove_member(st: &AppState, s: &Session, req: u32, target: Id, ban: bool, addr: Option<String>, reason: String) {
     let (me, uid) = (s.user_id.clone(), target.clone());
-    match store_call(st, move |c| store::remove_member(c, &me, &uid, ban, &reason, unix_now())).await {
+    match store_call(st, move |c| store::remove_member(c, &me, &uid, ban, addr.as_deref(), &reason, unix_now())).await {
         Ok(()) => {
             s.reply(ServerMsg::Ok { req });
             if let Some(out) = st.voice.leave(&target) {
@@ -1303,6 +1399,8 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::ListBans
         | ClientMsg::ListAudit
         | ClientMsg::VoiceMove { .. }
+        | ClientMsg::VoiceServerMute { .. }
+        | ClientMsg::TransferOwner { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     };
@@ -1383,6 +1481,8 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::ListBans
         | ClientMsg::ListAudit
         | ClientMsg::VoiceMove { .. }
+        | ClientMsg::VoiceServerMute { .. }
+        | ClientMsg::TransferOwner { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => return Err(StoreError::Invalid),
     })
@@ -1602,7 +1702,15 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
     // The channel list entry goes out before the peer announcement: a client
     // flags anyone its voice core knows but the list does not show, and the
     // other order made that flag flash on every ordinary join.
-    let state = VoiceStateInfo { user_id: s.user_id.clone(), channel_id: channel.id, muted: false, deafened: false, commander: false };
+    // Read from the hub: a moderator's mute comes back with the member.
+    let state = st.voice.state(&s.user_id).unwrap_or(VoiceStateInfo {
+        user_id: s.user_id.clone(),
+        channel_id: channel.id,
+        muted: false,
+        deafened: false,
+        commander: false,
+        server_muted: false,
+    });
     st.hub.broadcast(&ServerMsg::VoiceState { user_id: s.user_id.clone(), state: Some(state) });
     for u in &others {
         st.hub.send_to(u, ServerMsg::VoicePeerJoined { peer: out.me.clone() });
@@ -2032,7 +2140,7 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        client_ip, command_burst, Gate, GateGuard, CLOSE_LINGER, COMMANDS_PER_SEC, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS,
+        address_key, ban_address, client_ip, command_burst, Gate, GateGuard, CLOSE_LINGER, COMMANDS_PER_SEC, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS,
         MAX_UNAUTH_CONNS_PER_IP,
     };
     use crate::test_util::*;
@@ -3423,7 +3531,7 @@ pub(crate) mod tests {
     fn state(user: &str, ch: &str) -> ServerMsg {
         ServerMsg::VoiceState {
             user_id: user.into(),
-            state: Some(VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false, commander: false }),
+            state: Some(VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false, commander: false, server_muted: false }),
         }
     }
 
@@ -3593,7 +3701,7 @@ pub(crate) mod tests {
         let (mut b, b_id) = w.m.pop().unwrap();
         let (mut a, _) = w.m.pop().unwrap();
         assert_eq!(code(&ask(&mut a, ClientMsg::ListBans).await), ERR_FORBIDDEN);
-        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: b_id.clone(), reason: "x".into() }).await));
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: b_id.clone(), reason: "x".into(), ip: false }).await));
         let m = next_voice(&mut b).await;
         assert_eq!(code(&m), ERR_BANNED);
         b.expect_closed().await;
@@ -3611,6 +3719,270 @@ pub(crate) mod tests {
         assert!(is_ok(&ask(&mut w.o, ClientMsg::Unban { id: id.clone() }).await));
         assert_eq!(code(&ask(&mut w.o, ClientMsg::Unban { id }).await), ERR_NOT_FOUND);
         assert!(matches!(register_key(&run, &sign, &kem, "B2").await, ServerMsg::Welcome { .. }));
+    }
+
+    #[test]
+    fn a_ban_names_an_ipv4_address_or_the_64_of_an_ipv6_address() {
+        assert_eq!(address_key("203.0.113.7").as_deref(), Some("203.0.113.7"));
+        assert_eq!(address_key("::ffff:203.0.113.7").as_deref(), Some("203.0.113.7"), "a mapped address is the IPv4 one");
+        assert_eq!(address_key("2001:db8:1:2:aaaa:bbbb:cccc:dddd").as_deref(), Some("2001:db8:1:2::/64"));
+        assert_eq!(address_key("2001:db8:1:2::1"), address_key("2001:db8:1:2:ffff:ffff:ffff:ffff"), "one /64, one ban");
+        assert_ne!(address_key("2001:db8:1:2::1"), address_key("2001:db8:1:3::1"));
+        assert_eq!(address_key("not-an-ip"), None);
+    }
+
+    #[test]
+    fn loopback_and_the_proxies_are_never_banned() {
+        let trusted = nets(&["172.18.0.0/16", "10.0.0.5", "fd00:1:2:3::5", "2001:db8:aaaa::/48"]);
+        assert_eq!(ban_address("203.0.113.7", &trusted).as_deref(), Some("203.0.113.7"));
+        assert_eq!(ban_address("2001:db8:1:2::9", &trusted).as_deref(), Some("2001:db8:1:2::/64"));
+        for never in ["127.0.0.1", "127.8.8.8", "::1", "::ffff:127.0.0.1", "0.0.0.0", "172.18.4.4", "10.0.0.5", "::ffff:10.0.0.5", "not-an-ip"] {
+            assert_eq!(ban_address(never, &trusted), None, "{never}");
+        }
+        // IPv6: the whole /64 would be banned, so a proxy anywhere in it
+        // (or a proxy network around it) protects it. So does ::1.
+        assert_eq!(ban_address("fd00:1:2:3::77", &trusted), None, "the /64 holds a proxy");
+        assert_eq!(ban_address("2001:db8:aaaa:5::1", &trusted), None, "inside a proxy network");
+        assert_eq!(ban_address("::2", &trusted), None, "the /64 of loopback");
+        assert_eq!(ban_address("10.0.0.6", &trusted).as_deref(), Some("10.0.0.6"), "the neighbour of a single proxy address");
+    }
+
+    /// Registers from `ip` with a fresh invite; the client after `Welcome` and its id.
+    async fn member_from(run: &Running, ip: &str, name: &str) -> (TestClient, String) {
+        let inv = invite(run).await;
+        let (mut c, ch) = hello_from(run, ip).await;
+        match c.register(&ch, &inv, None, name).await {
+            ServerMsg::Welcome { user_id, .. } => (c, user_id),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Logs in from `ip`; returns the reply.
+    async fn login_from(run: &Running, ip: &str, sign: &SigningKey, user_id: &str) -> ServerMsg {
+        let (mut c, ch) = hello_from(run, ip).await;
+        let sig = sign.sign(&login_payload(&ch.nonce, &ch.server_id, user_id));
+        c.send(ClientMsg::Login { user_id: user_id.into(), sig: B64.encode(sig.to_bytes()) }).await;
+        c.next().await
+    }
+
+    async fn ban_list(o: &mut TestClient) -> Vec<Ban> {
+        match ask(o, ClientMsg::ListBans).await {
+            ServerMsg::Bans { bans, .. } => bans,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ban_with_the_address_locks_the_address_out_until_it_is_lifted() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (mut b, b_id) = member_from(&run, "203.0.113.7", "B").await;
+        // C is a member in good standing that happens to sit behind the same address.
+        let (c, c_id) = member_from(&run, "203.0.113.7", "C").await;
+        let c_sign = c.sign.clone();
+        drop(c);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: b_id.clone(), reason: "Spam".into(), ip: true }).await));
+        assert_eq!(code(&next_voice(&mut b).await), ERR_BANNED);
+        b.expect_closed().await;
+        let bans = ban_list(&mut w.o).await;
+        assert_eq!(bans.len(), 1);
+        assert_eq!((bans[0].name.as_str(), bans[0].address.as_deref()), ("B", Some("203.0.113.7")));
+        // A new key from that address does not get in, with a good invite ...
+        let inv = invite(&run).await;
+        let (mut n, ch) = hello_from(&run, "203.0.113.7").await;
+        assert_eq!(code(&n.register(&ch, &inv, None, "Neu").await), ERR_BANNED);
+        n.expect_closed().await;
+        // ... and nobody logs in from it. The invite was not used up.
+        assert_eq!(code(&login_from(&run, "203.0.113.7", &c_sign, &c_id).await), ERR_BANNED);
+        // The banned key stays out from anywhere; everyone else gets in from elsewhere.
+        assert_eq!(code(&register_key(&run, &b.sign, &b.kem_pub, "B2").await), ERR_BANNED);
+        assert!(matches!(login_from(&run, "203.0.113.8", &c_sign, &c_id).await, ServerMsg::Welcome { .. }));
+        let (mut n, ch) = hello_from(&run, "198.51.100.1").await;
+        assert!(matches!(n.register(&ch, &inv, None, "Neu").await, ServerMsg::Welcome { .. }));
+        // The log says that the address went with it.
+        match ask(&mut w.o, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => assert_eq!((entries[0].action.as_str(), entries[0].target.as_str(), entries[0].detail.as_str()), ("ban-address", "B", "Spam")),
+            other => panic!("{other:?}"),
+        }
+        // Lifting the ban lifts both.
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Unban { id: bans[0].id.clone() }).await));
+        assert!(matches!(login_from(&run, "203.0.113.7", &c_sign, &c_id).await, ServerMsg::Welcome { .. }));
+        let (mut b2, ch) = hello_from(&run, "203.0.113.7").await;
+        b2.sign = b.sign.clone();
+        b2.kem_pub = b.kem_pub.clone();
+        let inv = invite(&run).await;
+        assert!(matches!(b2.register(&ch, &inv, None, "B2").await, ServerMsg::Welcome { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_ban_covers_the_64() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (_b, b_id) = member_from(&run, "2001:db8:1:2::aaaa", "B").await;
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: b_id, reason: String::new(), ip: true }).await));
+        assert_eq!(ban_list(&mut w.o).await[0].address.as_deref(), Some("2001:db8:1:2::/64"));
+        let inv = invite(&run).await;
+        let (mut n, ch) = hello_from(&run, "2001:db8:1:2:1:2:3:4").await;
+        assert_eq!(code(&n.register(&ch, &inv, None, "Neu").await), ERR_BANNED);
+        let (mut n, ch) = hello_from(&run, "2001:db8:1:3::aaaa").await;
+        assert!(matches!(n.register(&ch, &inv, None, "Neu").await, ServerMsg::Welcome { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_address_ban_spares_loopback_the_proxy_and_the_absent() {
+        let (run, _d) = spawn_cfg(|c| c.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()]).await;
+        let mut w = world(&run, &["A"]).await;
+        // A is connected from loopback (the test socket): the key is banned, no address.
+        let (_a, a_id) = w.m.pop().unwrap();
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: a_id, reason: String::new(), ip: true }).await));
+        // P shows the address of a listed proxy.
+        let (_p, p_id) = member_from(&run, "10.1.2.3", "P").await;
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: p_id, reason: String::new(), ip: true }).await));
+        // Q is not connected: there is no address to ban, and none was kept.
+        let (q, q_id) = member_from(&run, "203.0.113.50", "Q").await;
+        drop(q);
+        settle(&mut w.o).await;
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: q_id, reason: String::new(), ip: true }).await));
+        // Without the flag the address of a connected member is not touched.
+        let (_r, r_id) = member_from(&run, "203.0.113.51", "R").await;
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: r_id, reason: String::new(), ip: false }).await));
+        let bans = ban_list(&mut w.o).await;
+        assert_eq!(bans.len(), 4);
+        assert!(bans.iter().all(|b| b.address.is_none()), "{bans:?}");
+        // Everyone else still gets in from all of these addresses.
+        for ip in ["127.0.0.1", "10.1.2.3", "203.0.113.50", "203.0.113.51"] {
+            let inv = invite(&run).await;
+            let (mut n, ch) = hello_from(&run, ip).await;
+            assert!(matches!(n.register(&ch, &inv, None, "Neu").await, ServerMsg::Welcome { .. }), "{ip}");
+        }
+    }
+
+    fn member_of(m: ServerMsg) -> Member {
+        match m {
+            ServerMsg::MemberUpserted { member } => member,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mute_needs_the_right_and_the_rank_and_everyone_sees_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(config(&dir, None)).await.unwrap();
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let v1 = w.v1.id.clone();
+        let mute = |id: &str, on: bool| ClientMsg::VoiceServerMute { user_id: id.to_string(), on };
+        // A plain member mutes nobody; nobody mutes itself or someone of its own rank or above.
+        assert_eq!(code(&ask(&mut a, mute(&b_id, true)).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut w.o, mute(&w.oid, true)).await), ERR_FORBIDDEN);
+        for id in [&a_id, &b_id] {
+            assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: id.clone(), roles: vec![ROLE_MODERATOR.into()] }).await));
+        }
+        assert_eq!(code(&ask(&mut a, mute(&b_id, true)).await), ERR_FORBIDDEN, "equal rank");
+        assert_eq!(code(&ask(&mut a, mute(&w.oid, true)).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, mute("nobody", true)).await), ERR_NOT_FOUND);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![] }).await));
+        settle(&mut w.o).await;
+        settle(&mut b).await;
+        // B is not in voice: the member list says it, the muted member included.
+        assert!(is_ok(&ask(&mut a, mute(&b_id, true)).await));
+        let m = member_of(b.next().await);
+        assert!(m.user_id == b_id && m.server_muted);
+        assert!(member_of(w.o.next().await).server_muted);
+        // Entering voice, the channel list carries it from the first entry on.
+        joined(voice_join(&mut b, &v1).await);
+        let muted_state = |on: bool| ServerMsg::VoiceState {
+            user_id: b_id.clone(),
+            state: Some(VoiceStateInfo { user_id: b_id.clone(), channel_id: v1.clone(), muted: false, deafened: false, commander: false, server_muted: on }),
+        };
+        assert_eq!(next_voice(&mut w.o).await, muted_state(true));
+        // The member's own state changes nothing about it.
+        assert!(is_ok(&ask(&mut b, ClientMsg::VoiceSetState { muted: false, deafened: false }).await));
+        assert_eq!(next_voice(&mut w.o).await, muted_state(true));
+        // Twice is fine and logged once.
+        assert!(is_ok(&ask(&mut a, mute(&b_id, true)).await));
+        settle(&mut w.o).await;
+        let (osign, bsign) = (w.o.sign.clone(), b.sign.clone());
+        let oid = w.oid.clone();
+        run.shutdown().await;
+        drop((w, a, b));
+
+        // It outlives a restart, in the snapshot and in voice.
+        let run = start(config(&dir, None)).await.unwrap();
+        let (mut o, reply) = login(&run, &osign, &oid).await;
+        match reply {
+            ServerMsg::Welcome { snapshot, .. } => {
+                let muted: Vec<&str> = snapshot.members.iter().filter(|m| m.server_muted).map(|m| m.user_id.as_str()).collect();
+                assert_eq!(muted, vec![b_id.as_str()]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let (mut b, reply) = login(&run, &bsign, &b_id).await;
+        assert!(matches!(reply, ServerMsg::Welcome { .. }));
+        match ask(&mut o, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => {
+                let mutes: Vec<_> = entries.iter().filter(|e| e.action.starts_with("voice-")).map(|e| (e.action.as_str(), e.target.as_str(), e.actor_name.as_str())).collect();
+                assert_eq!(mutes, vec![("voice-mute", "B", "Member")]);
+            }
+            other => panic!("{other:?}"),
+        }
+        joined(voice_join(&mut b, &v1).await);
+        match next_voice(&mut o).await {
+            ServerMsg::VoiceState { state: Some(st), .. } => assert!(st.user_id == b_id && st.server_muted),
+            other => panic!("{other:?}"),
+        }
+        // Only an unmute ends it; everyone hears that too.
+        assert!(is_ok(&ask(&mut o, mute(&b_id, false)).await));
+        match next_voice(&mut o).await {
+            ServerMsg::VoiceState { state: Some(st), .. } => assert!(st.user_id == b_id && !st.server_muted),
+            other => panic!("{other:?}"),
+        }
+        match ask(&mut o, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => assert_eq!((entries[0].action.as_str(), entries[0].target.as_str()), ("voice-unmute", "B")),
+            other => panic!("{other:?}"),
+        }
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ownership_is_handed_over_once_and_not_taken_back() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let give = |id: &str| ClientMsg::TransferOwner { user_id: id.to_string() };
+        // Only an owner hands it over: not a member, not an admin.
+        assert_eq!(code(&ask(&mut a, give(&b_id)).await), ERR_FORBIDDEN);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: a_id.clone(), roles: vec![ROLE_ADMIN.into()] }).await));
+        assert_eq!(code(&ask(&mut a, give(&b_id)).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, give(&a_id)).await), ERR_FORBIDDEN);
+        // Not to itself, not to a stranger.
+        assert_eq!(code(&ask(&mut w.o, give(&w.oid)).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.o, give("nobody")).await), ERR_NOT_FOUND);
+        settle(&mut b).await;
+        assert!(is_ok(&ask(&mut w.o, give(&b_id)).await));
+        // Everyone learns both changes: B is the owner, the old owner an admin.
+        let new = member_of(a.next().await);
+        let old = member_of(a.next().await);
+        assert!(new.user_id == b_id && new.roles.contains(&ROLE_OWNER.to_string()));
+        assert!(old.user_id == w.oid && !old.roles.contains(&ROLE_OWNER.to_string()) && old.roles.contains(&ROLE_ADMIN.to_string()));
+        // The old owner cannot undo it, nor act on the new one.
+        assert_eq!(code(&ask(&mut w.o, give(&w.oid)).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::Kick { user_id: b_id.clone(), reason: String::new() }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![] }).await), ERR_FORBIDDEN);
+        // The new owner has the full rights, also over the old one, and may hand it on.
+        assert!(is_ok(&ask(&mut b, ClientMsg::SetMemberRoles { user_id: w.oid.clone(), roles: vec![] }).await));
+        match ask(&mut b, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => {
+                let e = entries.iter().find(|e| e.action == "owner-transfer").expect("logged");
+                assert_eq!((e.actor_name.as_str(), e.target.as_str()), ("Owner", "B"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(is_ok(&ask(&mut b, give(&a_id)).await));
+        // There was one owner all along: the last one still cannot leave.
+        assert_eq!(code(&ask(&mut a, ClientMsg::Leave).await), ERR_LAST_OWNER);
     }
 
     #[tokio::test]
@@ -4257,7 +4629,7 @@ pub(crate) mod tests {
         assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
         let want = ServerMsg::VoiceState {
             user_id: a_id.clone(),
-            state: Some(VoiceStateInfo { user_id: a_id, channel_id: ch, muted: true, deafened: true, commander: false }),
+            state: Some(VoiceStateInfo { user_id: a_id, channel_id: ch, muted: true, deafened: true, commander: false, server_muted: false }),
         };
         assert_eq!(w.m[0].0.next().await, want);
         assert_eq!(w.m[1].0.next().await, want);
@@ -4359,7 +4731,7 @@ pub(crate) mod tests {
     }
 
     /// Sends a command and returns its answer (`Ok`, `Error`, a list).
-    async fn ask(c: &mut TestClient, msg: ClientMsg) -> ServerMsg {
+    pub(crate) async fn ask(c: &mut TestClient, msg: ClientMsg) -> ServerMsg {
         let req = c.send(msg).await;
         until(c, |m| match m {
             ServerMsg::Ok { req: r } | ServerMsg::Bans { req: r, .. } | ServerMsg::Audit { req: r, .. } | ServerMsg::Error { req: Some(r), .. } => *r == req,
@@ -4372,7 +4744,7 @@ pub(crate) mod tests {
         ask(c, ClientMsg::VoiceCommander { user_id: user.into(), on }).await
     }
 
-    fn is_ok(m: &ServerMsg) -> bool {
+    pub(crate) fn is_ok(m: &ServerMsg) -> bool {
         matches!(m, ServerMsg::Ok { .. })
     }
 

@@ -665,7 +665,7 @@ mod tests {
     use super::*;
     use crate::test_util::*;
     use crate::voice::Perms;
-    use crate::ws::tests::{joined, next_voice, settle, target_set, voice_join, world};
+    use crate::ws::tests::{ask, is_ok, joined, next_voice, settle, target_set, voice_join, world};
     use crate::Running;
 
     const SPEAK: Perms = Perms { speak: true, whisper_channel: false, commander: false };
@@ -1189,6 +1189,59 @@ mod tests {
         }
         let got = b.recv_frames(300).await.len();
         assert!((50..=70).contains(&got), "{got} frames got through");
+    }
+
+    #[tokio::test]
+    async fn a_muted_member_reaches_nobody_over_udp_or_the_fallback() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (v1, v2) = (w.v1.id.clone(), w.v2.id.clone());
+        let (a_id, c_id) = (w.m[0].1.clone(), w.m[2].1.clone());
+        let mute = |on: bool| ClientMsg::VoiceServerMute { user_id: a_id.clone(), on };
+        // A and B share a channel; C sits elsewhere and is A's whisper target.
+        let sa = session(&mut w.m[0].0, &v1).await;
+        let sb = session(&mut w.m[1].0, &v1).await;
+        let sc = session(&mut w.m[2].0, &v2).await;
+        assert!(matches!(target_set(&mut w.m[0].0, 3, &[], &[&c_id]).await, ServerMsg::VoiceTarget { .. }));
+        let (mut a, mut b, mut c) = (VoiceClient::for_run(&run, &sa).await, VoiceClient::for_run(&run, &sb).await, VoiceClient::for_run(&run, &sc).await);
+        a.probe_until_ready().await;
+        b.probe_until_ready().await;
+        c.probe_until_ready().await;
+        // Before the mute both paths carry A's voice.
+        a.send_frame(1, &payload(1)).await;
+        a.send_to_slot(3, true, 2, &payload(2)).await;
+        assert_eq!(b.recv_frames(300).await.len(), 1);
+        assert_eq!(c.recv_entries(300).await.len(), 1);
+
+        assert!(is_ok(&ask(&mut w.o, mute(true)).await));
+        // Over UDP: channel talk and the whisper are dropped by the server.
+        for n in 3..8 {
+            a.send_frame(n, &payload(n)).await;
+            a.send_to_slot(3, true, 100 + n, &payload(n)).await;
+        }
+        assert!(b.recv_frames(300).await.is_empty(), "a muted member's channel talk reaches nobody");
+        assert!(c.recv_entries(300).await.is_empty(), "nor does its whisper");
+        // Over the WebSocket fallback: the same.
+        w.m[0].0.send_binary(frame_body(false, 20, &payload(20))).await;
+        w.m[0].0.send_binary(slot_body(3, true, 21, &payload(21))).await;
+        assert!(b.recv_frames(300).await.is_empty());
+        assert!(c.recv_entries(300).await.is_empty());
+        // The muted member still hears the others.
+        let inner = b.send_frame(1, &payload(9)).await;
+        assert_eq!(a.recv_frames(300).await, vec![(sb.index, inner)]);
+
+        // A new voice session does not shed the mute.
+        let sa = session(&mut w.m[0].0, &v1).await;
+        let mut a = VoiceClient::for_run(&run, &sa).await;
+        a.probe_until_ready().await;
+        a.send_frame(1, &payload(1)).await;
+        w.m[0].0.send_binary(frame_body(false, 2, &payload(2))).await;
+        assert!(b.recv_frames(300).await.is_empty(), "still muted after leaving and entering voice");
+
+        // Unmuted, it is heard again at once.
+        assert!(is_ok(&ask(&mut w.o, mute(false)).await));
+        let inner = a.send_frame(3, &payload(3)).await;
+        assert_eq!(b.recv_frames(300).await, vec![(sa.index, inner)]);
     }
 
     #[tokio::test]
@@ -1716,6 +1769,30 @@ mod tests {
             a.send_to_slot(5, true, 3, &payload(3)).await;
             assert!(b.recv_entries(150).await.is_empty());
             assert!(hooks.take_frames().is_empty());
+        }
+
+        #[tokio::test]
+        async fn frames_of_a_muted_member_are_never_routed() {
+            let (run, _d) = spawn(None).await;
+            let hooks = run.voice_hooks();
+            let mut w = world(&run, &["A", "B"]).await;
+            let v1 = w.v1.id.clone();
+            let a_id = w.m[0].1.clone();
+            let sa = session(&mut w.m[0].0, &v1).await;
+            session(&mut w.m[1].0, &v1).await;
+            let mut a = VoiceClient::for_run(&run, &sa).await;
+            a.probe_until_ready().await;
+            assert!(is_ok(&ask(&mut w.o, ClientMsg::VoiceServerMute { user_id: a_id.clone(), on: true }).await));
+            for n in 0..3 {
+                a.send_frame(n, &payload(n)).await;
+            }
+            w.m[0].0.send_binary(frame_body(false, 9, &payload(9))).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(hooks.take_frames().is_empty(), "the server routed nothing of the muted member");
+            assert!(is_ok(&ask(&mut w.o, ClientMsg::VoiceServerMute { user_id: a_id, on: false }).await));
+            a.send_frame(10, &payload(10)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(hooks.take_frames().len(), 1);
         }
 
         #[tokio::test]

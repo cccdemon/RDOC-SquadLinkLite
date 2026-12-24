@@ -10,7 +10,7 @@ use singularity_protocol::{
     clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, valid_text_nonce,
     clean_reason, may_shape_role, member_fingerprint, rank_of, AuditEntry, Ban, FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
-    KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_AUDIT_ENTRIES, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, MAX_ROLES, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN, ERR_BANNED,
+    KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_AUDIT_ENTRIES, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, MAX_ROLES, ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN, ERR_BANNED,
 };
 
 use crate::codes::{hash_code, new_invite_code, password_matches};
@@ -151,22 +151,24 @@ pub fn set_server_name(c: &mut Connection, name: &str) -> R<String> {
 
 // ---------------------------------------------------------------- members
 
-const MEMBER_COLS: &str = "id, name, sign_pub, kem_pub";
+const MEMBER_COLS: &str = "id, name, sign_pub, kem_pub, server_muted";
 
-fn member_from(c: &Connection, id: String, name: String, sign: Vec<u8>, kem: Vec<u8>) -> R<Member> {
+/// (id, name, sign_pub, kem_pub, server_muted)
+type MemberRow = (String, String, Vec<u8>, Vec<u8>, bool);
+
+fn member_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+}
+
+fn member_from(c: &Connection, (id, name, sign, kem, server_muted): MemberRow) -> R<Member> {
     let mut s = c.prepare("SELECT role_id FROM user_roles WHERE user_id = ?1 ORDER BY role_id")?;
     let roles = s.query_map(params![id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-    Ok(Member { user_id: id, name, sign_pub: B64.encode(sign), kem_pub: B64.encode(kem), online: false, roles })
+    Ok(Member { user_id: id, name, sign_pub: B64.encode(sign), kem_pub: B64.encode(kem), online: false, roles, server_muted })
 }
 
 pub fn member(c: &Connection, user_id: &str) -> R<Member> {
-    let row = c
-        .query_row(&format!("SELECT {MEMBER_COLS} FROM users WHERE id = ?1"), params![user_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
-        .optional()?;
-    let (id, name, sign, kem) = row.ok_or(StoreError::NotFound)?;
-    member_from(c, id, name, sign, kem)
+    let row = c.query_row(&format!("SELECT {MEMBER_COLS} FROM users WHERE id = ?1"), params![user_id], member_row).optional()?;
+    member_from(c, row.ok_or(StoreError::NotFound)?)
 }
 
 pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Snapshot> {
@@ -184,14 +186,12 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
     };
     let raw = {
         let mut s = c.prepare(&format!("SELECT {MEMBER_COLS} FROM users WHERE left_at IS NULL ORDER BY created_at, id"))?;
-        let rows = s
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<Result<Vec<(String, String, Vec<u8>, Vec<u8>)>, _>>()?;
+        let rows = s.query_map([], member_row)?.collect::<Result<Vec<MemberRow>, _>>()?;
         rows
     };
     let mut members = Vec::with_capacity(raw.len());
-    for (id, name, sign, kem) in raw {
-        let mut m = member_from(c, id, name, sign, kem)?;
+    for row in raw {
+        let mut m = member_from(c, row)?;
         m.online = online(&m.user_id);
         members.push(m);
     }
@@ -538,33 +538,85 @@ pub fn set_member_roles(c: &mut Connection, actor_id: &str, target_id: &str, wan
 /// Removes the member `target_id`, which stands below the actor: a kick
 /// (`ban` false, `KICK_MEMBERS`), or a ban of its key as well
 /// (`BAN_MEMBERS`). Like a departure otherwise: its messages stay.
-pub fn remove_member(c: &mut Connection, actor_id: &str, target_id: &str, ban: bool, reason: &str, at: i64) -> R<()> {
+/// `addr`: the address a ban blocks as well (the caller made it with
+/// `ban_address`, so it is never loopback or a proxy); ignored for a kick.
+pub fn remove_member(c: &mut Connection, actor_id: &str, target_id: &str, ban: bool, addr: Option<&str>, reason: &str, at: i64) -> R<()> {
     let reason = clean_reason(reason).ok_or(StoreError::Invalid)?;
     let tx = begin(c)?;
     above(&tx, actor_id, target_id, if ban { perm::BAN_MEMBERS } else { perm::KICK_MEMBERS })?;
     let name = user_name(&tx, target_id)?;
     if ban {
         tx.execute(
-            "INSERT OR IGNORE INTO bans (id, sign_pub, kem_pub, name, by_name, at, reason) \
-             SELECT ?1, sign_pub, kem_pub, name, ?2, ?3, ?4 FROM users WHERE id = ?5",
-            params![new_id(), user_name(&tx, actor_id)?, at, reason, target_id],
+            "INSERT OR IGNORE INTO bans (id, sign_pub, kem_pub, name, by_name, at, reason, addr) \
+             SELECT ?1, sign_pub, kem_pub, name, ?2, ?3, ?4, ?6 FROM users WHERE id = ?5",
+            params![new_id(), user_name(&tx, actor_id)?, at, reason, target_id, addr],
         )?;
     }
+    let with_addr = ban && addr.is_some();
     tx.execute("UPDATE users SET left_at = ?2 WHERE id = ?1", params![target_id, at])?;
     tx.execute("DELETE FROM user_roles WHERE user_id = ?1", params![target_id])?;
     tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![target_id])?;
-    audit(&tx, actor_id, if ban { "ban" } else { "kick" }, &name, &reason, at)?;
+    audit(&tx, actor_id, if with_addr { "ban-address" } else if ban { "ban" } else { "kick" }, &name, &reason, at)?;
     tx.commit()?;
     Ok(())
 }
 
+/// Whether a ban blocks `addr` (an address as `ban_address` writes it).
+pub fn address_banned(c: &Connection, addr: &str) -> R<bool> {
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM bans WHERE addr = ?1)", params![addr], |r| r.get(0))?)
+}
+
+/// Mutes the member `target_id`, which stands below the actor, or lifts
+/// that (`MUTE_MEMBERS`). The log line is written only for a change.
+pub fn set_server_mute(c: &mut Connection, actor_id: &str, target_id: &str, on: bool, at: i64) -> R<Member> {
+    let tx = begin(c)?;
+    above(&tx, actor_id, target_id, perm::MUTE_MEMBERS)?;
+    let changed = tx.execute("UPDATE users SET server_muted = ?2 WHERE id = ?1 AND server_muted != ?2", params![target_id, on])?;
+    if changed > 0 {
+        audit(&tx, actor_id, if on { "voice-mute" } else { "voice-unmute" }, &user_name(&tx, target_id)?, "", at)?;
+    }
+    let m = member(&tx, target_id)?;
+    tx.commit()?;
+    Ok(m)
+}
+
+/// The members a moderator has muted, for the voice plane at start.
+pub fn server_muted(c: &Connection) -> R<Vec<String>> {
+    let mut s = c.prepare("SELECT id FROM users WHERE server_muted != 0 AND left_at IS NULL")?;
+    let ids = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Hands the owner role from `actor_id` to the live member `target_id`:
+/// the target becomes an owner, the actor an admin instead. Only an owner
+/// may, and not to itself or to someone who is an owner already. Returns
+/// (the old owner, the new owner).
+pub fn transfer_owner(c: &mut Connection, actor_id: &str, target_id: &str, at: i64) -> R<(Member, Member)> {
+    let tx = begin(c)?;
+    require_live(&tx, actor_id)?;
+    if !role_ids_of(&tx, actor_id)?.iter().any(|r| r == ROLE_OWNER) {
+        return Err(StoreError::Forbidden);
+    }
+    require_live(&tx, target_id)?;
+    if actor_id == target_id || role_ids_of(&tx, target_id)?.iter().any(|r| r == ROLE_OWNER) {
+        return Err(StoreError::Invalid);
+    }
+    tx.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![target_id, ROLE_OWNER])?;
+    tx.execute("DELETE FROM user_roles WHERE user_id = ?1 AND role_id = ?2", params![actor_id, ROLE_OWNER])?;
+    tx.execute("INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![actor_id, ROLE_ADMIN])?;
+    audit(&tx, actor_id, "owner-transfer", &user_name(&tx, target_id)?, "", at)?;
+    let pair = (member(&tx, actor_id)?, member(&tx, target_id)?);
+    tx.commit()?;
+    Ok(pair)
+}
+
 pub fn bans(c: &Connection, actor_id: &str) -> R<Vec<Ban>> {
     actor(c, actor_id, perm::BAN_MEMBERS)?;
-    let mut s = c.prepare("SELECT id, sign_pub, kem_pub, name, by_name, at, reason FROM bans ORDER BY at DESC, id")?;
+    let mut s = c.prepare("SELECT id, sign_pub, kem_pub, name, by_name, at, reason, addr FROM bans ORDER BY at DESC, id")?;
     let rows = s
         .query_map([], |r| {
             let (sign, kem): (Vec<u8>, Vec<u8>) = (r.get(1)?, r.get(2)?);
-            Ok(Ban { id: r.get(0)?, fingerprint: member_fingerprint(&sign, &kem), name: r.get(3)?, by_name: r.get(4)?, at: r.get(5)?, reason: r.get(6)? })
+            Ok(Ban { id: r.get(0)?, fingerprint: member_fingerprint(&sign, &kem), name: r.get(3)?, by_name: r.get(4)?, at: r.get(5)?, reason: r.get(6)?, address: r.get(7)? })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
