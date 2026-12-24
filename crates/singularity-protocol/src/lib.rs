@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 11;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 12;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -135,6 +135,9 @@ pub struct Category {
     pub id: Id,
     pub name: String,
     pub position: u32,
+    /// The category's own access is [`Access::Only`]: not every member
+    /// sees it. Who does is told only to those that manage channels.
+    pub restricted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -145,6 +148,63 @@ pub struct Channel {
     pub name: String,
     pub position: u32,
     pub e2e: bool,
+    /// The access in force for the channel (its own, else its category's)
+    /// is [`Access::Only`]: not every member sees it.
+    pub restricted: bool,
+}
+
+/// Members one category or channel may name one by one.
+pub const MAX_ACCESS_USERS: usize = 200;
+
+/// Who sees a category or a channel. There are allow lists only: what is
+/// not allowed is hidden.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Access {
+    /// Every member.
+    Everyone,
+    /// A channel only: whatever its category says.
+    Inherit,
+    /// The members that hold one of `roles` or are named in `users`
+    /// (at most [`MAX_ROLES`] and [`MAX_ACCESS_USERS`]).
+    Only { roles: Vec<Id>, users: Vec<Id> },
+}
+
+/// What a `SetAccess` or `GetAccess` names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccessTarget {
+    Category { id: Id },
+    Channel { id: Id },
+}
+
+/// Whether `access` on its own lets the member in: the member holds one of
+/// the named roles or is named itself. `Inherit` admits nobody here; it is
+/// resolved by [`sees`].
+pub fn admits(member_roles: &[Id], user_id: &str, access: &Access) -> bool {
+    match access {
+        Access::Everyone => true,
+        Access::Inherit => false,
+        Access::Only { roles, users } => users.iter().any(|u| u == user_id) || roles.iter().any(|r| member_roles.contains(r)),
+    }
+}
+
+/// The access in force for a channel: its own, or its category's when it
+/// has none. `None`: the channel inherits and there is no category to
+/// inherit from.
+pub fn access_in_force<'a>(channel: &'a Access, category: Option<&'a Access>) -> Option<&'a Access> {
+    match channel {
+        Access::Inherit => category.filter(|c| !matches!(c, Access::Inherit)),
+        own => Some(own),
+    }
+}
+
+/// THE visibility rule. A member sees a channel if it may manage channels
+/// (`manage`: it holds `MANAGE_CHANNELS`), or if the access in force for
+/// the channel admits it. Several roles add up: one named role is enough.
+/// `category`: the access of the channel's category, `None` if it has none.
+pub fn sees(member_roles: &[Id], user_id: &str, manage: bool, channel: &Access, category: Option<&Access>) -> bool {
+    manage || access_in_force(channel, category).is_some_and(|a| admits(member_roles, user_id, a))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -317,7 +377,7 @@ pub struct AuditEntry {
     pub actor_name: String,
     /// "kick", "ban", "unban", "role-create", "role-update", "role-delete",
     /// "member-roles", "voice-move", "message-delete", "voice-mute",
-    /// "voice-unmute", "owner-transfer".
+    /// "voice-unmute", "owner-transfer", "access".
     pub action: String,
     pub target: String,
     pub detail: String,
@@ -514,10 +574,17 @@ pub enum ClientMsg {
     RenameCategory { id: Id, name: String },
     MoveCategory { id: Id, position: u32 },
     DeleteCategory { id: Id },
-    CreateChannel { category_id: Id, kind: ChannelKind, name: String },
+    /// `access`: who sees the new channel, from its first moment on.
+    CreateChannel { category_id: Id, kind: ChannelKind, name: String, access: Access },
     RenameChannel { id: Id, name: String },
     MoveChannel { id: Id, category_id: Id, position: u32 },
     DeleteChannel { id: Id },
+    /// Sets who sees a category or a channel (`MANAGE_CHANNELS`).
+    /// `Inherit` is for a channel only. Answered with `Ok`.
+    SetAccess { target: AccessTarget, access: Access },
+    /// Asks who sees a category or a channel (`MANAGE_CHANNELS`): the lists
+    /// are told to nobody else. Answered with `Access`.
+    GetAccess { target: AccessTarget },
     CreateInvite { expires_in_secs: Option<u64>, max_uses: Option<u32> },
     ListInvites,
     RevokeInvite { id: Id },
@@ -637,12 +704,15 @@ pub enum ServerMsg {
     RoleDeleted { id: Id },
     Bans { req: u32, bans: Vec<Ban> },
     Audit { req: u32, entries: Vec<AuditEntry> },
+    /// Answer to `GetAccess`.
+    Access { req: u32, target: AccessTarget, access: Access },
     /// To a member a moderator moved: its voice session was ended, the
     /// client joins `channel_id` now.
     VoiceMoved { channel_id: Id, by: Id },
     Presence { user_id: Id, online: bool },
     VoiceJoined { req: u32, channel_id: Id, session: VoiceSession, peers: Vec<VoicePeerInfo>, secret: Option<VoiceSecretInfo> },
-    /// To all members; `None` = left voice.
+    /// To the members that see the channel; `None` = left voice, or went
+    /// where the receiver does not see it.
     VoiceState { user_id: Id, state: Option<VoiceStateInfo> },
     VoicePeerJoined { peer: VoicePeerInfo },
     VoicePeerLeft { user_id: Id },
@@ -650,8 +720,9 @@ pub enum ServerMsg {
     VoiceKey { from: Id, slot: u8, epoch: u32, kem: Option<String>, wrapped: String, sig: String },
     VoiceKeyRequested { by: Id, slot: u8 },
     VoiceModeChanged { channel_id: Id, e2e: bool, by: Id },
-    /// To the user whose voice session the server ended: "channel-deleted", "superseded" or
-    /// "reset" (the room's secret generation is exhausted).
+    /// To the user whose voice session the server ended: "channel-deleted", "superseded",
+    /// "reset" (the room's secret generation is exhausted), "moved" or
+    /// "no-access" (the member no longer sees the channel).
     VoiceEnded { reason: String },
     /// The current recipients of my target `slot`. `req: Some` answers a
     /// `VoiceTargetSet`; `None` is the server setting or replacing the
@@ -965,10 +1036,10 @@ mod tests {
     use super::*;
 
     fn cat(id: &str, pos: u32) -> Category {
-        Category { id: id.into(), name: format!("cat-{id}"), position: pos }
+        Category { id: id.into(), name: format!("cat-{id}"), position: pos, restricted: false }
     }
     fn chan(id: &str, cat_id: &str) -> Channel {
-        Channel { id: id.into(), category_id: cat_id.into(), kind: ChannelKind::Voice, name: format!("ch-{id}"), position: 0, e2e: false }
+        Channel { id: id.into(), category_id: cat_id.into(), kind: ChannelKind::Voice, name: format!("ch-{id}"), position: 0, e2e: false, restricted: false }
     }
     fn member(id: &str, roles: &[&str], online: bool) -> Member {
         Member { user_id: id.into(), name: id.into(), sign_pub: "c2ln".into(), kem_pub: "a2Vt".into(), online, roles: roles.iter().map(|r| r.to_string()).collect(), server_muted: false }
@@ -1038,7 +1109,11 @@ mod tests {
             ClientMsg::RenameCategory { id: "i".into(), name: "n".into() },
             ClientMsg::MoveCategory { id: "i".into(), position: 2 },
             ClientMsg::DeleteCategory { id: "i".into() },
-            ClientMsg::CreateChannel { category_id: "c".into(), kind: ChannelKind::Text, name: "n".into() },
+            ClientMsg::CreateChannel { category_id: "c".into(), kind: ChannelKind::Text, name: "n".into(), access: Access::Inherit },
+            ClientMsg::CreateChannel { category_id: "c".into(), kind: ChannelKind::Voice, name: "n".into(), access: Access::Only { roles: vec!["r".into()], users: vec!["u".into()] } },
+            ClientMsg::SetAccess { target: AccessTarget::Category { id: "k".into() }, access: Access::Everyone },
+            ClientMsg::SetAccess { target: AccessTarget::Channel { id: "c".into() }, access: Access::Only { roles: vec![], users: vec![] } },
+            ClientMsg::GetAccess { target: AccessTarget::Channel { id: "c".into() } },
             ClientMsg::RenameChannel { id: "i".into(), name: "n".into() },
             ClientMsg::MoveChannel { id: "i".into(), category_id: "c".into(), position: 1 },
             ClientMsg::DeleteChannel { id: "i".into() },
@@ -1103,6 +1178,7 @@ mod tests {
             ServerMsg::Bans { req: 1, bans: vec![Ban { id: "b".into(), name: "n".into(), fingerprint: "AAAA".into(), by_name: "o".into(), at: 1, reason: "".into(), address: Some("2001:db8:1:2::/64".into()) }] },
             ServerMsg::Audit { req: 1, entries: vec![AuditEntry { id: 1, at: 1, actor_name: "o".into(), action: "kick".into(), target: "n".into(), detail: "".into() }] },
             ServerMsg::VoiceMoved { channel_id: "c".into(), by: "o".into() },
+            ServerMsg::Access { req: 3, target: AccessTarget::Category { id: "k".into() }, access: Access::Only { roles: vec!["r".into()], users: vec![] } },
             ServerMsg::Presence { user_id: "m".into(), online: false },
             ServerMsg::VoiceJoined { req: 6, channel_id: "c".into(), session: voice_session(), peers: vec![voice_peer()], secret: Some(VoiceSecretInfo { epoch: 2, secret: "sec".into() }) },
             ServerMsg::VoiceJoined { req: 7, channel_id: "c".into(), session: voice_session(), peers: vec![], secret: None },
@@ -1504,7 +1580,7 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
 
     #[test]
     fn version_and_perm_bits_part_4() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 11);
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 12);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
         assert_eq!(perm::MANAGE_MESSAGES, 131072);
@@ -1658,6 +1734,151 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         let before = s.clone();
         assert!(!s.apply(&ServerMsg::Ok { req: 1 }));
         assert_eq!(s, before);
+    }
+
+    fn ids(v: &[&str]) -> Vec<Id> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn only(roles: &[&str], users: &[&str]) -> Access {
+        Access::Only { roles: ids(roles), users: ids(users) }
+    }
+
+    #[test]
+    fn visibility_rule() {
+        let member = ids(&["member"]);
+        let cat_all = Access::Everyone;
+        // Everyone: the channel's own, and inherited.
+        assert!(sees(&member, "u", false, &Access::Everyone, Some(&cat_all)));
+        assert!(sees(&member, "u", false, &Access::Inherit, Some(&cat_all)));
+        // Only roles.
+        let by_role = only(&["r1"], &[]);
+        assert!(!sees(&member, "u", false, &by_role, Some(&cat_all)));
+        assert!(sees(&ids(&["member", "r1"]), "u", false, &by_role, Some(&cat_all)));
+        // Only users.
+        let by_user = only(&[], &["u"]);
+        assert!(sees(&member, "u", false, &by_user, Some(&cat_all)));
+        assert!(!sees(&member, "v", false, &by_user, Some(&cat_all)));
+        // Both: either is enough.
+        let both = only(&["r1"], &["u"]);
+        assert!(sees(&member, "u", false, &both, Some(&cat_all)));
+        assert!(sees(&ids(&["r1"]), "v", false, &both, Some(&cat_all)));
+        assert!(!sees(&member, "v", false, &both, Some(&cat_all)));
+        // An empty list admits nobody but a manager.
+        assert!(!sees(&member, "u", false, &only(&[], &[]), Some(&cat_all)));
+        assert!(sees(&member, "u", true, &only(&[], &[]), Some(&cat_all)));
+    }
+
+    #[test]
+    fn the_channel_beats_its_category() {
+        let member = ids(&["member"]);
+        let closed = only(&["r1"], &[]);
+        // A restricted category, an open channel in it: seen.
+        assert!(sees(&member, "u", false, &Access::Everyone, Some(&closed)));
+        // An open category, a restricted channel in it: not seen.
+        assert!(!sees(&member, "u", false, &closed, Some(&Access::Everyone)));
+        // The channel's own list counts, not the category's.
+        assert!(!sees(&ids(&["r1"]), "u", false, &only(&["r2"], &[]), Some(&closed)));
+        assert!(sees(&ids(&["r2"]), "u", false, &only(&["r2"], &[]), Some(&closed)));
+        // Without an own access the category's list counts.
+        assert!(sees(&ids(&["r1"]), "u", false, &Access::Inherit, Some(&closed)));
+        assert!(!sees(&member, "u", false, &Access::Inherit, Some(&closed)));
+        // Nothing to inherit from: closed for everyone but a manager.
+        assert!(!sees(&member, "u", false, &Access::Inherit, None));
+        assert!(!sees(&member, "u", false, &Access::Inherit, Some(&Access::Inherit)));
+        assert!(sees(&member, "u", true, &Access::Inherit, None));
+        // A manager sees everything.
+        assert!(sees(&[], "m", true, &closed, Some(&closed)));
+        assert_eq!(access_in_force(&Access::Inherit, Some(&closed)), Some(&closed));
+        assert_eq!(access_in_force(&Access::Everyone, Some(&closed)), Some(&Access::Everyone));
+        assert_eq!(access_in_force(&Access::Inherit, None), None);
+    }
+
+    #[test]
+    fn two_roles_add_up() {
+        // Categories "World of Warcraft" and "Star Citizen", each for one role.
+        let wow = only(&["warcrafter"], &[]);
+        let sc = only(&["citizen"], &[]);
+        let warcrafter = ids(&["member", "warcrafter"]);
+        let citizen = ids(&["member", "citizen"]);
+        let both = ids(&["member", "warcrafter", "citizen"]);
+        let channel = Access::Inherit;
+        assert!(sees(&warcrafter, "w", false, &channel, Some(&wow)));
+        assert!(!sees(&warcrafter, "w", false, &channel, Some(&sc)));
+        assert!(!sees(&citizen, "c", false, &channel, Some(&wow)));
+        assert!(sees(&citizen, "c", false, &channel, Some(&sc)));
+        assert!(sees(&both, "b", false, &channel, Some(&wow)));
+        assert!(sees(&both, "b", false, &channel, Some(&sc)));
+        // Someone with neither role sees neither.
+        assert!(!sees(&ids(&["member"]), "n", false, &channel, Some(&wow)));
+        assert!(!sees(&ids(&["member"]), "n", false, &channel, Some(&sc)));
+    }
+
+    #[test]
+    fn access_wire_shapes() {
+        assert_eq!(serde_json::to_string(&Access::Everyone).unwrap(), r#"{"kind":"everyone"}"#);
+        assert_eq!(serde_json::to_string(&Access::Inherit).unwrap(), r#"{"kind":"inherit"}"#);
+        assert_eq!(serde_json::to_string(&only(&["r"], &["u"])).unwrap(), r#"{"kind":"only","roles":["r"],"users":["u"]}"#);
+        let f = ClientFrame { req: 3, msg: ClientMsg::SetAccess { target: AccessTarget::Channel { id: "c".into() }, access: only(&["r"], &[]) } };
+        let text = r#"{"req":3,"t":"set_access","target":{"kind":"channel","id":"c"},"access":{"kind":"only","roles":["r"],"users":[]}}"#;
+        assert_eq!(serde_json::to_string(&f).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ClientFrame>(text).unwrap(), f);
+        let f = ClientFrame { req: 4, msg: ClientMsg::GetAccess { target: AccessTarget::Category { id: "k".into() } } };
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":4,"t":"get_access","target":{"kind":"category","id":"k"}}"#);
+        let f = ClientFrame { req: 5, msg: ClientMsg::CreateChannel { category_id: "k".into(), kind: ChannelKind::Text, name: "n".into(), access: Access::Inherit } };
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":5,"t":"create_channel","category_id":"k","kind":"text","name":"n","access":{"kind":"inherit"}}"#);
+        assert_eq!(
+            serde_json::to_string(&ServerMsg::Access { req: 4, target: AccessTarget::Category { id: "k".into() }, access: Access::Everyone }).unwrap(),
+            r#"{"t":"access","req":4,"target":{"kind":"category","id":"k"},"access":{"kind":"everyone"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Category { id: "k".into(), name: "n".into(), position: 1, restricted: true }).unwrap(),
+            r#"{"id":"k","name":"n","position":1,"restricted":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Channel { id: "c".into(), category_id: "k".into(), kind: ChannelKind::Text, name: "n".into(), position: 0, e2e: false, restricted: true }).unwrap(),
+            r#"{"id":"c","category_id":"k","kind":"text","name":"n","position":0,"e2e":false,"restricted":true}"#
+        );
+    }
+
+    #[test]
+    fn protocol_12_fields_are_mandatory() {
+        // No defaults: a frame of protocol 11 does not parse.
+        assert!(serde_json::from_str::<Category>(r#"{"id":"k","name":"n","position":1}"#).is_err());
+        assert!(serde_json::from_str::<Channel>(r#"{"id":"c","category_id":"k","kind":"text","name":"n","position":0,"e2e":false}"#).is_err());
+        assert!(serde_json::from_str::<ClientFrame>(r#"{"req":1,"t":"create_channel","category_id":"k","kind":"text","name":"n"}"#).is_err());
+        assert!(serde_json::from_str::<Access>(r#"{"kind":"only","roles":[]}"#).is_err());
+        assert!(serde_json::from_str::<Access>(r#"{"kind":"deny","roles":[],"users":[]}"#).is_err());
+        assert!(serde_json::from_str::<AccessTarget>(r#"{"kind":"server","id":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn hidden_and_shown_things_apply_as_deletes_and_upserts() {
+        let mut s = snap();
+        let n = s.channels.len();
+        // Becoming visible: an upsert, `restricted` and all.
+        let mut c = chan("priv", "k1");
+        c.restricted = true;
+        assert!(s.apply(&ServerMsg::ChannelUpserted { channel: c.clone() }));
+        assert_eq!(s.channels.len(), n + 1);
+        assert!(s.channels.iter().find(|x| x.id == "priv").unwrap().restricted);
+        assert!(s.apply(&ServerMsg::VoiceState { user_id: "b".into(), state: Some(voice_state("b", "priv")) }));
+        s.apply(&ServerMsg::MsgPosted { message: Message { channel_id: "priv".into(), ..message(1, Some("x")) } });
+        // The lock comes off: the same upsert with the flag cleared.
+        c.restricted = false;
+        s.apply(&ServerMsg::ChannelUpserted { channel: c });
+        assert!(!s.channels.iter().find(|x| x.id == "priv").unwrap().restricted);
+        // Hidden again: exactly like a deletion, with its voice states and head.
+        assert!(s.apply(&ServerMsg::ChannelDeleted { id: "priv".into() }));
+        assert_eq!(s.channels.len(), n);
+        assert!(s.voice.iter().all(|v| v.channel_id != "priv"));
+        assert!(s.text_heads.iter().all(|h| h.channel_id != "priv"));
+        let mut k = cat("kp", 9);
+        k.restricted = true;
+        s.apply(&ServerMsg::CategoryUpserted { category: k });
+        assert!(s.categories.iter().find(|x| x.id == "kp").unwrap().restricted);
+        s.apply(&ServerMsg::CategoryDeleted { id: "kp".into() });
+        assert!(s.categories.iter().all(|x| x.id != "kp"));
     }
 
     #[test]

@@ -14,12 +14,14 @@ Spec: `docs/superpowers/specs/2026-12-25-singularity-sichtbarkeit-design.md` (Ge
 
 ## Task 1: protocol (crates/singularity-protocol)
 
-- [ ] `Access` enum (serde-tagged): `Everyone`, `Inherit` (channels only), `Only { roles: Vec<Id>, users: Vec<Id> }`. `AccessTarget`: `Category { id }` | `Channel { id }`. Limits `MAX_ACCESS_USERS = 200`, roles bounded by `MAX_ROLES`.
-- [ ] `Category.restricted: bool`, `Channel.restricted: bool` (true when the access in force for it is `Only`; for a channel inheriting a restricted category too).
-- [ ] `ClientMsg::SetAccess { target, access }`, `ClientMsg::GetAccess { target }`, `ServerMsg::Access { req, target, access }`; `ClientMsg::CreateChannel` gains `access: Access`.
-- [ ] Pure rule `sees(member_roles, user_id, manage: bool, channel_access, category_access) -> bool` with tests: everyone; only roles; only users; both; channel overrides category in both directions; manager sees all; two roles add up (the Warcrafter / Citizen example: categories WoW and SC, three members, one with both roles).
-- [ ] `Snapshot::apply` is unchanged in kind: hidden things arrive as `ChannelDeleted` / `CategoryDeleted`, newly visible ones as upserts. Add tests that an upsert with `restricted` round-trips.
-- [ ] Version 12, wire-shape tests for every new variant.
+- [x] `Access` enum (serde-tagged): `Everyone`, `Inherit` (channels only), `Only { roles: Vec<Id>, users: Vec<Id> }`. `AccessTarget`: `Category { id }` | `Channel { id }`. Limits `MAX_ACCESS_USERS = 200`, roles bounded by `MAX_ROLES`.
+- [x] `Category.restricted: bool`, `Channel.restricted: bool` (true when the access in force for it is `Only`; for a channel inheriting a restricted category too).
+- [x] `ClientMsg::SetAccess { target, access }`, `ClientMsg::GetAccess { target }`, `ServerMsg::Access { req, target, access }`; `ClientMsg::CreateChannel` gains `access: Access`.
+- [x] Pure rule `sees(member_roles, user_id, manage: bool, channel_access, category_access) -> bool` with tests: everyone; only roles; only users; both; channel overrides category in both directions; manager sees all; two roles add up (the Warcrafter / Citizen example: categories WoW and SC, three members, one with both roles).
+- [x] `Snapshot::apply` is unchanged in kind: hidden things arrive as `ChannelDeleted` / `CategoryDeleted`, newly visible ones as upserts. Add tests that an upsert with `restricted` round-trips.
+- [x] Version 12, wire-shape tests for every new variant.
+
+**Done.** As planned, with these additions: the rule is split into three pure functions, `admits` (one access against one member), `access_in_force` (channel, else category) and `sees`; `sees` takes the category's access as `Option` (a channel without a category inherits nothing and is closed to everyone but a manager). `Access` and `AccessTarget` are tagged with `kind` (`{"kind":"only","roles":[…],"users":[…]}`), since `t` is taken by the message tag. 68 tests.
 
 ## Task 2: store (server/singularity/src/store.rs, db.rs, migration)
 
