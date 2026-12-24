@@ -189,3 +189,5 @@ User, 2026-12-24: "Rechtesystem: Kick/Bann, Create Channels, Delete Messages, De
 - Not built: muting by a moderator, rights per channel or category, IP bans, changing the server password from the app, transferring ownership.
 - Not seen by anyone: any of this UI, and whether drag and drop now works in the app window.
 
+
+> **Rolled out 2026-12-24, 10:29 UTC** (standing permission of the user for LXC 115): `subraum-singularity:mod-ebf1cc9` (also `latest`), protocol 9 / schema 9. Volume saved before the switch to `/root/backups/singularity-data-20261224-102929.tgz`; the previous image is tagged `before-mod-20261224-102929` (= `text-ff3778b`). Checked: same server id, `healthz` 200, a headless member logged in with protocol 9 (4 members, 3 categories, 12 channels). Not checked on that server: any moderation command, voice after the switch. Matching app: `test-build/0.5.0-mod-ebf1cc9`; older builds no longer connect.
