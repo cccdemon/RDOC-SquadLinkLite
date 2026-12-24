@@ -352,7 +352,7 @@ pub(crate) fn ban_address(ip: &str, trusted: &[IpNet]) -> Option<String> {
         return None;
     }
     let key = address_key(ip)?;
-    if let std::net::IpAddr::V6(_) = addr {
+    if addr.is_ipv6() {
         let net: IpNet = key.parse().ok()?;
         let loopback = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
         if net.contains(&loopback) || trusted.iter().any(|n| net.contains(n) || n.contains(&net)) {
