@@ -12,6 +12,7 @@
 // The tree only ever renders the server's state: a move or rename sends a
 // request and waits for the server's event; nothing is reordered locally.
 
+import { memberActions, moveTargets } from "../lib/moderation";
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
   UNLISTED_TAG,
@@ -98,6 +99,9 @@ export function ChannelTree(props: {
   const [err, setErr] = useState<string | null>(null);
   const [hover, setHover] = useState<Hover | null>(null);
   const dragged = useRef<DragItem | null>(null);
+  // A member dragged out of a voice channel, to be dropped on another one.
+  const draggedMember = useRef<string | null>(null);
+  const [memberOver, setMemberOver] = useState<string | null>(null);
   const alive = useAlive();
 
   // A menu was built from the tree and rights it was opened with: once either
@@ -113,7 +117,9 @@ export function ChannelTree(props: {
   );
   const endDrag = () => {
     dragged.current = null;
+    draggedMember.current = null;
     setHover(null);
+    setMemberOver(null);
   };
 
   /** Fire-and-report for menu and drop actions; the tree follows the event. */
@@ -243,6 +249,44 @@ export function ChannelTree(props: {
           },
         }
       : {};
+
+  /** Whether I may drag `userId` into another voice channel. */
+  const mayMove = (userId: string) => props.snapshot !== null && memberActions(props.snapshot, props.me, userId).move;
+
+  /** A channel row: takes a dragged member if it is a voice channel the
+   *  member is not in; everything else is the structure drag above. */
+  const rowDragProps = (ch: Channel) => {
+    const base = dragProps({ kind: "channel", id: ch.id });
+    const takes = () => {
+      const u = draggedMember.current;
+      if (!u || ch.kind !== "voice" || !props.snapshot) return null;
+      return moveTargets(props.snapshot, u).some((t) => t.id === ch.id) ? u : null;
+    };
+    return {
+      ...base,
+      onDragOver: (e: DragEvent<HTMLElement>) => {
+        if (draggedMember.current) {
+          if (takes()) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+            if (memberOver !== ch.id) setMemberOver(ch.id);
+          } else if (memberOver !== null) setMemberOver(null);
+          return;
+        }
+        base.onDragOver?.(e);
+      },
+      onDrop: (e: DragEvent<HTMLElement>) => {
+        if (draggedMember.current) {
+          e.preventDefault();
+          const u = takes();
+          endDrag();
+          if (u) send({ t: "voice_move", user_id: u, channel_id: ch.id });
+          return;
+        }
+        base.onDrop?.(e);
+      },
+    };
+  };
 
   const dropClass = (kind: DragItem["kind"], id: string) =>
     hover && hover.kind === kind && hover.id === id ? (hover.after ? " drop-after" : " drop-before") : "";
@@ -402,8 +446,8 @@ export function ChannelTree(props: {
             return (
               <div
                 key={ch.id}
-                className={`sg-ch${voice ? " sg-voice" : ""}${ch.id === selected ? " sel" : ""}${mine ? " in" : ""}${dropClass("channel", ch.id)}`}
-                {...dragProps({ kind: "channel", id: ch.id })}
+                className={`sg-ch${voice ? " sg-voice" : ""}${ch.id === selected ? " sel" : ""}${mine ? " in" : ""}${dropClass("channel", ch.id)}${memberOver === ch.id ? " drop-into" : ""}`}
+                {...rowDragProps(ch)}
                 onContextMenu={(e) => onContext(e, () => rowItems(ci, ch, j), ch.name)}
               >
                 <button
@@ -487,6 +531,18 @@ export function ChannelTree(props: {
                         <li
                           key={userId}
                           className={`sg-occ${speaking ? " spk" : ""}`}
+                          draggable={mayMove(userId)}
+                          title={mayMove(userId) ? "Ziehen, um in einen anderen Funkkanal zu verschieben" : undefined}
+                          onDragStart={(e) => {
+                            // Not the channel row around it.
+                            e.stopPropagation();
+                            if (!mayMove(userId)) return;
+                            draggedMember.current = userId;
+                            e.dataTransfer.effectAllowed = "move";
+                            e.dataTransfer.setData("text/plain", "");
+                            setErr(null);
+                          }}
+                          onDragEnd={endDrag}
                           onContextMenu={(e) => {
                             // A line nothing applies to falls through to the row menu.
                             if (!vol) return;

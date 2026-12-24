@@ -362,3 +362,5 @@
 .sg-check { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .sg-check input { width: auto; margin: 0; }
 .sg-check.off { opacity: 0.5; }
+.sg-ch.drop-into { outline: 2px solid var(--accent, currentColor); outline-offset: -2px; }
+.sg-occ[draggable="true"] { cursor: grab; }
