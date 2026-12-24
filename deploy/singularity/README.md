@@ -6,6 +6,12 @@ Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
 mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
 Teil 4) ist für den Betreiber lesbar.
 
+**Update (Stummschalten, Bann mit Adresse, Besitz übertragen):** Protokoll
+11, Schema 10. Die Umstellung ergänzt nur zwei Spalten; vorhandene Banne
+und Mitglieder bleiben, wie sie sind. Vorher das Daten-Volume sichern, ein
+Zurück gibt es nur mit der Sicherung. Was das für den Betrieb heißt, steht
+unter [Moderation](#moderation).
+
 **Update (Rollen und Moderation):** Protokoll 10, Schema 9. Die Umstellung
 legt die Rollen „Admin“ und „Moderator“ an und gibt jeder Rolle einen Rang;
 vorhandene Mitglieder behalten ihre Rollen. Vorher das Daten-Volume sichern,
@@ -434,6 +440,42 @@ dazu 2 Unbeteiligte in einem Kanal, den die Durchsage nicht nennt.
   nach einer Lastspitze wieder freigeben könnte, wurde nicht untersucht.
 - Netzwerkwerte sind Mittel über den ganzen Lauf samt Beitritt, gelesen aus
   den Zählern der Netzwerkkarte des Servers.
+
+## Moderation
+
+- **Stummschalten.** Ein Moderator (Recht „Mitglieder stummschalten“, höherer
+  Rang) schaltet ein Mitglied stumm. Der Server verwirft dann alle
+  Sprachpakete dieses Mitglieds, im Kanal und beim Flüstern, über UDP und
+  über den Rückfall; auf die App des Mitglieds kommt es dabei nicht an. Die
+  Stummschaltung steht in der Datenbank und gilt, bis ein Moderator sie
+  aufhebt, auch über einen Neustart. Sie endet, wenn das Mitglied den Server
+  verlässt oder entfernt wird: Wer mit einer neuen Einladung wiederkommt,
+  ist ein neues Mitglied.
+- **Bann mit Adresse.** Ein Bann sperrt immer den Schlüssel. Auf Wunsch
+  sperrt er zusätzlich die Adresse, von der das Mitglied in diesem Moment
+  verbunden ist: eine IPv4-Adresse einzeln, bei IPv6 das ganze /64-Netz.
+  Eine gesperrte Adresse wird bei der Anmeldung und beim Beitritt mit
+  `banned` abgewiesen, **für alle**, die von dort kommen, also auch für
+  andere Mitglieder hinter demselben Anschluss, im selben Wohnheim oder
+  hinter demselben Mobilfunk-NAT. Wer schon verbunden ist, bleibt bis zum
+  nächsten Verbindungsaufbau verbunden. Ist das Mitglied beim Bann nicht
+  verbunden, gibt es keine Adresse; der Server merkt sich Adressen von
+  Mitgliedern sonst nicht. „Aufheben“ in der Bannliste hebt Schlüssel und
+  Adresse zusammen auf.
+- **Was nie gesperrt wird:** Loopback und die Adressen aus
+  `TRUSTED_PROXIES`. Hinter einem Reverse-Proxy muss `TRUSTED_PROXIES`
+  deshalb stimmen: Fehlt der Proxy dort, sieht der Server bei jedem Mitglied
+  die Adresse des Proxys, und ein Bann mit Adresse sperrt alle aus. Ein
+  solcher Bann lässt sich nur noch von einer anderen Adresse aus oder nach
+  Korrektur von `TRUSTED_PROXIES` und einem Neustart in der Bannliste
+  aufheben.
+- **Besitz übertragen.** Ein Besitzer gibt seine Rolle im Rechtsklick-Menü
+  eines Mitglieds ab und wird Admin. Zurück geht das nur durch den neuen
+  Besitzer. Als Betreiber kommst du unabhängig davon immer mit
+  `subraum-singularity owner-code` an einen neuen Besitzer-Code (siehe
+  [Besitzer werden](#besitzer-werden)).
+- Stummschalten, Aufheben, Bann (mit oder ohne Adresse) und die Übertragung
+  stehen im Moderationsprotokoll.
 
 ## Wartung
 

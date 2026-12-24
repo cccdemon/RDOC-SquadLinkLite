@@ -6,11 +6,11 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
-- **Singularity-Protokoll 10 (Text, Antworten, Dateien, Suche, Vorschau,
+- **Singularity-Protokoll 11 (Text, Antworten, Dateien, Suche, Vorschau,
   GIFs, Moderation): Server und Client gemeinsam aktualisieren.** Mit den Textkanälen
   und der Moderation ändert sich das Protokoll
   erneut; ein Server oder Client mit einem älteren Protokoll wird beim
-  Verbinden abgewiesen. Die Datenbank geht beim ersten Start auf Schema 9,
+  Verbinden abgewiesen. Die Datenbank geht beim ersten Start auf Schema 10,
   wieder nur in eine Richtung: vorher das Daten-Volume sichern.
 - **Singularity-Protokoll 3: Server und Client gemeinsam aktualisieren.**
   Ein Singularity-Server und ein Client mit unterschiedlicher Version
@@ -53,7 +53,28 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 - **Server-Modus: Bann nach Schlüssel.** Ein Bann sperrt die Identität
   (den Schlüssel) eines Mitglieds, nicht den Namen: Ein neuer Anzeigename
   hilft nicht, eine neue Einladung auch nicht. Die Bannliste zeigt den
-  Fingerprint und hebt einen Bann wieder auf. Eine IP-Sperre gibt es nicht.
+  Fingerprint und hebt einen Bann wieder auf.
+- **Server-Modus: Stummschalten durch Moderatoren.** Wer das Recht
+  „Mitglieder stummschalten“ hat und im Rang höher steht, schaltet ein
+  Mitglied im Rechtsklick-Menü stumm. Der Server verwirft dann alles, was
+  dieses Mitglied im Funk sendet, im Kanal und beim Flüstern; es hört
+  weiter zu. Das gilt, bis ein Moderator es aufhebt, auch wenn das Mitglied
+  den Funk verlässt und wiederkommt oder der Server neu startet. Alle sehen
+  die Stummschaltung in der Mitgliederliste und im Kanalbaum, das Mitglied
+  selbst liest sie in seiner Funk-Leiste. Beides steht im
+  Moderationsprotokoll.
+- **Server-Modus: Bann mit Adresse.** Beim Bannen lässt sich zusätzlich die
+  Adresse sperren, von der das Mitglied gerade verbunden ist (bei IPv6 das
+  ganze /64-Netz). Von dort kann sich dann niemand mehr anmelden oder
+  beitreten, also auch andere Mitglieder im selben Haushalt oder Netz nicht.
+  Ist das Mitglied gerade nicht verbunden, gibt es keine Adresse und es
+  wird nur der Schlüssel gesperrt. Die Bannliste zeigt die gesperrte
+  Adresse; „Aufheben“ hebt Schlüssel und Adresse zusammen auf. Der Server
+  selbst und sein Proxy lassen sich nicht sperren.
+- **Server-Modus: Besitz übertragen.** Ein Besitzer kann seine Rolle im
+  Rechtsklick-Menü eines Mitglieds an dieses abgeben. Er wird danach Admin
+  und kann das nicht selbst rückgängig machen; nur der neue Besitzer kann
+  den Besitz zurückgeben.
 - **Server-Modus: Moderationsprotokoll.** Wer wen entfernt, gebannt oder
   verschoben hat, welche Rollen sich geändert haben und wer eine fremde
   Nachricht gelöscht hat, steht im Server-Menü unter „Moderationsprotokoll“

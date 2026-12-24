@@ -205,3 +205,16 @@ User, 2026-12-24: "Rechtesystem: Kick/Bann, Create Channels, Delete Messages, De
 
 
 > **Rolled out 2026-12-24, 23:11 UTC** (standing permission for LXC 115): `subraum-singularity:pw-d4ac8b5` (also `latest`), protocol 10 / schema 9. Volume saved before the switch to `/root/backups/singularity-data-20261224-231148.tgz`; the previous image is tagged `before-pw-20261224-231148` (= `mod-ebf1cc9`). Checked: same server id, `healthz` 200, a headless member logged in with protocol 10. Not checked there: setting a password. Matching app: `test-build/0.5.0-pw-d4ac8b5`. The source went to the build box in verified pieces (`scratchpad/up.sh`), a single stream broke on the slow line.
+
+## Addendum 2026-12-25: mute by a moderator, address bans, owner transfer (user requirement)
+
+Protocol **11**, schema **10** (`users.server_muted`, `bans.addr`). Not rolled out.
+
+- [x] Protocol: `VoiceServerMute { user_id, on }`, `TransferOwner { user_id }`, `Ban { ip }`, `Ban.address`, `Member.server_muted`, `VoiceStateInfo.server_muted`.
+- [x] Mute: `store::set_server_mute` (`MUTE_MEMBERS`, `above`), enforced in `voice.rs::Inner::route` (shared by UDP and the WebSocket fallback, every slot), kept by user in the voice hub, loaded at start, ended by an unmute or with the membership. Log lines `voice-mute`, `voice-unmute`.
+- [x] Address ban: `Hub::set_ip` / `ip_of` (the address of the live connection only), `address_key` (IPv4 as it is, IPv6 as /64), `ban_address` (never loopback, never `TRUSTED_PROXIES`), refused with `banned` at `Register` and `Login`; `Unban` lifts both. Log line `ban-address`.
+- [x] Owner transfer: `store::transfer_owner`, one transaction, the old owner becomes an admin. Log line `owner-transfer`.
+- [x] Shell: shape checks in `valid_request`. UI: member menu (mute or unmute, "Besitz übertragen" with a confirmation), ban dialog with the address switch, ban list shows the address, marks in the member list and the channel tree, a line in the muted member's Funk bar.
+- [x] Checks: protocol 62, server 343 + 4, client 282 + 30, src-tauri 125, vitest 337, clippy clean in both roots.
+- Known limits: a muted member that leaves the server and registers again with a new invite is a new member and not muted. Members already connected from a freshly banned address stay connected until their next login. A member that shares an address with a banned one (household, carrier NAT) is locked out with it. The muted member's app keeps sending; the server drops it.
+- Not seen by anyone: any of this UI. Not run: `e2e/*.sh`.
