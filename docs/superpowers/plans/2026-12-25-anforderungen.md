@@ -6,11 +6,11 @@ Stand: 2026-12-25. Diese Liste ist der Eingang für neue Anforderungen.
 
 Zustände: **läuft** (wird gerade gebaut), **geplant** (Entwurf und Plan liegen vor), **Entwurf offen** (Anforderung aufgenommen, Entwurf fehlt oder wartet auf Entscheidungen), **fertig**.
 
-## In Arbeit (vor dieser Regel beauftragt)
+## Vor dieser Regel beauftragt
 
 | Nr. | Anforderung | Zustand | Wo |
 | --- | --- | --- | --- |
-| A1 | Stummschalten durch Moderatoren, IP-Sperre beim Bann, Besitz übertragen | läuft, ein Agent in eigener Arbeitskopie (Protokoll 11, Schema 10) | Zweig `worktree-agent-a00bdc7b1d542f915`; wird nach Prüfung übernommen |
+| A1 | Stummschalten durch Moderatoren, IP-Sperre beim Bann, Besitz übertragen | **fertig**, geprüft und übernommen (Protokoll 11, Schema 10); Stand des Rollouts steht im Plan von Teil 4 | `docs/superpowers/plans/2026-12-23-singularity-4a-text.md`, Nachtrag „moderation 2“ |
 | A2 | Bot-Unterstützung ähnlich Discord, **nur Planung** | Entwurf liegt vor (von einem Agenten geschrieben, von mir nur überflogen), wartet auf deine neun Entscheidungen am Ende des Dokuments | `docs/superpowers/specs/2026-12-25-singularity-bots-design.md` |
 
 ## Aufgenommen, noch nicht geplant
@@ -38,3 +38,8 @@ Zustände: **läuft** (wird gerade gebaut), **geplant** (Entwurf und Plan liegen
 - Verschobene Prüfung der Sendesperre nach echter Unterbrechung; Checkliste von Teil 3.
 - Entscheidungen: SUB-07, SUB-02, e2e-Skripte in der CI, KLIPY-Produktivzugang.
 - Zurückgestellt: Messung zum Bündeln von Sprachpaketen (`Enhancements.md`).
+
+## Erledigt seit Anlage der Liste
+
+- Dateien per Ziehen-und-Ablegen und Einfügen, „Chat“ in der Funkleiste (ohne Protokolländerung, im Branch seit 2026-12-25).
+- A1 (siehe oben).
