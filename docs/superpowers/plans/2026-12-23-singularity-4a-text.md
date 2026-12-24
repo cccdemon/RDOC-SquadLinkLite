@@ -165,3 +165,12 @@ Built without a plan file of its own; what exists and what does not:
 - Open with KLIPY, for the user: the key is in testing mode (100 requests per hour until production access is requested in the partner panel); KLIPY asks not to filter results, and this client drops everything that is not a plain GIF item (ads are never rendered); no `customer_id` is sent.
 - [x] Checks: protocol 57, server 326 + 4, client 282 + 30, src-tauri 125, vitest 321, clippy clean in both roots.
 - Not seen by anyone: any of this UI. The GIF picker has never talked to KLIPY from the app (only the logic is tested, against the shape of one real answer). Not rolled out: LXC 115 runs protocol 5.
+
+## Rollout 2026-12-24: protocol 8 on LXC 115
+
+On the user's word ("bitte 115 deployen - wir sind in der entwicklung, 115 so oft deployen wie nötig!"), 10:02 UTC: LXC 115 runs `subraum-singularity:text-ff3778b` (also `latest`), built on LXC 103 from `git archive ff3778b` with `server/singularity/Dockerfile`. Volume saved before the switch to `/root/backups/singularity-data-20261224-100216.tgz` (an earlier one of the same day, `…-100042.tgz`, and the old `.env` as `/root/backups/env.20261224-100042`); the previous image is tagged `before-4bc-20261224-100042` (= `text-ad7b1c7`). `GIF_API_KEY` was added to `/opt/singularity/.env`; `LINK_PREVIEW` is at its default (on), so the server now fetches linked pages. Schema 8 is one-way.
+
+Checked: same server id `ee4f2d30…`, `healthz` 200 through Caddy, a headless test member logged in with protocol 8 (4 members, 3 categories, 12 channels) and a search returned messages. Not checked: writing, files, link previews and the GIF key on that server, voice after the switch, and the app's UI. Nothing was written into the user's channels.
+
+The app version is 0.5.0 since `f05d59d`; the matching build is `test-build/0.5.0-text-f05d59d`. Builds of protocol 5 and older no longer connect to LXC 115.
+
