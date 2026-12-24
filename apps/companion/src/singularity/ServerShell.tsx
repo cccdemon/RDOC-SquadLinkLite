@@ -25,6 +25,7 @@ import {
   funkEndsTransmit,
   funkTalkKeys,
   isCommander,
+  isServerMuted,
   nextTrustRev,
   readE2eOnly,
   loadConfirmed,
@@ -688,6 +689,7 @@ export function ServerShell(props: {
           audio={audio}
           lists={lists}
           commander={amCommander}
+          serverMuted={!!(funkSnapshot && meId && isServerMuted(funkSnapshot, meId))}
           nameOf={nameOf}
           onEditList={editList}
           onEditCommandKey={() => setEditingCmdKey(true)}

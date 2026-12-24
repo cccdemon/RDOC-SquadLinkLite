@@ -111,6 +111,7 @@ const member = (user_id: string, roles: string[], online: boolean): Member => ({
   kem_pub: "a2Vt",
   online,
   roles,
+  server_muted: false,
 });
 const snap = (): Snapshot => ({
   server_id: "sid",
@@ -503,7 +504,7 @@ describe("inviteLink", () => {
 
 // ------------------------------------------------------------------- funk
 
-const vs = (user_id: string, channel_id: string) => ({ user_id, channel_id, muted: false, deafened: false, commander: false });
+const vs = (user_id: string, channel_id: string) => ({ user_id, channel_id, muted: false, deafened: false, commander: false, server_muted: false });
 const nameOf = (id: string) => (id === "a" ? "Anna" : id === "b" ? "Bert" : id);
 
 describe("voice state in the snapshot", () => {
@@ -724,6 +725,7 @@ describe("funk view helpers", () => {
     expect(occupantTags({ ...vs("a", "h1"), muted: true }, false)).toEqual(["Mikro aus"]);
     expect(occupantTags({ ...vs("a", "h1"), muted: true, deafened: true }, true)).toEqual(["Mikro aus", "Ton aus", "Schlüssel fehlt"]);
     expect(occupantTags(vs("a", "h1"), true)).toEqual(["Schlüssel fehlt"]);
+    expect(occupantTags({ ...vs("a", "h1"), server_muted: true, muted: true }, false)).toEqual(["vom Moderator stumm", "Mikro aus"]);
   });
   it("meshConnectErrorText explains funk-active and passes everything else through", () => {
     expect(meshConnectErrorText("funk-active")).toBe("Du bist noch in einem Funk-Kanal auf einem Server.");

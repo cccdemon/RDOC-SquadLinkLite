@@ -15,6 +15,7 @@ import {
   TRUST_FAILED_TEXT,
   WHISPER_FOOTER,
   WHISPER_LISTS_MAX,
+  SERVER_MUTED_TEXT,
   clampPeerVol,
   commanderLostText,
   funkStatusLabel,
@@ -103,6 +104,8 @@ export function FunkBar(props: {
   lists: WhisperList[];
   /** The channel list shows me as commander: the circle button exists. */
   commander: boolean;
+  /** A moderator muted me: the server drops what I send. */
+  serverMuted: boolean;
   nameOf(userId: string): string;
   /** Opens the list editor; null = a new list. */
   onEditList(slot: number | null): void;
@@ -231,6 +234,11 @@ export function FunkBar(props: {
           {whisperLine(props.nameOf(w.userId), w.kind, w.keyMissing && !w.active)}
         </div>
       ))}
+      {props.serverMuted && (
+        <div className="sg-notice warn" role="alert">
+          {SERVER_MUTED_TEXT}
+        </div>
+      )}
       {funk.commanderLost && (
         <div className="sg-notice sg-notice-row warn" role="alert">
           <span>{commanderLostText(funk.commanderLost)}</span>

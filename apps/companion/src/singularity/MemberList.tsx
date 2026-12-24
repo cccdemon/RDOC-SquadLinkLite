@@ -8,10 +8,10 @@
 import { useEffect, useRef, useState } from "react";
 import { TRUST_BADGE, blockItem, fingerprintOf, trustItem, trustOf, type ClientMsg, type Confirmed, type Member, type ServerMsg, type Snapshot } from "../lib/singularity";
 import { memberActions, topRole } from "../lib/moderation";
-import { Menu, type MenuItem } from "./common";
-import { MemberRolesDialog, MoveDialog, RemoveDialog } from "./Moderation";
+import { ErrorLine, Menu, asCode, useAlive, type MenuItem } from "./common";
+import { MemberRolesDialog, MoveDialog, RemoveDialog, TransferOwnerDialog } from "./Moderation";
 
-type ModAction = { kind: "roles" | "kick" | "ban" | "move"; userId: string };
+type ModAction = { kind: "roles" | "kick" | "ban" | "move" | "owner"; userId: string };
 
 const NO_FP = "—";
 
@@ -70,6 +70,8 @@ export function MemberList({
   request?: (msg: ClientMsg) => Promise<ServerMsg>;
 }) {
   const [mod, setMod] = useState<ModAction | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const alive = useAlive();
   const fps = useFingerprints(snapshot.members);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[]; label: string } | null>(null);
   const blocks = snapshot.whisper_blocks;
@@ -88,6 +90,7 @@ export function MemberList({
       <div className="hsec">
         Mitglieder <span className="sg-dim">{online} online · {members.length} gesamt</span>
       </div>
+      <ErrorLine code={err} />
       {members.map((m) => (
         <div
           key={m.user_id}
@@ -104,10 +107,22 @@ export function MemberList({
             if (request) {
               const can = memberActions(snapshot, me, m.user_id);
               const ask = (kind: ModAction["kind"]) => () => setMod({ kind, userId: m.user_id });
+              if (can.mute) {
+                items.push({
+                  label: can.muted ? "Stummschaltung aufheben" : "Stummschalten (für alle, bis es aufgehoben wird)",
+                  onSelect: () => {
+                    setErr(null);
+                    request({ t: "voice_server_mute", user_id: m.user_id, on: !can.muted }).catch((e) => {
+                      if (alive.current) setErr(asCode(e));
+                    });
+                  },
+                });
+              }
               if (can.move) items.push({ label: "In anderen Funkkanal verschieben", onSelect: ask("move") });
               if (can.roles) items.push({ label: "Rollen ändern", onSelect: ask("roles") });
               if (can.kick) items.push({ label: "Entfernen (Kick)", danger: true, onSelect: ask("kick") });
               if (can.ban) items.push({ label: "Bannen", danger: true, onSelect: ask("ban") });
+              if (can.transferOwner) items.push({ label: "Besitz übertragen", danger: true, onSelect: ask("owner") });
             }
             if (items.length === 0) return;
             e.preventDefault();
@@ -132,6 +147,11 @@ export function MemberList({
               </span>
             ) : null;
           })()}
+          {m.server_muted && (
+            <span className="badge sg-changed" title="Von einem Moderator stummgeschaltet: Der Server verwirft alles, was dieses Mitglied sendet.">
+              STUMM (MODERATOR)
+            </span>
+          )}
           {blocks.includes(m.user_id) && <span className="badge sg-vc">FLÜSTERN BLOCKIERT</span>}
           {(() => {
             const fp = fps.get(keyOf(m)) || null;
@@ -154,6 +174,8 @@ export function MemberList({
             return <MemberRolesDialog snapshot={snapshot} me={me} target={target} request={request} onClose={close} />;
           case "move":
             return <MoveDialog snapshot={snapshot} target={target} request={request} onClose={close} />;
+          case "owner":
+            return <TransferOwnerDialog target={target} fingerprint={fp !== NO_FP ? fp : null} request={request} onClose={close} />;
           case "kick":
           case "ban":
             return <RemoveDialog target={target} fingerprint={fp !== NO_FP ? fp : null} ban={mod.kind === "ban"} request={request} onClose={close} />;

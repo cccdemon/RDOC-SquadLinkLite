@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PERM, applyDelta, type Member, type Role, type Snapshot } from "./singularity";
-import { passwordProblem } from "./moderation";
+import { banAddressText, passwordProblem } from "./moderation";
 import { PERM_LIST, assignableRoles, auditText, cleanReason, editableRoles, mayShapeRole, memberActions, moveTargets, rankOf, rolesToSet, topRole } from "./moderation";
 
 const ALL = 2 ** 20 - 1;
@@ -15,7 +15,7 @@ const roles: Role[] = [
 ];
 
 function member(id: string, ...r: string[]): Member {
-  return { user_id: id, name: id, sign_pub: "", kem_pub: "", online: true, roles: ["member", ...r] };
+  return { user_id: id, name: id, sign_pub: "", kem_pub: "", online: true, roles: ["member", ...r], server_muted: false };
 }
 
 function snap(): Snapshot {
@@ -31,7 +31,7 @@ function snap(): Snapshot {
     ],
     roles,
     members: [member("o", "owner"), member("a", "admin"), member("m1", "moderator"), member("m2", "moderator"), member("u"), member("rl", "r1")],
-    voice: [{ user_id: "u", channel_id: "v1", muted: false, deafened: false, commander: false }],
+    voice: [{ user_id: "u", channel_id: "v1", muted: false, deafened: false, commander: false, server_muted: false }],
     whisper_blocks: [],
     text_heads: [],
     gif_key: null,
@@ -50,7 +50,7 @@ describe("moderation", () => {
 
   it("offers nothing against oneself, equals and superiors", () => {
     const s = snap();
-    const none = { roles: false, kick: false, ban: false, move: false };
+    const none = { roles: false, kick: false, ban: false, move: false, mute: false, muted: false, transferOwner: false };
     expect(memberActions(s, "m1", "m1")).toEqual(none);
     expect(memberActions(s, "m1", "m2")).toEqual(none);
     expect(memberActions(s, "m1", "a")).toEqual(none);
@@ -61,12 +61,55 @@ describe("moderation", () => {
   it("offers what the rights allow", () => {
     const s = snap();
     // A moderator kicks, bans and moves, but manages no roles.
-    expect(memberActions(s, "m1", "u")).toEqual({ roles: false, kick: true, ban: true, move: true });
+    expect(memberActions(s, "m1", "u")).toEqual({ roles: false, kick: true, ban: true, move: true, mute: true, muted: false, transferOwner: false });
     // Moving needs the member to be in voice.
     expect(memberActions(s, "m1", "rl").move).toBe(false);
-    expect(memberActions(s, "a", "m1")).toEqual({ roles: true, kick: true, ban: true, move: false });
+    expect(memberActions(s, "a", "m1")).toEqual({ roles: true, kick: true, ban: true, move: false, mute: true, muted: false, transferOwner: false });
     // The role holder with only "move" moves and nothing else.
-    expect(memberActions(s, "rl", "u")).toEqual({ roles: false, kick: false, ban: false, move: true });
+    expect(memberActions(s, "rl", "u")).toEqual({ roles: false, kick: false, ban: false, move: true, mute: false, muted: false, transferOwner: false });
+  });
+
+  it("offers the mute to who holds the right, and the unmute for a muted member", () => {
+    const s = snap();
+    // Not in voice: the mute is offered all the same, it waits for the member.
+    expect(memberActions(s, "m1", "rl").mute).toBe(true);
+    expect(memberActions(s, "rl", "u").mute).toBe(false);
+    expect(memberActions(s, "m1", "m2").mute).toBe(false);
+    expect(memberActions(s, "m1", "m1").mute).toBe(false);
+    // Muted, known from the member list alone (the member is not in voice) ...
+    s.members = s.members.map((m) => (m.user_id === "rl" ? { ...m, server_muted: true } : m));
+    expect(memberActions(s, "m1", "rl")).toMatchObject({ mute: true, muted: true });
+    // ... or from the channel list.
+    s.voice = [{ ...s.voice[0], server_muted: true }];
+    expect(memberActions(s, "m1", "u")).toMatchObject({ mute: true, muted: true });
+    // Who may not lift it still sees that it is there, but is offered nothing.
+    expect(memberActions(s, "rl", "u")).toMatchObject({ mute: false, muted: true });
+  });
+
+  it("offers the owner transfer to an owner only, and never to itself", () => {
+    const s = snap();
+    for (const target of ["a", "m1", "u", "rl"]) expect(memberActions(s, "o", target).transferOwner).toBe(true);
+    expect(memberActions(s, "o", "o").transferOwner).toBe(false);
+    expect(memberActions(s, "a", "u").transferOwner).toBe(false);
+    expect(memberActions(s, "m1", "u").transferOwner).toBe(false);
+    // A second owner is of my rank: nothing is offered against it.
+    s.members = [...s.members, member("o2", "owner")];
+    expect(memberActions(s, "o", "o2").transferOwner).toBe(false);
+  });
+
+  it("says what a ban blocks beside the key", () => {
+    const ban = { id: "b", name: "n", fingerprint: "f", by_name: "o", at: 1, reason: "" };
+    expect(banAddressText({ ...ban, address: null })).toBeNull();
+    expect(banAddressText({ ...ban, address: "203.0.113.7" })).toBe("sperrt auch die Adresse 203.0.113.7");
+    expect(banAddressText({ ...ban, address: "2001:db8:1:2::/64" })).toBe("sperrt auch das Netz 2001:db8:1:2::/64");
+  });
+
+  it("words the new log lines", () => {
+    const e = { id: 1, at: 1, actor_name: "o", target: "B", detail: "" };
+    expect(auditText({ ...e, action: "voice-mute" })).toBe("hat B stummgeschaltet");
+    expect(auditText({ ...e, action: "voice-unmute" })).toBe("hat die Stummschaltung von B aufgehoben");
+    expect(auditText({ ...e, action: "owner-transfer" })).toBe("hat den Besitz des Servers an B übertragen");
+    expect(auditText({ ...e, action: "ban-address", detail: "Spam" })).toBe("hat B gebannt und dessen Adresse gesperrt (Spam)");
   });
 
   it("lists the roles below me, never owner or member", () => {

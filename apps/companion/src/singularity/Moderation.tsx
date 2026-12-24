@@ -6,8 +6,12 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { permsOf, type AuditEntry, type Ban, type ClientMsg, type Member, type Role, type ServerMsg, type Snapshot } from "../lib/singularity";
 import {
+  BAN_ADDRESS_HINT,
+  BAN_ADDRESS_LABEL,
   PERM_LIST,
   RANK_MAX,
+  TRANSFER_OWNER_TEXT,
+  banAddressText,
   REASON_MAX,
   assignableRoles,
   auditText,
@@ -97,6 +101,7 @@ export function MemberRolesDialog(props: { snapshot: Snapshot; me: string; targe
 export function RemoveDialog(props: { target: Member; fingerprint: string | null; ban: boolean; request: Request; onClose(): void }) {
   const { target, ban, request } = props;
   const [reason, setReason] = useState("");
+  const [withAddress, setWithAddress] = useState(false);
   const [local, setLocal] = useState<string | null>(null);
   const cmd = useCommand(props.onClose);
   const submit = (e: FormEvent) => {
@@ -107,7 +112,7 @@ export function RemoveDialog(props: { target: Member; fingerprint: string | null
       return;
     }
     setLocal(null);
-    void cmd.run(() => request({ t: ban ? "ban" : "kick", user_id: target.user_id, reason: r }));
+    void cmd.run(() => request(ban ? { t: "ban", user_id: target.user_id, reason: r, ip: withAddress } : { t: "kick", user_id: target.user_id, reason: r }));
   };
   return (
     <Modal label={ban ? "Bannen" : "Entfernen"} onClose={props.onClose}>
@@ -127,10 +132,54 @@ export function RemoveDialog(props: { target: Member; fingerprint: string | null
         )}
         <label htmlFor="sg-mod-reason">Grund (optional, steht im Protokoll)</label>
         <input id="sg-mod-reason" autoComplete="off" maxLength={REASON_MAX} value={reason} onChange={(e) => setReason(e.target.value)} autoFocus />
+        {ban && (
+          <>
+            <label className="sg-check">
+              <input type="checkbox" checked={withAddress} onChange={(e) => setWithAddress(e.target.checked)} />
+              {BAN_ADDRESS_LABEL}
+            </label>
+            {withAddress && <div className="sg-dim">{target.online ? BAN_ADDRESS_HINT : `Das Mitglied ist gerade nicht verbunden. ${BAN_ADDRESS_HINT}`}</div>}
+          </>
+        )}
         {local && <div className="sg-notice warn">{local}</div>}
         <ErrorLine code={cmd.err} />
         <button className="btn sg-danger sg-wide" type="submit" disabled={cmd.working}>
           {ban ? "Bannen" : "Entfernen"}
+        </button>
+      </form>
+    </Modal>
+  );
+}
+
+/** Hands the owner role to `target`, after a plain warning. */
+export function TransferOwnerDialog(props: { target: Member; fingerprint: string | null; request: Request; onClose(): void }) {
+  const { target, request } = props;
+  const [sure, setSure] = useState(false);
+  const cmd = useCommand(props.onClose);
+  return (
+    <Modal label="Besitz übertragen" onClose={props.onClose}>
+      <h4>
+        Besitz an <bdi>{target.name}</bdi> übertragen
+      </h4>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (sure) void cmd.run(() => request({ t: "transfer_owner", user_id: target.user_id }));
+        }}
+      >
+        <div className="sg-notice warn">{TRANSFER_OWNER_TEXT}</div>
+        {props.fingerprint && (
+          <div className="sg-dim">
+            Der Name allein sagt nicht, wer das ist. Fingerprint: <span className="mono">{props.fingerprint}</span>
+          </div>
+        )}
+        <label className="sg-check">
+          <input type="checkbox" checked={sure} onChange={(e) => setSure(e.target.checked)} />
+          Ich habe verstanden, dass ich das nicht selbst rückgängig machen kann.
+        </label>
+        <ErrorLine code={cmd.err} />
+        <button className="btn sg-danger sg-wide" type="submit" disabled={!sure || cmd.working}>
+          Besitz übertragen
         </button>
       </form>
     </Modal>
@@ -417,7 +466,10 @@ export function BansDialog(props: { request: Request; onClose(): void }) {
   return (
     <Modal label="Bannliste" onClose={props.onClose}>
       <h4>Bannliste</h4>
-      <div className="sg-dim">Gesperrt ist der Schlüssel, nicht der Name. Wer den Bann aufhebt, lässt die Person mit einer Einladung wieder herein.</div>
+      <div className="sg-dim">
+        Gesperrt ist der Schlüssel, nicht der Name, und bei manchen Einträgen zusätzlich eine Adresse. Wer den Bann aufhebt, hebt beides auf und lässt die
+        Person mit einer Einladung wieder herein.
+      </div>
       <ErrorLine code={list.err} />
       <ErrorLine code={err} />
       {list.data === null && !list.err && <div className="sg-dim">Lade …</div>}
@@ -438,6 +490,7 @@ export function BansDialog(props: { request: Request; onClose(): void }) {
                   </>
                 )}
               </span>
+              {banAddressText(b) && <span className="sg-dim mono">{banAddressText(b)}</span>}
             </div>
             <button type="button" className="btn alt sm" disabled={lifting !== null} onClick={() => void lift(b.id)}>
               Aufheben

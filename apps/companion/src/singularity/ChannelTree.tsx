@@ -15,6 +15,7 @@
 import { memberActions, moveTargets } from "../lib/moderation";
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
+  SERVER_MUTED_TAG,
   UNLISTED_TAG,
   blockItem,
   channelOccupants,
@@ -572,7 +573,7 @@ export function ChannelTree(props: {
                           )}
                           {blocked && <span className="sg-occtag">Flüstern blockiert</span>}
                           {occupantTags(state, keyMissing, unlisted).map((tag) => (
-                            <span key={tag} className={`sg-occtag${tag === "Schlüssel fehlt" || tag === UNLISTED_TAG ? " bad" : ""}`}>
+                            <span key={tag} className={`sg-occtag${tag === "Schlüssel fehlt" || tag === UNLISTED_TAG || tag === SERVER_MUTED_TAG ? " bad" : ""}`}>
                               {tag}
                             </span>
                           ))}

@@ -2,7 +2,7 @@
 // (store.rs, by right and rank inside the transaction); this only keeps the
 // UI from offering what the server would refuse.
 
-import { PERM, permsOf, type AuditEntry, type Member, type Role, type Snapshot } from "./singularity";
+import { PERM, isServerMuted, permsOf, type AuditEntry, type Ban, type Member, type Role, type Snapshot } from "./singularity";
 
 export const RANK_OWNER = 1000;
 /** The highest rank a role other than the owner role can have. */
@@ -29,15 +29,26 @@ export interface MemberActions {
   ban: boolean;
   /** Only while the member stands in a voice channel. */
   move: boolean;
+  /** Mute the member on the server, or lift that (`muted` says which). */
+  mute: boolean;
+  /** A moderator muted the member: the entry offered is the unmute. */
+  muted: boolean;
+  /** Hand my owner role to the member. Only an owner is offered this. */
+  transferOwner: boolean;
 }
 
 /** What I may do to `target`: nothing to myself and nothing to anyone of my
  *  rank or above. */
 export function memberActions(s: Snapshot, me: string, target: string): MemberActions {
-  const none = { roles: false, kick: false, ban: false, move: false };
+  const muted = isServerMuted(s, target);
+  const none = { roles: false, kick: false, ban: false, move: false, mute: false, muted, transferOwner: false };
   if (me === target || rankOf(s, me) <= rankOf(s, target)) return none;
   const p = permsOf(s, me);
   return {
+    mute: (p & PERM.MUTE_MEMBERS) !== 0,
+    muted,
+    // Below my rank, so not an owner itself.
+    transferOwner: s.members.some((m) => m.user_id === me && m.roles.includes("owner")),
     roles: (p & PERM.MANAGE_ROLES) !== 0 && assignableRoles(s, me).length > 0,
     kick: (p & PERM.KICK_MEMBERS) !== 0,
     ban: (p & PERM.BAN_MEMBERS) !== 0,
@@ -100,6 +111,18 @@ export function cleanReason(raw: string): string | null {
   return t;
 }
 
+/** What the ban list says about the address of a ban; null without one. */
+export function banAddressText(b: Ban): string | null {
+  if (!b.address) return null;
+  return b.address.includes("/") ? `sperrt auch das Netz ${b.address}` : `sperrt auch die Adresse ${b.address}`;
+}
+
+export const BAN_ADDRESS_LABEL = "Auch die Adresse sperren, von der das Mitglied gerade verbunden ist";
+export const BAN_ADDRESS_HINT =
+  "Von dieser Adresse (bei IPv6: dem ganzen /64-Netz) kann sich dann niemand mehr anmelden oder beitreten, auch andere Mitglieder im selben Haushalt oder Netz nicht. Ist das Mitglied gerade nicht verbunden, gibt es keine Adresse und es wird nur der Schlüssel gesperrt. Der Server selbst und sein Proxy werden nie gesperrt.";
+export const TRANSFER_OWNER_TEXT =
+  "Dieses Mitglied wird Besitzer des Servers. Du verlierst die Besitzer-Rolle und wirst Admin. Du kannst das nicht selbst rückgängig machen: Nur der neue Besitzer kann den Besitz zurückgeben.";
+
 export const PASSWORD_MIN = 4;
 export const PASSWORD_MAX = 128;
 
@@ -147,6 +170,10 @@ export const PERM_LIST: PermInfo[] = [
 const ACTIONS: Record<string, (e: AuditEntry) => string> = {
   kick: (e) => `hat ${e.target} entfernt${e.detail ? ` (${e.detail})` : ""}`,
   ban: (e) => `hat ${e.target} gebannt${e.detail ? ` (${e.detail})` : ""}`,
+  "ban-address": (e) => `hat ${e.target} gebannt und dessen Adresse gesperrt${e.detail ? ` (${e.detail})` : ""}`,
+  "voice-mute": (e) => `hat ${e.target} stummgeschaltet`,
+  "voice-unmute": (e) => `hat die Stummschaltung von ${e.target} aufgehoben`,
+  "owner-transfer": (e) => `hat den Besitz des Servers an ${e.target} übertragen`,
   unban: (e) => `hat den Bann von ${e.target} aufgehoben`,
   "role-create": (e) => `hat die Rolle ${e.target} angelegt`,
   "role-update": (e) => `hat die Rolle ${e.target} geändert`,

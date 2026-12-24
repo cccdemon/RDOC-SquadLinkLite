@@ -34,6 +34,8 @@ export interface VoiceStateInfo {
   deafened: boolean;
   /** Commander of its channel (at most one per channel). */
   commander: boolean;
+  /** Muted by a moderator: the server drops everything this member sends. */
+  server_muted: boolean;
 }
 
 /** How a whisper reaches its recipient: only the person is listed, its
@@ -102,6 +104,9 @@ export interface Ban {
   by_name: string;
   at: number;
   reason: string;
+  /** The address this ban blocks as well (an IPv4 address or the /64 of
+   *  an IPv6 address); null: the key only. */
+  address: string | null;
 }
 
 /** One line of the moderation log; names are those of the moment. */
@@ -122,6 +127,8 @@ export interface Member {
   kem_pub: string;
   online: boolean;
   roles: string[];
+  /** Muted by a moderator, in voice or not, until a moderator lifts it. */
+  server_muted: boolean;
 }
 
 export interface Invite {
@@ -228,7 +235,9 @@ export type ClientMsg =
   | { t: "delete_role"; id: string }
   | { t: "set_member_roles"; user_id: string; roles: string[] }
   | { t: "kick"; user_id: string; reason: string }
-  | { t: "ban"; user_id: string; reason: string }
+  | { t: "ban"; user_id: string; reason: string; ip: boolean }
+  | { t: "voice_server_mute"; user_id: string; on: boolean }
+  | { t: "transfer_owner"; user_id: string }
   | { t: "unban"; id: string }
   | { t: "list_bans" }
   | { t: "list_audit" }
@@ -1516,12 +1525,24 @@ export function encryptionItem(perms: number, ch: Channel): { label: string; on:
 /** Tag of a key recipient the server does not list in my channel. */
 export const UNLISTED_TAG = "nicht in der Kanalliste";
 
+/** The mark of a member a moderator muted, in the channel tree. */
+export const SERVER_MUTED_TAG = "vom Moderator stumm";
+/** The line in the Funk bar of a member a moderator muted. */
+export const SERVER_MUTED_TEXT = "Du wurdest von einem Moderator stummgeschaltet. Niemand hört dich, bis ein Moderator das aufhebt.";
+
+/** Whether a moderator muted `userId` (the member list knows it also for
+ *  someone who is not in voice). */
+export function isServerMuted(s: Snapshot, userId: string): boolean {
+  return s.members.some((m) => m.user_id === userId && m.server_muted) || s.voice.some((v) => v.user_id === userId && v.server_muted);
+}
+
 /** State words after an occupant's name (the speaking mark is separate).
  *  `state` is null for someone only my client has in the channel;
  *  `unlisted` = the server does not list them in my channel (`unlistedPeers`),
  *  shown at once: only the bar notice waits for the grace (`longHidden`). */
 export function occupantTags(state: VoiceStateInfo | null, keyMissing: boolean, unlisted = false): string[] {
   const out: string[] = [];
+  if (state?.server_muted) out.push(SERVER_MUTED_TAG);
   if (state?.muted) out.push("Mikro aus");
   if (state?.deafened) out.push("Ton aus");
   if (keyMissing) out.push("Schlüssel fehlt");
