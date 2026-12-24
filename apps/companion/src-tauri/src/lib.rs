@@ -1814,6 +1814,7 @@ pub fn run() {
             singularity::sg_text_search,
             singularity::sg_gif_send,
             singularity::sg_file_pick,
+            singularity::sg_file_take,
             singularity::sg_file_forget,
             singularity::sg_file_upload,
             singularity::sg_file_image,

@@ -61,10 +61,12 @@ pub struct Sg {
     init: watch::Receiver<Init>,
     import_path: Mutex<Option<PathBuf>>,
     kdf: Arc<Flight>,
-    /// Files the user chose in `sg_file_pick`, by a random handle. The
-    /// paths never leave Rust: the webview can only name a handle, so it
-    /// cannot make the shell read a file the user did not pick.
-    picked: Mutex<std::collections::HashMap<String, PathBuf>>,
+    /// Files for the next messages, by a random handle: what the user
+    /// chose in `sg_file_pick` (the paths never leave Rust: the webview
+    /// can only name a handle, so it cannot make the shell read a file the
+    /// user did not pick) and what was dropped or pasted into the webview
+    /// (`sg_file_take`, held in memory).
+    picked: Mutex<Picks>,
 }
 
 impl Sg {
@@ -129,7 +131,7 @@ fn build_manager(dir: PathBuf, keystore: Arc<dyn Keystore>, sink: Sink) -> Resul
 #[cfg_attr(mobile, allow(dead_code))]
 pub fn install(app: &AppHandle) {
     let (tx, rx) = watch::channel(Init::Pending);
-    app.manage(Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()), picked: Mutex::new(std::collections::HashMap::new()) });
+    app.manage(Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()), picked: Mutex::new(Picks::new()) });
     let app = app.clone();
     // Voice events also feed the Funk teardown task (funk.rs, "Session
     // lifecycle"). The sink runs under the Manager's voice lock, so it only
@@ -1003,6 +1005,113 @@ pub struct PickedFile {
 /// Files picked and not yet uploaded that the shell remembers at most.
 const MAX_PICKED: usize = 64;
 
+/// A file waiting for its upload.
+enum Picked {
+    /// Chosen in the file dialog: read when it is uploaded.
+    Path(PathBuf),
+    /// Dropped or pasted into the webview, which never learns a path: the
+    /// cleaned name and the content.
+    Taken { name: String, bytes: Arc<Vec<u8>> },
+}
+
+type Picks = std::collections::HashMap<String, Picked>;
+
+/// The largest file `sg_file_take` accepts. Far below the client core's
+/// `MAX_TRANSFER_BYTES` (512 MB) on purpose: such a file exists in the
+/// webview, in the IPC request and here at the same time, and where the
+/// IPC falls back to JSON every byte becomes a number. The file dialog has
+/// no such cost and stays the way for anything larger. The webview checks
+/// the same number first (`TAKE_MAX_BYTES` in `sgtext.ts`).
+const MAX_TAKEN_BYTES: u64 = 64 * 1024 * 1024;
+/// All taken files that wait for their upload, together.
+const MAX_TAKEN_HELD: u64 = 256 * 1024 * 1024;
+// The ceiling never exceeds what the client core transfers.
+const _: () = assert!(MAX_TAKEN_BYTES <= singularity_client::files::MAX_TRANSFER_BYTES);
+/// Request header of `sg_file_take` with the percent-encoded file name.
+const TAKE_NAME_HEADER: &str = "sg-file-name";
+/// Longest value of that header (120 characters of four bytes, encoded,
+/// would be 1440).
+const MAX_TAKE_NAME_HEADER: usize = 2048;
+
+/// Decodes `%XX` escapes into UTF-8 text. `None` for a broken escape or
+/// bytes that are no UTF-8.
+fn percent_decode(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The name of a taken file from its header: decoded and cleaned like
+/// every file name (last path component, no control characters, bounded).
+/// `None` without a usable name.
+fn taken_name(header: Option<&str>) -> Option<String> {
+    let raw = header?;
+    if raw.len() > MAX_TAKE_NAME_HEADER {
+        return None;
+    }
+    singularity_protocol::clean_file_name(&percent_decode(raw)?)
+}
+
+/// Whether a taken file of `len` bytes is accepted while `held` bytes of
+/// earlier ones still wait: `"file-empty"`, or `"take-limit"`.
+fn taken_size_ok(len: u64, held: u64) -> Result<(), &'static str> {
+    if len == 0 {
+        return Err("file-empty");
+    }
+    if len > MAX_TAKEN_BYTES || held.saturating_add(len) > MAX_TAKEN_HELD {
+        return Err("take-limit");
+    }
+    Ok(())
+}
+
+/// The content of an `sg_file_take` request: the raw body, or, where the
+/// webview had to fall back to the JSON channel, an array of byte values.
+/// The length is checked before anything is copied.
+fn taken_bytes(body: &tauri::ipc::InvokeBody) -> Result<Vec<u8>, &'static str> {
+    match body {
+        tauri::ipc::InvokeBody::Raw(b) => {
+            taken_size_ok(b.len() as u64, 0)?;
+            Ok(b.clone())
+        }
+        tauri::ipc::InvokeBody::Json(serde_json::Value::Array(xs)) => {
+            taken_size_ok(xs.len() as u64, 0)?;
+            xs.iter().map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("invalid")).collect()
+        }
+        _ => Err("invalid"),
+    }
+}
+
+/// Bytes of taken files that wait in `picks`.
+fn taken_held(picks: &Picks) -> u64 {
+    picks.values().map(|p| if let Picked::Taken { bytes, .. } = p { bytes.len() as u64 } else { 0 }).sum()
+}
+
+/// Remembers a taken file under `handle`, within the same bounds as picked
+/// ones plus the memory budget.
+fn store_taken(picks: &mut Picks, handle: String, name: String, bytes: Vec<u8>) -> Result<PickedFile, &'static str> {
+    if picks.len() >= MAX_PICKED {
+        picks.clear();
+    }
+    let size = bytes.len() as u64;
+    taken_size_ok(size, taken_held(picks))?;
+    picks.insert(handle.clone(), Picked::Taken { name: name.clone(), bytes: Arc::new(bytes) });
+    Ok(PickedFile { handle, name, size })
+}
+
 #[cfg(desktop)]
 fn pick_files(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
     let picked = app.dialog().file().set_title("subraum").blocking_pick_files().unwrap_or_default();
@@ -1046,12 +1155,30 @@ pub async fn sg_file_pick(app: AppHandle) -> Result<Vec<PickedFile>, String> {
         }
         let handle = singularity_client::manager::Manager::new_text_nonce();
         out.push(PickedFile { handle: handle.clone(), name: file_name_of(&path), size: meta.len() });
-        picked.insert(handle, path);
+        picked.insert(handle, Picked::Path(path));
     }
     Ok(out)
 }
 
-/// Forgets a picked file (the user removed it from the message).
+/// Takes a file the user dropped onto or pasted into the webview, which
+/// has its content but no path: the request body is the content (raw, not
+/// JSON), the header `sg-file-name` its percent-encoded name. Returns the
+/// same `{ handle, name, size }` as `sg_file_pick`, with the cleaned name;
+/// the content waits in memory until `sg_file_upload` or `sg_file_forget`.
+/// `"invalid"` without a usable name or content, `"file-empty"`,
+/// `"take-limit"` beyond 64 MB (or 256 MB waiting in all).
+#[tauri::command]
+pub async fn sg_file_take(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<PickedFile, String> {
+    let sg = state(&app)?;
+    let name = taken_name(request.headers().get(TAKE_NAME_HEADER).and_then(|v| v.to_str().ok())).ok_or("invalid")?;
+    let bytes = taken_bytes(request.body())?;
+    mgr(&app).await?;
+    let handle = singularity_client::manager::Manager::new_text_nonce();
+    let mut picked = sg.picked.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(store_taken(&mut picked, handle, name, bytes)?)
+}
+
+/// Forgets a picked or taken file (the user removed it from the message).
 #[tauri::command]
 pub fn sg_file_forget(app: AppHandle, handle: String) -> Result<(), String> {
     state(&app)?.picked.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
@@ -1071,18 +1198,33 @@ pub async fn sg_file_upload(app: AppHandle, server_id: String, channel_id: Strin
     }
     // The handle is forgotten only once the upload succeeded, so a failed
     // one can be tried again without picking the file a second time.
-    let Some(path) = sg.picked.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned() else { return Err("invalid".into()) };
+    enum Source {
+        Path(PathBuf),
+        Taken(String, Arc<Vec<u8>>),
+    }
+    let source = match sg.picked.lock().unwrap_or_else(|e| e.into_inner()).get(&handle) {
+        Some(Picked::Path(p)) => Source::Path(p.clone()),
+        Some(Picked::Taken { name, bytes }) => Source::Taken(name.clone(), bytes.clone()),
+        None => return Err("invalid".into()),
+    };
     let m = mgr(&app).await?;
-    let name = file_name_of(&path);
-    let bytes = tauri::async_runtime::spawn_blocking(move || {
-        let size = std::fs::metadata(&path).map_err(|_| "file-read".to_string())?.len();
-        if size == 0 || size > singularity_client::files::MAX_TRANSFER_BYTES {
-            return Err("limit".to_string());
+    let (name, bytes) = match source {
+        Source::Path(path) => {
+            let name = file_name_of(&path);
+            let bytes = tauri::async_runtime::spawn_blocking(move || {
+                let size = std::fs::metadata(&path).map_err(|_| "file-read".to_string())?.len();
+                if size == 0 || size > singularity_client::files::MAX_TRANSFER_BYTES {
+                    return Err("limit".to_string());
+                }
+                std::fs::read(&path).map_err(|_| "file-read".to_string())
+            })
+            .await
+            .map_err(|e| format!("error:{e}"))??;
+            (name, bytes)
         }
-        std::fs::read(&path).map_err(|_| "file-read".to_string())
-    })
-    .await
-    .map_err(|e| format!("error:{e}"))??;
+        // The upload consumes its bytes; the copy here stays for a retry.
+        Source::Taken(name, bytes) => (name, bytes.as_ref().clone()),
+    };
     let id = m.file_upload(&server_id, &channel_id, &name, bytes).await.map_err(|e| match e {
         SgError::Other(_) => "transfer".to_string(),
         e => err_string(&e),
@@ -1550,6 +1692,70 @@ mod tests {
     }
 
     #[test]
+    fn taken_file_names_are_decoded_and_cleaned() {
+        assert_eq!(percent_decode("Einf%C3%BCgung%201.png").as_deref(), Some("Einfügung 1.png"));
+        assert_eq!(percent_decode("plain.txt").as_deref(), Some("plain.txt"));
+        assert_eq!(percent_decode("").as_deref(), Some(""));
+        for bad in ["%", "%4", "a%zz", "%+1x", "%C3", "%FF%FE", "x%"] {
+            assert_eq!(percent_decode(bad), None, "{bad:?}");
+        }
+        assert_eq!(taken_name(Some("Einf%C3%BCgung-2026-12-24-090507.png")).as_deref(), Some("Einfügung-2026-12-24-090507.png"));
+        // A path in the name does not survive, nor control characters.
+        assert_eq!(taken_name(Some("..%2F..%2Fetc%2Fpasswd")).as_deref(), Some("passwd"));
+        assert_eq!(taken_name(Some("C%3A%5CUsers%5Cx%5Ca%0Ab.txt")).as_deref(), Some("ab.txt"));
+        assert_eq!(taken_name(Some("%E2%80%AEgnp.exe")).as_deref(), Some("gnp.exe"));
+        for bad in [None, Some(""), Some("%20%20"), Some("..."), Some("a%2F"), Some("%zz")] {
+            assert_eq!(taken_name(bad), None, "{bad:?}");
+        }
+        assert_eq!(taken_name(Some(&"a".repeat(MAX_TAKE_NAME_HEADER))).map(|n| n.len()), Some(singularity_protocol::MAX_FILE_NAME_CHARS));
+        assert_eq!(taken_name(Some(&"a".repeat(MAX_TAKE_NAME_HEADER + 1))), None);
+    }
+
+    #[test]
+    fn taken_file_sizes_are_bounded() {
+        assert_eq!(taken_size_ok(0, 0), Err("file-empty"));
+        assert_eq!(taken_size_ok(1, 0), Ok(()));
+        assert_eq!(taken_size_ok(MAX_TAKEN_BYTES, 0), Ok(()));
+        assert_eq!(taken_size_ok(MAX_TAKEN_BYTES + 1, 0), Err("take-limit"));
+        assert_eq!(taken_size_ok(1, MAX_TAKEN_HELD - 1), Ok(()));
+        assert_eq!(taken_size_ok(2, MAX_TAKEN_HELD - 1), Err("take-limit"));
+        assert_eq!(taken_size_ok(1, u64::MAX), Err("take-limit"));
+    }
+
+    #[test]
+    fn taken_content_is_the_raw_body_or_a_byte_array() {
+        use tauri::ipc::InvokeBody;
+        assert_eq!(taken_bytes(&InvokeBody::Raw(vec![1, 2, 255])), Ok(vec![1, 2, 255]));
+        assert_eq!(taken_bytes(&InvokeBody::Raw(Vec::new())), Err("file-empty"));
+        assert_eq!(taken_bytes(&InvokeBody::Json(serde_json::json!([0, 7, 255]))), Ok(vec![0, 7, 255]));
+        assert_eq!(taken_bytes(&InvokeBody::Json(serde_json::json!([]))), Err("file-empty"));
+        for bad in [serde_json::json!([256]), serde_json::json!([-1]), serde_json::json!([1.5]), serde_json::json!(["1"]), serde_json::json!({"a": 1}), serde_json::json!("abc"), serde_json::Value::Null] {
+            assert_eq!(taken_bytes(&InvokeBody::Json(bad.clone())), Err("invalid"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn taken_files_are_kept_within_the_budget() {
+        let mut picks = Picks::new();
+        picks.insert("p".into(), Picked::Path(PathBuf::from("/x/y")));
+        let got = store_taken(&mut picks, "h1".into(), "a.png".into(), vec![1, 2, 3]).unwrap();
+        assert_eq!((got.handle.as_str(), got.name.as_str(), got.size), ("h1", "a.png", 3));
+        assert_eq!(taken_held(&picks), 3);
+        assert!(matches!(picks.get("h1"), Some(Picked::Taken { name, bytes }) if name == "a.png" && **bytes == [1, 2, 3]));
+        assert_eq!(store_taken(&mut picks, "h2".into(), "b".into(), Vec::new()).unwrap_err(), "file-empty");
+        assert_eq!(picks.len(), 2);
+        // Forgetting frees the budget; a picked path costs none.
+        picks.remove("h1");
+        assert_eq!(taken_held(&picks), 0);
+        // A full table is emptied, as for picked files.
+        for i in 0..MAX_PICKED {
+            picks.insert(format!("x{i}"), Picked::Path(PathBuf::from("/x")));
+        }
+        store_taken(&mut picks, "h3".into(), "c".into(), vec![9]).unwrap();
+        assert_eq!(picks.len(), 1);
+    }
+
+    #[test]
     fn attached_file_ids_are_validated() {
         let ids = |n: usize| (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>();
         assert!(valid_file_ids(&[]));
@@ -1677,7 +1883,7 @@ mod tests {
     fn absent_or_failed_state_is_unavailable() {
         assert_eq!(futures::executor::block_on(mgr_of(None)).err().as_deref(), Some(UNAVAILABLE));
         let (_tx, rx) = watch::channel(Init::Failed);
-        let sg = Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()), picked: Mutex::new(std::collections::HashMap::new()) };
+        let sg = Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()), picked: Mutex::new(Picks::new()) };
         assert_eq!(futures::executor::block_on(mgr_of(Some(&sg))).err().as_deref(), Some(UNAVAILABLE));
     }
 
