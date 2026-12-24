@@ -90,8 +90,8 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
   const [views, setViews] = useState<Views>({});
   const [failure, setFailure] = useState<string | null>(null);
 
-  const call = useCallback(<T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
-    return invoke<T>(cmd, args).catch((e: unknown) => {
+  const call = useCallback(<T,>(cmd: string, args?: Record<string, unknown> | Uint8Array, options?: { headers: Record<string, string> }): Promise<T> => {
+    return invoke<T>(cmd, args, options).catch((e: unknown) => {
       const code = asCode(e);
       if (code === "unavailable") setFailure(code);
       throw code;

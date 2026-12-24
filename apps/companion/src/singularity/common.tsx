@@ -7,7 +7,10 @@ import { cleanName, errorPayload, errorText, fileErrorText, type ChannelKind } f
 
 /** The `call` of useSingularity: invoke wrapper that rejects with the shell's
  *  error string. */
-export type Call = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+/** `args` is the command's arguments, or raw bytes as the request body
+ *  (with `headers` for what belongs to them): the shell then reads a
+ *  `tauri::ipc::Request` and no JSON is built from the content. */
+export type Call = <T>(cmd: string, args?: Record<string, unknown> | Uint8Array, options?: { headers: Record<string, string> }) => Promise<T>;
 
 /** `busy` is not a failure: the user just tries again. */
 export function isBusy(code: string | null): boolean {

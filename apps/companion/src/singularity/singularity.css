@@ -283,7 +283,17 @@
 .badge.sg-changed { border-color: var(--err); color: var(--err); }
 
 /* ---- Text channels and the chat of voice channels ---- */
-.sg-text { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+.sg-text { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; position: relative; }
+/* Shown while files are dragged over the view; it never takes the pointer,
+   so the drag events stay with the view under it. */
+.sg-tdrop {
+  position: absolute; inset: 0; z-index: 5; pointer-events: none;
+  display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px;
+  border: 2px dashed var(--patina); border-radius: 6px;
+  background: color-mix(in srgb, var(--space) 82%, transparent);
+  font-family: var(--mono); font-size: 13px; color: var(--patina);
+}
+.sg-tdrop.no { border-color: var(--warn); color: var(--warn); }
 .sg-tnotice { flex-direction: column; gap: 2px; font-size: 11px; color: var(--dim); }
 .sg-tlist { flex: 1; min-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 4px; }
 .sg-tmore { align-self: center; }

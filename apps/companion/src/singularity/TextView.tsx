@@ -7,7 +7,7 @@
 // HTML), and a link is opened in the system browser, after showing its real
 // address when the visible text is something else.
 
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import {
   GIF_LOAD_STORAGE,
   GIF_PRIVACY_NOTE,
@@ -23,20 +23,29 @@ import {
 } from "../lib/gifs";
 import { parseMarkdown, type Block, type Inline } from "../lib/markdown";
 import {
+  MESSAGE_FILES_MAX,
+  TAKE_NAME_HEADER,
   TEXT_E2E_FUNK_NOTICE,
   TEXT_MAX_CHARS,
   TEXT_OPERATOR_NOTICE,
   TEXT_PAGE,
+  attachBlock,
   canSend,
   composerKey,
   excerptOf,
   dayKey,
   dayLabel,
+  isFileDrag,
   olderBound,
+  pasteAttaches,
+  pastedName,
   queryOk,
   retryable,
   showsInline,
   sizeLabel,
+  takeNameHeader,
+  takeRoom,
+  takeSizeBlock,
   textCount,
   textErrorText,
   timeLabel,
@@ -546,9 +555,113 @@ export function TextView(props: {
   const count = textCount(draft);
   const shown = messages.filter((m) => m.text !== null);
 
+  // Files dropped onto the view or pasted into the composer. The webview
+  // has their content but no path: the bytes go to the shell, which keeps
+  // them under a handle like a picked file's.
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
+  // Files being read or handed over; they hold a place in the message.
+  const [taking, setTaking] = useState(0);
+  const takingRef = useRef(0);
+  const pickedRef = useRef(picked);
+  pickedRef.current = picked;
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      // What was attached and never sent is of no use any more; taken
+      // files would otherwise stay in the shell's memory.
+      const failed = pendingRef.current.filter((x) => x.state === "failed").flatMap((x) => x.files.filter((f) => f.id === null));
+      for (const f of [...pickedRef.current, ...failed]) call<void>("sg_file_forget", { handle: f.handle }).catch(() => {});
+    };
+  }, [call]);
+  const block = attachBlock(canWrite, canAttach, online);
+  const takeFiles = async (files: File[], pasted: boolean) => {
+    if (files.length === 0) return;
+    if (block !== null) {
+      setErr(block);
+      return;
+    }
+    const room = takeRoom(pickedRef.current.length + takingRef.current, files.length);
+    let problem: string | null = room.left > 0 ? "take-many" : null;
+    setErr(problem);
+    takingRef.current += room.take;
+    setTaking(takingRef.current);
+    for (const file of files.slice(0, room.take)) {
+      let got: PickedFile | null = null;
+      try {
+        const size = takeSizeBlock(file.size);
+        if (size !== null) throw size;
+        // A folder has no content to read: that fails here.
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const name = pasted || file.name.trim() === "" ? pastedName(file.name, bytes.subarray(0, 16), new Date()) : file.name;
+        const g = await call<{ handle: string; name: string; size: number }>("sg_file_take", bytes, { headers: { [TAKE_NAME_HEADER]: takeNameHeader(name) } });
+        got = { ...g, id: null };
+      } catch (e: unknown) {
+        problem = typeof e === "string" ? e : "file-read";
+      }
+      takingRef.current -= 1;
+      if (!mounted.current) {
+        if (got) call<void>("sg_file_forget", { handle: got.handle }).catch(() => {});
+        continue;
+      }
+      setTaking(takingRef.current);
+      if (got) {
+        const file = got;
+        if (pickedRef.current.length >= MESSAGE_FILES_MAX) {
+          call<void>("sg_file_forget", { handle: file.handle }).catch(() => {});
+          problem = "take-many";
+        } else {
+          pickedRef.current = [...pickedRef.current, file];
+          setPicked((cur) => [...cur, file]);
+        }
+      }
+      if (problem !== null) setErr(problem);
+    }
+  };
+  // Only drags that carry files concern the view; the channel tree's own
+  // drags (text/plain) pass untouched.
+  const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e.dataTransfer.types)) return;
+    e.preventDefault();
+    dragDepth.current += 1;
+    setDragging(true);
+  };
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e.dataTransfer.types)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+  const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e.dataTransfer.types)) return;
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragging(false);
+  };
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e.dataTransfer.types)) return;
+    e.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    void takeFiles(Array.from(e.dataTransfer.files), false);
+  };
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(e.clipboardData.files);
+    if (!pasteAttaches(e.clipboardData.types, files.length)) return;
+    e.preventDefault();
+    void takeFiles(files, true);
+  };
+
   let lastDay = "";
   return (
-    <div className="sg-text">
+    <div className="sg-text" onDragEnter={onDragEnter} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+      {dragging && (
+        <div className={`sg-tdrop${block !== null ? " no" : ""}`} aria-hidden="true">
+          {block !== null ? textErrorText(block) : "Dateien hier ablegen"}
+        </div>
+      )}
       <div className="sg-notice sg-tnotice" role="note">
         <span>{TEXT_OPERATOR_NOTICE}</span>
         {voice && channel.e2e && <span>{TEXT_E2E_FUNK_NOTICE}</span>}
@@ -829,8 +942,9 @@ export function TextView(props: {
             disabled={!online}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={onKey}
+            onPaste={onPaste}
           />
-          {picked.length > 0 && (
+          {(picked.length > 0 || taking > 0) && (
             <div className="sg-tpicked" aria-label="Angehängte Dateien">
               {picked.map((f) => (
                 <span key={f.handle} className="sg-tfile">
@@ -842,12 +956,17 @@ export function TextView(props: {
                   </button>
                 </span>
               ))}
+              {taking > 0 && (
+                <span className="sg-dim" role="status">
+                  {taking === 1 ? "Datei wird gelesen …" : `${taking} Dateien werden gelesen …`}
+                </span>
+              )}
             </div>
           )}
           <div className="sg-tcomposerow">
             <span className="sg-btnrow">
               {canAttach && (
-                <button type="button" className="btn alt sm" disabled={!online || picked.length >= 10} title="Dateien anhängen (höchstens zehn)" onClick={pickFiles}>
+                <button type="button" className="btn alt sm" disabled={!online || picked.length + taking >= MESSAGE_FILES_MAX} title="Dateien anhängen (höchstens zehn). Dateien lassen sich auch hierher ziehen oder einfügen." onClick={pickFiles}>
                   Datei anhängen
                 </button>
               )}
@@ -865,7 +984,7 @@ export function TextView(props: {
                 {count.chars > TEXT_MAX_CHARS - 500 ? `${count.chars} / ${TEXT_MAX_CHARS}` : ""}
               </span>
             </span>
-            <button type="button" className="btn sm" disabled={!online || !canSend(draft, picked.length)} onClick={send}>
+            <button type="button" className="btn sm" disabled={!online || taking > 0 || !canSend(draft, picked.length)} onClick={send}>
               Senden
             </button>
           </div>

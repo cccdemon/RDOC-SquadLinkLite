@@ -11,7 +11,7 @@
 
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type { TextState } from "../lib/sgtext";
+import { isFileDrag, type TextState } from "../lib/sgtext";
 import {
   CMD_KEY_STORAGE,
   confirmedKey,
@@ -195,6 +195,26 @@ export function ServerShell(props: {
   });
   const { vault, vaultError, views, call, failure, funk } = sg;
   const alive = useAlive();
+
+  // A file dropped anywhere but on a text view is refused: left to itself
+  // the webview would open the file in place of the app. The text view
+  // handles its own drops first (these listeners run after React's).
+  useEffect(() => {
+    const over = (e: DragEvent) => {
+      if (e.defaultPrevented || !isFileDrag(e.dataTransfer?.types)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+    };
+    const drop = (e: DragEvent) => {
+      if (isFileDrag(e.dataTransfer?.types)) e.preventDefault();
+    };
+    window.addEventListener("dragover", over);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("drop", drop);
+    };
+  }, []);
 
   const [tab, setTabState] = useState<string>(storedTab);
   const setTab = (t: string) => {
