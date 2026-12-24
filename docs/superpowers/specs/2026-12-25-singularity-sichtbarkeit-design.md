@@ -20,10 +20,17 @@ Stand: 2026-12-25. Eintrag B1 der Anforderungsliste
    „Vor einer Rolle verstecken“ heißt: die anderen Rollen aufzählen.
 2. **Mehrere Rollen addieren sich.** Wer mindestens eine der aufgezählten
    Rollen hat oder selbst aufgezählt ist, sieht den Kanal.
+3. **Vor dem Besitzer ist nichts verborgen** (Torsten, 2026-12-25: „vor dem
+   besitzer ist nichts verborgen, das geht rechtlich schon nicht“). Der
+   Besitzer sieht jede Kategorie und jeden Kanal, auch private. Siehe
+   Punkt 4 unten: Dasselbe gilt für alle, die Kanäle verwalten dürfen.
 
 ## Von mir so gesetzt, bis du widersprichst
 
-3. **Nur „sehen“, nichts darunter.** Wer einen Kanal sieht, darf darin, was
+Die Nummern laufen weiter; Punkt 4 deckt sich für den Besitzer mit der
+Entscheidung 3 oben.
+
+3a. **Nur „sehen“, nichts darunter.** Wer einen Kanal sieht, darf darin, was
    seine Rollen ihm überall erlauben (schreiben, betreten, sprechen). Ein
    Kanal „alle lesen, nur manche schreiben“ ist nicht Teil dieser Lieferung.
 4. **Wer Kanäle verwalten darf, sieht alle.** Mitglieder mit dem Recht
@@ -148,10 +155,12 @@ Parallel dazu läuft nichts anderes am Protokoll.
 
 ## Entscheidungen für dich
 
-Entschieden sind 1 und 2. Bei 3 bis 6 baue ich nach dem Vorschlag oben, wenn
-du nichts anderes sagst. Die eine Frage, bei der ein Nein viel ändert:
+Entschieden sind die Punkte unter „Entschieden“. Die übrigen (nur „sehen“,
+Kanal schlägt Kategorie, Mitgliederliste bleibt gleich, Admins sehen wie der
+Besitzer alles) baue ich nach dem Vorschlag oben, solange du nichts anderes
+sagst.
 
-- **Zu 4: Sollen Admins private Kanäle sehen?** Empfehlung: ja. Ein Nein
-  heißt, dass ein privater Kanal einen eigenen Verwalter braucht und der
-  Besitzer ihn weder sehen noch löschen kann, solange er nicht eingeladen
-  ist.
+Offen bleibt eine kleinere Frage: Sollen **Admins** private Kanäle ebenfalls
+sehen, oder nur der Besitzer? Gebaut wird „alle, die Kanäle verwalten
+dürfen“, also Besitzer und Admins. Wer das für Admins nicht will, nimmt der
+Admin-Rolle das Recht „Kanäle verwalten“ oder vergibt die Rolle nicht.
