@@ -31,6 +31,17 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Server-Modus: Dateien ablegen und einfügen.** Dateien lassen sich jetzt
+  auf einen Text- oder Funk-Chat ziehen oder mit Strg+V / Cmd+V in das
+  Eingabefeld einfügen, zum Beispiel ein Bildschirmfoto aus der
+  Zwischenablage. Sie landen in derselben Liste wie bei „Datei anhängen“
+  (höchstens zehn pro Nachricht). Auf diesem Weg gehen Dateien bis 64 MB;
+  für größere bleibt „Datei anhängen“. Wie groß eine Datei sein darf, legt
+  weiterhin der Server fest.
+- **Server-Modus: „Chat“ in der Funk-Leiste.** Solange du in einem
+  Funkkanal bist, öffnet der Knopf „Chat“ in der Leiste unten den Chat
+  dieses Kanals, egal welcher Server oder Kanal gerade offen ist. Ein Punkt
+  am Knopf zeigt ungelesene Nachrichten.
 - **Server-Modus: Rollen und Moderation.** Rollen haben jetzt einen Rang.
   Wer höher steht, kann Mitglieder darunter entfernen (Kick), bannen, in
   einen anderen Funkkanal verschieben und ihnen Rollen geben oder nehmen;

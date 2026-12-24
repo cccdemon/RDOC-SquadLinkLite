@@ -82,13 +82,13 @@ it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-23): init 144,
 singularity-protocol 61, subraum-singularity 333 + 4 (with `test-hooks`, as
 `test-all.sh` runs it), singularity-client 282 + 30 (sg-load),
-src-tauri 125; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
+src-tauri 129; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 333). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 341). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -323,8 +323,8 @@ selection and mic gain versus a webview-based client).
     two-`RTCPeerConnection` DataChannel echo proves send/receive, a public STUN
     reflexive candidate proves outbound UDP works, plus a signaling reachability
     probe.
-- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~78 `#[tauri::command]`
-  handlers (43 in `lib.rs`, 35 `sg_*` in `singularity.rs`) that validate input at the IPC boundary and drive the engine. Windows-only
+- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~86 `#[tauri::command]`
+  handlers (43 in `lib.rs`, 43 `sg_*` in `singularity.rs`) that validate input at the IPC boundary and drive the engine. Windows-only
   extras live here behind `#[cfg(windows)]` — Raw Input PTT (a `WH_KEYBOARD_LL` hook
   does *not* keep firing under a fullscreen/elevated game) and WASAPI per-session
   audio ducking. `main.rs` is a stub that calls `lib.rs::run()`; `run()` carries
@@ -515,7 +515,18 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   everything else is download-only and never opened. On the server a file
   is sealed with a key derived from `DATA_KEY` and held in memory whole
   while it is transferred (`FILE_MAX_MB` ≤ 512, four transfers at a time).
-  Not built: drag and drop, paste from the clipboard.
+  A file dropped onto the text view or pasted into the composer is the
+  one case where content passes the webview (HTML5 `drop`/`paste`; the
+  window keeps `dragDropEnabled: false`, the channel tree's drags need
+  it): the webview still names no path, it hands the bytes to
+  `sg_file_take` as the raw request body (`tauri::ipc::Request`, name
+  percent-encoded in the header `sg-file-name`), and the shell cleans the
+  name and keeps the bytes in memory under the same kind of handle
+  (`Picked::Taken`), at most 64 MB a file and 256 MB waiting
+  (`MAX_TAKEN_BYTES`, mirrored by `TAKE_MAX_BYTES` in `sgtext.ts`);
+  larger files go through the dialog. A pasted item without a real name
+  is named by its sniffed bytes (`pastedName`), never by the MIME type
+  the webview reports.
 - **Singularity 4c rules:** link previews are fetched by the **server**
   (`server/singularity/src/preview.rs`), never by a client; do not loosen
   its fence (http/https on standard ports, every resolved address public,
