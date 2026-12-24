@@ -127,6 +127,7 @@ const snap = (): Snapshot => ({
   whisper_blocks: [],
   text_heads: [],
   gif_key: null,
+  password_set: false,
 });
 const view = (s: Snapshot | null = snap(), conn: ServerView["conn"] = { state: "online" }): ServerView => ({
   server_id: "sid",

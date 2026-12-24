@@ -251,6 +251,7 @@ fn valid_request(msg: &ClientMsg) -> bool {
         CreateInvite { expires_in_secs, max_uses } => valid_invite_request(*expires_in_secs, *max_uses),
         // Moderation: the server decides by right and rank; here only the shape.
         ListBans | ListAudit => true,
+        SetServerPassword { password } => password.as_deref().is_none_or(singularity_protocol::password_ok),
         CreateRole { name, perms, rank } => name_ok(name) && role_shape_ok(*perms, *rank),
         UpdateRole { id, name, perms, rank } => valid_id(id) && name_ok(name) && role_shape_ok(*perms, *rank),
         DeleteRole { id } | Unban { id } => valid_id(id),
@@ -1487,6 +1488,9 @@ mod tests {
         assert!(!valid_request(&ClientMsg::SetMemberRoles { user_id: "u".into(), roles: vec!["".into()] }));
         assert!(valid_request(&ClientMsg::VoiceMove { user_id: "u".into(), channel_id: "c".into() }));
         assert!(valid_request(&ClientMsg::ListBans) && valid_request(&ClientMsg::ListAudit));
+        assert!(valid_request(&ClientMsg::SetServerPassword { password: None }));
+        assert!(valid_request(&ClientMsg::SetServerPassword { password: Some("geheim".into()) }));
+        assert!(!valid_request(&ClientMsg::SetServerPassword { password: Some("abc".into()) }));
         assert!(valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "c".into(), on: true }));
         assert!(!valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "".into(), on: true }));
         assert!(!valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "x".repeat(65), on: false }));

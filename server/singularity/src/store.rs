@@ -199,7 +199,7 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
     // Heads only for someone who may read the channels.
     let text_heads = if perms_of(c, me).is_ok_and(|p| p & perm::SEE_CHANNEL != 0) { text_heads(c)? } else { Vec::new() };
     // `gif_key` is the caller's to fill in: it comes from the configuration.
-    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, gif_key: None })
+    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, gif_key: None, password_set: false })
 }
 
 /// (id, expires_at, max_uses, uses, revoked)
@@ -314,6 +314,39 @@ pub fn perms_of(c: &Connection, user_id: &str) -> R<u64> {
     let mut s = c.prepare("SELECT r.perms FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?1")?;
     let perms = s.query_map(params![user_id], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
     Ok(perms.into_iter().fold(0u64, |acc, p| acc | p as u64))
+}
+
+// -------------------------------------------------------- server password
+
+const SERVER_PASSWORD_KEY: &str = "server_password";
+
+/// What was set from the app: `None` if nothing ever was (the start
+/// configuration decides), `Some(None)` if the password was removed
+/// there, `Some(Some(..))` the stored hash.
+pub fn stored_password(c: &Connection) -> R<Option<Option<crate::codes::Password>>> {
+    match meta_get(c, SERVER_PASSWORD_KEY)? {
+        None => Ok(None),
+        Some(s) if s.is_empty() => Ok(Some(None)),
+        Some(s) => crate::codes::Password::from_stored(&s).map(|p| Some(Some(p))).ok_or_else(|| bad_value("server_password is not a stored password")),
+    }
+}
+
+/// Sets (`MANAGE_SERVER`) or removes the server password; from then on
+/// the start configuration's value no longer counts.
+pub fn set_server_password(c: &mut Connection, actor_id: &str, password: Option<&crate::codes::Password>, at: i64) -> R<()> {
+    let tx = begin(c)?;
+    actor(&tx, actor_id, perm::MANAGE_SERVER)?;
+    let value = match password {
+        None => String::new(),
+        Some(p) => p.to_stored().ok_or(StoreError::Invalid)?,
+    };
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![SERVER_PASSWORD_KEY, value],
+    )?;
+    audit(&tx, actor_id, "server-password", if password.is_some() { "gesetzt" } else { "entfernt" }, "", at)?;
+    tx.commit()?;
+    Ok(())
 }
 
 // ------------------------------------------------------------- moderation
@@ -1454,6 +1487,23 @@ mod tests {
         let mut v: Vec<_> = cats.iter().map(|c| (c.name.clone(), c.position)).collect();
         v.sort_by_key(|x| x.1);
         v
+    }
+
+    #[test]
+    fn a_password_set_from_the_app_is_kept_as_a_hash() {
+        let (_d, mut c) = db();
+        let o = user(&mut c, "O");
+        assert!(stored_password(&c).unwrap().is_none(), "nothing set: the configuration decides");
+        let p = crate::codes::Password::hashed("Raid 2026!");
+        assert!(matches!(set_server_password(&mut c, &o.user_id, Some(&p), 1), Err(StoreError::Forbidden)));
+        c.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, 'owner')", params![o.user_id]).unwrap();
+        set_server_password(&mut c, &o.user_id, Some(&p), 1).unwrap();
+        let raw: String = c.query_row("SELECT value FROM meta WHERE key = 'server_password'", [], |r| r.get(0)).unwrap();
+        assert!(!raw.contains("Raid"));
+        assert!(stored_password(&c).unwrap().unwrap().unwrap().matches("Raid 2026!"));
+        set_server_password(&mut c, &o.user_id, None, 2).unwrap();
+        assert_eq!(stored_password(&c).unwrap(), Some(None), "removed is remembered, not forgotten");
+        assert!(matches!(set_server_password(&mut c, &o.user_id, Some(&crate::codes::Password::Plain("x".into())), 3), Err(StoreError::Invalid)));
     }
 
     #[test]

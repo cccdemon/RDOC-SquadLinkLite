@@ -15,6 +15,7 @@ import {
   editableRoles,
   mayShapeRole,
   moveTargets,
+  passwordProblem,
   rankOf,
   rolesByRank,
   rolesToSet,
@@ -160,6 +161,59 @@ export function MoveDialog(props: { snapshot: Snapshot; target: Member; request:
         ))}
       </div>
       <ErrorLine code={cmd.err} />
+    </Modal>
+  );
+}
+
+export function PasswordDialog(props: { snapshot: Snapshot; request: Request; onClose(): void }) {
+  const { snapshot, request } = props;
+  const [password, setPassword] = useState("");
+  const [show, setShow] = useState(false);
+  const [local, setLocal] = useState<string | null>(null);
+  const cmd = useCommand(props.onClose);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const problem = passwordProblem(password);
+    setLocal(problem);
+    if (problem === null) void cmd.run(() => request({ t: "set_server_password", password }));
+  };
+  return (
+    <Modal label="Serverpasswort" onClose={props.onClose}>
+      <h4>Serverpasswort</h4>
+      <div>
+        {snapshot.password_set
+          ? "Zurzeit ist ein Passwort gesetzt: Wer beitreten will, braucht es zusätzlich zur Einladung."
+          : "Zurzeit ist kein Passwort gesetzt: Eine Einladung genügt zum Beitreten."}
+      </div>
+      <div className="sg-dim">Wer schon Mitglied ist, bleibt es. Das Passwort gilt nur für neue Beitritte; das bisherige lässt sich nicht anzeigen.</div>
+      <form onSubmit={submit}>
+        <label htmlFor="sg-srv-pw">Neues Passwort</label>
+        <input
+          id="sg-srv-pw"
+          type={show ? "text" : "password"}
+          autoComplete="new-password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          autoFocus
+        />
+        <label className="sg-check">
+          <input type="checkbox" checked={show} onChange={(e) => setShow(e.target.checked)} />
+          Passwort anzeigen
+        </label>
+        {local && <div className="sg-notice warn">{local}</div>}
+        <ErrorLine code={cmd.err} />
+        <button className="btn primary sg-wide" type="submit" disabled={cmd.working}>
+          {snapshot.password_set ? "Passwort ändern" : "Passwort setzen"}
+        </button>
+        {snapshot.password_set && (
+          <div className="sg-row">
+            <span />
+            <button type="button" className="sg-link sg-danger" disabled={cmd.working} onClick={() => void cmd.run(() => request({ t: "set_server_password", password: null }))}>
+              Passwort entfernen
+            </button>
+          </div>
+        )}
+      </form>
     </Modal>
   );
 }

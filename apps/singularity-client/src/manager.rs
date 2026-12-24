@@ -4505,6 +4505,7 @@ mod tests {
             whisper_blocks: vec![],
             text_heads: vec![],
             gif_key: None,
+            password_set: false,
         };
         let shared = Shared {
             server_id: "sid".into(),
@@ -5229,6 +5230,7 @@ mod tests {
             whisper_blocks: vec![],
             text_heads: vec![],
             gif_key: None,
+            password_set: false,
         };
         let exp = |v: &[(&str, &str)]| v.iter().map(|(u, f)| (u.to_string(), f.to_string())).collect::<Vec<_>>();
         // Right, wrong, gone, and one member named twice with one wrong entry.

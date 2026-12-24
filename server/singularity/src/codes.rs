@@ -50,9 +50,73 @@ pub fn password_matches(expected: &str, given: &str) -> bool {
     expected.as_bytes().ct_eq(given.as_bytes()).into()
 }
 
+/// The server password a newcomer must give: the operator's start value
+/// as it was configured, or one set from the app, of which only a salted
+/// hash is kept. SHA-256 is fast: this keeps the password out of the
+/// database in the clear, it does not make a weak one hard to guess. The
+/// guard against guessing is the per-IP throttle.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Password {
+    Plain(String),
+    Hashed { salt: [u8; 16], hash: [u8; 32] },
+}
+
+fn salted(salt: &[u8; 16], password: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"subraum-singularity server password v1");
+    h.update(salt);
+    h.update(password.as_bytes());
+    h.finalize().into()
+}
+
+impl Password {
+    pub fn hashed(password: &str) -> Password {
+        let mut salt = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        Password::Hashed { salt, hash: salted(&salt, password) }
+    }
+
+    pub fn matches(&self, given: &str) -> bool {
+        match self {
+            Password::Plain(expected) => password_matches(expected, given),
+            Password::Hashed { salt, hash } => salted(salt, given).ct_eq(hash).into(),
+        }
+    }
+
+    /// What the database keeps for a password set from the app.
+    pub fn to_stored(&self) -> Option<String> {
+        match self {
+            Password::Plain(_) => None,
+            Password::Hashed { salt, hash } => Some(format!("{}:{}", hex::encode(salt), hex::encode(hash))),
+        }
+    }
+
+    pub fn from_stored(s: &str) -> Option<Password> {
+        let (salt, hash) = s.split_once(':')?;
+        Some(Password::Hashed { salt: hex::decode(salt).ok()?.try_into().ok()?, hash: hex::decode(hash).ok()?.try_into().ok()? })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hashed_password_matches_only_itself_and_survives_storing() {
+        let p = Password::hashed("Raid 2026!");
+        assert!(p.matches("Raid 2026!"));
+        assert!(!p.matches("raid 2026!"));
+        assert!(!p.matches(""));
+        let stored = p.to_stored().unwrap();
+        assert!(!stored.contains("Raid"));
+        assert_eq!(Password::from_stored(&stored), Some(p));
+        // Two settings of the same password are stored differently.
+        assert_ne!(Password::hashed("Raid 2026!").to_stored(), Some(stored));
+        assert_eq!(Password::from_stored("nope"), None);
+        assert_eq!(Password::from_stored("00:11"), None);
+        assert!(Password::Plain("x".into()).matches("x"));
+        assert_eq!(Password::Plain("x".into()).to_stored(), None);
+    }
 
     #[test]
     fn owner_code_format_and_hash_normalisation() {

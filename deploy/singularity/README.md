@@ -6,7 +6,7 @@ Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
 mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
 Teil 4) ist für den Betreiber lesbar.
 
-**Update (Rollen und Moderation):** Protokoll 9, Schema 9. Die Umstellung
+**Update (Rollen und Moderation):** Protokoll 10, Schema 9. Die Umstellung
 legt die Rollen „Admin“ und „Moderator“ an und gibt jeder Rolle einen Rang;
 vorhandene Mitglieder behalten ihre Rollen. Vorher das Daten-Volume sichern,
 ein Zurück gibt es nur mit der Sicherung.
@@ -161,7 +161,7 @@ direkt (`VOICE_PUBLIC_PORT`, Standard 8443). Er muss von außen erreichbar sein
 | `TLS_CERT`, `TLS_KEY` | leer | eigenes Zertifikat, nur zusammen; die Dateien müssen für uid 10001 lesbar sein |
 | `TLS_SAN` | leer | zusätzliche Namen/IPs im selbstsignierten Zertifikat |
 | `PLAIN_HTTP` | aus | `1` = Klartext, TLS macht ein Proxy |
-| `SERVER_PASSWORD` | leer | Passwort zusätzlich zur Einladung |
+| `SERVER_PASSWORD` | leer | Passwort zusätzlich zur Einladung. Nur der Startwert: Sobald jemand mit dem Recht „Server verwalten“ das Passwort in der App setzt oder entfernt, gilt dessen Einstellung und diese Variable nicht mehr |
 | `TRUSTED_PROXIES` | leer | Proxys (IPs/CIDR, IPv4/IPv6), deren `X-Forwarded-For` gilt; leer = nur Loopback |
 | `ALLOW_PLAINTEXT_DATA` | aus | `1` = unverschlüsselte Datenbank, nur Entwicklung |
 

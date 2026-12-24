@@ -37,7 +37,6 @@ use singularity_protocol::{
 use singularity_protocol::{page_limit, Message as TextMessage};
 use tokio::sync::{mpsc, watch};
 
-use crate::codes::password_matches;
 use crate::db::Db;
 use crate::hub::{outbox, ConnId, Hub, Inbox, Outbox};
 use crate::store::{self, ServerMeta, StoreError};
@@ -236,7 +235,9 @@ pub(crate) struct AppState {
     pub voice: VoiceHub,
     pub throttle: Throttle,
     pub gate: Gate,
-    pub password: Option<String>,
+    /// The server password in force: read on every challenge and
+    /// registration, replaced by `SetServerPassword`.
+    pub password: std::sync::RwLock<Option<crate::codes::Password>>,
     /// Peers (besides loopback) whose `X-Forwarded-For` is believed.
     pub trusted_proxies: Vec<IpNet>,
     /// Held across "write to the DB, then broadcast" of every mutating
@@ -488,7 +489,7 @@ async fn handshake(conn: &mut Conn, st: &AppState, ip: &str) -> Option<Joined> {
         server_pub: B64.encode(&meta.server_pub),
         server_name: meta.server_name.clone(),
         has_owner,
-        password_required: st.password.is_some(),
+        password_required: st.password.read().unwrap().is_some(),
     };
     if !conn.send(&challenge).await {
         return None;
@@ -617,8 +618,9 @@ async fn register(st: &AppState, meta: &ServerMeta, nonce: &[u8], r: Registratio
             return Err(Refusal::Fatal(ERR_INVALID));
         }
     }
-    if let Some(expected) = &st.password {
-        if !r.password.as_deref().is_some_and(|given| password_matches(expected, given)) {
+    let expected = st.password.read().unwrap().clone();
+    if let Some(expected) = expected {
+        if !r.password.as_deref().is_some_and(|given| expected.matches(given)) {
             return Err(Refusal::Retry(ERR_BAD_PASSWORD));
         }
     }
@@ -771,6 +773,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
             snapshot.voice = st.voice.states();
             // Only a member that is logged in learns the operator's key.
             snapshot.gif_key = st.gif_key.clone();
+            snapshot.password_set = st.password.read().unwrap().is_some();
             conn.send(&ServerMsg::Welcome { user_id: user_id.clone(), snapshot }).await
         }
         Ok(None) => {
@@ -1035,7 +1038,8 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         ClientMsg::MsgEdit { channel_id, id, text } => msg_change(st, s, req, channel_id, id, Some(text)).await,
         ClientMsg::MsgDelete { channel_id, id } => msg_change(st, s, req, channel_id, id, None).await,
         ClientMsg::MsgHistory { channel_id, before, limit } => msg_history(st, s, req, channel_id, before, limit).await,
-        msg @ (ClientMsg::CreateRole { .. }
+        msg @ (ClientMsg::SetServerPassword { .. }
+        | ClientMsg::CreateRole { .. }
         | ClientMsg::UpdateRole { .. }
         | ClientMsg::DeleteRole { .. }
         | ClientMsg::SetMemberRoles { .. }
@@ -1091,6 +1095,22 @@ async fn moderate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
                     s.reply(ServerMsg::Ok { req });
                     st.hub.broadcast_member(m);
                     refresh_voice_perms(st, &target).await;
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::SetServerPassword { password } => {
+            if password.as_deref().is_some_and(|p| !singularity_protocol::password_ok(p)) {
+                return s.reply(error(Some(req), ERR_INVALID, "not a usable password"));
+            }
+            let new = password.as_deref().map(crate::codes::Password::hashed);
+            let stored = new.clone();
+            match store_call(st, move |c| store::set_server_password(c, &me, stored.as_ref(), now)).await {
+                Ok(()) => {
+                    let set = new.is_some();
+                    *st.password.write().unwrap() = new;
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast(&ServerMsg::ServerPasswordChanged { set });
                 }
                 Err(e) => s.fail(req, e),
             }
@@ -1272,6 +1292,7 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::MsgSearch { .. }
         | ClientMsg::FileBegin { .. }
         | ClientMsg::FileGet { .. }
+        | ClientMsg::SetServerPassword { .. }
         | ClientMsg::CreateRole { .. }
         | ClientMsg::UpdateRole { .. }
         | ClientMsg::DeleteRole { .. }
@@ -1351,6 +1372,7 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::MsgSearch { .. }
         | ClientMsg::FileBegin { .. }
         | ClientMsg::FileGet { .. }
+        | ClientMsg::SetServerPassword { .. }
         | ClientMsg::CreateRole { .. }
         | ClientMsg::UpdateRole { .. }
         | ClientMsg::DeleteRole { .. }
@@ -3439,6 +3461,70 @@ pub(crate) mod tests {
     }
 
     // ---------------------------------------------------------- moderation
+    /// A newcomer with a fresh invite and `pw`: whether the challenge asked
+    /// for a password, and the answer to the registration.
+    async fn join_with(run: &Running, pw: Option<&str>) -> (bool, ServerMsg) {
+        let code = invite(run).await;
+        let (mut n, ch) = hello(run).await;
+        (ch.password_required, n.register(&ch, &code, pw, "N").await)
+    }
+
+    #[tokio::test]
+    async fn the_server_password_is_set_and_removed_from_the_app() {
+        // The start configuration asks for "start"; the app replaces it.
+        let (run, _d) = spawn(Some("start")).await;
+        let code = invite(&run).await;
+        let (mut o, ch) = hello(&run).await;
+        assert!(ch.password_required);
+        let oid = match o.register(&ch, &code, Some("start"), "Owner").await {
+            ServerMsg::Welcome { user_id, snapshot } => {
+                assert!(snapshot.password_set);
+                user_id
+            }
+            other => panic!("{other:?}"),
+        };
+        let code = invite(&run).await;
+        let (mut m, ch) = hello(&run).await;
+        assert!(matches!(m.register(&ch, &code, Some("start"), "Member").await, ServerMsg::Welcome { .. }));
+        let set = |p: Option<&str>| ClientMsg::SetServerPassword { password: p.map(String::from) };
+        // Not without the right, and not an unusable one.
+        assert_eq!(code_of(&ask(&mut m, set(Some("neues Passwort"))).await), ERR_FORBIDDEN);
+        let owner_code = run.new_owner_code().await.unwrap();
+        assert!(is_ok(&ask(&mut o, ClientMsg::ClaimOwner { code: owner_code }).await));
+        assert_eq!(code_of(&ask(&mut o, set(Some("abc"))).await), ERR_INVALID);
+        assert_eq!(code_of(&ask(&mut o, set(Some(" mit Rand "))).await), ERR_INVALID);
+        assert!(is_ok(&ask(&mut o, set(Some("neues Passwort"))).await));
+        loop {
+            if let ServerMsg::ServerPasswordChanged { set } = m.next().await {
+                assert!(set);
+                break;
+            }
+        }
+        // The old one no longer opens the door, the new one does.
+        let (required, r) = join_with(&run, Some("start")).await;
+        assert!(required);
+        assert_eq!(code_of(&r), ERR_BAD_PASSWORD);
+        assert!(matches!(join_with(&run, Some("neues Passwort")).await.1, ServerMsg::Welcome { .. }));
+        // Removed: nobody is asked any more, although the configuration names one.
+        assert!(is_ok(&ask(&mut o, set(None)).await));
+        let (required, r) = join_with(&run, None).await;
+        assert!(!required);
+        match r {
+            ServerMsg::Welcome { snapshot, .. } => assert!(!snapshot.password_set),
+            other => panic!("{other:?}"),
+        }
+        // The log has both, without the password.
+        match ask(&mut o, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => {
+                let pw: Vec<_> = entries.iter().filter(|e| e.action == "server-password").map(|e| e.target.as_str()).collect();
+                assert_eq!(pw, vec!["entfernt", "gesetzt"]);
+                assert!(entries.iter().all(|e| !e.detail.contains("Passwort") && !e.target.contains("Passwort")));
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = oid;
+    }
+
 
     #[tokio::test]
     async fn kick_removes_a_lower_member_and_only_that() {

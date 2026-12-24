@@ -100,6 +100,21 @@ export function cleanReason(raw: string): string | null {
   return t;
 }
 
+export const PASSWORD_MIN = 4;
+export const PASSWORD_MAX = 128;
+
+/** Why the server would refuse this password, or null if it takes it. It
+ *  is sent exactly as typed. */
+export function passwordProblem(raw: string): string | null {
+  const n = [...raw].length;
+  if (n < PASSWORD_MIN) return `Das Passwort braucht mindestens ${PASSWORD_MIN} Zeichen.`;
+  if (n > PASSWORD_MAX) return `Das Passwort darf höchstens ${PASSWORD_MAX} Zeichen haben.`;
+  if (raw.trim() !== raw) return "Das Passwort darf nicht mit einem Leerzeichen beginnen oder enden.";
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(raw)) return "Das Passwort enthält ein Steuerzeichen.";
+  return null;
+}
+
 export interface PermInfo {
   bit: number;
   label: string;
@@ -138,6 +153,7 @@ const ACTIONS: Record<string, (e: AuditEntry) => string> = {
   "role-delete": (e) => `hat die Rolle ${e.target} gelöscht`,
   "member-roles": (e) => `hat die Rollen von ${e.target} geändert: ${e.detail}`,
   "voice-move": (e) => `hat ${e.target} nach ${e.detail} verschoben`,
+  "server-password": (e) => `hat das Serverpasswort ${e.target === "entfernt" ? "entfernt" : "gesetzt"}`,
   "message-delete": (e) => `hat eine Nachricht von ${e.target || "einem früheren Mitglied"} in ${e.detail} gelöscht`,
 };
 

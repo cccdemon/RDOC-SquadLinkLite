@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PERM, applyDelta, type Member, type Role, type Snapshot } from "./singularity";
+import { passwordProblem } from "./moderation";
 import { PERM_LIST, assignableRoles, auditText, cleanReason, editableRoles, mayShapeRole, memberActions, moveTargets, rankOf, rolesToSet, topRole } from "./moderation";
 
 const ALL = 2 ** 20 - 1;
@@ -34,6 +35,7 @@ function snap(): Snapshot {
     whisper_blocks: [],
     text_heads: [],
     gif_key: null,
+    password_set: false,
   } as unknown as Snapshot;
 }
 
@@ -124,6 +126,20 @@ describe("moderation", () => {
     expect(auditText({ ...e, action: "voice-move", detail: "Hangar" })).toBe("hat B nach Hangar verschoben");
     expect(auditText({ ...e, action: "neu", detail: "" })).toBe("neu: B");
     expect(auditText({ ...e, action: "constructor" })).toBe("constructor: B Spam");
+  });
+
+  it("checks a password like the server", () => {
+    expect(passwordProblem("Raid 2026!")).toBeNull();
+    expect(passwordProblem("äöüß")).toBeNull();
+    expect(passwordProblem("abc")).not.toBeNull();
+    expect(passwordProblem(" abcd")).not.toBeNull();
+    expect(passwordProblem("ab\tcd")).not.toBeNull();
+    expect(passwordProblem("x".repeat(129))).not.toBeNull();
+    const e = { id: 1, at: 0, actor_name: "O", action: "server-password", target: "gesetzt", detail: "" };
+    expect(auditText(e)).toBe("hat das Serverpasswort gesetzt");
+    expect(auditText({ ...e, target: "entfernt" })).toBe("hat das Serverpasswort entfernt");
+    const s = applyDelta(snap(), { t: "server_password_changed", set: true });
+    expect(s.password_set).toBe(true);
   });
 
   it("applies role events", () => {

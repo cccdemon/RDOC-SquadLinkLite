@@ -238,7 +238,12 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         voice: voice.clone(),
         throttle: Throttle::new(IP_MAX_FAILURES, IP_WINDOW),
         gate: gate.clone(),
-        password: cfg.server_password.clone(),
+        // A password set from the app (or removed there) outlives the
+        // start configuration; until then `SERVER_PASSWORD` decides.
+        password: std::sync::RwLock::new(match db.call(|c| Ok(store::stored_password(c)?)).await? {
+            Some(from_app) => from_app,
+            None => cfg.server_password.clone().map(codes::Password::Plain),
+        }),
         trusted_proxies: cfg.trusted_proxies.clone(),
         mutate: tokio::sync::Mutex::new(()),
         limits,

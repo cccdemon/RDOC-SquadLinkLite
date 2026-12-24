@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 9;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 10;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -269,6 +269,18 @@ pub fn may_shape_role(actor_rank: u32, actor_perms: u64, rank: u32, perms: u64) 
     rank < actor_rank && rank <= RANK_MAX && perms & !actor_perms == 0 && perms & !perm::ALL == 0
 }
 
+pub const PASSWORD_MIN: usize = 4;
+pub const PASSWORD_MAX: usize = 128;
+
+/// A server password as it may be set: [`PASSWORD_MIN`] to
+/// [`PASSWORD_MAX`] characters, none of them a control character, no
+/// space at either end (nobody sees those when typing it in). It is
+/// taken as it is, never trimmed or changed.
+pub fn password_ok(raw: &str) -> bool {
+    let n = raw.chars().count();
+    (PASSWORD_MIN..=PASSWORD_MAX).contains(&n) && raw.trim() == raw && !raw.chars().any(char::is_control)
+}
+
 /// A reason for a kick or a ban: one line, at most [`REASON_MAX`]
 /// characters, may be empty. `None` if it cannot be cleaned.
 pub fn clean_reason(raw: &str) -> Option<String> {
@@ -472,6 +484,8 @@ pub struct Snapshot {
     /// The operator's key for KLIPY's GIF search, if this server offers
     /// it: the member's client searches at KLIPY itself with it.
     pub gif_key: Option<String>,
+    /// Joining needs the server password beside an invite.
+    pub password_set: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -483,6 +497,9 @@ pub enum ClientMsg {
     ClaimOwner { code: String },
     SetName { name: String },
     SetServerName { name: String },
+    /// Sets the password a newcomer must give beside its invite, or
+    /// (`None`) removes it. Needs `MANAGE_SERVER`. Members stay members.
+    SetServerPassword { password: Option<String> },
     CreateCategory { name: String },
     RenameCategory { id: Id, name: String },
     MoveCategory { id: Id, position: u32 },
@@ -587,6 +604,8 @@ pub enum ServerMsg {
     Pong { req: u32 },
     // Events (no req).
     ServerRenamed { name: String },
+    /// The server password was set or changed (`set`) or removed.
+    ServerPasswordChanged { set: bool },
     CategoryUpserted { category: Category },
     CategoryDeleted { id: Id },
     ChannelUpserted { channel: Channel },
@@ -650,6 +669,7 @@ impl Snapshot {
     pub fn apply(&mut self, ev: &ServerMsg) -> bool {
         match ev {
             ServerMsg::ServerRenamed { name } => self.server_name = name.clone(),
+            ServerMsg::ServerPasswordChanged { set } => self.password_set = *set,
             ServerMsg::CategoryUpserted { category } => upsert(&mut self.categories, category, |c| &c.id),
             ServerMsg::CategoryDeleted { id } => self.categories.retain(|c| &c.id != id),
             ServerMsg::ChannelUpserted { channel } => upsert(&mut self.channels, channel, |c| &c.id),
@@ -948,6 +968,7 @@ mod tests {
             whisper_blocks: vec![],
             text_heads: vec![],
             gif_key: None,
+            password_set: false,
         }
     }
     fn voice_state(user: &str, ch: &str) -> VoiceStateInfo {
@@ -990,6 +1011,8 @@ mod tests {
             ClientMsg::ClaimOwner { code: "c".into() },
             ClientMsg::SetName { name: "n".into() },
             ClientMsg::SetServerName { name: "n".into() },
+            ClientMsg::SetServerPassword { password: Some("geheim".into()) },
+            ClientMsg::SetServerPassword { password: None },
             ClientMsg::CreateCategory { name: "n".into() },
             ClientMsg::RenameCategory { id: "i".into(), name: "n".into() },
             ClientMsg::MoveCategory { id: "i".into(), position: 2 },
@@ -1045,6 +1068,7 @@ mod tests {
             ServerMsg::Invites { req: 4, invites: vec![invite()] },
             ServerMsg::Pong { req: 5 },
             ServerMsg::ServerRenamed { name: "x".into() },
+            ServerMsg::ServerPasswordChanged { set: true },
             ServerMsg::CategoryUpserted { category: cat("c", 1) },
             ServerMsg::CategoryDeleted { id: "c".into() },
             ServerMsg::ChannelUpserted { channel: chan("h", "c") },
@@ -1420,6 +1444,20 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
     }
 
     #[test]
+    fn password_rule() {
+        assert!(password_ok("Raid 2026!"));
+        assert!(password_ok("äöüß"));
+        assert!(!password_ok("abc"));
+        assert!(!password_ok(" abcd"));
+        assert!(!password_ok("abcd "));
+        assert!(!password_ok("ab\tcd"));
+        assert!(!password_ok(&"x".repeat(PASSWORD_MAX + 1)));
+        let mut s = snap();
+        assert!(s.apply(&ServerMsg::ServerPasswordChanged { set: true }));
+        assert!(s.password_set);
+    }
+
+    #[test]
     fn reasons_are_cleaned() {
         assert_eq!(clean_reason("  "), Some(String::new()));
         assert_eq!(clean_reason(" Spam "), Some("Spam".into()));
@@ -1443,7 +1481,7 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
 
     #[test]
     fn version_and_perm_bits_part_4() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 9);
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 10);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
         assert_eq!(perm::MANAGE_MESSAGES, 131072);

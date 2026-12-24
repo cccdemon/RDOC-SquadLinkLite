@@ -6,7 +6,7 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
-- **Singularity-Protokoll 9 (Text, Antworten, Dateien, Suche, Vorschau,
+- **Singularity-Protokoll 10 (Text, Antworten, Dateien, Suche, Vorschau,
   GIFs, Moderation): Server und Client gemeinsam aktualisieren.** Mit den Textkanälen
   und der Moderation ändert sich das Protokoll
   erneut; ein Server oder Client mit einem älteren Protokoll wird beim
@@ -47,6 +47,12 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   verschoben hat, welche Rollen sich geändert haben und wer eine fremde
   Nachricht gelöscht hat, steht im Server-Menü unter „Moderationsprotokoll“
   (eigenes Recht).
+- **Server-Modus: Serverpasswort aus der App ändern.** Wer den Server
+  verwalten darf, setzt, ändert oder entfernt im Server-Menü unter
+  „Serverpasswort“ das Passwort, das Neue zusätzlich zur Einladung brauchen.
+  Mitglieder bleiben Mitglieder. Ein so gesetztes Passwort gilt ab dann
+  anstelle von `SERVER_PASSWORD` aus der Server-Konfiguration; der Server
+  speichert davon nur einen Hash.
 - **GIF-Suche sucht beim Tippen.** Kein Klick auf „Suchen“ mehr nötig.
 - **Server-Modus: Textkanäle.** In einem Kanal mit dem Schild TEXT kannst
   du schreiben und den Verlauf lesen; er bleibt über Neustarts erhalten.

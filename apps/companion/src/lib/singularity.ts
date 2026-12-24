@@ -150,6 +150,8 @@ export interface Snapshot {
   /** The operator's key for KLIPY's GIF search; null: this server offers
    *  none. */
   gif_key: string | null;
+  /** Joining needs the server password beside an invite. */
+  password_set: boolean;
 }
 
 /** Server -> client, tagged by "t". */
@@ -162,6 +164,7 @@ export type ServerMsg =
   | { t: "invites"; req: number; invites: Invite[] }
   | { t: "pong"; req: number }
   | { t: "server_renamed"; name: string }
+  | { t: "server_password_changed"; set: boolean }
   | { t: "category_upserted"; category: Category }
   | { t: "category_deleted"; id: string }
   | { t: "channel_upserted"; channel: Channel }
@@ -219,6 +222,7 @@ export type ClientMsg =
   | { t: "list_invites" }
   | { t: "revoke_invite"; id: string }
   | { t: "leave" }
+  | { t: "set_server_password"; password: string | null }
   | { t: "create_role"; name: string; perms: number; rank: number }
   | { t: "update_role"; id: string; name: string; perms: number; rank: number }
   | { t: "delete_role"; id: string }
@@ -372,6 +376,8 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
   switch (msg.t) {
     case "server_renamed":
       return { ...s, server_name: msg.name };
+    case "server_password_changed":
+      return { ...s, password_set: msg.set };
     case "category_upserted":
       return { ...s, categories: upsert(s.categories, msg.category, (c) => c.id) };
     case "category_deleted":
