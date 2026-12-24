@@ -11,7 +11,7 @@
 
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { isFileDrag, type TextState } from "../lib/sgtext";
+import { isFileDrag, unreadChannels, type TextState } from "../lib/sgtext";
 import {
   CMD_KEY_STORAGE,
   confirmedKey,
@@ -52,7 +52,7 @@ import { FunkBar, readPeerVol, storePeerVol } from "./FunkBar";
 import { CommanderKeyDialog, WhisperEditor, type WhisperKeys } from "./WhisperEditor";
 import { keyOf, useFingerprints } from "./MemberList";
 import { VaultDialog } from "./VaultDialog";
-import { ServerView } from "./ServerView";
+import { ServerView, readLastRead } from "./ServerView";
 import { ErrorLine, Modal, asCode, isBusy, useAlive } from "./common";
 import { useSingularity } from "./useSingularity";
 import "./singularity.css";
@@ -277,6 +277,21 @@ export function ServerShell(props: {
     else if (views[tab] && vault.unlocked) shown = tab;
   }
   const current = shown !== MESH && shown !== ADD && shown !== UNLOCK ? views[shown] : undefined;
+
+  // The Funk bar's "Chat": a channel the server view is asked to open
+  // (taken once), and which channel the shown server view has open.
+  const [openChat, setOpenChat] = useState<{ serverId: string; channelId: string } | null>(null);
+  const [shownChannel, setShownChannel] = useState<{ serverId: string; channelId: string | null } | null>(null);
+  const funkChatOpen = !!funk && shown === funk.serverId && shownChannel?.serverId === funk.serverId && shownChannel.channelId === funk.channelId;
+  // Read marks live per device in localStorage; the server view writes
+  // them, and while the chat is open it counts as read.
+  const funkChatUnread =
+    !!funk && !funkChatOpen && unreadChannels(views[funk.serverId]?.snapshot?.text_heads ?? [], readLastRead(funk.serverId)).has(funk.channelId);
+  const openFunkChat = () => {
+    if (!funk) return;
+    setOpenChat({ serverId: funk.serverId, channelId: funk.channelId });
+    setTab(funk.serverId);
+  };
 
   // ------------------------------------------------------------------ funk
   const [voiceAsk, setVoiceAsk] = useState<{ serverId: string; channelId: string } | null>(null);
@@ -610,6 +625,9 @@ export function ServerShell(props: {
         onSettings={props.onSettings}
         texts={sg.texts[sid] ?? NO_TEXTS}
         textDispatch={(a) => sg.textDispatch(sid, a)}
+        open={openChat && openChat.serverId === sid ? openChat.channelId : null}
+        onOpened={() => setOpenChat(null)}
+        onShown={(channelId) => setShownChannel({ serverId: sid, channelId })}
       />
     );
   }
@@ -664,6 +682,9 @@ export function ServerShell(props: {
           channelE2e={funkChannel?.e2e}
           unlistedCount={unlisted.long.length}
           serverName={funkView?.server_name ?? "…"}
+          onChat={openFunkChat}
+          chatOpen={funkChatOpen}
+          chatUnread={funkChatUnread}
           audio={audio}
           lists={lists}
           commander={amCommander}

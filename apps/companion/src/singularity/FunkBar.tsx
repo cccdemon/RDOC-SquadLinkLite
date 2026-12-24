@@ -92,6 +92,12 @@ export function FunkBar(props: {
   /** Peers my client has in the channel that the server has long not shown. */
   unlistedCount: number;
   serverName: string;
+  /** The chat of my voice channel: opens it, wherever the app is now. */
+  onChat(): void;
+  /** That chat is what the app shows right now. */
+  chatOpen: boolean;
+  /** It has messages I have not read. */
+  chatUnread: boolean;
   audio: FunkAudio;
   /** My whisper lists on this server. */
   lists: WhisperList[];
@@ -165,6 +171,16 @@ export function FunkBar(props: {
             onClick={props.onToggleE2eOnly}
           >
             Nur E2E senden <i>{props.e2eOnly ? "AN" : "AUS"}</i>
+          </button>
+          <button
+            type="button"
+            className={`btn sm sg-tog${props.chatOpen ? " on" : ""}`}
+            title="Chat dieses Funkkanals öffnen"
+            aria-label={`Chat von ${props.channelName}${props.chatUnread ? ", ungelesene Nachrichten" : ""}`}
+            aria-pressed={props.chatOpen}
+            onClick={props.onChat}
+          >
+            Chat{props.chatUnread ? " ●" : ""}
           </button>
           <button type="button" className="btn sm" onClick={props.onLeave}>
             Verlassen

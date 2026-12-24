@@ -7,7 +7,7 @@
 // pane is replaced by the connection notice; the tree keeps the last known
 // structure.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   buildTree,
   encFooterText,
@@ -32,7 +32,7 @@ import { ErrorLine, type Call, asCode } from "./common";
 
 const COMING = "Forum folgt in einem späteren Ausbauschritt.";
 
-function readLastRead(serverId: string): Record<string, number> {
+export function readLastRead(serverId: string): Record<string, number> {
   try {
     return loadLastRead(localStorage.getItem(lastReadKey(serverId)));
   } catch {
@@ -59,6 +59,9 @@ export function ServerView({
   onSettings,
   texts,
   textDispatch,
+  open,
+  onOpened,
+  onShown,
 }: {
   view: View;
   vault: VaultStatus | null;
@@ -79,8 +82,20 @@ export function ServerView({
   /** The loaded text history of this server, by channel. */
   texts: TextState;
   textDispatch(a: TextAction): void;
+  /** A channel to open now (the Funk bar's "Chat"); taken once. */
+  open: string | null;
+  onOpened(): void;
+  /** Tells which channel the right pane shows; null = the member list. */
+  onShown(channelId: string | null): void;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
+  const onOpenedRef = useRef(onOpened);
+  onOpenedRef.current = onOpened;
+  useEffect(() => {
+    if (open === null) return;
+    setSelected(open);
+    onOpenedRef.current();
+  }, [open]);
   const [exporting, setExporting] = useState(false);
   const [menuErr, setMenuErr] = useState<string | null>(null);
 
@@ -103,6 +118,10 @@ export function ServerView({
 
   // A selection whose channel was deleted falls back to the member list.
   const channel = snap?.channels.find((c) => c.id === selected) ?? null;
+  const shownId = channel?.id ?? null;
+  const onShownRef = useRef(onShown);
+  onShownRef.current = onShown;
+  useEffect(() => onShownRef.current(shownId), [shownId]);
 
   // "Read up to" per channel, on this device. The open channel counts as
   // read as far as it is loaded.
