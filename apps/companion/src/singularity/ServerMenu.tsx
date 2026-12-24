@@ -9,11 +9,12 @@ import { useRef, useState, type FormEvent } from "react";
 import { PERM, type ClientMsg, type ServerMsg, type ServerView, type VaultStatus } from "../lib/singularity";
 import { ErrorLine, LOCAL_REMOVE_TEXT, Menu, Modal, NameDialog, asCode, isBusy, useAlive, type Call, type MenuItem } from "./common";
 import { InvitesDialog } from "./InvitesDialog";
+import { AuditDialog, BansDialog, RolesDialog } from "./Moderation";
 import { VaultDialog } from "./VaultDialog";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 
-type Dialog = "name" | "server-name" | "invites" | "owner" | "export" | "passphrase" | "leave" | "remove-local";
+type Dialog = "name" | "server-name" | "invites" | "roles" | "bans" | "audit" | "owner" | "export" | "passphrase" | "leave" | "remove-local";
 
 const MIN_PASS = 8;
 // Leaving is final in Part 1: the server answers every later login of this
@@ -54,6 +55,9 @@ export function ServerMenu(props: {
   ];
   if (perms & PERM.MANAGE_SERVER) items.push({ label: "Servername ändern", onSelect: () => setDialog("server-name") });
   if (perms & PERM.MANAGE_INVITES) items.push({ label: "Einladungen", onSelect: () => setDialog("invites") });
+  if (perms & PERM.MANAGE_ROLES) items.push({ label: "Rollen", onSelect: () => setDialog("roles") });
+  if (perms & PERM.BAN_MEMBERS) items.push({ label: "Bannliste", onSelect: () => setDialog("bans") });
+  if (perms & PERM.VIEW_AUDIT) items.push({ label: "Moderationsprotokoll", onSelect: () => setDialog("audit") });
   items.push({ label: "Besitzer-Code eingeben", onSelect: () => setDialog("owner") });
   items.push({ label: "Identität exportieren", onSelect: () => setDialog("export") });
   if (vault?.unlocked) items.push({ label: "Passphrase ändern", onSelect: () => setDialog("passphrase") });
@@ -113,6 +117,15 @@ export function ServerMenu(props: {
       break;
     case "invites":
       dialogEl = <InvitesDialog view={view} request={request} onClose={close} />;
+      break;
+    case "roles":
+      dialogEl = view.snapshot ? <RolesDialog snapshot={view.snapshot} me={view.user_id} request={request} onClose={close} /> : null;
+      break;
+    case "bans":
+      dialogEl = <BansDialog request={request} onClose={close} />;
+      break;
+    case "audit":
+      dialogEl = <AuditDialog request={request} onClose={close} />;
       break;
     case "owner":
       dialogEl = <OwnerDialog request={request} onClose={close} />;

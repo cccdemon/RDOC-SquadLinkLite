@@ -119,8 +119,8 @@ const snap = (): Snapshot => ({
   categories: [cat("c1", 0)],
   channels: [chan("h1", "c1")],
   roles: [
-    { id: "owner", name: "Owner", perms: 65535, builtin: true },
-    { id: "member", name: "Member", perms: 3, builtin: true },
+    { id: "owner", name: "Owner", perms: 65535, builtin: true, rank: 1000 },
+    { id: "member", name: "Member", perms: 3, builtin: true, rank: 0 },
   ],
   members: [member("a", ["owner"], true), member("b", ["member"], false)],
   voice: [],

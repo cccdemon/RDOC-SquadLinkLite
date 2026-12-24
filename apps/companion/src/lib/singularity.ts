@@ -90,6 +90,28 @@ export interface Role {
   name: string;
   perms: number;
   builtin: boolean;
+  /** Who stands above whom; the owner role has 1000. */
+  rank: number;
+}
+
+/** A banned key; the name is what the member was called. */
+export interface Ban {
+  id: string;
+  name: string;
+  fingerprint: string;
+  by_name: string;
+  at: number;
+  reason: string;
+}
+
+/** One line of the moderation log; names are those of the moment. */
+export interface AuditEntry {
+  id: number;
+  at: number;
+  actor_name: string;
+  action: string;
+  target: string;
+  detail: string;
 }
 
 /** Keys are standard base64. */
@@ -146,6 +168,11 @@ export type ServerMsg =
   | { t: "channel_deleted"; id: string }
   | { t: "member_upserted"; member: Member }
   | { t: "member_left"; user_id: string }
+  | { t: "role_upserted"; role: Role }
+  | { t: "role_deleted"; id: string }
+  | { t: "bans"; req: number; bans: Ban[] }
+  | { t: "audit"; req: number; entries: AuditEntry[] }
+  | { t: "voice_moved"; channel_id: string; by: string }
   | { t: "presence"; user_id: string; online: boolean }
   | { t: "voice_joined"; req: number; channel_id: string; session: VoiceSession; peers: VoicePeerInfo[]; secret: VoiceSecretInfo | null }
   /** `state: null` = left voice. */
@@ -192,6 +219,16 @@ export type ClientMsg =
   | { t: "list_invites" }
   | { t: "revoke_invite"; id: string }
   | { t: "leave" }
+  | { t: "create_role"; name: string; perms: number; rank: number }
+  | { t: "update_role"; id: string; name: string; perms: number; rank: number }
+  | { t: "delete_role"; id: string }
+  | { t: "set_member_roles"; user_id: string; roles: string[] }
+  | { t: "kick"; user_id: string; reason: string }
+  | { t: "ban"; user_id: string; reason: string }
+  | { t: "unban"; id: string }
+  | { t: "list_bans" }
+  | { t: "list_audit" }
+  | { t: "voice_move"; user_id: string; channel_id: string }
   | { t: "ping" }
   | { t: "voice_join"; channel_id: string; sid: string; kem_pub: string; kem_sig: string }
   | { t: "voice_leave" }
@@ -311,6 +348,8 @@ export const PERM = {
   MANAGE_VOICE_ENCRYPTION: 32768,
   MANAGE_COMMANDERS: 65536,
   MANAGE_MESSAGES: 131072,
+  MOVE_MEMBERS: 262144,
+  VIEW_AUDIT: 524288,
 } as const;
 
 export const NAME_MAX = 64;
@@ -363,6 +402,14 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
         voice: s.voice.filter((v) => v.user_id !== msg.user_id),
         whisper_blocks: s.whisper_blocks.filter((b) => b !== msg.user_id),
       };
+    case "role_upserted":
+      return { ...s, roles: upsert(s.roles, msg.role, (r) => r.id) };
+    case "role_deleted":
+      return {
+        ...s,
+        roles: s.roles.filter((r) => r.id !== msg.id),
+        members: s.members.map((m) => (m.roles.includes(msg.id) ? { ...m, roles: m.roles.filter((r) => r !== msg.id) } : m)),
+      };
     case "whisper_block": {
       const rest = s.whisper_blocks.filter((b) => b !== msg.user_id);
       return { ...s, whisper_blocks: msg.on ? [...rest, msg.user_id] : rest };
@@ -381,6 +428,11 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "error":
     case "invite_created":
     case "invites":
+    case "bans":
+    case "audit":
+    // The shell joins the named channel; the list of who is where follows
+    // from the voice states.
+    case "voice_moved":
     case "pong":
     case "voice_joined":
     case "voice_peer_joined":
@@ -558,6 +610,8 @@ const ERROR_TEXTS: Record<string, string> = {
   "unknown-user": "Der Server kennt dich nicht mehr. Du wurdest entfernt oder der Server wurde neu aufgesetzt.",
   superseded: "Du bist von einem anderen Gerät mit derselben Identität angemeldet worden.",
   left: "Du hast diesen Server verlassen.",
+  kicked: "Du wurdest von diesem Server entfernt. Mit einer neuen Einladung kannst du wieder beitreten.",
+  banned: "Du wurdest von diesem Server gebannt.",
   "too-many-attempts": "Zu viele Fehlversuche. Bitte warte ein paar Minuten und versuche es dann erneut.",
   // request errors
   "bad-invite": "Die Einladung ist ungültig, abgelaufen oder aufgebraucht.",
@@ -776,6 +830,8 @@ export function voiceLeftText(reason: string): string | null {
       return "Der Kanal wurde neu gestartet. Bitte erneut betreten.";
     case "mode-changed":
       return "Der Modus des Kanals hat sich geändert. Bitte erneut betreten.";
+    case "moved":
+      return "Du wurdest in einen anderen Kanal verschoben.";
     default:
       return errorText(reason);
   }

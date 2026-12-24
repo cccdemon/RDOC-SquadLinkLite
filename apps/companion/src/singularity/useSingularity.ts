@@ -53,6 +53,8 @@ export interface Singularity {
   /** Why the last voice session ended without my doing (`voiceLeftText`). */
   funkEnded: string | null;
   clearFunkEnded(): void;
+  /** Set when a moderator moved me: the channel to join now. */
+  funkMoved: { serverId: string; channelId: string; seq: number } | null;
   /** The loaded text history per server and channel (only channels that
    *  were opened). New, edited and deleted messages arrive by themselves. */
   texts: Record<string, TextState>;
@@ -152,6 +154,9 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
     [commitFunk],
   );
   const [funkEnded, setFunkEnded] = useState<string | null>(null);
+  // A moderator moved me: the server ended my session and named the channel
+  // to join. `seq` makes two moves into the same channel two events.
+  const [funkMoved, setFunkMoved] = useState<{ serverId: string; channelId: string; seq: number } | null>(null);
 
   /** The session ended without my doing: fold a `left` and say why. */
   const endFunk = useCallback(
@@ -267,6 +272,7 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
         const m = ev.msg;
         if (m.t === "msg_posted" || m.t === "msg_sent" || m.t === "msg_changed") textDispatch(ev.server_id, { t: "message", message: m.message });
         else if (m.t === "channel_deleted") textDispatch(ev.server_id, { t: "drop", channelId: m.id });
+        else if (m.t === "voice_moved") setFunkMoved((prev) => ({ serverId: ev.server_id, channelId: m.channel_id, seq: (prev?.seq ?? 0) + 1 }));
       }
     });
     // Seed only once the listener is in place, so nothing falls in between.
@@ -314,6 +320,7 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
     funkTrustAck,
     funkEnded,
     clearFunkEnded,
+    funkMoved,
     texts,
     textDispatch,
   };

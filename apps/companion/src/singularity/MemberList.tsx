@@ -2,11 +2,16 @@
 // the name, a role tag for owners and the identity fingerprint (the same one
 // the member saw when joining, so two people can compare it out of band).
 // Members standing in a voice channel carry its name. A right click on
-// anyone but myself offers to block or allow that member's direct whisper.
+// anyone but myself offers to block or allow that member's direct whisper
+// and, for those who stand above the member, the moderation actions.
 
 import { useEffect, useRef, useState } from "react";
-import { TRUST_BADGE, blockItem, fingerprintOf, trustItem, trustOf, type Confirmed, type Member, type Snapshot } from "../lib/singularity";
+import { TRUST_BADGE, blockItem, fingerprintOf, trustItem, trustOf, type ClientMsg, type Confirmed, type Member, type ServerMsg, type Snapshot } from "../lib/singularity";
+import { memberActions, topRole } from "../lib/moderation";
 import { Menu, type MenuItem } from "./common";
+import { MemberRolesDialog, MoveDialog, RemoveDialog } from "./Moderation";
+
+type ModAction = { kind: "roles" | "kick" | "ban" | "move"; userId: string };
 
 const NO_FP = "—";
 
@@ -52,6 +57,7 @@ export function MemberList({
   onBlock,
   confirmed,
   onConfirm,
+  request,
 }: {
   snapshot: Snapshot;
   me: string;
@@ -60,7 +66,10 @@ export function MemberList({
   confirmed: Confirmed;
   /** Confirms `fingerprint` for the member, or forgets it (`null`). */
   onConfirm(userId: string, fingerprint: string | null): void;
+  /** Sends a command to this server; absent while it is not online. */
+  request?: (msg: ClientMsg) => Promise<ServerMsg>;
 }) {
+  const [mod, setMod] = useState<ModAction | null>(null);
   const fps = useFingerprints(snapshot.members);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[]; label: string } | null>(null);
   const blocks = snapshot.whisper_blocks;
@@ -92,6 +101,14 @@ export function MemberList({
               .map((i) => ({ label: i.label, onSelect: () => onConfirm(m.user_id, i.confirm ? usable : null) }));
             const b = blockItem(blocks, me, m.user_id);
             if (b) items.push({ label: b.label, onSelect: () => onBlock(m.user_id, b.on) });
+            if (request) {
+              const can = memberActions(snapshot, me, m.user_id);
+              const ask = (kind: ModAction["kind"]) => () => setMod({ kind, userId: m.user_id });
+              if (can.move) items.push({ label: "In anderen Funkkanal verschieben", onSelect: ask("move") });
+              if (can.roles) items.push({ label: "Rollen ändern", onSelect: ask("roles") });
+              if (can.kick) items.push({ label: "Entfernen (Kick)", danger: true, onSelect: ask("kick") });
+              if (can.ban) items.push({ label: "Bannen", danger: true, onSelect: ask("ban") });
+            }
             if (items.length === 0) return;
             e.preventDefault();
             setMenu({ at: { x: e.clientX, y: e.clientY }, label: m.name, items });
@@ -107,7 +124,14 @@ export function MemberList({
               FUNK <bdi>{inVoice.get(m.user_id)}</bdi>
             </span>
           )}
-          {m.roles.includes("owner") && <span className="badge sg-role">BESITZER</span>}
+          {(() => {
+            const r = topRole(snapshot, m);
+            return r ? (
+              <span className="badge sg-role">
+                <bdi>{r.name.toUpperCase()}</bdi>
+              </span>
+            ) : null;
+          })()}
           {blocks.includes(m.user_id) && <span className="badge sg-vc">FLÜSTERN BLOCKIERT</span>}
           {(() => {
             const fp = fps.get(keyOf(m)) || null;
@@ -119,6 +143,22 @@ export function MemberList({
         </div>
       ))}
       {menu && <Menu at={menu.at} items={menu.items} label={menu.label} onClose={() => setMenu(null)} />}
+      {(() => {
+        // The member may have left while the dialog was open: then it closes.
+        const target = mod ? snapshot.members.find((x) => x.user_id === mod.userId) : undefined;
+        if (!mod || !target || !request) return null;
+        const close = () => setMod(null);
+        const fp = fps.get(keyOf(target)) || null;
+        switch (mod.kind) {
+          case "roles":
+            return <MemberRolesDialog snapshot={snapshot} me={me} target={target} request={request} onClose={close} />;
+          case "move":
+            return <MoveDialog snapshot={snapshot} target={target} request={request} onClose={close} />;
+          case "kick":
+          case "ban":
+            return <RemoveDialog target={target} fingerprint={fp !== NO_FP ? fp : null} ban={mod.kind === "ban"} request={request} onClose={close} />;
+        }
+      })()}
     </div>
   );
 }

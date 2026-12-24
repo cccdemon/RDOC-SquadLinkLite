@@ -148,7 +148,7 @@ export function ServerView({
         {channel.kind === "forum" ? (
           <>
             <div className="sg-notice">{COMING}</div>
-            <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} confirmed={confirmed} onConfirm={onConfirm} />
+            <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} confirmed={confirmed} onConfirm={onConfirm} request={online ? request : undefined} />
           </>
         ) : (
           <TextView
@@ -169,7 +169,7 @@ export function ServerView({
       </>
     );
   } else {
-    right = <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} confirmed={confirmed} onConfirm={onConfirm} />;
+    right = <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} confirmed={confirmed} onConfirm={onConfirm} request={online ? request : undefined} />;
   }
 
   return (

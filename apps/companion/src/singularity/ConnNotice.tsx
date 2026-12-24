@@ -63,9 +63,9 @@ export function ConnNotice({ view, call }: { view: ServerView; call: Call }) {
       break;
     case "stopped":
       body =
-        c.code === "left" ? (
+        c.code === "left" || c.code === "kicked" || c.code === "banned" ? (
           <>
-            <div>{errorText("left")}</div>
+            <div>{errorText(c.code)}</div>
             <button type="button" className="btn alt sm" onClick={() => run("sg_remove_local", id)} disabled={working}>
               Aus der Liste entfernen
             </button>

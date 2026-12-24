@@ -279,6 +279,19 @@ export function ServerShell(props: {
       joining.current = false;
     }
   };
+  // A moderator moved me into another channel: join it like a click would.
+  // Shortly after, so the end of the old session has been reported first.
+  const joinRef = useRef(join);
+  joinRef.current = join;
+  const moved = sg.funkMoved;
+  const movedSeq = moved?.seq;
+  useEffect(() => {
+    if (!moved) return;
+    const t = setTimeout(() => void joinRef.current(moved.serverId, moved.channelId, false), 200);
+    return () => clearTimeout(t);
+    // Only a new move, not a re-render, starts a join.
+  }, [movedSeq]);
+
   const onVoice = (serverId: string, channelId: string) => {
     if (joining.current) return;
     if (funk && funk.serverId === serverId && funk.channelId === channelId) return;
