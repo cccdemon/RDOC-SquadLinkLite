@@ -4546,6 +4546,7 @@ mod tests {
             kem_pub: B64.encode(id.kem_pub()),
             online: true,
             roles: vec![],
+            server_muted: false,
         };
         shared.apply(ServerMsg::MemberUpserted { member: member(&kira, "Kira") });
         // The server swaps her identity keys under her name.
@@ -4596,6 +4597,7 @@ mod tests {
             kem_pub: B64.encode(id.kem_pub()),
             online: true,
             roles: vec![],
+            server_muted: false,
         };
         // Kira comes with the Welcome snapshot.
         let mut welcome = lock(&shared.view).snapshot.clone().unwrap();
@@ -5217,7 +5219,7 @@ mod tests {
         let x = Identity::generate();
         let y = Identity::generate();
         let fp = |i: &Identity| member_fingerprint(&i.sign_pub(), &i.kem_pub());
-        let m = |id: &str, i: &Identity| singularity_protocol::Member { user_id: id.into(), name: "same name".into(), sign_pub: B64.encode(i.sign_pub()), kem_pub: B64.encode(i.kem_pub()), online: true, roles: vec![] };
+        let m = |id: &str, i: &Identity| singularity_protocol::Member { user_id: id.into(), name: "same name".into(), sign_pub: B64.encode(i.sign_pub()), kem_pub: B64.encode(i.kem_pub()), online: true, roles: vec![], server_muted: false };
         let mut snap = Snapshot {
             server_id: "sid".into(),
             server_name: "S".into(),

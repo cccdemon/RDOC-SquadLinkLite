@@ -258,8 +258,11 @@ fn valid_request(msg: &ClientMsg) -> bool {
         UpdateRole { id, name, perms, rank } => valid_id(id) && name_ok(name) && role_shape_ok(*perms, *rank),
         DeleteRole { id } | Unban { id } => valid_id(id),
         SetMemberRoles { user_id, roles } => valid_id(user_id) && roles.len() <= singularity_protocol::MAX_ROLES && roles.iter().all(|r| valid_id(r)),
-        Kick { user_id, reason } | Ban { user_id, reason } => valid_id(user_id) && singularity_protocol::clean_reason(reason).is_some(),
+        Kick { user_id, reason } | Ban { user_id, reason, .. } => valid_id(user_id) && singularity_protocol::clean_reason(reason).is_some(),
         VoiceMove { user_id, channel_id } => valid_id(user_id) && valid_id(channel_id),
+        // A moderator's mute of another member and the hand-over of the
+        // owner role: plain requests, the voice core has no part in them.
+        VoiceServerMute { user_id, .. } | TransferOwner { user_id } => valid_id(user_id),
     }
 }
 
@@ -1620,7 +1623,19 @@ mod tests {
     fn voice_request_validation() {
         // Moderation: shape only, the server decides by right and rank.
         assert!(valid_request(&ClientMsg::Kick { user_id: "u".into(), reason: "".into() }));
-        assert!(!valid_request(&ClientMsg::Ban { user_id: "u".into(), reason: "a\nb".into() }));
+        assert!(!valid_request(&ClientMsg::Ban { user_id: "u".into(), reason: "a\nb".into(), ip: false }));
+        for ip in [false, true] {
+            assert!(valid_request(&ClientMsg::Ban { user_id: "u".into(), reason: "Spam".into(), ip }));
+            assert!(!valid_request(&ClientMsg::Ban { user_id: "".into(), reason: "".into(), ip }));
+        }
+        for on in [false, true] {
+            assert!(valid_request(&ClientMsg::VoiceServerMute { user_id: "u".into(), on }));
+            assert!(!valid_request(&ClientMsg::VoiceServerMute { user_id: "".into(), on }));
+            assert!(!valid_request(&ClientMsg::VoiceServerMute { user_id: "x".repeat(65), on }));
+        }
+        assert!(valid_request(&ClientMsg::TransferOwner { user_id: "u".into() }));
+        assert!(!valid_request(&ClientMsg::TransferOwner { user_id: "".into() }));
+        assert!(!valid_request(&ClientMsg::TransferOwner { user_id: "x".repeat(65) }));
         assert!(!valid_request(&ClientMsg::Kick { user_id: "".into(), reason: "".into() }));
         assert!(valid_request(&ClientMsg::CreateRole { name: "R".into(), perms: 3, rank: 10 }));
         assert!(!valid_request(&ClientMsg::CreateRole { name: "R".into(), perms: 1 << 40, rank: 10 }));

@@ -1823,7 +1823,7 @@ mod tests {
     }
 
     fn voice_state(user: &str, channel: Option<&str>) -> ServerMsg {
-        let state = channel.map(|c| VoiceStateInfo { user_id: user.into(), channel_id: c.into(), muted: false, deafened: false, commander: false });
+        let state = channel.map(|c| VoiceStateInfo { user_id: user.into(), channel_id: c.into(), muted: false, deafened: false, commander: false, server_muted: false });
         ServerMsg::VoiceState { user_id: user.into(), state }
     }
 
@@ -2793,7 +2793,7 @@ mod tests {
         fn states(&self) -> Vec<VoiceStateInfo> {
             self.nodes
                 .iter()
-                .map(|n| VoiceStateInfo { user_id: n.user.clone(), channel_id: n.channel.clone(), muted: false, deafened: false, commander: self.commanders.contains(&n.user) })
+                .map(|n| VoiceStateInfo { user_id: n.user.clone(), channel_id: n.channel.clone(), muted: false, deafened: false, commander: self.commanders.contains(&n.user), server_muted: false })
                 .collect()
         }
 
@@ -3114,7 +3114,7 @@ mod tests {
         assert_eq!(w.target_of("a", 1), vec![released("b", Announce), held("x", Announce, HELD_NOT_IN_CHANNEL)]);
         assert!(w.keys("a").iter().all(|k| k.to == "b"));
         // The channel list now shows X in the listed channel.
-        let st = VoiceStateInfo { user_id: "x".into(), channel_id: "h2".into(), muted: false, deafened: false, commander: false };
+        let st = VoiceStateInfo { user_id: "x".into(), channel_id: "h2".into(), muted: false, deafened: false, commander: false, server_muted: false };
         w.deliver("a", ServerMsg::VoiceState { user_id: "x".into(), state: Some(st) });
         assert_eq!(w.target_of("a", 1), vec![released("b", Announce), released("x", Announce)]);
         let keys = w.keys("a");
@@ -3342,12 +3342,12 @@ mod tests {
         assert!(heard > 0);
         assert!(w.whisper_events("b").contains(&("a".to_string(), Command, true)));
         // B's channel list says A is no commander any more.
-        let plain = VoiceStateInfo { user_id: "a".into(), channel_id: "h1".into(), muted: false, deafened: false, commander: false };
+        let plain = VoiceStateInfo { user_id: "a".into(), channel_id: "h1".into(), muted: false, deafened: false, commander: false, server_muted: false };
         w.deliver("b", ServerMsg::VoiceState { user_id: "a".into(), state: Some(plain) });
         w.run(ms(200), Some(("a", 9, &["b"])));
         assert_eq!(w.heard("b", "a"), heard, "dropped: not a commander of my category");
         // And A's own list says B is none: B is held back, the circle is empty for A.
-        let plain = VoiceStateInfo { user_id: "b".into(), channel_id: "h2".into(), muted: false, deafened: false, commander: false };
+        let plain = VoiceStateInfo { user_id: "b".into(), channel_id: "h2".into(), muted: false, deafened: false, commander: false, server_muted: false };
         w.deliver("a", ServerMsg::VoiceState { user_id: "b".into(), state: Some(plain) });
         assert_eq!(w.target_of("a", 9), vec![held("b", Command, HELD_NOT_COMMANDER), held("o", Command, HELD_NOT_COMMANDER)]);
         assert!(!w.say("a", 9, b"x", &["b"]));
@@ -3485,7 +3485,7 @@ mod tests {
         let mut net = Net::with(true, &["a", "b"]);
         let (ia, ib) = (net.i("a"), net.i("b"));
         let t = net.t;
-        let voice: Vec<VoiceStateInfo> = ["a", "b"].iter().map(|u| VoiceStateInfo { user_id: u.to_string(), channel_id: CH.into(), muted: false, deafened: false, commander: false }).collect();
+        let voice: Vec<VoiceStateInfo> = ["a", "b"].iter().map(|u| VoiceStateInfo { user_id: u.to_string(), channel_id: CH.into(), muted: false, deafened: false, commander: false, server_muted: false }).collect();
         let b_member = VoiceTargetMember { user_id: "b".into(), sid: net.nodes[ib].info.sid.clone(), kind: Direct, remote: None };
         let a = &mut net.nodes[ia];
         let _ = a.core.set_list(&a.identity, 1, vec![], vec!["b".into()], t);
