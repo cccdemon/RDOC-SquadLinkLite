@@ -15,6 +15,38 @@ werden. Solche Stellen sind als „aus dem Gedächtnis“ oder „Schätzung“
 markiert. Die Zahlen zur Sprachlast sind die gemessenen aus
 `deploy/singularity/README.md`.
 
+## Entschieden (Torsten, 2026-12-25)
+
+Diese Punkte gelten und gehen dem Rest dieses Entwurfs vor.
+
+1. **Die höchste Übertragungsqualität ist am Server einstellbar**, „so dass
+   Serveradmins Bandbreite besser berechnen und sparen können“. Der Entwurf
+   sieht das bereits vor (Abschnitt 7: höchste Stufe, Bildrate und ein
+   Gesamtbudget für ausgehende Bandbreite); damit ist es eine feste
+   Anforderung, kein Vorschlag mehr.
+2. **Bildschirmfreigabe als Recht** („ggf. als Recht einbauen: Screensharing
+   erlauben“). Ein eigenes Recht entscheidet, wer freigeben darf; es wird wie
+   alle Rechte über Rollen vergeben.
+
+Von mir dazu vorgeschlagen, noch nicht entschieden:
+
+- **Zwei Ebenen der Grenze.** Der Betreiber setzt in der
+  Server-Konfiguration eine harte Obergrenze (Stufe, Bildrate, Gesamtbudget),
+  über die niemand in der App hinauskommt, weil er die Leitung bezahlt.
+  Darunter stellen Admins mit dem Recht „Server verwalten“ in der App ein,
+  was auf ihrem Server gilt. Der Entwurf kennt bisher nur die erste Ebene.
+- **Höchste Stufe je Rolle.** Neben „darf freigeben“ eine höchste Stufe an
+  der Rolle (zum Beispiel Mitglied bis 720p, Streamer bis 1080p). Es gilt die
+  höchste Stufe aus den Rollen eines Mitglieds, nie mehr als die Grenze des
+  Servers. Das macht die Bandbreite planbar, ohne die Freigabe ganz zu
+  verbieten.
+- **Eine Rechenhilfe im Dialog.** Neben der Einstellung steht, was sie
+  kostet: „1080p mit 30 Bildern: etwa 5 Mbit/s je Zuschauer“ und die
+  Summe für die eingestellte Zahl gleichzeitiger Freigaben und Zuschauer.
+  Die Zahlen dafür sind zu messen, nicht zu schätzen (Abschnitt 8).
+
+Berührt die Entscheidungsfragen 8 und 10 am Ende.
+
 ## Absicht
 
 Wer in einem Funkkanal steht (Funk = die Sprachkanäle des Server-Modus), soll
