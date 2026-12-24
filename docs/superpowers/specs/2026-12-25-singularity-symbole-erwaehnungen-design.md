@@ -93,27 +93,32 @@ wen eine Nachricht erwähnt, und führt je Mitglied und Kanal einen Zähler
 einem Neustart der App. Erst damit sind Erwähnungen von Rollen und von allen
 sinnvoll, weil der Server sie auflösen und begrenzen muss.
 
-## Entscheidungen für dich
+## Entschieden (Torsten, 2026-12-25)
 
-1. **Forensymbol: zwei überlappende Sprechblasen?** Empfehlung: ja.
-   Alternative wäre eine Liste mit Zeilen oder eine Pinnwand; beide lesen
-   sich in 14 Pixeln schlechter.
-2. **Funk: Lautsprecher statt Mikrofon?** Empfehlung: Lautsprecher, weil das
-   Mikrofon schon „stumm“ bedeutet.
-3. **Sollen Erwähnungen benachrichtigen?** Empfehlung: zuerst Stufe 1
-   (Hervorhebung), dann Stufe 2 (Zähler im Kanalbaum) als eigene Lieferung.
-   Eine Systembenachrichtigung außerhalb der App schlage ich erst nach
-   Stufe 2 vor, als eigene Entscheidung.
-4. **Erwähnung von Rollen (@Warcrafter) und von allen (@alle)?**
-   Empfehlung: ja, aber erst mit Stufe 2 und mit einem eigenen Recht
-   („Rollen und alle erwähnen“), sonst kann jedes Mitglied den ganzen Server
-   anpingen.
-5. **Dürfen auch Funkkanäle und Foren mit # erwähnt werden?** Empfehlung:
-   ja, mit ihrem jeweiligen Zeichen statt der Raute; der Klick öffnet beim
-   Funkkanal dessen Chat, nicht den Funk.
+1. **Forensymbol:** zwei überlappende Sprechblasen.
+2. **Funk:** Lautsprecher, kein Mikrofon.
+3. **Erwähnungen benachrichtigen, ein- und ausschaltbar.** Beide Stufen
+   werden gebaut. Zur Stufe 2 gehören der Zähler im Kanalbaum und eine
+   Benachrichtigung; beides lässt sich abschalten. Vorschlag für die
+   Schalter (mein Zusatz, nicht Teil deiner Antwort): je Gerät ein Schalter
+   „Benachrichtigung bei Erwähnung“, je Server einer „Erwähnungen dieses
+   Servers stumm“, und getrennt davon „Erwähnungen von Rollen und allen
+   stumm“, damit ein @alle nicht dieselbe Wucht hat wie eine persönliche
+   Erwähnung.
+4. **Rollen und alle erwähnen: ja, nur mit eigenem Recht.** Neues Recht
+   „Rollen und alle erwähnen“. Ohne das Recht bleibt ein gewähltes @Rolle
+   normaler Text, und der Server benachrichtigt niemanden.
+5. **Auch Funkkanäle und Foren lassen sich mit # erwähnen**, jeweils mit
+   ihrem Zeichen; der Klick öffnet beim Funkkanal dessen Chat.
 
 ## Lieferung
 
-Nach der Sichtbarkeit (B1), weil beide den Kanalbaum ändern. Reihenfolge:
-Kanalsymbole, dann Erwähnungen Stufe 1, beides ohne Protokolländerung und in
-einem Schritt baubar. Stufe 2 bekommt einen eigenen Plan, wenn du sie willst.
+Nach der Sichtbarkeit (B1), weil beide den Kanalbaum ändern.
+
+1. Kanalsymbole und Erwähnungen Stufe 1: ohne Protokolländerung, ein
+   Schritt.
+2. Erwähnungen Stufe 2: neues Protokoll und Schema (Zähler je Mitglied und
+   Kanal, Recht „Rollen und alle erwähnen“, Auflösung von Rollen auf dem
+   Server unter Beachtung der Sichtbarkeit, Schalter, Benachrichtigung).
+   Der Plan dafür wird geschrieben, wenn B1 im Branch ist, weil er auf
+   dessen Stand aufsetzt.
