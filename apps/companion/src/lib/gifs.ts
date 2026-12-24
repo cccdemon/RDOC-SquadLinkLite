@@ -16,6 +16,8 @@ export const GIF_MEDIA_HOSTS = ["static.klipy.com", "static1.klipy.com", "static
 /** Required by KLIPY's attribution rules: the search field's placeholder. */
 export const GIF_SEARCH_PLACEHOLDER = "Search KLIPY";
 export const GIF_PAGE = 24;
+/** How long the search input must rest before the picker asks KLIPY. */
+export const GIF_TYPE_DELAY_MS = 400;
 
 /** A GIF reference as a message carries it (`GifRef` in the protocol). */
 export interface GifRef {

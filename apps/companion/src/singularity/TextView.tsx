@@ -12,6 +12,7 @@ import {
   GIF_LOAD_STORAGE,
   GIF_PRIVACY_NOTE,
   GIF_SEARCH_PLACEHOLDER,
+  GIF_TYPE_DELAY_MS,
   gifKeyOk,
   gifLoadOn,
   gifOk,
@@ -228,6 +229,14 @@ function GifPicker(props: { gifKey: string; onPick(gif: GifRef): void; onClose()
   const [query, setQuery] = useState("");
   const [asked, setAsked] = useState("");
   const [state, setState] = useState<{ choices: GifChoice[]; more: boolean } | "loading" | "failed">("loading");
+  // Search while typing: ask once the input has rested, so that a word
+  // costs one request and not one per letter (the key has an hourly limit).
+  useEffect(() => {
+    const next = query.trim();
+    if (next === asked) return;
+    const t = setTimeout(() => setAsked(next), GIF_TYPE_DELAY_MS);
+    return () => clearTimeout(t);
+  }, [query, asked]);
   useEffect(() => {
     const url = gifSearchUrl(props.gifKey, asked, 1);
     if (url === null) {
@@ -254,13 +263,10 @@ function GifPicker(props: { gifKey: string; onPick(gif: GifRef): void; onClose()
         className="sg-tsearch"
         onSubmit={(e) => {
           e.preventDefault();
-          setAsked(query);
+          setAsked(query.trim());
         }}
       >
         <input className="sg-tinput sg-tsearchin" type="search" value={query} maxLength={100} placeholder={GIF_SEARCH_PLACEHOLDER} aria-label="GIF suchen" autoFocus onChange={(e) => setQuery(e.target.value)} />
-        <button type="submit" className="btn alt sm">
-          Suchen
-        </button>
         <button type="button" className="sg-link" onClick={props.onClose}>
           Schließen
         </button>
