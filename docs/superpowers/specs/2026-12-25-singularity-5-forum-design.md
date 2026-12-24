@@ -20,6 +20,54 @@ Textbefehle in `ws.rs` und die Migrationen 4 bis 8; in der App
 `src-tauri/src/singularity.rs`. Wo ich etwas über diese Dateien sage, steht
 die Stelle dabei.
 
+## Entschieden (Torsten, 2026-12-25)
+
+Diese Punkte gelten und gehen dem Rest dieses Entwurfs vor. Wo der Text
+weiter unten etwas anderes sagt, ist er vor dem Plan anzupassen (siehe die
+Liste am Ende dieses Abschnitts).
+
+1. **Foren haben eine echte Seitenaufteilung.** „Foren werden eine
+   Pagination haben – es werden Foreneinträge nicht ausgeblendet!“ Ein Thema
+   und die Themenliste werden in nummerierten Seiten gezeigt (Seite 1, 2, 3 …
+   mit „erste“, „letzte“ und direktem Sprung), nicht als Verlauf, in dem
+   ältere Beiträge erst auf „Ältere nachladen“ erscheinen. Jeder Beitrag
+   bleibt über seine Seite erreichbar; nichts wird eingeklappt, gekürzt oder
+   automatisch weggelassen.
+2. **Der Ersteller und der Admin können einen Beitrag bearbeiten und
+   löschen.** Der Verfasser seinen eigenen, der Admin auch fremde. Das gilt
+   für Beiträge und für das Thema selbst (Titel, erster Beitrag).
+
+Von mir dazu vorgeschlagen, noch nicht entschieden:
+
+- **Wer „der Admin“ ist:** Vorschlag: wer das Recht „Nachrichten anderer
+  löschen“ hat und im Rang über dem Verfasser steht (Rangregel wie bei Kick
+  und Bann; siehe B8 in der Anforderungsliste). Heute hätten das Besitzer,
+  Admin und Moderator.
+- **Fremde Beiträge bearbeiten ist neu.** Im Textkanal kann heute nur der
+  Verfasser seinen Text ändern. Vorschlag für das Forum: Ein vom Admin
+  geänderter Beitrag trägt sichtbar „bearbeitet von <Name> am <Zeit>“, und
+  die Änderung steht im Moderationsprotokoll. Sonst ließen sich jemandem
+  Worte in den Mund legen, ohne dass es jemand merkt.
+- **Seitengröße:** Vorschlag 20 Beiträge je Seite im Thema, 25 Themen je
+  Seite in der Liste, fest, nicht einstellbar.
+- **Ein Link auf einen Beitrag** führt auf dessen Seite und springt zum
+  Beitrag.
+
+Was im Entwurf dadurch anzupassen ist:
+
+- „Zwei Zähler“ und „Befehle und Ereignisse“: Die Seitenabfrage braucht eine
+  Seitennummer und die Gesamtzahl (Beiträge im Thema, Themen im Forum), nicht
+  nur „die 50 vor n“. Gelöschte Beiträge zählen weiter als Platz, damit sich
+  Seitennummern nicht verschieben.
+- „Thema lesen und schreiben“: keine Wiederverwendung des nachladenden
+  Verlaufs aus dem Textkanal für das Lesen; die Darstellung eines Beitrags
+  (Markdown, Dateien, GIF, Vorschau, Antwort) bleibt dieselbe.
+- „Wer was darf“: Zeile „Beitrag bearbeiten: Verfasser, sonst nie“ wird zu
+  „Verfasser, und der Admin nach der Regel oben“.
+- „Ungelesen“: Der Sprung zum ersten ungelesenen Beitrag führt auf dessen
+  Seite.
+- Entscheidungsfragen 4, 5 und 10 am Ende sind davon berührt.
+
 ## Absicht
 
 Ein Textkanal ist ein einziger langer Verlauf. Für Dinge, die über Tage
