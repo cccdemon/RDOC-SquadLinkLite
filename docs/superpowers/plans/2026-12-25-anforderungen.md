@@ -11,7 +11,7 @@ Zustände: **läuft** (wird gerade gebaut), **geplant** (Entwurf und Plan liegen
 | Nr. | Anforderung | Zustand | Wo |
 | --- | --- | --- | --- |
 | A1 | Stummschalten durch Moderatoren, IP-Sperre beim Bann, Besitz übertragen | läuft, ein Agent in eigener Arbeitskopie (Protokoll 11, Schema 10) | Zweig `worktree-agent-a00bdc7b1d542f915`; wird nach Prüfung übernommen |
-| A2 | Bot-Unterstützung ähnlich Discord, **nur Planung** | Entwurf wird von einem Agenten geschrieben | `docs/superpowers/specs/2026-12-25-singularity-bots-design.md` |
+| A2 | Bot-Unterstützung ähnlich Discord, **nur Planung** | Entwurf liegt vor (von einem Agenten geschrieben, von mir nur überflogen), wartet auf deine neun Entscheidungen am Ende des Dokuments | `docs/superpowers/specs/2026-12-25-singularity-bots-design.md` |
 
 ## Aufgenommen, noch nicht geplant
 
