@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 10;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 11;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -155,6 +155,9 @@ pub struct VoiceStateInfo {
     pub deafened: bool,
     /// Channel commander of `channel_id` (at most one per channel).
     pub commander: bool,
+    /// Muted by a moderator: the server drops every voice frame of this
+    /// member, whatever its client sends.
+    pub server_muted: bool,
 }
 
 /// How a whisper reaches its recipient. `Announce`: the recipient's channel
@@ -301,6 +304,9 @@ pub struct Ban {
     pub by_name: String,
     pub at: i64,
     pub reason: String,
+    /// The address this ban blocks as well: an IPv4 address, or the /64 of
+    /// an IPv6 address. `None`: the ban names the key only.
+    pub address: Option<String>,
 }
 
 /// One line of the moderation log. Names are those of the moment.
@@ -310,7 +316,8 @@ pub struct AuditEntry {
     pub at: i64,
     pub actor_name: String,
     /// "kick", "ban", "unban", "role-create", "role-update", "role-delete",
-    /// "member-roles", "voice-move", "message-delete".
+    /// "member-roles", "voice-move", "message-delete", "voice-mute",
+    /// "voice-unmute", "owner-transfer".
     pub action: String,
     pub target: String,
     pub detail: String,
@@ -325,6 +332,9 @@ pub struct Member {
     pub kem_pub: String,
     pub online: bool,
     pub roles: Vec<Id>,
+    /// Muted by a moderator (`VoiceServerMute`), in voice or not. It lasts
+    /// until a moderator lifts it.
+    pub server_muted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -526,7 +536,11 @@ pub enum ClientMsg {
     /// with an invite.
     Kick { user_id: Id, reason: String },
     /// Removes a member of lower rank and bans its key (`BAN_MEMBERS`).
-    Ban { user_id: Id, reason: String },
+    /// `ip`: also ban the address the member is connected from right now
+    /// (for IPv6 its /64). Without a connection there is no address and
+    /// the ban names the key only; loopback and the operator's proxies
+    /// are never banned.
+    Ban { user_id: Id, reason: String, ip: bool },
     Unban { id: Id },
     /// Needs `BAN_MEMBERS`. Answered with `Bans`.
     ListBans,
@@ -535,6 +549,13 @@ pub enum ClientMsg {
     /// Takes a member of lower rank out of its voice channel and tells its
     /// client to join `channel_id` (`MOVE_MEMBERS`).
     VoiceMove { user_id: Id, channel_id: Id },
+    /// Mutes a member of lower rank on the server, or lifts that
+    /// (`MUTE_MEMBERS`). While muted the server drops every voice frame of
+    /// the member, channel talk and whispers. It lasts until it is lifted.
+    VoiceServerMute { user_id: Id, on: bool },
+    /// Hands the owner role to `user_id`. Only an owner may; it becomes an
+    /// admin and cannot take the role back by itself.
+    TransferOwner { user_id: Id },
     Ping,
     /// `sid` is 8 random bytes as hex, picked by the client so it can sign its
     /// session KEM key before the reply.
@@ -950,7 +971,7 @@ mod tests {
         Channel { id: id.into(), category_id: cat_id.into(), kind: ChannelKind::Voice, name: format!("ch-{id}"), position: 0, e2e: false }
     }
     fn member(id: &str, roles: &[&str], online: bool) -> Member {
-        Member { user_id: id.into(), name: id.into(), sign_pub: "c2ln".into(), kem_pub: "a2Vt".into(), online, roles: roles.iter().map(|r| r.to_string()).collect() }
+        Member { user_id: id.into(), name: id.into(), sign_pub: "c2ln".into(), kem_pub: "a2Vt".into(), online, roles: roles.iter().map(|r| r.to_string()).collect(), server_muted: false }
     }
     fn snap() -> Snapshot {
         Snapshot {
@@ -972,7 +993,7 @@ mod tests {
         }
     }
     fn voice_state(user: &str, ch: &str) -> VoiceStateInfo {
-        VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false, commander: false }
+        VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false, commander: false, server_muted: false }
     }
     fn voice_peer() -> VoicePeerInfo {
         VoicePeerInfo { user_id: "a".into(), index: 4, sid: "00112233aabbccdd".into(), kem_pub: "k".into(), kem_sig: "s".into() }
@@ -1030,11 +1051,13 @@ mod tests {
             ClientMsg::DeleteRole { id: "r".into() },
             ClientMsg::SetMemberRoles { user_id: "u".into(), roles: vec!["moderator".into()] },
             ClientMsg::Kick { user_id: "u".into(), reason: "".into() },
-            ClientMsg::Ban { user_id: "u".into(), reason: "x".into() },
+            ClientMsg::Ban { user_id: "u".into(), reason: "x".into(), ip: true },
             ClientMsg::Unban { id: "b".into() },
             ClientMsg::ListBans,
             ClientMsg::ListAudit,
             ClientMsg::VoiceMove { user_id: "u".into(), channel_id: "c".into() },
+            ClientMsg::VoiceServerMute { user_id: "u".into(), on: true },
+            ClientMsg::TransferOwner { user_id: "u".into() },
             ClientMsg::Ping,
             ClientMsg::VoiceJoin { channel_id: "c".into(), sid: "00112233aabbccdd".into(), kem_pub: "k".into(), kem_sig: "s".into() },
             ClientMsg::VoiceLeave,
@@ -1077,7 +1100,7 @@ mod tests {
             ServerMsg::MemberLeft { user_id: "m".into() },
             ServerMsg::RoleUpserted { role: Role { id: "r".into(), name: "R".into(), perms: 3, builtin: false, rank: 10 } },
             ServerMsg::RoleDeleted { id: "r".into() },
-            ServerMsg::Bans { req: 1, bans: vec![Ban { id: "b".into(), name: "n".into(), fingerprint: "AAAA".into(), by_name: "o".into(), at: 1, reason: "".into() }] },
+            ServerMsg::Bans { req: 1, bans: vec![Ban { id: "b".into(), name: "n".into(), fingerprint: "AAAA".into(), by_name: "o".into(), at: 1, reason: "".into(), address: Some("2001:db8:1:2::/64".into()) }] },
             ServerMsg::Audit { req: 1, entries: vec![AuditEntry { id: 1, at: 1, actor_name: "o".into(), action: "kick".into(), target: "n".into(), detail: "".into() }] },
             ServerMsg::VoiceMoved { channel_id: "c".into(), by: "o".into() },
             ServerMsg::Presence { user_id: "m".into(), online: false },
@@ -1481,7 +1504,7 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
 
     #[test]
     fn version_and_perm_bits_part_4() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 10);
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 11);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
         assert_eq!(perm::MANAGE_MESSAGES, 131072);
@@ -1529,6 +1552,18 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         )
         .is_err());
         assert!(serde_json::from_str::<VoiceStateInfo>(r#"{"user_id":"a","channel_id":"c","muted":false,"deafened":false}"#).is_err());
+    }
+
+    #[test]
+    fn protocol_11_fields_are_mandatory() {
+        // No defaults: a frame of protocol 10 does not parse.
+        assert!(serde_json::from_str::<VoiceStateInfo>(r#"{"user_id":"a","channel_id":"c","muted":false,"deafened":false,"commander":false}"#).is_err());
+        assert!(serde_json::from_str::<ClientFrame>(r#"{"req":1,"t":"ban","user_id":"u","reason":""}"#).is_err());
+        assert!(serde_json::from_str::<Member>(r#"{"user_id":"u","name":"n","sign_pub":"","kem_pub":"","online":true,"roles":[]}"#).is_err());
+        let f: ClientFrame = serde_json::from_str(r#"{"req":1,"t":"voice_server_mute","user_id":"u","on":true}"#).unwrap();
+        assert_eq!(f.msg, ClientMsg::VoiceServerMute { user_id: "u".into(), on: true });
+        let f: ClientFrame = serde_json::from_str(r#"{"req":1,"t":"transfer_owner","user_id":"u"}"#).unwrap();
+        assert_eq!(f.msg, ClientMsg::TransferOwner { user_id: "u".into() });
     }
 
     #[test]
