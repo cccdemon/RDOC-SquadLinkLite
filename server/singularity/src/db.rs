@@ -13,7 +13,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use singularity_protocol::server_id_of;
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 const DB_FILE: &str = "singularity.db";
 /// How long a connection waits for another writer (the CLI opens a second
@@ -32,6 +32,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (6, include_str!("migrations/0006_files.sql")),
     (7, include_str!("migrations/0007_previews.sql")),
     (8, include_str!("migrations/0008_gif.sql")),
+    (9, include_str!("migrations/0009_moderation.sql")),
 ];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -249,7 +250,7 @@ mod tests {
                 Ok(rows)
             })
             .unwrap();
-        assert_eq!(roles, vec!["member", "owner"]);
+        assert_eq!(roles, vec!["admin", "member", "moderator", "owner"]);
         assert_eq!(meta(&db, "schema_version"), SCHEMA_VERSION.to_string());
         assert_eq!(meta(&db, "server_name"), "subraum");
     }
@@ -455,7 +456,14 @@ mod tests {
     fn test_conn_is_migrated() {
         let (_dir, conn) = test_conn();
         let n: i64 = conn.query_row("SELECT count(*) FROM roles", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 2);
+        assert_eq!(n, 4);
+        // Migration 9 writes numbers: they must be the protocol's constants.
+        use singularity_protocol::{perm, RANK_ADMIN, RANK_MODERATOR, RANK_OWNER};
+        let row = |id: &str| conn.query_row("SELECT perms, rank FROM roles WHERE id = ?1", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+        assert_eq!(row("owner"), (perm::ALL as i64, RANK_OWNER as i64));
+        assert_eq!(row("admin"), (perm::ALL as i64, RANK_ADMIN as i64));
+        assert_eq!(row("moderator"), (perm::MODERATOR_DEFAULT as i64, RANK_MODERATOR as i64));
+        assert_eq!(row("member"), (perm::MEMBER_DEFAULT as i64, 0));
     }
 
     #[tokio::test]

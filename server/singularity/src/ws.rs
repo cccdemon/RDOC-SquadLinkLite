@@ -29,7 +29,7 @@ use rand::RngCore;
 use singularity_protocol::voice::{is_list_slot, kem_sig_payload, parse_body, parse_sid, Body, KEM_CT_LEN, TARGET_CHANNEL, TARGET_COMMAND, WRAPPED_KEY_LEN};
 use singularity_protocol::{
     is_terminal, login_payload, perm, register_payload, Category, Channel, ChannelKind, ClientFrame, ClientMsg, Id, Member, ServerMsg,
-    VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
+    VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_BANNED, ERR_INVALID, ERR_KICKED, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
     ERR_COMMANDER_TAKEN, ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER, KEM_PUB_LEN, MAX_LIST_CHANNELS,
     MAX_LIST_USERS, NONCE_LEN, SIGN_PUB_LEN,
     SINGULARITY_PROTOCOL_VERSION,
@@ -1035,9 +1035,128 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         ClientMsg::MsgEdit { channel_id, id, text } => msg_change(st, s, req, channel_id, id, Some(text)).await,
         ClientMsg::MsgDelete { channel_id, id } => msg_change(st, s, req, channel_id, id, None).await,
         ClientMsg::MsgHistory { channel_id, before, limit } => msg_history(st, s, req, channel_id, before, limit).await,
+        msg @ (ClientMsg::CreateRole { .. }
+        | ClientMsg::UpdateRole { .. }
+        | ClientMsg::DeleteRole { .. }
+        | ClientMsg::SetMemberRoles { .. }
+        | ClientMsg::Kick { .. }
+        | ClientMsg::Ban { .. }
+        | ClientMsg::Unban { .. }
+        | ClientMsg::ListBans
+        | ClientMsg::ListAudit
+        | ClientMsg::VoiceMove { .. }) => moderate(st, s, req, msg).await,
         msg => mutate(st, s, req, msg).await,
     }
     Flow::Continue
+}
+
+/// Roles, kick, ban, moving a member and the moderation log. Permission
+/// and rank are checked by the store inside the transaction that makes
+/// the change, so a role taken away in the same moment cannot be used.
+async fn moderate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
+    let _order = st.mutate.lock().await;
+    let me = s.user_id.clone();
+    let now = unix_now();
+    match msg {
+        ClientMsg::CreateRole { name, perms, rank } => match store_call(st, move |c| store::create_role(c, &me, &name, perms, rank, now)).await {
+            Ok(role) => {
+                s.reply(ServerMsg::Ok { req });
+                st.hub.broadcast(&ServerMsg::RoleUpserted { role });
+            }
+            Err(e) => s.fail(req, e),
+        },
+        ClientMsg::UpdateRole { id, name, perms, rank } => match store_call(st, move |c| store::update_role(c, &me, &id, &name, perms, rank, now)).await {
+            Ok(role) => {
+                s.reply(ServerMsg::Ok { req });
+                st.hub.broadcast(&ServerMsg::RoleUpserted { role });
+                refresh_all_voice_perms(st).await;
+            }
+            Err(e) => s.fail(req, e),
+        },
+        ClientMsg::DeleteRole { id } => {
+            let gone = id.clone();
+            match store_call(st, move |c| store::delete_role(c, &me, &id, now)).await {
+                Ok(()) => {
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast(&ServerMsg::RoleDeleted { id: gone });
+                    refresh_all_voice_perms(st).await;
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::SetMemberRoles { user_id, roles } => {
+            let target = user_id.clone();
+            match store_call(st, move |c| store::set_member_roles(c, &me, &user_id, &roles, now)).await {
+                Ok(m) => {
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast_member(m);
+                    refresh_voice_perms(st, &target).await;
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::Kick { user_id, reason } => remove_member(st, s, req, user_id, false, reason).await,
+        ClientMsg::Ban { user_id, reason } => remove_member(st, s, req, user_id, true, reason).await,
+        ClientMsg::Unban { id } => match store_call(st, move |c| store::unban(c, &me, &id, now)).await {
+            Ok(()) => s.reply(ServerMsg::Ok { req }),
+            Err(e) => s.fail(req, e),
+        },
+        ClientMsg::ListBans => match store_call(st, move |c| store::bans(c, &me)).await {
+            Ok(bans) => s.reply(ServerMsg::Bans { req, bans }),
+            Err(e) => s.fail(req, e),
+        },
+        ClientMsg::ListAudit => match store_call(st, move |c| store::audit_log(c, &me)).await {
+            Ok(entries) => s.reply(ServerMsg::Audit { req, entries }),
+            Err(e) => s.fail(req, e),
+        },
+        ClientMsg::VoiceMove { user_id, channel_id } => {
+            match st.voice.channel_of(&user_id) {
+                None => return s.reply(error(Some(req), ERR_NOT_IN_VOICE, "that member is not in voice")),
+                Some(now_in) if now_in == channel_id => return s.reply(error(Some(req), ERR_INVALID, "already there")),
+                Some(_) => {}
+            }
+            let (target, into) = (user_id.clone(), channel_id.clone());
+            match store_call(st, move |c| store::voice_move(c, &me, &user_id, &channel_id, now)).await {
+                Ok(()) => {
+                    s.reply(ServerMsg::Ok { req });
+                    if let Some(out) = st.voice.leave(&target) {
+                        voice_left(st, &target, &out);
+                    }
+                    // The session ends first, then the client is told where to go.
+                    st.hub.send_to(&target, ServerMsg::VoiceEnded { reason: "moved".into() });
+                    st.hub.send_to(&target, ServerMsg::VoiceMoved { channel_id: into, by: s.user_id.clone() });
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        _ => s.reply(error(Some(req), ERR_INVALID, "not a moderation command")),
+    }
+}
+
+/// Kick or ban: like a departure for everyone else; the member's own
+/// connection gets a terminal error and closes. Caller holds `st.mutate`.
+async fn remove_member(st: &AppState, s: &Session, req: u32, target: Id, ban: bool, reason: String) {
+    let (me, uid) = (s.user_id.clone(), target.clone());
+    match store_call(st, move |c| store::remove_member(c, &me, &uid, ban, &reason, unix_now())).await {
+        Ok(()) => {
+            s.reply(ServerMsg::Ok { req });
+            if let Some(out) = st.voice.leave(&target) {
+                voice_left(st, &target, &out);
+            }
+            st.voice.forget_blocks(&target);
+            let (code, text) = if ban { (ERR_BANNED, "banned from this server") } else { (ERR_KICKED, "removed from this server") };
+            st.hub.member_removed(&target, code, text);
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// Role rights changed: every voice occupant's rights are read again.
+/// Caller holds `st.mutate`.
+async fn refresh_all_voice_perms(st: &AppState) {
+    for v in st.voice.states() {
+        refresh_voice_perms(st, &v.user_id).await;
+    }
 }
 
 /// The commands that change shared state: one at a time, DB write and
@@ -1153,6 +1272,16 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::MsgSearch { .. }
         | ClientMsg::FileBegin { .. }
         | ClientMsg::FileGet { .. }
+        | ClientMsg::CreateRole { .. }
+        | ClientMsg::UpdateRole { .. }
+        | ClientMsg::DeleteRole { .. }
+        | ClientMsg::SetMemberRoles { .. }
+        | ClientMsg::Kick { .. }
+        | ClientMsg::Ban { .. }
+        | ClientMsg::Unban { .. }
+        | ClientMsg::ListBans
+        | ClientMsg::ListAudit
+        | ClientMsg::VoiceMove { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     };
@@ -1222,6 +1351,16 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::MsgSearch { .. }
         | ClientMsg::FileBegin { .. }
         | ClientMsg::FileGet { .. }
+        | ClientMsg::CreateRole { .. }
+        | ClientMsg::UpdateRole { .. }
+        | ClientMsg::DeleteRole { .. }
+        | ClientMsg::SetMemberRoles { .. }
+        | ClientMsg::Kick { .. }
+        | ClientMsg::Ban { .. }
+        | ClientMsg::Unban { .. }
+        | ClientMsg::ListBans
+        | ClientMsg::ListAudit
+        | ClientMsg::VoiceMove { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => return Err(StoreError::Invalid),
     })
@@ -3299,6 +3438,176 @@ pub(crate) mod tests {
         World { o, oid, m, v1, v2, text }
     }
 
+    // ---------------------------------------------------------- moderation
+
+    #[tokio::test]
+    async fn kick_removes_a_lower_member_and_only_that() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        // A plain member kicks nobody, and nobody kicks the owner or itself.
+        let r = ask(&mut a, ClientMsg::Kick { user_id: b_id.clone(), reason: String::new() }).await;
+        assert_eq!(code(&r), ERR_FORBIDDEN);
+        let r = ask(&mut w.o, ClientMsg::Kick { user_id: w.oid.clone(), reason: String::new() }).await;
+        assert_eq!(code(&r), ERR_FORBIDDEN);
+        // A moderator kicks a member, but not another moderator and not the owner.
+        for id in [&a_id, &b_id] {
+            assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: id.clone(), roles: vec![ROLE_MODERATOR.into()] }).await));
+        }
+        let r = ask(&mut a, ClientMsg::Kick { user_id: b_id.clone(), reason: String::new() }).await;
+        assert_eq!(code(&r), ERR_FORBIDDEN, "equal rank");
+        let r = ask(&mut a, ClientMsg::Kick { user_id: w.oid.clone(), reason: String::new() }).await;
+        assert_eq!(code(&r), ERR_FORBIDDEN);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![] }).await));
+        joined(voice_join(&mut b, &w.v1.id).await);
+        settle(&mut w.o).await;
+        settle(&mut b).await;
+        assert!(is_ok(&ask(&mut a, ClientMsg::Kick { user_id: b_id.clone(), reason: "Spam".into() }).await));
+        // The kicked member: one terminal error, then the socket closes.
+        assert_eq!(next_voice(&mut b).await, gone(&b_id));
+        let m = next_voice(&mut b).await;
+        assert_eq!(code(&m), ERR_KICKED, "{m:?}");
+        b.expect_closed().await;
+        // Everyone else: out of voice, then gone.
+        assert_eq!(next_voice(&mut w.o).await, gone(&b_id));
+        assert_eq!(next_voice(&mut w.o).await, ServerMsg::MemberLeft { user_id: b_id.clone() });
+        let sign = b.sign.clone();
+        let (_, reply) = login(&run, &sign, &b_id).await;
+        assert_eq!(code(&reply), ERR_LEFT);
+        // A kick is not a ban: the same key registers again with an invite.
+        let inv = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        n.sign = sign;
+        n.kem_pub = b.kem_pub.clone();
+        assert!(matches!(n.register(&ch, &inv, None, "B").await, ServerMsg::Welcome { .. }));
+        // The log names it.
+        match ask(&mut w.o, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => {
+                assert_eq!((entries[0].action.as_str(), entries[0].target.as_str(), entries[0].detail.as_str(), entries[0].actor_name.as_str()), ("kick", "B", "Spam", "Member"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(code(&ask(&mut n, ClientMsg::ListAudit).await), ERR_FORBIDDEN);
+    }
+
+    /// Registers with a fresh invite and the given keys.
+    async fn register_key(run: &Running, sign: &SigningKey, kem: &[u8], name: &str) -> ServerMsg {
+        let inv = invite(run).await;
+        let (mut n, ch) = hello(run).await;
+        n.sign = sign.clone();
+        n.kem_pub = kem.to_vec();
+        n.register(&ch, &inv, None, name).await
+    }
+
+    #[tokio::test]
+    async fn a_ban_locks_the_key_out_until_it_is_lifted() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, _) = w.m.pop().unwrap();
+        assert_eq!(code(&ask(&mut a, ClientMsg::ListBans).await), ERR_FORBIDDEN);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: b_id.clone(), reason: "x".into() }).await));
+        let m = next_voice(&mut b).await;
+        assert_eq!(code(&m), ERR_BANNED);
+        b.expect_closed().await;
+        let (sign, kem) = (b.sign.clone(), b.kem_pub.clone());
+        assert_eq!(code(&register_key(&run, &sign, &kem, "B2").await), ERR_BANNED);
+        let id = match ask(&mut w.o, ClientMsg::ListBans).await {
+            ServerMsg::Bans { bans, .. } => {
+                assert_eq!(bans.len(), 1);
+                assert_eq!((bans[0].name.as_str(), bans[0].reason.as_str(), bans[0].by_name.as_str()), ("B", "x", "Owner"));
+                assert!(!bans[0].fingerprint.is_empty());
+                bans[0].id.clone()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Unban { id: id.clone() }).await));
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::Unban { id }).await), ERR_NOT_FOUND);
+        assert!(matches!(register_key(&run, &sign, &kem, "B2").await, ServerMsg::Welcome { .. }));
+    }
+
+    #[tokio::test]
+    async fn roles_obey_the_rank() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        // The owner makes A an admin; everyone hears it.
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: a_id.clone(), roles: vec![ROLE_ADMIN.into()] }).await));
+        match b.next().await {
+            ServerMsg::MemberUpserted { member } => assert!(member.user_id == a_id && member.roles.contains(&ROLE_ADMIN.to_string())),
+            other => panic!("{other:?}"),
+        }
+        // An admin creates roles below itself, not at or above its rank.
+        assert_eq!(code(&ask(&mut a, ClientMsg::CreateRole { name: "Zu hoch".into(), perms: 0, rank: RANK_ADMIN }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, ClientMsg::CreateRole { name: "  ".into(), perms: 0, rank: 1 }).await), ERR_INVALID);
+        assert!(is_ok(&ask(&mut a, ClientMsg::CreateRole { name: "Raidlead".into(), perms: perm::MOVE_MEMBERS, rank: 300 }).await));
+        let role = loop {
+            if let ServerMsg::RoleUpserted { role } = b.next().await {
+                break role;
+            }
+        };
+        assert_eq!((role.name.as_str(), role.perms, role.rank, role.builtin), ("Raidlead", perm::MOVE_MEMBERS, 300, false));
+        // It hands out roles below itself, never its own or the owner's.
+        assert!(is_ok(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![role.id.clone()] }).await));
+        assert_eq!(code(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![ROLE_ADMIN.into()] }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![ROLE_OWNER.into()] }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: w.oid.clone(), roles: vec![] }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: a_id.clone(), roles: vec![] }).await), ERR_FORBIDDEN, "not on itself");
+        assert_eq!(code(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec!["nope".into()] }).await), ERR_NOT_FOUND);
+        // The owner role and the built-in ranks are fixed; built-ins cannot be deleted.
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::UpdateRole { id: ROLE_OWNER.into(), name: "X".into(), perms: 0, rank: 1 }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::UpdateRole { id: ROLE_MODERATOR.into(), name: "Mod".into(), perms: perm::MODERATOR_DEFAULT, rank: 1 }).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::DeleteRole { id: ROLE_MODERATOR.into() }).await), ERR_INVALID);
+        // B, holding only the new role, manages no roles.
+        assert_eq!(code(&ask(&mut b, ClientMsg::DeleteRole { id: role.id.clone() }).await), ERR_FORBIDDEN);
+        // Deleting the role takes it from its holders.
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::DeleteRole { id: role.id.clone() }).await));
+        let inv = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        match n.register(&ch, &inv, None, "N").await {
+            ServerMsg::Welcome { snapshot, .. } => {
+                assert!(snapshot.roles.iter().all(|r| r.id != role.id));
+                assert_eq!(snapshot.roles.len(), 4);
+                assert!(snapshot.members.iter().find(|m| m.user_id == b_id).unwrap().roles.iter().all(|r| r != &role.id));
+                assert_eq!(snapshot.rank_of(&a_id), RANK_ADMIN);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_moderator_moves_a_member_into_another_voice_channel() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let (v1, v2, text) = (w.v1.id.clone(), w.v2.id.clone(), w.text.id.clone());
+        let mv = |user_id: &str, channel_id: &str| ClientMsg::VoiceMove { user_id: user_id.into(), channel_id: channel_id.into() };
+        assert_eq!(code(&ask(&mut w.o, mv(&b_id, &v2)).await), ERR_NOT_IN_VOICE);
+        joined(voice_join(&mut b, &v1).await);
+        for c in [&mut w.o, &mut a, &mut b] {
+            settle(c).await;
+        }
+        assert_eq!(code(&ask(&mut a, mv(&b_id, &v2)).await), ERR_FORBIDDEN, "a member moves nobody");
+        assert_eq!(code(&ask(&mut w.o, mv(&b_id, &v1)).await), ERR_INVALID, "already there");
+        assert_eq!(code(&ask(&mut w.o, mv(&b_id, &text)).await), ERR_INVALID, "not a voice channel");
+        assert_eq!(code(&ask(&mut w.o, mv(&b_id, "nope")).await), ERR_NOT_FOUND);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: a_id.clone(), roles: vec![ROLE_MODERATOR.into()] }).await));
+        for c in [&mut w.o, &mut a, &mut b] {
+            settle(c).await;
+        }
+        assert!(is_ok(&ask(&mut a, mv(&b_id, &v2)).await));
+        assert_eq!(next_voice(&mut b).await, gone(&b_id));
+        assert_eq!(next_voice(&mut b).await, ServerMsg::VoiceEnded { reason: "moved".into() });
+        assert_eq!(next_voice(&mut b).await, ServerMsg::VoiceMoved { channel_id: v2.clone(), by: a_id.clone() });
+        // The member's client follows: an ordinary join.
+        joined(voice_join(&mut b, &v2).await);
+        assert_eq!(next_voice(&mut w.o).await, gone(&b_id));
+        assert_eq!(next_voice(&mut w.o).await, state(&b_id, &v2));
+    }
+
     /// A newcomer's `Welcome` snapshot voice list, sorted by user.
     async fn newcomer_voice(run: &Running) -> Vec<VoiceStateInfo> {
         let code = invite(run).await;
@@ -3963,10 +4272,14 @@ pub(crate) mod tests {
         until(c, is_target_msg).await
     }
 
-    /// Sends a command and returns its `Ok` or `Error`.
+    /// Sends a command and returns its answer (`Ok`, `Error`, a list).
     async fn ask(c: &mut TestClient, msg: ClientMsg) -> ServerMsg {
         let req = c.send(msg).await;
-        until(c, |m| matches!(m, ServerMsg::Ok { req: r } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await
+        until(c, |m| match m {
+            ServerMsg::Ok { req: r } | ServerMsg::Bans { req: r, .. } | ServerMsg::Audit { req: r, .. } | ServerMsg::Error { req: Some(r), .. } => *r == req,
+            _ => false,
+        })
+        .await
     }
 
     async fn commander(c: &mut TestClient, user: &str, on: bool) -> ServerMsg {

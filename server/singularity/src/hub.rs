@@ -255,6 +255,17 @@ impl Hub {
         g.send_except(user_id, &ServerMsg::MemberLeft { user_id: user_id.to_string() });
     }
 
+    /// A moderator removed `user_id`: its connection, if any, gets the
+    /// terminal error `code` and closes; everyone else gets `MemberLeft`.
+    /// One critical section, like [`Hub::member_left`].
+    pub fn member_removed(&self, user_id: &str, code: &str, text: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = g.conns.remove(user_id) {
+            e.tx.send(ServerMsg::Error { req: None, code: code.to_string(), text: text.to_string() });
+        }
+        g.send_except(user_id, &ServerMsg::MemberLeft { user_id: user_id.to_string() });
+    }
+
     /// Removes the entry if `id` is still current, announcing nothing even if
     /// it was announced (or inherited the announcement). For a connection
     /// refused because its user has left: the departure is reported once, by

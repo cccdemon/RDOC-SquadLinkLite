@@ -2497,6 +2497,8 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
         ServerMsg::Ok { req }
         | ServerMsg::InviteCreated { req, .. }
         | ServerMsg::Invites { req, .. }
+        | ServerMsg::Bans { req, .. }
+        | ServerMsg::Audit { req, .. }
         | ServerMsg::Pong { req }
         | ServerMsg::WhisperBlock { req, .. }
         | ServerMsg::MsgSent { req, .. }

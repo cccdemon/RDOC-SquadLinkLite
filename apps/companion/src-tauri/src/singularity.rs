@@ -249,7 +249,19 @@ fn valid_request(msg: &ClientMsg) -> bool {
         CreateChannel { category_id, name, .. } => valid_id(category_id) && name_ok(name),
         MoveChannel { id, category_id, .. } => valid_id(id) && valid_id(category_id),
         CreateInvite { expires_in_secs, max_uses } => valid_invite_request(*expires_in_secs, *max_uses),
+        // Moderation: the server decides by right and rank; here only the shape.
+        ListBans | ListAudit => true,
+        CreateRole { name, perms, rank } => name_ok(name) && role_shape_ok(*perms, *rank),
+        UpdateRole { id, name, perms, rank } => valid_id(id) && name_ok(name) && role_shape_ok(*perms, *rank),
+        DeleteRole { id } | Unban { id } => valid_id(id),
+        SetMemberRoles { user_id, roles } => valid_id(user_id) && roles.len() <= singularity_protocol::MAX_ROLES && roles.iter().all(|r| valid_id(r)),
+        Kick { user_id, reason } | Ban { user_id, reason } => valid_id(user_id) && singularity_protocol::clean_reason(reason).is_some(),
+        VoiceMove { user_id, channel_id } => valid_id(user_id) && valid_id(channel_id),
     }
+}
+
+fn role_shape_ok(perms: u64, rank: u32) -> bool {
+    perms & !singularity_protocol::perm::ALL == 0 && rank <= singularity_protocol::RANK_OWNER
 }
 
 /// True only if `server_id` is currently stopped on a certificate change and
@@ -1463,6 +1475,18 @@ mod tests {
 
     #[test]
     fn voice_request_validation() {
+        // Moderation: shape only, the server decides by right and rank.
+        assert!(valid_request(&ClientMsg::Kick { user_id: "u".into(), reason: "".into() }));
+        assert!(!valid_request(&ClientMsg::Ban { user_id: "u".into(), reason: "a\nb".into() }));
+        assert!(!valid_request(&ClientMsg::Kick { user_id: "".into(), reason: "".into() }));
+        assert!(valid_request(&ClientMsg::CreateRole { name: "R".into(), perms: 3, rank: 10 }));
+        assert!(!valid_request(&ClientMsg::CreateRole { name: "R".into(), perms: 1 << 40, rank: 10 }));
+        assert!(!valid_request(&ClientMsg::CreateRole { name: " ".into(), perms: 0, rank: 10 }));
+        assert!(!valid_request(&ClientMsg::UpdateRole { id: "r".into(), name: "R".into(), perms: 0, rank: 5000 }));
+        assert!(valid_request(&ClientMsg::SetMemberRoles { user_id: "u".into(), roles: vec!["moderator".into()] }));
+        assert!(!valid_request(&ClientMsg::SetMemberRoles { user_id: "u".into(), roles: vec!["".into()] }));
+        assert!(valid_request(&ClientMsg::VoiceMove { user_id: "u".into(), channel_id: "c".into() }));
+        assert!(valid_request(&ClientMsg::ListBans) && valid_request(&ClientMsg::ListAudit));
         assert!(valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "c".into(), on: true }));
         assert!(!valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "".into(), on: true }));
         assert!(!valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "x".repeat(65), on: false }));

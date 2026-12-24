@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 8;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 9;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -54,6 +54,10 @@ pub const ERR_BAD_SIGNATURE: &str = "bad-signature";
 pub const ERR_UNKNOWN_USER: &str = "unknown-user";
 pub const ERR_SUPERSEDED: &str = "superseded";
 pub const ERR_LEFT: &str = "left";
+/// Terminal, to a member a moderator removed. It may register again with an invite.
+pub const ERR_KICKED: &str = "kicked";
+/// Terminal, to a member that was banned, and to a registration with a banned key.
+pub const ERR_BANNED: &str = "banned";
 pub const ERR_TOO_MANY_ATTEMPTS: &str = "too-many-attempts";
 pub const ERR_BAD_INVITE: &str = "bad-invite";
 pub const ERR_BAD_PASSWORD: &str = "bad-password";
@@ -79,7 +83,7 @@ pub const ERR_COMMANDER_TAKEN: &str = "commander-taken";
 pub fn is_terminal(code: &str) -> bool {
     matches!(
         code,
-        ERR_PROTOCOL_MISMATCH | ERR_BAD_SIGNATURE | ERR_UNKNOWN_USER | ERR_SUPERSEDED | ERR_LEFT | ERR_TOO_MANY_ATTEMPTS
+        ERR_PROTOCOL_MISMATCH | ERR_BAD_SIGNATURE | ERR_UNKNOWN_USER | ERR_SUPERSEDED | ERR_LEFT | ERR_KICKED | ERR_BANNED | ERR_TOO_MANY_ATTEMPTS
     )
 }
 
@@ -104,7 +108,14 @@ pub mod perm {
     pub const MANAGE_COMMANDERS: u64 = 1 << 16;
     /// Delete other members' messages.
     pub const MANAGE_MESSAGES: u64 = 1 << 17;
-    pub const ALL: u64 = (1 << 18) - 1;
+    /// Move a member from one voice channel into another.
+    pub const MOVE_MEMBERS: u64 = 1 << 18;
+    /// Read the moderation log.
+    pub const VIEW_AUDIT: u64 = 1 << 19;
+    pub const ALL: u64 = (1 << 20) - 1;
+    /// What the built-in moderator role holds.
+    pub const MODERATOR_DEFAULT: u64 =
+        MEMBER_DEFAULT | MUTE_MEMBERS | KICK_MEMBERS | BAN_MEMBERS | MANAGE_INVITES | MANAGE_MESSAGES | MOVE_MEMBERS | VIEW_AUDIT;
     pub const MEMBER_DEFAULT: u64 = SEE_CHANNEL | JOIN | SPEAK | WRITE | ATTACH;
 }
 
@@ -227,6 +238,70 @@ pub struct Role {
     pub name: String,
     pub perms: u64,
     pub builtin: bool,
+    /// Who stands above whom: a member acts only on members and roles of a
+    /// lower rank than its own highest. The owner role has
+    /// [`RANK_OWNER`], every other role at most [`RANK_MAX`].
+    pub rank: u32,
+}
+
+pub const RANK_OWNER: u32 = 1000;
+/// The highest rank a role other than the owner role can have.
+pub const RANK_MAX: u32 = 999;
+pub const RANK_ADMIN: u32 = 900;
+pub const RANK_MODERATOR: u32 = 500;
+pub const ROLE_ADMIN: &str = "admin";
+pub const ROLE_MODERATOR: &str = "moderator";
+/// Roles a server may have, the built-in ones included.
+pub const MAX_ROLES: usize = 50;
+pub const REASON_MAX: usize = 200;
+/// How many entries of the moderation log `ListAudit` returns.
+pub const MAX_AUDIT_ENTRIES: usize = 200;
+
+/// The highest rank among `roles` that the member with `member_roles` holds.
+pub fn rank_of(roles: &[Role], member_roles: &[Id]) -> u32 {
+    roles.iter().filter(|r| member_roles.contains(&r.id)).map(|r| r.rank).max().unwrap_or(0)
+}
+
+/// Whether a member of `actor_rank` holding `actor_perms` may create a
+/// role, or change one into, `rank` and `perms`: strictly below itself and
+/// nothing it does not hold itself.
+pub fn may_shape_role(actor_rank: u32, actor_perms: u64, rank: u32, perms: u64) -> bool {
+    rank < actor_rank && rank <= RANK_MAX && perms & !actor_perms == 0 && perms & !perm::ALL == 0
+}
+
+/// A reason for a kick or a ban: one line, at most [`REASON_MAX`]
+/// characters, may be empty. `None` if it cannot be cleaned.
+pub fn clean_reason(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Some(String::new());
+    }
+    clean_name_max(t, REASON_MAX)
+}
+
+/// A ban: the key is what is banned, the name is what it was called.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ban {
+    pub id: Id,
+    pub name: String,
+    /// `member_fingerprint` of the banned keys.
+    pub fingerprint: String,
+    pub by_name: String,
+    pub at: i64,
+    pub reason: String,
+}
+
+/// One line of the moderation log. Names are those of the moment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: u64,
+    pub at: i64,
+    pub actor_name: String,
+    /// "kick", "ban", "unban", "role-create", "role-update", "role-delete",
+    /// "member-roles", "voice-move", "message-delete".
+    pub action: String,
+    pub target: String,
+    pub detail: String,
 }
 
 /// Keys are standard base64.
@@ -420,6 +495,29 @@ pub enum ClientMsg {
     ListInvites,
     RevokeInvite { id: Id },
     Leave,
+    /// Needs `MANAGE_ROLES`; rank and perms within `may_shape_role`.
+    CreateRole { name: String, perms: u64, rank: u32 },
+    /// The same rule for the role as it is and as it shall be. The owner
+    /// role cannot be changed; a built-in role keeps its rank.
+    UpdateRole { id: Id, name: String, perms: u64, rank: u32 },
+    DeleteRole { id: Id },
+    /// The roles `user_id` shall hold beside "member". Needs
+    /// `MANAGE_ROLES`, a higher rank than the member, and a higher rank
+    /// than every role given or taken. The owner role is never set here.
+    SetMemberRoles { user_id: Id, roles: Vec<Id> },
+    /// Removes a member of lower rank (`KICK_MEMBERS`). It may come back
+    /// with an invite.
+    Kick { user_id: Id, reason: String },
+    /// Removes a member of lower rank and bans its key (`BAN_MEMBERS`).
+    Ban { user_id: Id, reason: String },
+    Unban { id: Id },
+    /// Needs `BAN_MEMBERS`. Answered with `Bans`.
+    ListBans,
+    /// Needs `VIEW_AUDIT`. Answered with `Audit`, newest first.
+    ListAudit,
+    /// Takes a member of lower rank out of its voice channel and tells its
+    /// client to join `channel_id` (`MOVE_MEMBERS`).
+    VoiceMove { user_id: Id, channel_id: Id },
     Ping,
     /// `sid` is 8 random bytes as hex, picked by the client so it can sign its
     /// session KEM key before the reply.
@@ -495,6 +593,13 @@ pub enum ServerMsg {
     ChannelDeleted { id: Id },
     MemberUpserted { member: Member },
     MemberLeft { user_id: Id },
+    RoleUpserted { role: Role },
+    RoleDeleted { id: Id },
+    Bans { req: u32, bans: Vec<Ban> },
+    Audit { req: u32, entries: Vec<AuditEntry> },
+    /// To a member a moderator moved: its voice session was ended, the
+    /// client joins `channel_id` now.
+    VoiceMoved { channel_id: Id, by: Id },
     Presence { user_id: Id, online: bool },
     VoiceJoined { req: u32, channel_id: Id, session: VoiceSession, peers: Vec<VoicePeerInfo>, secret: Option<VoiceSecretInfo> },
     /// To all members; `None` = left voice.
@@ -565,6 +670,13 @@ impl Snapshot {
                 self.voice.retain(|v| &v.user_id != user_id);
                 self.whisper_blocks.retain(|b| b != user_id);
             }
+            ServerMsg::RoleUpserted { role } => upsert(&mut self.roles, role, |r| &r.id),
+            ServerMsg::RoleDeleted { id } => {
+                self.roles.retain(|r| &r.id != id);
+                for m in &mut self.members {
+                    m.roles.retain(|r| r != id);
+                }
+            }
             ServerMsg::WhisperBlock { user_id, on, .. } => {
                 self.whisper_blocks.retain(|b| b != user_id);
                 if *on {
@@ -593,6 +705,11 @@ impl Snapshot {
         self.roles.iter().filter(|r| m.roles.contains(&r.id)).fold(0, |acc, r| acc | r.perms)
     }
 
+    /// The highest rank of `user`'s roles; 0 for an unknown user.
+    pub fn rank_of(&self, user: &str) -> u32 {
+        self.members.iter().find(|m| m.user_id == user).map_or(0, |m| rank_of(&self.roles, &m.roles))
+    }
+
     /// Any member holding `ROLE_OWNER`.
     pub fn has_owner(&self) -> bool {
         self.members.iter().any(|m| m.roles.iter().any(|r| r == ROLE_OWNER))
@@ -609,9 +726,13 @@ fn upsert<T: Clone>(list: &mut Vec<T>, item: &T, id: impl Fn(&T) -> &String) {
 /// Trimmed name if it is 1..=NAME_MAX chars and has no control characters
 /// and no bidi override/isolate characters (U+202A..=U+202E, U+2066..=U+2069).
 pub fn clean_name(raw: &str) -> Option<String> {
+    clean_name_max(raw, NAME_MAX)
+}
+
+fn clean_name_max(raw: &str, max: usize) -> Option<String> {
     let t = raw.trim();
     let n = t.chars().count();
-    if n == 0 || n > NAME_MAX {
+    if n == 0 || n > max {
         return None;
     }
     if t.chars().any(|c| c.is_control() || ('\u{202A}'..='\u{202E}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c)) {
@@ -819,8 +940,8 @@ mod tests {
             categories: vec![cat("c1", 0)],
             channels: vec![chan("h1", "c1")],
             roles: vec![
-                Role { id: ROLE_OWNER.into(), name: "Owner".into(), perms: perm::ALL, builtin: true },
-                Role { id: ROLE_MEMBER.into(), name: "Member".into(), perms: perm::MEMBER_DEFAULT, builtin: true },
+                Role { id: ROLE_OWNER.into(), name: "Owner".into(), perms: perm::ALL, builtin: true, rank: RANK_OWNER },
+                Role { id: ROLE_MEMBER.into(), name: "Member".into(), perms: perm::MEMBER_DEFAULT, builtin: true, rank: 0 },
             ],
             members: vec![member("a", &[ROLE_OWNER], true), member("b", &[ROLE_MEMBER], false)],
             voice: vec![],
@@ -881,6 +1002,16 @@ mod tests {
             ClientMsg::ListInvites,
             ClientMsg::RevokeInvite { id: "i".into() },
             ClientMsg::Leave,
+            ClientMsg::CreateRole { name: "r".into(), perms: 3, rank: 10 },
+            ClientMsg::UpdateRole { id: "r".into(), name: "r".into(), perms: 3, rank: 10 },
+            ClientMsg::DeleteRole { id: "r".into() },
+            ClientMsg::SetMemberRoles { user_id: "u".into(), roles: vec!["moderator".into()] },
+            ClientMsg::Kick { user_id: "u".into(), reason: "".into() },
+            ClientMsg::Ban { user_id: "u".into(), reason: "x".into() },
+            ClientMsg::Unban { id: "b".into() },
+            ClientMsg::ListBans,
+            ClientMsg::ListAudit,
+            ClientMsg::VoiceMove { user_id: "u".into(), channel_id: "c".into() },
             ClientMsg::Ping,
             ClientMsg::VoiceJoin { channel_id: "c".into(), sid: "00112233aabbccdd".into(), kem_pub: "k".into(), kem_sig: "s".into() },
             ClientMsg::VoiceLeave,
@@ -920,6 +1051,11 @@ mod tests {
             ServerMsg::ChannelDeleted { id: "h".into() },
             ServerMsg::MemberUpserted { member: member("m", &[], true) },
             ServerMsg::MemberLeft { user_id: "m".into() },
+            ServerMsg::RoleUpserted { role: Role { id: "r".into(), name: "R".into(), perms: 3, builtin: false, rank: 10 } },
+            ServerMsg::RoleDeleted { id: "r".into() },
+            ServerMsg::Bans { req: 1, bans: vec![Ban { id: "b".into(), name: "n".into(), fingerprint: "AAAA".into(), by_name: "o".into(), at: 1, reason: "".into() }] },
+            ServerMsg::Audit { req: 1, entries: vec![AuditEntry { id: 1, at: 1, actor_name: "o".into(), action: "kick".into(), target: "n".into(), detail: "".into() }] },
+            ServerMsg::VoiceMoved { channel_id: "c".into(), by: "o".into() },
             ServerMsg::Presence { user_id: "m".into(), online: false },
             ServerMsg::VoiceJoined { req: 6, channel_id: "c".into(), session: voice_session(), peers: vec![voice_peer()], secret: Some(VoiceSecretInfo { epoch: 2, secret: "sec".into() }) },
             ServerMsg::VoiceJoined { req: 7, channel_id: "c".into(), session: voice_session(), peers: vec![], secret: None },
@@ -1264,12 +1400,56 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
     }
 
     #[test]
+    fn rank_rules() {
+        let roles = vec![
+            Role { id: ROLE_OWNER.into(), name: "O".into(), perms: perm::ALL, builtin: true, rank: RANK_OWNER },
+            Role { id: ROLE_MODERATOR.into(), name: "M".into(), perms: perm::MODERATOR_DEFAULT, builtin: true, rank: RANK_MODERATOR },
+            Role { id: ROLE_MEMBER.into(), name: "m".into(), perms: perm::MEMBER_DEFAULT, builtin: true, rank: 0 },
+        ];
+        assert_eq!(rank_of(&roles, &[ROLE_MEMBER.into()]), 0);
+        assert_eq!(rank_of(&roles, &[ROLE_MEMBER.into(), ROLE_MODERATOR.into()]), RANK_MODERATOR);
+        assert_eq!(rank_of(&roles, &["gone".into()]), 0);
+        // Strictly below the actor, nothing the actor lacks, no unknown bit.
+        let p = perm::MODERATOR_DEFAULT;
+        assert!(may_shape_role(RANK_MODERATOR, p, RANK_MODERATOR - 1, perm::KICK_MEMBERS));
+        assert!(!may_shape_role(RANK_MODERATOR, p, RANK_MODERATOR, perm::KICK_MEMBERS));
+        assert!(!may_shape_role(RANK_MODERATOR, p, 1, perm::MANAGE_ROLES));
+        assert!(!may_shape_role(RANK_OWNER, perm::ALL, RANK_OWNER, 0));
+        assert!(may_shape_role(RANK_OWNER, perm::ALL, RANK_MAX, perm::ALL));
+        assert!(!may_shape_role(RANK_OWNER, u64::MAX, 1, 1 << 40));
+    }
+
+    #[test]
+    fn reasons_are_cleaned() {
+        assert_eq!(clean_reason("  "), Some(String::new()));
+        assert_eq!(clean_reason(" Spam "), Some("Spam".into()));
+        assert_eq!(clean_reason("a\nb"), None);
+        assert_eq!(clean_reason(&"x".repeat(REASON_MAX + 1)), None);
+    }
+
+    #[test]
+    fn role_events_apply() {
+        let mut s = snap();
+        let r = Role { id: "r1".into(), name: "R".into(), perms: perm::KICK_MEMBERS, builtin: false, rank: 5 };
+        assert!(s.apply(&ServerMsg::RoleUpserted { role: r.clone() }));
+        s.members[0].roles.push("r1".into());
+        let uid = s.members[0].user_id.clone();
+        assert_eq!(s.rank_of(&uid).max(5), s.rank_of(&uid));
+        assert!(s.apply(&ServerMsg::RoleDeleted { id: "r1".into() }));
+        assert!(s.roles.iter().all(|x| x.id != "r1"));
+        assert!(s.members.iter().all(|m| !m.roles.contains(&"r1".to_string())));
+        assert!(is_terminal(ERR_KICKED) && is_terminal(ERR_BANNED));
+    }
+
+    #[test]
     fn version_and_perm_bits_part_4() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 8);
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 9);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
         assert_eq!(perm::MANAGE_MESSAGES, 131072);
-        assert_eq!(perm::ALL, 262143);
+        assert_eq!(perm::MOVE_MEMBERS, 262144);
+        assert_eq!(perm::VIEW_AUDIT, 524288);
+        assert_eq!(perm::ALL, 1048575);
         // Every member may write and attach from the start (part 4).
         assert_eq!(perm::MEMBER_DEFAULT, 7 | perm::WRITE | perm::ATTACH);
         assert_eq!(perm::MEMBER_DEFAULT & perm::MANAGE_MESSAGES, 0);

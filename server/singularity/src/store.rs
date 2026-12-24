@@ -8,9 +8,9 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use singularity_protocol::{
     clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, valid_text_nonce,
-    FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
+    clean_reason, may_shape_role, member_fingerprint, rank_of, AuditEntry, Ban, FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
-    KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN,
+    KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_AUDIT_ENTRIES, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, MAX_ROLES, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN, ERR_BANNED,
 };
 
 use crate::codes::{hash_code, new_invite_code, password_matches};
@@ -35,6 +35,7 @@ pub enum StoreError {
     /// The actor exists but may not do this to that object (another
     /// member's message).
     Forbidden,
+    Banned,
     Db(rusqlite::Error),
 }
 
@@ -52,6 +53,7 @@ impl StoreError {
             StoreError::BadInvite => ERR_BAD_INVITE,
             StoreError::BadOwnerCode => ERR_BAD_OWNER_CODE,
             StoreError::Forbidden => ERR_FORBIDDEN,
+            StoreError::Banned => ERR_BANNED,
             StoreError::Db(_) => ERR_INVALID,
         }
     }
@@ -178,13 +180,7 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
         rows.into_iter().collect::<R<Vec<_>>>()?
     };
     let roles = {
-        let mut s = c.prepare("SELECT id, name, perms, builtin FROM roles ORDER BY id")?;
-        let rows = s
-            .query_map([], |r| {
-                Ok(Role { id: r.get(0)?, name: r.get(1)?, perms: r.get::<_, i64>(2)? as u64, builtin: r.get::<_, i64>(3)? != 0 })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
+        roles(c)?
     };
     let raw = {
         let mut s = c.prepare(&format!("SELECT {MEMBER_COLS} FROM users WHERE left_at IS NULL ORDER BY created_at, id"))?;
@@ -240,6 +236,9 @@ pub fn register_user(c: &mut Connection, invite_code: &str, name: &str, sign_pub
         return Err(StoreError::Invalid);
     }
     let tx = begin(c)?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM bans WHERE sign_pub = ?1)", params![sign_pub], |r| r.get::<_, bool>(0))? {
+        return Err(StoreError::Banned);
+    }
     let invite_id = usable_invite(&tx, invite_code, now)?;
     tx.execute("UPDATE invites SET uses = uses + 1 WHERE id = ?1", params![invite_id])?;
     let id = new_id();
@@ -315,6 +314,256 @@ pub fn perms_of(c: &Connection, user_id: &str) -> R<u64> {
     let mut s = c.prepare("SELECT r.perms FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?1")?;
     let perms = s.query_map(params![user_id], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
     Ok(perms.into_iter().fold(0u64, |acc, p| acc | p as u64))
+}
+
+// ------------------------------------------------------------- moderation
+
+fn roles(c: &Connection) -> R<Vec<Role>> {
+    let mut s = c.prepare("SELECT id, name, perms, builtin, rank FROM roles ORDER BY rank DESC, name, id")?;
+    let rows = s
+        .query_map([], |r| {
+            Ok(Role {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                perms: r.get::<_, i64>(2)? as u64,
+                builtin: r.get::<_, i64>(3)? != 0,
+                rank: r.get::<_, i64>(4)? as u32,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn role(c: &Connection, id: &str) -> R<Role> {
+    roles(c)?.into_iter().find(|r| r.id == id).ok_or(StoreError::NotFound)
+}
+
+fn role_ids_of(c: &Connection, user_id: &str) -> R<Vec<String>> {
+    let mut s = c.prepare("SELECT role_id FROM user_roles WHERE user_id = ?1")?;
+    let ids = s.query_map(params![user_id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// The highest rank of a live member's roles.
+pub fn rank_of_user(c: &Connection, user_id: &str) -> R<u32> {
+    require_live(c, user_id)?;
+    Ok(rank_of(&roles(c)?, &role_ids_of(c, user_id)?))
+}
+
+/// The actor's rank and perms, if it holds `needed`; `Forbidden` otherwise.
+fn actor(c: &Connection, user_id: &str, needed: u64) -> R<(u32, u64)> {
+    let have = perms_of(c, user_id)?;
+    if have & needed != needed {
+        return Err(StoreError::Forbidden);
+    }
+    Ok((rank_of_user(c, user_id)?, have))
+}
+
+/// `Forbidden` unless `actor_id` holds `needed` and stands above the live
+/// member `target_id`. Nobody acts on itself this way.
+fn above(c: &Connection, actor_id: &str, target_id: &str, needed: u64) -> R<u32> {
+    let (rank, _) = actor(c, actor_id, needed)?;
+    if actor_id == target_id || rank <= rank_of_user(c, target_id)? {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(rank)
+}
+
+fn user_name(c: &Connection, user_id: &str) -> R<String> {
+    Ok(c.query_row("SELECT name FROM users WHERE id = ?1", params![user_id], |r| r.get(0)).optional()?.unwrap_or_default())
+}
+
+/// One line for the moderation log; the names are those of this moment.
+fn audit(c: &Connection, actor_id: &str, action: &str, target: &str, detail: &str, at: i64) -> R<()> {
+    c.execute(
+        "INSERT INTO audit (at, actor_name, action, target, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![at, user_name(c, actor_id)?, action, target, detail],
+    )?;
+    Ok(())
+}
+
+/// The newest entries of the moderation log, newest first (`VIEW_AUDIT`).
+pub fn audit_log(c: &Connection, actor_id: &str) -> R<Vec<AuditEntry>> {
+    actor(c, actor_id, perm::VIEW_AUDIT)?;
+    let mut s = c.prepare("SELECT n, at, actor_name, action, target, detail FROM audit ORDER BY n DESC LIMIT ?1")?;
+    let rows = s
+        .query_map(params![MAX_AUDIT_ENTRIES as i64], |r| {
+            Ok(AuditEntry {
+                id: r.get::<_, i64>(0)? as u64,
+                at: r.get(1)?,
+                actor_name: r.get(2)?,
+                action: r.get(3)?,
+                target: r.get(4)?,
+                detail: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// A new role below the actor, with nothing the actor does not hold.
+pub fn create_role(c: &mut Connection, actor_id: &str, name: &str, perms: u64, rank: u32, at: i64) -> R<Role> {
+    let name = name_of(name)?;
+    let tx = begin(c)?;
+    let (my_rank, my_perms) = actor(&tx, actor_id, perm::MANAGE_ROLES)?;
+    if !may_shape_role(my_rank, my_perms, rank, perms) {
+        return Err(StoreError::Forbidden);
+    }
+    if roles(&tx)?.len() >= MAX_ROLES {
+        return Err(StoreError::Limit);
+    }
+    let id = new_id();
+    tx.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES (?1, ?2, ?3, 0, ?4)", params![id, name, perms as i64, rank as i64])?;
+    audit(&tx, actor_id, "role-create", &name, "", at)?;
+    let r = role(&tx, &id)?;
+    tx.commit()?;
+    Ok(r)
+}
+
+/// Changes a role that is below the actor into one that is below the
+/// actor. The owner role never changes; a built-in role keeps its rank.
+pub fn update_role(c: &mut Connection, actor_id: &str, id: &str, name: &str, perms: u64, rank: u32, at: i64) -> R<Role> {
+    let name = name_of(name)?;
+    let tx = begin(c)?;
+    let (my_rank, my_perms) = actor(&tx, actor_id, perm::MANAGE_ROLES)?;
+    let old = role(&tx, id)?;
+    if old.id == ROLE_OWNER || old.rank >= my_rank || !may_shape_role(my_rank, my_perms, rank, perms) {
+        return Err(StoreError::Forbidden);
+    }
+    // Rights the actor does not hold stay as they are: it can neither give nor take them.
+    if (old.perms ^ perms) & !my_perms != 0 {
+        return Err(StoreError::Forbidden);
+    }
+    if old.builtin && rank != old.rank {
+        return Err(StoreError::Invalid);
+    }
+    tx.execute("UPDATE roles SET name = ?2, perms = ?3, rank = ?4 WHERE id = ?1", params![id, name, perms as i64, rank as i64])?;
+    audit(&tx, actor_id, "role-update", &name, "", at)?;
+    let r = role(&tx, id)?;
+    tx.commit()?;
+    Ok(r)
+}
+
+/// Deletes a role below the actor; its holders lose it. Built-in roles stay.
+pub fn delete_role(c: &mut Connection, actor_id: &str, id: &str, at: i64) -> R<()> {
+    let tx = begin(c)?;
+    let (my_rank, _) = actor(&tx, actor_id, perm::MANAGE_ROLES)?;
+    let old = role(&tx, id)?;
+    if old.builtin {
+        return Err(StoreError::Invalid);
+    }
+    if old.rank >= my_rank {
+        return Err(StoreError::Forbidden);
+    }
+    tx.execute("DELETE FROM roles WHERE id = ?1", params![id])?;
+    audit(&tx, actor_id, "role-delete", &old.name, "", at)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Sets the roles `target_id` holds beside "member". The actor stands
+/// above the member and above every role it gives or takes; the owner role
+/// is neither given nor taken here.
+pub fn set_member_roles(c: &mut Connection, actor_id: &str, target_id: &str, wanted: &[String], at: i64) -> R<Member> {
+    let tx = begin(c)?;
+    let my_rank = above(&tx, actor_id, target_id, perm::MANAGE_ROLES)?;
+    let all = roles(&tx)?;
+    let have = role_ids_of(&tx, target_id)?;
+    let mut want: Vec<&String> = wanted.iter().filter(|r| r.as_str() != ROLE_MEMBER).collect();
+    want.sort();
+    want.dedup();
+    if want.len() > MAX_ROLES {
+        return Err(StoreError::Limit);
+    }
+    for id in &want {
+        if !all.iter().any(|r| &&r.id == id) {
+            return Err(StoreError::NotFound);
+        }
+    }
+    let rank = |id: &str| all.iter().find(|r| r.id == id).map_or(0, |r| r.rank);
+    let added: Vec<&String> = want.iter().copied().filter(|id| !have.contains(id)).collect();
+    let removed: Vec<&String> = have.iter().filter(|id| id.as_str() != ROLE_MEMBER && !want.contains(id)).collect();
+    if added.iter().chain(removed.iter()).any(|id| id.as_str() == ROLE_OWNER || rank(id) >= my_rank) {
+        return Err(StoreError::Forbidden);
+    }
+    for id in &removed {
+        tx.execute("DELETE FROM user_roles WHERE user_id = ?1 AND role_id = ?2", params![target_id, id])?;
+    }
+    for id in &added {
+        tx.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![target_id, id])?;
+    }
+    let name_of_role = |id: &String| all.iter().find(|r| &r.id == id).map_or(String::new(), |r| r.name.clone());
+    let detail = added.iter().map(|id| format!("+{}", name_of_role(id))).chain(removed.iter().map(|id| format!("-{}", name_of_role(id)))).collect::<Vec<_>>().join(" ");
+    if !detail.is_empty() {
+        audit(&tx, actor_id, "member-roles", &user_name(&tx, target_id)?, &detail, at)?;
+    }
+    let m = member(&tx, target_id)?;
+    tx.commit()?;
+    Ok(m)
+}
+
+/// Removes the member `target_id`, which stands below the actor: a kick
+/// (`ban` false, `KICK_MEMBERS`), or a ban of its key as well
+/// (`BAN_MEMBERS`). Like a departure otherwise: its messages stay.
+pub fn remove_member(c: &mut Connection, actor_id: &str, target_id: &str, ban: bool, reason: &str, at: i64) -> R<()> {
+    let reason = clean_reason(reason).ok_or(StoreError::Invalid)?;
+    let tx = begin(c)?;
+    above(&tx, actor_id, target_id, if ban { perm::BAN_MEMBERS } else { perm::KICK_MEMBERS })?;
+    let name = user_name(&tx, target_id)?;
+    if ban {
+        tx.execute(
+            "INSERT OR IGNORE INTO bans (id, sign_pub, kem_pub, name, by_name, at, reason) \
+             SELECT ?1, sign_pub, kem_pub, name, ?2, ?3, ?4 FROM users WHERE id = ?5",
+            params![new_id(), user_name(&tx, actor_id)?, at, reason, target_id],
+        )?;
+    }
+    tx.execute("UPDATE users SET left_at = ?2 WHERE id = ?1", params![target_id, at])?;
+    tx.execute("DELETE FROM user_roles WHERE user_id = ?1", params![target_id])?;
+    tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![target_id])?;
+    audit(&tx, actor_id, if ban { "ban" } else { "kick" }, &name, &reason, at)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn bans(c: &Connection, actor_id: &str) -> R<Vec<Ban>> {
+    actor(c, actor_id, perm::BAN_MEMBERS)?;
+    let mut s = c.prepare("SELECT id, sign_pub, kem_pub, name, by_name, at, reason FROM bans ORDER BY at DESC, id")?;
+    let rows = s
+        .query_map([], |r| {
+            let (sign, kem): (Vec<u8>, Vec<u8>) = (r.get(1)?, r.get(2)?);
+            Ok(Ban { id: r.get(0)?, fingerprint: member_fingerprint(&sign, &kem), name: r.get(3)?, by_name: r.get(4)?, at: r.get(5)?, reason: r.get(6)? })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn unban(c: &mut Connection, actor_id: &str, id: &str, at: i64) -> R<()> {
+    let tx = begin(c)?;
+    actor(&tx, actor_id, perm::BAN_MEMBERS)?;
+    let name: Option<String> = tx.query_row("SELECT name FROM bans WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+    let name = name.ok_or(StoreError::NotFound)?;
+    tx.execute("DELETE FROM bans WHERE id = ?1", params![id])?;
+    audit(&tx, actor_id, "unban", &name, "", at)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Checks that `actor_id` may move `target_id` into the voice channel
+/// `channel_id` (`MOVE_MEMBERS`, a higher rank, the member may join there)
+/// and writes the log line.
+pub fn voice_move(c: &mut Connection, actor_id: &str, target_id: &str, channel_id: &str, at: i64) -> R<()> {
+    let tx = begin(c)?;
+    above(&tx, actor_id, target_id, perm::MOVE_MEMBERS)?;
+    let ch = channel(&tx, channel_id)?;
+    if ch.kind != ChannelKind::Voice {
+        return Err(StoreError::Invalid);
+    }
+    if perms_of(&tx, target_id)? & perm::JOIN == 0 {
+        return Err(StoreError::Forbidden);
+    }
+    audit(&tx, actor_id, "voice-move", &user_name(&tx, target_id)?, &ch.name, at)?;
+    tx.commit()?;
+    Ok(())
 }
 
 // --------------------------------------------------------- whisper blocks
@@ -929,6 +1178,10 @@ pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str
         "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, 'delete', ?3, ?4, NULL)",
         params![m.origin, m.id, at, user],
     )?;
+    if m.author != user {
+        let author: Option<String> = tx.query_row("SELECT name FROM users WHERE id = ?1", params![m.author], |r| r.get(0)).optional()?;
+        audit(&tx, user, "message-delete", &author.unwrap_or_default(), &ch.name, at)?;
+    }
     tx.commit()?;
     m.text = None;
     m.edited_at = Some(at);
@@ -1546,7 +1799,7 @@ mod tests {
         assert_eq!(s.me, a.user_id);
         assert!(s.members.iter().find(|m| m.user_id == a.user_id).unwrap().online);
         assert!(!s.members.iter().find(|m| m.user_id == b.user_id).unwrap().online);
-        assert_eq!(s.roles.len(), 2);
+        assert_eq!(s.roles.len(), 4);
         assert_eq!(s.server_id, server_meta(&c).unwrap().server_id);
     }
 
