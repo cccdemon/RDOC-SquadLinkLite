@@ -7,7 +7,7 @@ use std::fmt;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use singularity_protocol::{
-    clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, valid_text_nonce,
+    clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, reaction_ok, valid_text_nonce, Reaction, MAX_MESSAGE_REACTIONS, MAX_REACTION_ROWS,
     clean_reason, may_shape_role, member_fingerprint, rank_of, Access, AccessTarget, AuditEntry, Ban, MAX_ACCESS_USERS, FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
     KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_AUDIT_ENTRIES, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, MAX_ROLES, ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN, ERR_BANNED,
@@ -1264,7 +1264,26 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         previews: Vec::new(),
         // What does not read as a valid reference is not passed on.
         gif: r.get::<_, Option<String>>(12)?.and_then(|j| serde_json::from_str::<GifRef>(&j).ok()).filter(gif_ok),
+        // Filled in by `with_files`.
+        reactions: Vec::new(),
     })
+}
+
+/// The reactions to a message: the emoji in the order of their first
+/// reaction, the members of each in the order they reacted.
+fn reactions_of(c: &Connection, origin: &str, id: &str) -> R<Vec<Reaction>> {
+    // Two reactions may carry the same millisecond: the row id, which
+    // grows with every insert, orders those.
+    let mut s = c.prepare("SELECT emoji, user_id FROM reactions WHERE origin = ?1 AND message_id = ?2 ORDER BY at, rowid")?;
+    let rows = s.query_map(params![origin, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let mut out: Vec<Reaction> = Vec::new();
+    for (emoji, user) in rows {
+        match out.iter_mut().find(|r| r.emoji == emoji) {
+            Some(r) => r.users.push(user),
+            None => out.push(Reaction { emoji, users: vec![user] }),
+        }
+    }
+    Ok(out)
 }
 
 /// The files of a message, in the order they were attached.
@@ -1284,10 +1303,12 @@ fn previews_of(c: &Connection, origin: &str, id: &str) -> R<Vec<LinkPreview>> {
     Ok(rows)
 }
 
-/// Adds what hangs on a message: its files and its link previews.
+/// Adds what hangs on a message: its files, its link previews and the
+/// reactions to it.
 fn with_files(c: &Connection, mut m: Message) -> R<Message> {
     m.files = files_of(c, &m.origin, &m.id)?;
     m.previews = previews_of(c, &m.origin, &m.id)?;
+    m.reactions = reactions_of(c, &m.origin, &m.id)?;
     Ok(m)
 }
 
@@ -1418,7 +1439,7 @@ pub fn post_message_with(
     let attached = files_of(&tx, &origin, &id)?;
     tx.commit()?;
     Ok((
-        Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply, files: attached, previews: Vec::new(), gif: gif.cloned() },
+        Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply, files: attached, previews: Vec::new(), gif: gif.cloned(), reactions: Vec::new() },
         true,
     ))
 }
@@ -1495,8 +1516,11 @@ pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str
     // Its files go with it: the rows here, the bytes with the next sweep.
     tx.execute("DELETE FROM files WHERE message_origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
     tx.execute("DELETE FROM previews WHERE message_origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
+    // The reactions go with it; their emoji in the events were blanked above.
+    tx.execute("DELETE FROM reactions WHERE origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
     m.files.clear();
     m.previews.clear();
+    m.reactions.clear();
     m.gif = None;
     tx.execute(
         "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, 'delete', ?3, ?4, NULL)",
@@ -1510,6 +1534,103 @@ pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str
     m.text = None;
     m.edited_at = Some(at);
     Ok(m)
+}
+
+/// Adds (`on`) or takes back `user`'s reaction `emoji` to a message of
+/// `channel_id`. Who may write there may react (a channel it does not see
+/// is `NotFound`, missing rights `Forbidden`). `Invalid` unless
+/// `reaction_ok`; `NotFound` for an unknown or deleted message; `Limit`
+/// for one emoji more than `MAX_MESSAGE_REACTIONS` on the message or one
+/// reaction more than `MAX_REACTION_ROWS`. True if something changed: the
+/// same reaction twice, or taking back one that is not there, is fine and
+/// changes nothing. A change is written as an event of the message
+/// (`react`, `unreact`) with the emoji as its text.
+pub fn react(c: &mut Connection, user: &str, channel_id: &str, id: &str, emoji: &str, on: bool, at: i64) -> R<bool> {
+    let tx = begin(c)?;
+    may_text(&tx, user, channel_id, true)?;
+    if !reaction_ok(emoji) {
+        return Err(StoreError::Invalid);
+    }
+    let m = get_message(&tx, channel_id, id)?;
+    if m.text.is_none() {
+        return Err(StoreError::NotFound);
+    }
+    let changed = if on {
+        let mine = m.reactions.iter().any(|r| r.emoji == emoji && r.users.iter().any(|u| u == user));
+        if !mine {
+            let known = m.reactions.iter().any(|r| r.emoji == emoji);
+            let rows: usize = m.reactions.iter().map(|r| r.users.len()).sum();
+            if (!known && m.reactions.len() >= MAX_MESSAGE_REACTIONS) || rows >= MAX_REACTION_ROWS {
+                return Err(StoreError::Limit);
+            }
+            tx.execute("INSERT INTO reactions (origin, message_id, emoji, user_id, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![m.origin, m.id, emoji, user, at])?;
+        }
+        !mine
+    } else {
+        tx.execute("DELETE FROM reactions WHERE origin = ?1 AND message_id = ?2 AND emoji = ?3 AND user_id = ?4", params![m.origin, m.id, emoji, user])? > 0
+    };
+    if changed {
+        tx.execute(
+            "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![m.origin, m.id, if on { "react" } else { "unreact" }, at, user, emoji],
+        )?;
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
+/// A moderator removes the reactions `emoji` of other members from a
+/// message: `MANAGE_MESSAGES`, and only those of members that stand
+/// strictly below the actor (who left stands at rank 0), the same rule as
+/// for deleting another member's message. Returns whose reactions went.
+/// `Forbidden` without the right, and when there are such reactions but
+/// none of a member below the actor; no reaction with that emoji at all
+/// is fine and changes nothing. Each removal is an `unreact` event by the
+/// actor, and the act is one line in the moderation log.
+pub fn remove_reaction(c: &mut Connection, actor_id: &str, channel_id: &str, id: &str, emoji: &str, at: i64) -> R<Vec<String>> {
+    let tx = begin(c)?;
+    let have = perms_of(&tx, actor_id)?;
+    seen_channel(&tx, actor_id, channel_id)?;
+    let ch = text_channel(&tx, channel_id)?;
+    let read = text_rights(&ch, false);
+    if have & read != read || have & perm::MANAGE_MESSAGES == 0 {
+        return Err(StoreError::Forbidden);
+    }
+    if !reaction_ok(emoji) {
+        return Err(StoreError::Invalid);
+    }
+    let m = get_message(&tx, channel_id, id)?;
+    if m.text.is_none() {
+        return Err(StoreError::NotFound);
+    }
+    let Some(theirs) = m.reactions.iter().find(|r| r.emoji == emoji) else { return Ok(Vec::new()) };
+    let mine = rank_of_user(&tx, actor_id)?;
+    let mut removed = Vec::new();
+    for user in &theirs.users {
+        let rank = match rank_of_user(&tx, user) {
+            Ok(r) => r,
+            Err(StoreError::Left | StoreError::NotFound) => 0,
+            Err(e) => return Err(e),
+        };
+        if user != actor_id && rank < mine {
+            removed.push(user.clone());
+        }
+    }
+    // The actor's own reaction is not another member's: it takes that
+    // back with `react`.
+    if removed.is_empty() {
+        return if theirs.users.iter().all(|u| u == actor_id) { Ok(removed) } else { Err(StoreError::Forbidden) };
+    }
+    for user in &removed {
+        tx.execute("DELETE FROM reactions WHERE origin = ?1 AND message_id = ?2 AND emoji = ?3 AND user_id = ?4", params![m.origin, m.id, emoji, user])?;
+        tx.execute(
+            "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, 'unreact', ?3, ?4, ?5)",
+            params![m.origin, m.id, at, actor_id, emoji],
+        )?;
+    }
+    audit(&tx, actor_id, "reaction-remove", &ch.name, emoji, at)?;
+    tx.commit()?;
+    Ok(removed)
 }
 
 /// The newest `limit` messages of `channel_id` below sequence `before`
@@ -1541,6 +1662,7 @@ fn cut_page(messages: Vec<Message>, max_bytes: usize) -> Vec<Message> {
         let json_len = |t: &String| serde_json::to_string(t).map_or(t.len() * 6, |s| s.len());
         used += 300 + m.text.as_ref().map_or(0, json_len) + m.reply.as_ref().and_then(|r| r.excerpt.as_ref()).map_or(0, json_len);
         used += m.files.iter().map(|f| 120 + json_len(&f.name)).sum::<usize>();
+        used += m.reactions.iter().map(|r| 30 + json_len(&r.emoji) + r.users.iter().map(|u| u.len() + 3).sum::<usize>()).sum::<usize>();
         if used > max_bytes && !out.is_empty() {
             break;
         }
@@ -2395,6 +2517,238 @@ mod tests {
         let m = post(&mut c, &b.user_id);
         leave(&mut c, &b.user_id, 55).unwrap();
         assert_eq!(delete_message(&mut c, &mod1.user_id, &log.id, &m.id, 56).unwrap().text, None);
+    }
+
+    // --- reactions ---
+
+    fn shown(m: &Message) -> Vec<(String, Vec<String>)> {
+        m.reactions.iter().map(|r| (r.emoji.clone(), r.users.clone())).collect()
+    }
+
+    fn the_message(c: &Connection, user: &str, channel: &str, id: &str) -> Message {
+        history(c, user, channel, None, 50).unwrap().0.into_iter().find(|m| m.id == id).unwrap()
+    }
+
+    fn events(c: &Connection) -> Vec<(String, String, Option<String>)> {
+        c.prepare("SELECT kind, by, text FROM message_events ORDER BY n").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn reactions_are_added_once_taken_back_once_and_keep_their_order() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let (a, b) = (a.user_id, b.user_id);
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "wer kommt?", None, &[], 1).unwrap();
+        assert!(m.reactions.is_empty());
+        assert!(react(&mut c, &b, &log.id, &m.id, "👍", true, 10).unwrap());
+        assert!(!react(&mut c, &b, &log.id, &m.id, "👍", true, 11).unwrap(), "the same reaction twice changes nothing");
+        assert!(react(&mut c, &a, &log.id, &m.id, "🎉", true, 12).unwrap(), "the author may react to its own message");
+        assert!(react(&mut c, &a, &log.id, &m.id, "👍", true, 12).unwrap());
+        assert!(react(&mut c, &b, &log.id, &m.id, "🎉", true, 12).unwrap());
+        // The emoji in the order of their first reaction, the members in the order they reacted.
+        let want = vec![("👍".to_string(), vec![b.clone(), a.clone()]), ("🎉".to_string(), vec![a.clone(), b.clone()])];
+        assert_eq!(shown(&the_message(&c, &a, &log.id, &m.id)), want);
+        // History, search, a reply's own copy and an edit carry them.
+        assert_eq!(shown(&search(&c, &b, "kommt", None, 50, 1000).unwrap().0[0]), want);
+        assert_eq!(shown(&edit_message(&mut c, &a, &log.id, &m.id, "wer kommt heute?", 13).unwrap()), want);
+        let (again, new) = post_message(&mut c, &a, &log.id, &nonce(1), "x", None, &[], 14).unwrap();
+        assert!(!new);
+        assert_eq!(shown(&again), want);
+        // Taken back once; the second time nothing changes. Someone else's stays.
+        assert!(react(&mut c, &b, &log.id, &m.id, "👍", false, 15).unwrap());
+        assert!(!react(&mut c, &b, &log.id, &m.id, "👍", false, 16).unwrap());
+        assert!(!react(&mut c, &b, &log.id, &m.id, "😀", false, 16).unwrap(), "taking back what was never there");
+        // (The order is that of the reactions that are left: the first 👍 is gone.)
+        assert_eq!(shown(&the_message(&c, &a, &log.id, &m.id)), vec![("🎉".to_string(), vec![a.clone(), b.clone()]), ("👍".to_string(), vec![a.clone()])]);
+        // An emoji whose last reaction went and comes back stands at the end.
+        assert!(react(&mut c, &a, &log.id, &m.id, "👍", false, 17).unwrap());
+        assert!(react(&mut c, &b, &log.id, &m.id, "👍", true, 18).unwrap());
+        assert_eq!(shown(&the_message(&c, &a, &log.id, &m.id)).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["🎉", "👍"]);
+        // One event per change, none for what changed nothing: who, and the emoji.
+        let ev: Vec<(String, String, Option<String>)> = events(&c).into_iter().filter(|e| e.0 != "edit").collect();
+        let line = |kind: &str, by: &String, emoji: &str| (kind.to_string(), by.clone(), Some(emoji.to_string()));
+        assert_eq!(ev, vec![line("react", &b, "👍"), line("react", &a, "🎉"), line("react", &a, "👍"), line("react", &b, "🎉"), line("unreact", &b, "👍"), line("unreact", &a, "👍"), line("react", &b, "👍")]);
+        // The chat of a voice channel takes reactions too; a message of another channel is not found there.
+        let (v, _) = post_message(&mut c, &a, &funk.id, &nonce(2), "im Funk", None, &[], 20).unwrap();
+        assert!(react(&mut c, &b, &funk.id, &v.id, "👍", true, 21).unwrap());
+        assert!(matches!(react(&mut c, &b, &funk.id, &m.id, "👍", true, 21), Err(StoreError::NotFound)));
+        assert!(matches!(react(&mut c, &b, &log.id, "nope", "👍", true, 21), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn a_reaction_needs_an_emoji_the_right_to_write_and_sight_of_the_channel() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, _funk) = access_world(&mut c);
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "x", None, &[], 1).unwrap();
+        for bad in ["", "a", "ok", "👍👍", " ", "👍\u{202E}", "<b>", &"👍".repeat(17)] {
+            assert!(matches!(react(&mut c, &b, &log.id, &m.id, bad, true, 2), Err(StoreError::Invalid)), "{bad:?}");
+            assert!(matches!(react(&mut c, &b, &log.id, &m.id, bad, false, 2), Err(StoreError::Invalid)), "{bad:?}");
+        }
+        // Who may not write may not react, and not take a reaction back either.
+        assert!(react(&mut c, &b, &log.id, &m.id, "👍", true, 3).unwrap());
+        set_member_perms(&c, perm::SEE_CHANNEL | perm::JOIN);
+        assert!(matches!(react(&mut c, &b, &log.id, &m.id, "🎉", true, 4), Err(StoreError::Forbidden)));
+        assert!(matches!(react(&mut c, &b, &log.id, &m.id, "👍", false, 4), Err(StoreError::Forbidden)));
+        set_member_perms(&c, perm::MEMBER_DEFAULT);
+        // A channel the member does not see answers like one that does not
+        // exist, whatever else is wrong with the command.
+        set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&a]), 5).unwrap();
+        let unknown = "00000000-0000-4000-8000-000000000000";
+        for channel in [log.id.as_str(), unknown] {
+            for emoji in ["🎉", "kein Emoji"] {
+                for on in [true, false] {
+                    assert!(matches!(react(&mut c, &b, channel, &m.id, emoji, on, 6), Err(StoreError::NotFound)), "{channel} {emoji} {on}");
+                }
+                assert!(matches!(remove_reaction(&mut c, &b, channel, &m.id, emoji, 6), Err(StoreError::NotFound)));
+            }
+        }
+        // B's reaction from before is still there for who sees the channel, and nothing was written.
+        assert_eq!(shown(&the_message(&c, &a, &log.id, &m.id)), vec![("👍".to_string(), vec![b.clone()])]);
+        assert_eq!(events(&c).len(), 1);
+        // Who left writes nothing.
+        leave(&mut c, &a, 7).unwrap();
+        assert!(matches!(react(&mut c, &a, &log.id, &m.id, "👍", true, 8), Err(StoreError::Left)));
+        // Its reactions stay, like its messages.
+        set_access(&mut c, &o, &ch(&log.id), &Access::Inherit, 9).unwrap();
+        let (m2, _) = post_message(&mut c, &b, &log.id, &nonce(2), "y", None, &[], 10).unwrap();
+        assert!(react(&mut c, &b, &log.id, &m2.id, "👍", true, 11).unwrap());
+        leave(&mut c, &b, 12).unwrap();
+        assert_eq!(shown(&the_message(&c, &o, &log.id, &m2.id)), vec![("👍".to_string(), vec![b.clone()])]);
+    }
+
+    #[test]
+    fn reactions_are_bounded_per_message() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let (a, b) = (a.user_id, b.user_id);
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "x", None, &[], 1).unwrap();
+        // Twenty different emoji, not one more; one of the twenty by another member is fine.
+        let emoji: Vec<String> = (0..=MAX_MESSAGE_REACTIONS as u32).map(|i| char::from_u32(0x1F600 + i).unwrap().to_string()).collect();
+        for e in &emoji[..MAX_MESSAGE_REACTIONS] {
+            assert!(react(&mut c, &a, &log.id, &m.id, e, true, 2).unwrap());
+        }
+        assert!(matches!(react(&mut c, &a, &log.id, &m.id, &emoji[MAX_MESSAGE_REACTIONS], true, 3), Err(StoreError::Limit)));
+        assert!(matches!(react(&mut c, &b, &log.id, &m.id, &emoji[MAX_MESSAGE_REACTIONS], true, 3), Err(StoreError::Limit)));
+        assert!(react(&mut c, &b, &log.id, &m.id, &emoji[0], true, 3).unwrap());
+        // One goes, another may come.
+        assert!(react(&mut c, &a, &log.id, &m.id, &emoji[1], false, 4).unwrap());
+        assert!(react(&mut c, &b, &log.id, &m.id, &emoji[MAX_MESSAGE_REACTIONS], true, 5).unwrap());
+        assert_eq!(the_message(&c, &a, &log.id, &m.id).reactions.len(), MAX_MESSAGE_REACTIONS);
+        // Five hundred reactions in all: the rows of members that reacted
+        // before (written straight into the table, they need no account).
+        let (m2, _) = post_message(&mut c, &a, &log.id, &nonce(2), "y", None, &[], 6).unwrap();
+        for i in 0..MAX_REACTION_ROWS - 1 {
+            c.execute("INSERT INTO reactions (origin, message_id, emoji, user_id, at) VALUES (?1, ?2, '👍', ?3, 7)", params![m2.origin, m2.id, format!("u{i}")]).unwrap();
+        }
+        assert!(react(&mut c, &a, &log.id, &m2.id, "👍", true, 8).unwrap(), "the 500th");
+        assert!(matches!(react(&mut c, &b, &log.id, &m2.id, "👍", true, 9), Err(StoreError::Limit)), "the 501st");
+        assert!(matches!(react(&mut c, &b, &log.id, &m2.id, "🎉", true, 9), Err(StoreError::Limit)));
+        // Taking back is never refused for the limit, and a refusal wrote nothing.
+        assert!(react(&mut c, &a, &log.id, &m2.id, "👍", false, 10).unwrap());
+        assert_eq!(count(&c, "reactions"), (MAX_MESSAGE_REACTIONS + 1 + MAX_REACTION_ROWS - 1) as i64);
+        // A full message still fits a page (a frame holds 64 KiB).
+        for i in 0..MAX_REACTION_ROWS - 1 {
+            c.execute("UPDATE reactions SET user_id = ?1 WHERE user_id = ?2", params![new_id(), format!("u{i}")]).unwrap();
+        }
+        let page = history(&c, &a, &log.id, None, 50).unwrap().0;
+        assert!(serde_json::to_string(&page).unwrap().len() < 60 * 1024);
+    }
+
+    #[test]
+    fn a_deleted_message_loses_its_reactions_everywhere() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let (a, b) = (a.user_id, b.user_id);
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "x", None, &[], 1).unwrap();
+        let (keep, _) = post_message(&mut c, &a, &log.id, &nonce(2), "y", None, &[], 1).unwrap();
+        for (who, emoji) in [(&a, "👍"), (&b, "👍"), (&b, "🎉")] {
+            react(&mut c, who, &log.id, &m.id, emoji, true, 2).unwrap();
+        }
+        react(&mut c, &b, &log.id, &m.id, "🎉", false, 3).unwrap();
+        react(&mut c, &b, &log.id, &keep.id, "🎉", true, 3).unwrap();
+        let d = delete_message(&mut c, &a, &log.id, &m.id, 4).unwrap();
+        assert!(d.reactions.is_empty());
+        assert!(the_message(&c, &b, &log.id, &m.id).reactions.is_empty());
+        // No row and no emoji in an event is left of it; the other message keeps its own.
+        let left: i64 = c.query_row("SELECT count(*) FROM reactions WHERE message_id = ?1", params![m.id], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        let texts: i64 = c.query_row("SELECT count(*) FROM message_events WHERE message_id = ?1 AND text IS NOT NULL", params![m.id], |r| r.get(0)).unwrap();
+        assert_eq!(texts, 0, "the emoji in the events are erased with the text");
+        let kinds: Vec<String> = events(&c).into_iter().map(|e| e.0).collect();
+        assert_eq!(kinds, ["react", "react", "react", "unreact", "react", "delete"]);
+        assert_eq!(shown(&the_message(&c, &a, &log.id, &keep.id)), vec![("🎉".to_string(), vec![b.clone()])]);
+        // Nothing is added to what is deleted.
+        assert!(matches!(react(&mut c, &b, &log.id, &m.id, "👍", true, 5), Err(StoreError::NotFound)));
+        assert!(matches!(react(&mut c, &b, &log.id, &m.id, "👍", false, 5), Err(StoreError::NotFound)));
+        // The reactions go with the channel as well.
+        delete_channel(&mut c, &log.id).unwrap();
+        assert_eq!(count(&c, "reactions"), 0);
+    }
+
+    #[test]
+    fn a_moderator_removes_reactions_of_members_below_it_only() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let (a, b) = (a.user_id, b.user_id);
+        let (owner, mod1, mod2) = (user(&mut c, "O").user_id, user(&mut c, "M1").user_id, user(&mut c, "M2").user_id);
+        claim_owner_for_test(&mut c, &owner);
+        give(&c, &mod1, "moderator");
+        give(&c, &mod2, "moderator");
+        // A role with the right and the rank of a plain member, and one with a rank and without the right.
+        new_role(&c, "janitor", perm::MANAGE_MESSAGES);
+        c.execute("UPDATE roles SET rank = 0 WHERE id = 'janitor'", []).unwrap();
+        new_role(&c, "elder", 0);
+        let (janitor, elder) = (user(&mut c, "J").user_id, user(&mut c, "E").user_id);
+        give(&c, &janitor, "janitor");
+        give(&c, &elder, "elder");
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "x", None, &[], 1).unwrap();
+        let all = [&a, &b, &mod1, &mod2, &owner];
+        let fill = |c: &mut Connection| {
+            for who in all {
+                react(c, who, &log.id, &m.id, "💩", true, 2).unwrap();
+            }
+        };
+        fill(&mut c);
+        let users = |c: &Connection| shown(&the_message(c, &a, &log.id, &m.id)).into_iter().find(|r| r.0 == "💩").map(|r| r.1).unwrap_or_default();
+        let logged = |c: &Connection| audit_log(c, &owner).unwrap().into_iter().filter(|e| e.action == "reaction-remove").map(|e| (e.actor_name, e.target, e.detail)).collect::<Vec<_>>();
+        // The right without the rank; the rank without the right; neither.
+        assert!(matches!(remove_reaction(&mut c, &janitor, &log.id, &m.id, "💩", 3), Err(StoreError::Forbidden)));
+        assert!(matches!(remove_reaction(&mut c, &elder, &log.id, &m.id, "💩", 3), Err(StoreError::Forbidden)));
+        assert!(matches!(remove_reaction(&mut c, &b, &log.id, &m.id, "💩", 3), Err(StoreError::Forbidden)));
+        assert_eq!(users(&c).len(), 5);
+        assert!(logged(&c).is_empty(), "a refusal is not logged");
+        let before = events(&c).len();
+        // A moderator: the members' go; its own, its equal's and the owner's stay.
+        let mut removed = remove_reaction(&mut c, &mod1, &log.id, &m.id, "💩", 4).unwrap();
+        removed.sort();
+        let mut want = vec![a.clone(), b.clone()];
+        want.sort();
+        assert_eq!(removed, want);
+        assert_eq!(users(&c), vec![mod1.clone(), mod2.clone(), owner.clone()]);
+        // Each removal is an event by the moderator, the act one line in the log.
+        let ev = events(&c);
+        assert_eq!(ev.len(), before + 2);
+        assert!(ev[before..].iter().all(|e| *e == ("unreact".to_string(), mod1.clone(), Some("💩".to_string()))));
+        assert_eq!(logged(&c), vec![("M1".to_string(), "Log".to_string(), "💩".to_string())]);
+        // Nobody below it is left: refused, and not logged again.
+        assert!(matches!(remove_reaction(&mut c, &mod1, &log.id, &m.id, "💩", 5), Err(StoreError::Forbidden)));
+        assert_eq!(logged(&c).len(), 1);
+        // The owner removes the moderators'; its own stays (it takes that back itself).
+        assert_eq!(remove_reaction(&mut c, &owner, &log.id, &m.id, "💩", 6).unwrap().len(), 2);
+        assert_eq!(users(&c), vec![owner.clone()]);
+        assert!(remove_reaction(&mut c, &owner, &log.id, &m.id, "💩", 7).unwrap().is_empty(), "only its own is left: nothing to do");
+        assert!(remove_reaction(&mut c, &owner, &log.id, &m.id, "🎉", 7).unwrap().is_empty(), "nobody reacted with that");
+        assert_eq!(logged(&c).len(), 2);
+        // Who left stands at rank 0, whatever it was before.
+        react(&mut c, &mod2, &log.id, &m.id, "💩", true, 8).unwrap();
+        leave(&mut c, &mod2, 9).unwrap();
+        assert_eq!(remove_reaction(&mut c, &mod1, &log.id, &m.id, "💩", 10).unwrap(), vec![mod2.clone()]);
+        // Bad input, an unknown and a deleted message.
+        assert!(matches!(remove_reaction(&mut c, &owner, &log.id, &m.id, "kein Emoji", 11), Err(StoreError::Invalid)));
+        assert!(matches!(remove_reaction(&mut c, &owner, &log.id, "nope", "💩", 11), Err(StoreError::NotFound)));
+        assert!(matches!(remove_reaction(&mut c, &owner, "nope", &m.id, "💩", 11), Err(StoreError::NotFound)));
+        delete_message(&mut c, &a, &log.id, &m.id, 12).unwrap();
+        assert!(matches!(remove_reaction(&mut c, &owner, &log.id, &m.id, "💩", 13), Err(StoreError::NotFound)));
     }
 
     fn claim_owner_for_test(c: &mut Connection, user_id: &str) {

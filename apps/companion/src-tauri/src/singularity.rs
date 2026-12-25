@@ -239,6 +239,8 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // Text goes through `sg_text_*`: the manager makes the nonce and
         // keeps the history.
         MsgSend { .. } | MsgEdit { .. } | MsgDelete { .. } | MsgHistory { .. } => false,
+        // Reactions are text commands as well.
+        MsgReact { .. } | MsgReactionRemove { .. } => false,
         MsgSearch { .. } => false,
         // Files go through `sg_file_*` (a ticket is of no use to the webview).
         FileBegin { .. } | FileGet { .. } => false,

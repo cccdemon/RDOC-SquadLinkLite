@@ -191,6 +191,7 @@ const ACTIONS: Record<string, (e: AuditEntry) => string> = {
   "voice-move": (e) => `hat ${e.target} nach ${e.detail} verschoben`,
   "server-password": (e) => `hat das Serverpasswort ${e.target === "entfernt" ? "entfernt" : "gesetzt"}`,
   "message-delete": (e) => `hat eine Nachricht von ${e.target || "einem früheren Mitglied"} in ${e.detail} gelöscht`,
+  "reaction-remove": (e) => `hat eine Reaktion ${e.detail} in ${e.target} entfernt`,
 };
 
 /** What happened, without the actor's name. An action this app does not

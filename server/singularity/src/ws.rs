@@ -1113,6 +1113,8 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         ClientMsg::MsgEdit { channel_id, id, text } => msg_change(st, s, req, channel_id, id, Some(text)).await,
         ClientMsg::MsgDelete { channel_id, id } => msg_change(st, s, req, channel_id, id, None).await,
         ClientMsg::MsgHistory { channel_id, before, limit } => msg_history(st, s, req, channel_id, before, limit).await,
+        ClientMsg::MsgReact { channel_id, id, emoji, on } => msg_react(st, s, req, channel_id, id, emoji, on).await,
+        ClientMsg::MsgReactionRemove { channel_id, id, emoji } => msg_reaction_remove(st, s, req, channel_id, id, emoji).await,
         msg @ (ClientMsg::SetServerPassword { .. }
         | ClientMsg::CreateRole { .. }
         | ClientMsg::UpdateRole { .. }
@@ -1466,6 +1468,8 @@ async fn mutate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::MsgEdit { .. }
         | ClientMsg::MsgDelete { .. }
         | ClientMsg::MsgHistory { .. }
+        | ClientMsg::MsgReact { .. }
+        | ClientMsg::MsgReactionRemove { .. }
         | ClientMsg::MsgSearch { .. }
         | ClientMsg::FileBegin { .. }
         | ClientMsg::FileGet { .. }
@@ -1538,6 +1542,8 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<(), StoreError> {
         | ClientMsg::MsgEdit { .. }
         | ClientMsg::MsgDelete { .. }
         | ClientMsg::MsgHistory { .. }
+        | ClientMsg::MsgReact { .. }
+        | ClientMsg::MsgReactionRemove { .. }
         | ClientMsg::MsgSearch { .. }
         | ClientMsg::FileBegin { .. }
         | ClientMsg::FileGet { .. }
@@ -2158,6 +2164,60 @@ async fn msg_change(st: &AppState, s: &mut Session, req: u32, channel_id: Id, id
             // pictures, leave the disk now, not in a minute.
             st.files.sweep_now.notify_one();
             queue_previews(st, &message);
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// `MsgReact`: my reaction to a message, added or taken back. Answered
+/// with `Ok`; if something changed, everyone that may read the channel
+/// (the actor included) hears `MsgReaction`. Counts against the text rate.
+async fn msg_react(st: &AppState, s: &mut Session, req: u32, channel_id: Id, id: Id, emoji: String, on: bool) {
+    if !s.texts.take(Instant::now()) {
+        return s.reply(error(Some(req), ERR_LIMIT, "too many reactions, slow down"));
+    }
+    if !id_ok(&channel_id) || !id_ok(&id) || emoji.is_empty() || emoji.len() > singularity_protocol::REACTION_MAX_BYTES {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed reaction"));
+    }
+    let _order = st.mutate.lock().await;
+    let (user, channel, message, what) = (s.user_id.clone(), channel_id.clone(), id.clone(), emoji.clone());
+    let done = store_call(st, move |c| {
+        let changed = store::react(c, &user, &channel, &message, &what, on, unix_now_ms())?;
+        // Nothing changed (the same reaction twice): nobody is told.
+        if changed { store::text_readers(c, &channel) } else { Ok(Vec::new()) }
+    })
+    .await;
+    match done {
+        Ok(readers) => {
+            s.reply(ServerMsg::Ok { req });
+            st.hub.send_to_many(&readers, &ServerMsg::MsgReaction { channel_id, id, emoji, user_id: s.user_id.clone(), on });
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// `MsgReactionRemove`: a moderator takes the reactions `emoji` of members
+/// below it off a message. Right and rank are checked by the store, in the
+/// transaction. Answered with `Ok`; one `MsgReaction` per removed reaction
+/// to everyone that may read the channel.
+async fn msg_reaction_remove(st: &AppState, s: &Session, req: u32, channel_id: Id, id: Id, emoji: String) {
+    if !id_ok(&channel_id) || !id_ok(&id) || emoji.is_empty() || emoji.len() > singularity_protocol::REACTION_MAX_BYTES {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed reaction"));
+    }
+    let _order = st.mutate.lock().await;
+    let (actor, channel, message, what) = (s.user_id.clone(), channel_id.clone(), id.clone(), emoji.clone());
+    let done = store_call(st, move |c| {
+        let removed = store::remove_reaction(c, &actor, &channel, &message, &what, unix_now_ms())?;
+        let readers = if removed.is_empty() { Vec::new() } else { store::text_readers(c, &channel)? };
+        Ok((removed, readers))
+    })
+    .await;
+    match done {
+        Ok((removed, readers)) => {
+            s.reply(ServerMsg::Ok { req });
+            for user_id in removed {
+                st.hub.send_to_many(&readers, &ServerMsg::MsgReaction { channel_id: channel_id.clone(), id: id.clone(), emoji: emoji.clone(), user_id, on: false });
+            }
         }
         Err(e) => s.fail(req, e),
     }
@@ -5518,6 +5578,185 @@ pub(crate) mod tests {
         run2.shutdown().await;
     }
 
+    // --- reactions ---
+
+    fn react(channel: &str, id: &str, emoji: &str, on: bool) -> ClientMsg {
+        ClientMsg::MsgReact { channel_id: channel.into(), id: id.into(), emoji: emoji.into(), on }
+    }
+
+    fn reaction(channel: &str, id: &str, emoji: &str, user: &str, on: bool) -> ServerMsg {
+        ServerMsg::MsgReaction { channel_id: channel.into(), id: id.into(), emoji: emoji.into(), user_id: user.into(), on }
+    }
+
+    fn reactions_of(m: &TextMessage) -> Vec<(&str, Vec<&str>)> {
+        m.reactions.iter().map(|r| (r.emoji.as_str(), r.users.iter().map(String::as_str).collect())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_reaction_reaches_every_reader_and_stays_with_the_message() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let (a_id, b_id) = (w.m[0].1.clone(), w.m[1].1.clone());
+        let m = say(&mut w.m[1].0, &log, 1, "wer kommt?").await;
+        posted(w.m[0].0.next().await);
+        posted(w.o.next().await);
+        // The actor gets its `Ok` and then the event, like everyone that reads the channel.
+        let req = w.m[0].0.send(react(&log, &m.id, "👍", true)).await;
+        assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
+        let on = reaction(&log, &m.id, "👍", &a_id, true);
+        assert_eq!(w.m[0].0.next().await, on);
+        assert_eq!(w.m[1].0.next().await, on);
+        assert_eq!(w.o.next().await, on);
+        // The same again: `Ok`, and nobody is told twice.
+        assert!(is_ok(&ask(&mut w.m[0].0, react(&log, &m.id, "👍", true)).await));
+        assert!(is_ok(&ask(&mut w.m[1].0, react(&log, &m.id, "🎉", true)).await));
+        assert_eq!(w.o.next().await, reaction(&log, &m.id, "🎉", &b_id, true));
+        assert!(w.o.quiet(150).await);
+        // The next page carries them, and so does a later change of the message.
+        let (msgs, _) = page(&mut w.o, &log, None, 10).await;
+        assert_eq!(reactions_of(&msgs[0]), vec![("👍", vec![a_id.as_str()]), ("🎉", vec![b_id.as_str()])]);
+        for (c, _) in &mut w.m {
+            settle(c).await;
+        }
+        assert!(is_ok(&ask(&mut w.m[1].0, ClientMsg::MsgEdit { channel_id: log.clone(), id: m.id.clone(), text: "wer kommt heute?".into() }).await));
+        assert_eq!(changed(w.m[0].0.next().await).reactions.len(), 2);
+        // Taken back: everyone hears it, and it is gone from the page.
+        let req = w.m[0].0.send(react(&log, &m.id, "👍", false)).await;
+        assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
+        let off = reaction(&log, &m.id, "👍", &a_id, false);
+        assert_eq!(w.m[0].0.next().await, off);
+        assert_eq!(until(&mut w.m[1].0, |m| matches!(m, ServerMsg::MsgReaction { .. })).await, off);
+        assert!(is_ok(&ask(&mut w.m[0].0, react(&log, &m.id, "👍", false)).await), "taking back twice is fine");
+        assert!(w.m[1].0.quiet(150).await);
+        let (msgs, _) = page(&mut w.m[1].0, &log, None, 10).await;
+        assert_eq!(reactions_of(&msgs[0]), vec![("🎉", vec![b_id.as_str()])]);
+        // A deleted message loses them: the event of the deletion carries none.
+        settle(&mut w.o).await;
+        assert!(is_ok(&ask(&mut w.m[1].0, ClientMsg::MsgDelete { channel_id: log.clone(), id: m.id.clone() }).await));
+        let gone = changed(until(&mut w.o, |m| matches!(m, ServerMsg::MsgChanged { .. })).await);
+        assert!(gone.text.is_none() && gone.reactions.is_empty());
+        assert!(page(&mut w.o, &log, None, 10).await.0[0].reactions.is_empty());
+        assert_eq!(code(&answer(&mut w.o, react(&log, &m.id, "👍", true)).await), ERR_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn reactions_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(config(&dir, None)).await.unwrap();
+        let (mut o, oid, mut m, _mid) = owner_and_member(&run).await;
+        let cat = make_category(&mut o, &mut m, "Einsatz").await;
+        let log = make_channel(&mut o, &mut m, &cat.id, ChannelKind::Text, "Log").await;
+        let first = say(&mut o, &log.id, 1, "vor dem Neustart").await;
+        assert!(is_ok(&answer(&mut o, react(&log.id, &first.id, "👍", true)).await));
+        let osign = o.sign.clone();
+        run.shutdown().await;
+        drop((o, m));
+        let run2 = start(config(&dir, None)).await.unwrap();
+        let (mut o, _) = login(&run2, &osign, &oid).await;
+        assert_eq!(reactions_of(&page(&mut o, &log.id, None, 50).await.0[0]), vec![("👍", vec![oid.as_str()])]);
+        run2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bad_reactions_are_refused() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let m = say(&mut w.o, &log, 1, "x").await;
+        let b = &mut w.m[1].0;
+        // No emoji, an id that is none, an unknown message, an unknown channel.
+        assert_eq!(code(&answer(b, react(&log, &m.id, "ok", true)).await), ERR_INVALID);
+        assert_eq!(code(&answer(b, react(&log, &m.id, &"👍".repeat(17), true)).await), ERR_INVALID);
+        assert_eq!(code(&answer(b, react(&log, "", "👍", true)).await), ERR_INVALID);
+        assert_eq!(code(&answer(b, react(&log, "nope", "👍", true)).await), ERR_NOT_FOUND);
+        assert_eq!(code(&answer(b, react("nope", &m.id, "👍", true)).await), ERR_NOT_FOUND);
+        // The burst of the text rate is used up now: the limit answers, and the socket stays.
+        assert_eq!(code(&answer(b, react(&log, &m.id, "👍", true)).await), ERR_LIMIT);
+        assert!(page(b, &log, None, 10).await.0[0].reactions.is_empty());
+        // Without the right to write nobody reacts.
+        run.db().call(|c| Ok(c.execute("UPDATE roles SET perms = ?1 WHERE id = 'member'", [(perm::SEE_CHANNEL | perm::JOIN) as i64])?)).await.unwrap();
+        assert_eq!(code(&answer(&mut w.m[0].0, react(&log, &m.id, "👍", true)).await), ERR_FORBIDDEN);
+        // The moderator's command without the right.
+        assert_eq!(code(&answer(&mut w.m[0].0, ClientMsg::MsgReactionRemove { channel_id: log.clone(), id: m.id.clone(), emoji: "👍".into() }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&answer(&mut w.o, ClientMsg::MsgReactionRemove { channel_id: log.clone(), id: m.id.clone(), emoji: "ok".into() }).await), ERR_INVALID);
+        assert_eq!(code(&answer(&mut w.o, ClientMsg::MsgReactionRemove { channel_id: log.clone(), id: "".into(), emoji: "👍".into() }).await), ERR_INVALID);
+    }
+
+    #[tokio::test]
+    async fn reactions_in_a_hidden_channel_reach_nobody_outside() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let cat = w.text.category_id.clone();
+        let stab = channel_with(&mut w.o, &cat, ChannelKind::Text, "Stabsraum", only_users(&[&a_id])).await;
+        let m = say(&mut a, &stab.id, 1, "streng geheim").await;
+        // Reactions come and go, and a moderator removes one.
+        assert!(is_ok(&answer(&mut a, react(&stab.id, &m.id, "👍", true)).await));
+        assert!(is_ok(&answer(&mut w.o, react(&stab.id, &m.id, "🎉", true)).await));
+        assert!(is_ok(&answer(&mut a, react(&stab.id, &m.id, "👍", false)).await));
+        assert!(is_ok(&answer(&mut a, react(&stab.id, &m.id, "💩", true)).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::MsgReactionRemove { channel_id: stab.id.clone(), id: m.id.clone(), emoji: "💩".into() }).await));
+        // Who sees the channel heard of it, the moderator's removal included ...
+        assert!(heard(&mut a).await.contains(&reaction(&stab.id, &m.id, "💩", &a_id, false)));
+        // ... who does not: not a word, and its own reaction finds no such channel.
+        assert_eq!(code(&answer(&mut b, react(&stab.id, &m.id, "👍", true)).await), ERR_NOT_FOUND);
+        assert_eq!(code(&answer(&mut b, react(&stab.id, &m.id, "👍", false)).await), ERR_NOT_FOUND);
+        let b_heard = heard(&mut b).await;
+        assert!(b_heard.is_empty(), "{b_heard:?}");
+        // Access given: the history shows what is there; taken: the next reaction is not told.
+        set_access(&mut w.o, of_channel(&stab.id), only_users(&[&a_id, &b_id])).await;
+        assert_eq!(reactions_of(&page(&mut b, &stab.id, None, 10).await.0[0]), vec![("🎉", vec![w.oid.as_str()])]);
+        set_access(&mut w.o, of_channel(&stab.id), only_users(&[&a_id])).await;
+        settle(&mut b).await;
+        assert!(is_ok(&answer(&mut a, react(&stab.id, &m.id, "👍", true)).await));
+        assert_knows_nothing(&heard(&mut b).await, &[&stab.id, &m.id, "👍"]);
+    }
+
+    #[tokio::test]
+    async fn a_moderator_removes_the_reactions_of_members_and_not_the_owners() {
+        let (run, _d) = spawn(None).await;
+        // (The first member of the world is called "Member" whatever is asked for.)
+        let mut w = world(&run, &["Member", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut moderator, mod_id) = w.m.pop().unwrap();
+        let log = w.text.id.clone();
+        give_roles(&mut w.o, &mod_id, &[ROLE_MODERATOR]).await;
+        let m = say(&mut w.o, &log, 1, "Abstimmung").await;
+        for c in [&mut w.o, &mut b, &mut moderator] {
+            assert!(is_ok(&answer(c, react(&log, &m.id, "💩", true)).await));
+        }
+        for c in [&mut w.o, &mut b, &mut moderator] {
+            settle(c).await;
+        }
+        let remove = || ClientMsg::MsgReactionRemove { channel_id: log.clone(), id: m.id.clone(), emoji: "💩".into() };
+        // A member may not; nothing happens and nobody is told.
+        assert_eq!(code(&answer(&mut b, remove()).await), ERR_FORBIDDEN);
+        assert!(w.o.quiet(150).await);
+        // The moderator: the member's goes, the owner's and its own stay.
+        let req = moderator.send(remove()).await;
+        assert_eq!(moderator.next().await, ServerMsg::Ok { req });
+        let off = reaction(&log, &m.id, "💩", &b_id, false);
+        assert_eq!(moderator.next().await, off);
+        assert_eq!(b.next().await, off);
+        assert_eq!(w.o.next().await, off);
+        assert!(w.o.quiet(150).await, "one event per removed reaction and no more");
+        assert_eq!(reactions_of(&page(&mut b, &log, None, 10).await.0[0]), vec![("💩", vec![w.oid.as_str(), mod_id.as_str()])]);
+        // Nothing below the moderator is left: refused.
+        assert_eq!(code(&answer(&mut moderator, remove()).await), ERR_FORBIDDEN);
+        // The owner removes the moderator's; the log names who did what, in which channel.
+        assert!(is_ok(&answer(&mut w.o, remove()).await));
+        assert_eq!(until(&mut b, |m| matches!(m, ServerMsg::MsgReaction { .. })).await, reaction(&log, &m.id, "💩", &mod_id, false));
+        match answer(&mut w.o, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => {
+                let lines: Vec<(&str, &str, &str)> = entries.iter().filter(|e| e.action == "reaction-remove").map(|e| (e.actor_name.as_str(), e.target.as_str(), e.detail.as_str())).collect();
+                assert_eq!(lines, vec![("Owner", "Log", "💩"), ("Member", "Log", "💩")]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     // --- files ---
 
     /// One HTTP/1.1 request to the test server over a fresh connection:
@@ -5948,11 +6187,15 @@ pub(crate) mod tests {
                 ClientMsg::MsgSearch { query: "geheim".into(), channel_id: Some(channel_id.clone()) },
                 ClientMsg::FileBegin { channel_id: channel_id.clone(), name: "x.txt".into(), size: 1 },
                 ClientMsg::FileGet { channel_id: channel_id.clone(), file_id: m.id.clone() },
+                ClientMsg::MsgReactionRemove { channel_id: channel_id.clone(), id: m.id.clone(), emoji: "👍".into() },
             ] {
                 let shown = format!("{msg:?}");
                 assert_eq!(code(&answer(who, msg).await), ERR_NOT_FOUND, "{shown}");
             }
         }
+        // A reaction (B's fifth text command: its burst; an unknown
+        // channel is in `bad_reactions_are_refused`).
+        assert_eq!(code(&answer(&mut b, ClientMsg::MsgReact { channel_id: stab.id.clone(), id: m.id.clone(), emoji: "👍".into(), on: true }).await), ERR_NOT_FOUND);
         // Voice.
         for id in [lage.id.as_str(), unknown] {
             assert_eq!(code(&voice_join(&mut b, id).await), ERR_NOT_FOUND);
@@ -6363,9 +6606,15 @@ pub(crate) mod tests {
         // `view::shift` results are sent in `resync` only.
         assert_eq!(code.matches("view::shift(").count(), 1);
         assert!(fn_body("resync").contains("view::shift("));
-        // Text events go to `store::text_readers`, three times: posted, changed, previews.
-        assert_eq!(code.matches("store::text_readers(").count(), 3);
+        // Text events go to `store::text_readers`, five times: posted,
+        // changed, previews, a reaction, reactions a moderator removed.
+        assert_eq!(code.matches("store::text_readers(").count(), 5);
         assert_eq!(senders("ServerMsg::MsgPosted {").len() + senders("ServerMsg::MsgChanged {").len(), 3);
+        // A reaction is told by the two commands that change one, to those readers.
+        let built = |name: &str, kind: &str| fn_body(name).matches(kind).count();
+        assert_eq!(senders("ServerMsg::MsgReaction {").len(), 2);
+        assert_eq!((built("msg_react", "ServerMsg::MsgReaction {"), built("msg_reaction_remove", "ServerMsg::MsgReaction {")), (1, 1));
+        assert_eq!((built("msg_react", "store::text_readers("), built("msg_reaction_remove", "store::text_readers(")), (1, 1));
         // What is still broadcast is for everyone (the hub checks each one again).
         for line in senders(".broadcast(") {
             assert!(

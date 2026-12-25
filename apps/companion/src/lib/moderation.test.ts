@@ -180,6 +180,7 @@ describe("moderation", () => {
     expect(auditText(e)).toBe("hat B entfernt (Spam)");
     expect(auditText({ ...e, detail: "" })).toBe("hat B entfernt");
     expect(auditText({ ...e, action: "voice-move", detail: "Hangar" })).toBe("hat B nach Hangar verschoben");
+    expect(auditText({ ...e, action: "reaction-remove", target: "Log", detail: "💩" })).toBe("hat eine Reaktion 💩 in Log entfernt");
     expect(auditText({ ...e, action: "neu", detail: "" })).toBe("neu: B");
     expect(auditText({ ...e, action: "constructor" })).toBe("constructor: B Spam");
   });
