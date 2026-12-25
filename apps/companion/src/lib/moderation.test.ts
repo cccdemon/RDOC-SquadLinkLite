@@ -3,7 +3,7 @@ import { PERM, applyDelta, type Member, type Role, type Snapshot } from "./singu
 import { banAddressText, mayDeleteMessage, passwordProblem } from "./moderation";
 import { PERM_LIST, assignableRoles, auditText, cleanReason, editableRoles, mayShapeRole, memberActions, moveTargets, rankOf, rolesToSet, topRole } from "./moderation";
 
-const ALL = 2 ** 20 - 1;
+const ALL = 2 ** 21 - 1;
 const MOD = 31 | PERM.MUTE_MEMBERS | PERM.KICK_MEMBERS | PERM.BAN_MEMBERS | PERM.MANAGE_INVITES | PERM.MANAGE_MESSAGES | PERM.MOVE_MEMBERS | PERM.VIEW_AUDIT;
 
 const roles: Role[] = [
@@ -180,6 +180,7 @@ describe("moderation", () => {
     expect(auditText(e)).toBe("hat B entfernt (Spam)");
     expect(auditText({ ...e, detail: "" })).toBe("hat B entfernt");
     expect(auditText({ ...e, action: "voice-move", detail: "Hangar" })).toBe("hat B nach Hangar verschoben");
+    expect(auditText({ ...e, action: "reaction-remove", target: "Log", detail: "💩" })).toBe("hat eine Reaktion 💩 in Log entfernt");
     expect(auditText({ ...e, action: "neu", detail: "" })).toBe("neu: B");
     expect(auditText({ ...e, action: "constructor" })).toBe("constructor: B Spam");
   });

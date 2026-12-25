@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 12;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 13;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -45,6 +45,19 @@ pub const MAX_INLINE_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_EXCERPT_CHARS: usize = 140;
 /// Hex characters of the nonce a client sends with a message (16 bytes).
 pub const TEXT_NONCE_HEX: usize = 32;
+/// Different emoji one message may carry as reactions.
+pub const MAX_MESSAGE_REACTIONS: usize = 20;
+/// Reactions of one message in all (members times emoji).
+pub const MAX_REACTION_ROWS: usize = 500;
+/// Bytes of the emoji of a reaction (the longest sequences of today stay
+/// below half of it).
+pub const REACTION_MAX_BYTES: usize = 64;
+/// Different members one message mentions by name; further tokens are text.
+pub const MAX_MESSAGE_MENTIONS: usize = 50;
+/// Different roles one message mentions; further tokens are text.
+pub const MAX_ROLE_MENTIONS: usize = 5;
+/// Unread mentions the server keeps per member and channel.
+pub const MAX_UNREAD_MENTIONS: usize = 100;
 pub const ROLE_OWNER: &str = "owner";
 pub const ROLE_MEMBER: &str = "member";
 
@@ -112,11 +125,15 @@ pub mod perm {
     pub const MOVE_MEMBERS: u64 = 1 << 18;
     /// Read the moderation log.
     pub const VIEW_AUDIT: u64 = 1 << 19;
-    pub const ALL: u64 = (1 << 20) - 1;
+    /// Mention a role or everyone so that they are notified. Every member
+    /// holds it until an admin takes it away; the guard against mass
+    /// mentions is the server's rate limit on them.
+    pub const MENTION_ROLES: u64 = 1 << 20;
+    pub const ALL: u64 = (1 << 21) - 1;
     /// What the built-in moderator role holds.
     pub const MODERATOR_DEFAULT: u64 =
         MEMBER_DEFAULT | MUTE_MEMBERS | KICK_MEMBERS | BAN_MEMBERS | MANAGE_INVITES | MANAGE_MESSAGES | MOVE_MEMBERS | VIEW_AUDIT;
-    pub const MEMBER_DEFAULT: u64 = SEE_CHANNEL | JOIN | SPEAK | WRITE | ATTACH;
+    pub const MEMBER_DEFAULT: u64 = SEE_CHANNEL | JOIN | SPEAK | WRITE | ATTACH | MENTION_ROLES;
 }
 
 /// UUID v4 text, or "owner"/"member" for the built-in roles.
@@ -377,7 +394,7 @@ pub struct AuditEntry {
     pub actor_name: String,
     /// "kick", "ban", "unban", "role-create", "role-update", "role-delete",
     /// "member-roles", "voice-move", "message-delete", "voice-mute",
-    /// "voice-unmute", "owner-transfer", "access".
+    /// "voice-unmute", "owner-transfer", "access", "reaction-remove".
     pub action: String,
     pub target: String,
     pub detail: String,
@@ -439,6 +456,188 @@ pub struct Message {
     /// A GIF from the provider's search: a reference, not a file. `None`
     /// once the message is deleted.
     pub gif: Option<GifRef>,
+    /// The reactions to it, in the order of each emoji's first reaction.
+    /// Empty once the message is deleted.
+    pub reactions: Vec<Reaction>,
+    /// The role and everyone mentions of the text that the server
+    /// honoured: the sender held the right and was within its rate. A
+    /// client draws a role or everyone token as a mention only if it is
+    /// listed here; any other is plain text. Empty once deleted.
+    pub mentions: BroadMentions,
+}
+
+/// The mentions of a message that reach more than the members it names.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BroadMentions {
+    /// `<@everyone>`: everyone that may read the channel.
+    pub everyone: bool,
+    /// `<@&role-id>`: the holders of these roles that may read the channel.
+    pub roles: Vec<Id>,
+}
+
+impl BroadMentions {
+    pub fn is_empty(&self) -> bool {
+        !self.everyone && self.roles.is_empty()
+    }
+}
+
+/// The mention tokens of a text, each id once, in the order they appear.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MentionTokens {
+    /// `<@user-id>`, at most `MAX_MESSAGE_MENTIONS`.
+    pub users: Vec<Id>,
+    /// `<@&role-id>`, at most `MAX_ROLE_MENTIONS`.
+    pub roles: Vec<Id>,
+    /// `<@everyone>`.
+    pub everyone: bool,
+}
+
+/// The token for "everyone that may read the channel".
+pub const MENTION_EVERYONE: &str = "<@everyone>";
+
+/// Whether `s` starts with a UUID as the server writes them: 36
+/// characters, lower-case hex in groups of 8-4-4-4-12.
+fn uuid_prefix(s: &[u8]) -> bool {
+    s.len() >= 36 && s[..36].iter().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { *b == b'-' } else { b.is_ascii_digit() || (b'a'..=b'f').contains(b) })
+}
+
+/// The mention tokens in `text`, read in one pass: `<@user-id>` (the id a
+/// UUID), `<@&role-id>` (a UUID or the id of a built-in role) and
+/// `<@everyone>`. Each id counts once; member tokens beyond
+/// `MAX_MESSAGE_MENTIONS` and role tokens beyond `MAX_ROLE_MENTIONS` are
+/// text. A channel token (`<#channel-id>`) notifies nobody and is skipped.
+///
+/// Tokens are read wherever they stand, also inside a code span: the
+/// server does not parse Markdown. Whether an id names anyone is the
+/// caller's to check.
+pub fn mentions_in(text: &str) -> MentionTokens {
+    let mut out = MentionTokens::default();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(at) = text[i..].find("<@") {
+        // The token's body starts behind "<@"; every byte looked at below
+        // is ASCII or ends the match, so no slice cuts a character.
+        let body = &bytes[i + at + 2..];
+        i += at + 2;
+        if body.starts_with(b"everyone>") {
+            out.everyone = true;
+        } else if let Some(role) = body.strip_prefix(b"&") {
+            let len = if uuid_prefix(role) { Some(36) } else { [ROLE_OWNER, ROLE_ADMIN, ROLE_MODERATOR, ROLE_MEMBER].iter().find(|b| role.starts_with(b.as_bytes())).map(|b| b.len()) };
+            if let Some(len) = len.filter(|len| role.get(*len) == Some(&b'>')) {
+                // ASCII by the checks above.
+                let id = String::from_utf8_lossy(&role[..len]).into_owned();
+                if out.roles.len() < MAX_ROLE_MENTIONS && !out.roles.contains(&id) {
+                    out.roles.push(id);
+                }
+            }
+        } else if uuid_prefix(body) && body.get(36) == Some(&b'>') {
+            let id = String::from_utf8_lossy(&body[..36]).into_owned();
+            if out.users.len() < MAX_MESSAGE_MENTIONS && !out.users.contains(&id) {
+                out.users.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// My unread mentions in one channel: by name (`direct`), and through a
+/// role or everyone (`broad`). A message that does both counts as direct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionHead {
+    pub channel_id: Id,
+    pub direct: u32,
+    pub broad: u32,
+}
+
+/// One emoji under a message and who reacted with it, in the order they
+/// did. Everyone that reads the channel sees who reacted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    /// As `reaction_ok` accepts it.
+    pub emoji: String,
+    pub users: Vec<Id>,
+}
+
+const ZWJ: u32 = 0x200D;
+const VS16: u32 = 0xFE0F;
+const KEYCAP: u32 = 0x20E3;
+const TAG_END: u32 = 0xE007F;
+const BLACK_FLAG: u32 = 0x1F3F4;
+
+fn is_regional(c: u32) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&c)
+}
+
+fn is_skin_tone(c: u32) -> bool {
+    (0x1F3FB..=0x1F3FF).contains(&c)
+}
+
+/// A code point of the blocks the pictographs live in.
+fn is_pictograph(c: u32) -> bool {
+    ((0x1F000..=0x1FAFF).contains(&c) && !is_regional(c) && !is_skin_tone(c))
+        || (0x2190..=0x21FF).contains(&c)
+        || (0x2300..=0x23FF).contains(&c)
+        || (0x25A0..=0x27BF).contains(&c)
+        || (0x2B00..=0x2BFF).contains(&c)
+        || matches!(c, 0x203C | 0x2049 | 0x2934 | 0x2935 | 0x3030 | 0x303D | 0x3297 | 0x3299)
+}
+
+/// Signs that are text unless a variation selector makes them an emoji:
+/// copyright, registered, trade mark, information, circled M.
+fn is_text_sign(c: u32) -> bool {
+    matches!(c, 0xA9 | 0xAE | 0x2122 | 0x2139 | 0x24C2)
+}
+
+/// Whether `emoji` has the shape of exactly one Unicode emoji, as a
+/// reaction may carry it: at most `REACTION_MAX_BYTES` bytes and one of
+///
+/// - a flag: two regional indicators, or the black flag with a tag sequence;
+/// - a keycap: a digit, `#` or `*`, an optional variation selector, U+20E3;
+/// - pictographs joined by zero-width joiners, each with at most one
+///   variation selector (U+FE0F) and one skin tone behind it.
+///
+/// It is a check of the shape, not against a list of the emoji that exist:
+/// that list changes with every Unicode version. So a letter, a digit
+/// alone, a space, a control or bidi character, text of any kind and two
+/// emoji in a row are refused; a sequence no font knows may pass.
+pub fn reaction_ok(emoji: &str) -> bool {
+    if emoji.is_empty() || emoji.len() > REACTION_MAX_BYTES {
+        return false;
+    }
+    let c: Vec<u32> = emoji.chars().map(u32::from).collect();
+    if c.len() == 2 && is_regional(c[0]) && is_regional(c[1]) {
+        return true;
+    }
+    if matches!(c[0], 0x23 | 0x2A | 0x30..=0x39) {
+        return matches!(c[1..], [KEYCAP] | [VS16, KEYCAP]);
+    }
+    if c[0] == BLACK_FLAG && c.len() > 2 && c[c.len() - 1] == TAG_END {
+        return c[1..c.len() - 1].iter().all(|t| (0xE0020..=0xE007E).contains(t));
+    }
+    let mut i = 0;
+    loop {
+        let Some(&base) = c.get(i) else { return false };
+        i += 1;
+        let (mut selector, mut tone) = (false, false);
+        while let Some(&next) = c.get(i) {
+            if next == VS16 && !selector {
+                selector = true;
+            } else if is_skin_tone(next) && !tone {
+                tone = true;
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        if !(is_pictograph(base) || (is_text_sign(base) && selector)) {
+            return false;
+        }
+        match c.get(i) {
+            None => return true,
+            Some(&ZWJ) => i += 1,
+            Some(_) => return false,
+        }
+    }
 }
 
 /// A GIF picked from KLIPY's search. The message carries only this
@@ -551,6 +750,9 @@ pub struct Snapshot {
     pub whisper_blocks: Vec<Id>,
     /// Only channels that have messages; kept current by `apply`.
     pub text_heads: Vec<TextHead>,
+    /// My unread mentions, only for channels that have any; kept current
+    /// by `apply`. Nobody else sees them.
+    pub mentions: Vec<MentionHead>,
     /// The operator's key for KLIPY's GIF search, if this server offers
     /// it: the member's client searches at KLIPY itself with it.
     pub gif_key: Option<String>,
@@ -666,6 +868,22 @@ pub enum ClientMsg {
     /// The messages before sequence `before` (`None`: the newest), at most
     /// `limit` and `MAX_PAGE_MESSAGES`. Answered with `MsgPage`.
     MsgHistory { channel_id: Id, before: Option<u64>, limit: u32 },
+    /// Adds (`on`) or takes back my reaction `emoji` (`reaction_ok`) to a
+    /// message. Who may write in the channel may react. Answered with
+    /// `Ok`, also when nothing changed.
+    MsgReact { channel_id: Id, id: Id, emoji: String, on: bool },
+    /// Removes the reactions `emoji` of other members from a message:
+    /// those of members of a lower rank than mine (`MANAGE_MESSAGES`).
+    /// Answered with `Ok`; one `MsgReaction` per removed reaction.
+    MsgReactionRemove { channel_id: Id, id: Id, emoji: String },
+    /// I have read `channel_id` up to sequence `upto`: the server forgets
+    /// my unread mentions up to there. Answered with `Ok`, then
+    /// `MentionsChanged`.
+    MentionsRead { channel_id: Id, upto: u64 },
+    /// Asks who sees `channel_id`. Whoever sees a channel may know who
+    /// else does; a channel I do not see is `not-found`. Answered with
+    /// `Viewers`.
+    GetViewers { channel_id: Id },
 }
 
 /// Every client frame: `{"req":7,"t":"create_category","name":"Einsatz"}`.
@@ -744,6 +962,25 @@ pub enum ServerMsg {
     MsgPosted { message: Message },
     /// A message was edited or deleted (`text: None`).
     MsgChanged { message: Message },
+    /// `user_id` reacted to a message with `emoji` (`on`), or that
+    /// reaction is gone. To everyone that may read the channel, the actor
+    /// included.
+    MsgReaction { channel_id: Id, id: Id, emoji: String, user_id: Id, on: bool },
+    /// To the mentioned member only: message `id` (sequence `seq`) of
+    /// `channel_id` mentions me, by name or (`broad`) through a role or
+    /// everyone. `head`: my unread mentions in that channel now. The
+    /// message itself came before, as `MsgPosted`.
+    Mentioned { channel_id: Id, id: Id, seq: u64, author: Id, broad: bool, head: MentionHead },
+    /// To the member whose unread mentions of a channel changed without a
+    /// new one: it read them, or a message was edited or deleted.
+    MentionsChanged { head: MentionHead },
+    /// Answer to `GetViewers`: every member that sees the channel, those
+    /// that manage channels included, sorted by id.
+    Viewers { req: u32, channel_id: Id, users: Vec<Id> },
+    /// To a member that sees the restricted channel `channel_id` and saw
+    /// it before: who else sees it changed. A client that shows the list
+    /// asks again (`GetViewers`).
+    ViewersChanged { channel_id: Id },
     /// Answer to `MsgSearch`: at most `MAX_SEARCH_RESULTS` messages, newest
     /// first. `more`: there are further matches, or the server stopped
     /// looking before the oldest message.
@@ -769,6 +1006,13 @@ impl Snapshot {
                 self.channels.retain(|c| &c.id != id);
                 self.voice.retain(|v| &v.channel_id != id);
                 self.text_heads.retain(|h| &h.channel_id != id);
+                self.mentions.retain(|h| &h.channel_id != id);
+            }
+            ServerMsg::Mentioned { head, .. } | ServerMsg::MentionsChanged { head } => {
+                self.mentions.retain(|h| h.channel_id != head.channel_id);
+                if head.direct > 0 || head.broad > 0 {
+                    self.mentions.push(head.clone());
+                }
             }
             ServerMsg::MsgPosted { message } | ServerMsg::MsgSent { message, .. } => {
                 match self.text_heads.iter_mut().find(|h| h.channel_id == message.channel_id) {
@@ -1059,6 +1303,7 @@ mod tests {
             voice: vec![],
             whisper_blocks: vec![],
             text_heads: vec![],
+            mentions: vec![],
             gif_key: None,
             password_set: false,
         }
@@ -1285,7 +1530,7 @@ mod tests {
     }
 
     fn message(seq: u64, text: Option<&str>) -> Message {
-        Message { origin: "srv".into(), id: format!("m{seq}"), channel_id: "ch1".into(), seq, author: "a".into(), at: 1_700_000_000_000, edited_at: None, text: text.map(String::from), reply: None, files: vec![], previews: vec![], gif: None }
+        Message { origin: "srv".into(), id: format!("m{seq}"), channel_id: "ch1".into(), seq, author: "a".into(), at: 1_700_000_000_000, edited_at: None, text: text.map(String::from), reply: None, files: vec![], previews: vec![], gif: None, reactions: vec![], mentions: BroadMentions::default() }
     }
 
     #[test]
@@ -1302,11 +1547,11 @@ mod tests {
         }
         assert_eq!(
             serde_json::to_string(&ServerMsg::MsgPosted { message: message(3, Some("x")) }).unwrap(),
-            r#"{"t":"msg_posted","message":{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1700000000000,"edited_at":null,"text":"x","reply":null,"files":[],"previews":[],"gif":null}}"#
+            r#"{"t":"msg_posted","message":{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1700000000000,"edited_at":null,"text":"x","reply":null,"files":[],"previews":[],"gif":null,"reactions":[],"mentions":{"everyone":false,"roles":[]}}}"#
         );
         let answer = Message { reply: Some(ReplyInfo { id: "m3".into(), seq: 3, author: "a".into(), excerpt: Some("x".into()) }), ..message(4, Some("y")) };
         let s = serde_json::to_string(&ServerMsg::MsgPosted { message: answer.clone() }).unwrap();
-        assert!(s.ends_with(r#""reply":{"id":"m3","seq":3,"author":"a","excerpt":"x"},"files":[],"previews":[],"gif":null}}"#), "{s}");
+        assert!(s.ends_with(r#""reply":{"id":"m3","seq":3,"author":"a","excerpt":"x"},"files":[],"previews":[],"gif":null,"reactions":[],"mentions":{"everyone":false,"roles":[]}}}"#), "{s}");
         assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), ServerMsg::MsgPosted { message: answer });
         let f = ClientFrame { req: 3, msg: ClientMsg::MsgSend { channel_id: "c".into(), nonce: "00".into(), text: "x".into(), reply_to: Some("m3".into()), files: vec!["f1".into()], gif: None } };
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":3,"t":"msg_send","channel_id":"c","nonce":"00","text":"x","reply_to":"m3","files":["f1"],"gif":null}"#);
@@ -1324,12 +1569,12 @@ mod tests {
         assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"t":"file_ticket","req":2,"file_id":"f1","token":"tok"}"#);
         let with_file = Message { files: vec![FileInfo { id: "f1".into(), name: "bild.png".into(), size: 9, image: Some("image/png".into()) }], ..message(5, Some("")) };
         let s = serde_json::to_string(&with_file).unwrap();
-        assert!(s.ends_with(r#""files":[{"id":"f1","name":"bild.png","size":9,"image":"image/png"}],"previews":[],"gif":null}"#), "{s}");
+        assert!(s.ends_with(r#""files":[{"id":"f1","name":"bild.png","size":9,"image":"image/png"}],"previews":[],"gif":null,"reactions":[],"mentions":{"everyone":false,"roles":[]}}"#), "{s}");
 assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         let p = LinkPreview { url: "https://subraum.cc/".into(), site: Some("subraum".into()), title: Some("Titel".into()), description: None, image: Some("f9".into()) };
         let with_preview = Message { previews: vec![p], ..message(6, Some("https://subraum.cc/")) };
         let s = serde_json::to_string(&with_preview).unwrap();
-        assert!(s.ends_with(r#""previews":[{"url":"https://subraum.cc/","site":"subraum","title":"Titel","description":null,"image":"f9"}],"gif":null}"#), "{s}");
+        assert!(s.ends_with(r#""previews":[{"url":"https://subraum.cc/","site":"subraum","title":"Titel","description":null,"image":"f9"}],"gif":null,"reactions":[],"mentions":{"everyone":false,"roles":[]}}"#), "{s}");
         assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_preview);
         let f = ClientFrame { req: 8, msg: ClientMsg::MsgSearch { query: "wache".into(), channel_id: None } };
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":8,"t":"msg_search","query":"wache","channel_id":null}"#);
@@ -1340,6 +1585,313 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"req":2,"t":"msg_history","channel_id":"c","before":null,"limit":50}"#);
         // No shims: a message without its nonce does not parse.
         assert!(serde_json::from_str::<ClientFrame>(r#"{"req":1,"t":"msg_send","channel_id":"c","text":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn reactions_have_a_fixed_wire_shape() {
+        let f = ClientFrame { req: 3, msg: ClientMsg::MsgReact { channel_id: "c".into(), id: "m".into(), emoji: "👍".into(), on: true } };
+        let text = r#"{"req":3,"t":"msg_react","channel_id":"c","id":"m","emoji":"👍","on":true}"#;
+        assert_eq!(serde_json::to_string(&f).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ClientFrame>(text).unwrap(), f);
+        let f = ClientFrame { req: 4, msg: ClientMsg::MsgReactionRemove { channel_id: "c".into(), id: "m".into(), emoji: "👍".into() } };
+        let text = r#"{"req":4,"t":"msg_reaction_remove","channel_id":"c","id":"m","emoji":"👍"}"#;
+        assert_eq!(serde_json::to_string(&f).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ClientFrame>(text).unwrap(), f);
+        let e = ServerMsg::MsgReaction { channel_id: "c".into(), id: "m".into(), emoji: "👍".into(), user_id: "u".into(), on: false };
+        let text = r#"{"t":"msg_reaction","channel_id":"c","id":"m","emoji":"👍","user_id":"u","on":false}"#;
+        assert_eq!(serde_json::to_string(&e).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ServerMsg>(text).unwrap(), e);
+        let m = Message { reactions: vec![Reaction { emoji: "👍".into(), users: vec!["a".into(), "b".into()] }, Reaction { emoji: "🎉".into(), users: vec!["b".into()] }], ..message(8, Some("x")) };
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(s.ends_with(r#""gif":null,"reactions":[{"emoji":"👍","users":["a","b"]},{"emoji":"🎉","users":["b"]}],"mentions":{"everyone":false,"roles":[]}}"#), "{s}");
+        assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), m);
+        // No shims: a message of protocol 12 (without its reactions) and a
+        // reaction without its switch do not parse.
+        assert!(serde_json::from_str::<Message>(r#"{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1,"edited_at":null,"text":"x","reply":null,"files":[],"previews":[],"gif":null}"#).is_err());
+        assert!(serde_json::from_str::<ClientFrame>(r#"{"req":3,"t":"msg_react","channel_id":"c","id":"m","emoji":"👍"}"#).is_err());
+        // A reaction is no snapshot event.
+        let mut s = snap();
+        let before = s.clone();
+        assert!(!s.apply(&e));
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn a_reaction_is_one_emoji_by_its_shape() {
+        for good in [
+            "👍",
+            "😀",
+            "🎉",
+            // With a skin tone.
+            "👍🏽",
+            "👋🏻",
+            // With a variation selector, and text signs that need one.
+            "❤️",
+            "❤",
+            "☀️",
+            "⭐",
+            "↔️",
+            "⌚",
+            "▶️",
+            "©️",
+            "ℹ️",
+            "Ⓜ️",
+            "‼️",
+            "㊗️",
+            // Joined: a family, a profession with a skin tone, a flag made of two pictographs.
+            "👨‍👩‍👧‍👦",
+            "🧑🏽‍🚀",
+            "🕵🏽‍♂️",
+            "🏋️‍♀️",
+            "🏳️‍🌈",
+            "🏴‍☠️",
+            "❤️‍🔥",
+            // Flags: two regional indicators, and a tag sequence.
+            "🇩🇪",
+            "🇺🇳",
+            "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+            // Keycaps, with and without the selector.
+            "1️⃣",
+            "#️⃣",
+            "*\u{20E3}",
+        ] {
+            assert!(reaction_ok(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            "a",
+            "ä",
+            "ok",
+            "1",
+            "#",
+            "1\u{FE0F}",
+            " ",
+            "👍 ",
+            " 👍",
+            "\n",
+            "\u{0}",
+            "👍\u{0}",
+            // Bidi marks and overrides.
+            "\u{202E}",
+            "👍\u{202E}",
+            "\u{2066}👍",
+            "\u{200E}",
+            // Two emoji, in every way of putting them together.
+            "👍👍",
+            "👍🎉",
+            "🇩🇪🇫🇷",
+            "🇩",
+            "🇩🇪👍",
+            "1️⃣2️⃣",
+            // Joiners, selectors and tones that join or follow nothing.
+            "\u{200D}",
+            "👍\u{200D}",
+            "\u{200D}👍",
+            "👍\u{200D}\u{200D}👍",
+            "\u{FE0F}",
+            "🏽",
+            "👍🏽🏽",
+            "👍\u{FE0F}\u{FE0F}",
+            // Text signs without the selector are letters.
+            "©",
+            "™",
+            "ℹ",
+            "Ⓜ",
+            // Markup and text that only looks like a picture.
+            "<b>",
+            ":)",
+            "👍a",
+            "a👍",
+            "\u{20E3}",
+            "a\u{20E3}",
+            "🏴\u{E0067}",
+            "\u{E0067}\u{E007F}",
+        ] {
+            assert!(!reaction_ok(bad), "{bad:?}");
+        }
+        // The length is counted in bytes: 64 pass, 65 do not.
+        let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦"; // 25 bytes
+        assert_eq!(family.len(), 25);
+        let long = format!("{family}\u{200D}{family}\u{200D}👦\u{200D}👦"); // 25 + 3 + 25 + 3 + 4 + 3 + 4 = 67
+        assert!(long.len() > REACTION_MAX_BYTES && !reaction_ok(&long));
+        let fits = format!("{family}\u{200D}{family}\u{200D}👦\u{FE0F}"); // 25 + 3 + 25 + 3 + 4 + 3 = 63
+        assert_eq!(fits.len(), 63);
+        assert!(reaction_ok(&fits));
+        let exact = format!("{family}\u{200D}{family}\u{200D}👦🏽"); // 56 + 4 + 4 = 64
+        assert_eq!(exact.len(), REACTION_MAX_BYTES);
+        assert!(reaction_ok(&exact));
+        let over = format!("{exact}\u{FE0F}");
+        assert_eq!(over.len(), 67);
+        assert!(!reaction_ok(&over));
+        assert_eq!((MAX_MESSAGE_REACTIONS, MAX_REACTION_ROWS), (20, 500));
+    }
+
+    /// The emoji the app offers (its picker's list) all have the shape the
+    /// server accepts. The list changes with Unicode, the rule must not
+    /// have to.
+    #[test]
+    fn every_emoji_the_app_ships_is_a_valid_reaction() {
+        let list: serde_json::Value = serde_json::from_str(include_str!("../../../apps/companion/src/lib/emoji-data.json")).unwrap();
+        let mut seen = 0;
+        for group in list["groups"].as_array().unwrap() {
+            for item in group["items"].as_array().unwrap() {
+                let emoji = item[0].as_str().unwrap();
+                assert!(reaction_ok(emoji), "{emoji:?} {:x?}", emoji.chars().map(u32::from).collect::<Vec<_>>());
+                seen += 1;
+            }
+        }
+        assert!(seen > 1000, "{seen}");
+    }
+
+    const U1: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    const U2: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+    #[test]
+    fn mention_tokens_are_read_from_the_text() {
+        let tokens = |users: &[&str], roles: &[&str], everyone: bool| MentionTokens { users: ids(users), roles: ids(roles), everyone };
+        assert_eq!(mentions_in(""), MentionTokens::default());
+        assert_eq!(mentions_in("kein Token, auch nicht @Kira oder @alle"), MentionTokens::default());
+        // Each kind, anywhere in the text, each id once, in order.
+        assert_eq!(mentions_in(&format!("<@{U1}>")), tokens(&[U1], &[], false));
+        assert_eq!(mentions_in(&format!("hallo <@{U2}>, <@{U1}> und nochmal<@{U2}>!")), tokens(&[U2, U1], &[], false));
+        assert_eq!(mentions_in(&format!("<@&{U1}> ä <@&{U1}>")), tokens(&[], &[U1], false));
+        assert_eq!(mentions_in("ü<@everyone>ü <@everyone>"), tokens(&[], &[], true));
+        assert_eq!(mentions_in(&format!("<@{U1}><@&{U2}><@everyone>")), tokens(&[U1], &[U2], true));
+        // The ids of the built-in roles are no UUIDs.
+        assert_eq!(mentions_in("<@&owner> <@&admin> <@&moderator> <@&member>"), tokens(&[], &["owner", "admin", "moderator", "member"], false));
+        for no in ["<@&Owner>", "<@&owners>", "<@&own>", "<@&>", "<@& owner>", "<@&everyone>", "<@&member", "<@owner>", "<@member>"] {
+            assert_eq!(mentions_in(no), MentionTokens::default(), "{no:?}");
+        }
+        // Inside a code span and a code block too: the server reads no Markdown.
+        assert_eq!(mentions_in(&format!("`<@{U1}>` ```\n<@everyone>\n```")), tokens(&[U1], &[], true));
+        // A channel mention notifies nobody.
+        assert_eq!(mentions_in(&format!("<#{U1}> <@#{U1}>")), MentionTokens::default());
+        // What is not exactly a token is text: cut, upper case, wrong length, spaces, another bracket.
+        let upper = U1.to_uppercase();
+        for no in [
+            "<@>".to_string(),
+            "<@".to_string(),
+            "<".to_string(),
+            format!("<@{}", U1),
+            format!("<@{}>", &U1[..35]),
+            format!("<@{}0>", U1),
+            format!("<@{upper}>"),
+            format!("<@ {U1}>"),
+            format!("<@{U1} >"),
+            format!("@{U1}>"),
+            format!("<@{}>", U1.replace('-', "_")),
+            format!("<@{}>", U1.replace('-', "")),
+            format!("<@&{upper}>"),
+            format!("<@&{}>", &U1[..35]),
+            "<@everyone".to_string(),
+            "<@Everyone>".to_string(),
+            "<@every one>".to_string(),
+            "<@here>".to_string(),
+            format!("<@{}…", &U1[..20]),
+            "<@äöü>".to_string(),
+            "<@&ä>".to_string(),
+        ] {
+            assert_eq!(mentions_in(&no), MentionTokens::default(), "{no:?}");
+        }
+        // A broken token does not hide the one behind it.
+        assert_eq!(mentions_in(&format!("<@<@{U1}> <@&<@everyone>")), tokens(&[U1], &[], true));
+        // The limits: fifty members, five roles; the rest is text.
+        let uuid = |n: usize| format!("00000000-0000-4000-8000-{n:012x}");
+        let many: String = (0..MAX_MESSAGE_MENTIONS + 5).map(|n| format!("<@{}> ", uuid(n))).collect();
+        let got = mentions_in(&many);
+        assert_eq!(got.users.len(), MAX_MESSAGE_MENTIONS);
+        assert_eq!((got.users[0].clone(), got.users[MAX_MESSAGE_MENTIONS - 1].clone()), (uuid(0), uuid(MAX_MESSAGE_MENTIONS - 1)));
+        let many: String = (0..MAX_ROLE_MENTIONS + 3).map(|n| format!("<@&{}>", uuid(n))).collect();
+        assert_eq!(mentions_in(&format!("{many}<@&owner>")).roles, (0..MAX_ROLE_MENTIONS).map(uuid).collect::<Vec<_>>());
+        assert_eq!((MAX_MESSAGE_MENTIONS, MAX_ROLE_MENTIONS, MAX_UNREAD_MENTIONS), (50, 5, 100));
+        // The shapes of stage 1 are what they were.
+        assert_eq!(MENTION_EVERYONE, "<@everyone>");
+        assert!(mentions_in(MENTION_EVERYONE).everyone);
+    }
+
+    #[test]
+    fn an_excerpt_may_cut_a_mention_token() {
+        // 130 characters, then a role token that the cut at 140 goes through.
+        let text = format!("{} <@&{U1}> <@everyone>", "ä".repeat(130));
+        let cut = excerpt_of(&text);
+        assert_eq!(cut.chars().count(), MAX_EXCERPT_CHARS);
+        assert!(cut.ends_with('…'));
+        assert_eq!(mentions_in(&cut), MentionTokens::default(), "a cut token mentions nobody");
+        // And cut exactly behind a whole token it still reads.
+        let text = format!("{} <@everyone> und mehr {}", "x".repeat(MAX_EXCERPT_CHARS - 13), "y".repeat(50));
+        assert!(mentions_in(&excerpt_of(&text)).everyone);
+    }
+
+    #[test]
+    fn mentions_have_a_fixed_wire_shape() {
+        let f = ClientFrame { req: 5, msg: ClientMsg::MentionsRead { channel_id: "c".into(), upto: 7 } };
+        let text = r#"{"req":5,"t":"mentions_read","channel_id":"c","upto":7}"#;
+        assert_eq!(serde_json::to_string(&f).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ClientFrame>(text).unwrap(), f);
+        let head = MentionHead { channel_id: "c".into(), direct: 2, broad: 1 };
+        let e = ServerMsg::Mentioned { channel_id: "c".into(), id: "m".into(), seq: 7, author: "a".into(), broad: false, head: head.clone() };
+        let text = r#"{"t":"mentioned","channel_id":"c","id":"m","seq":7,"author":"a","broad":false,"head":{"channel_id":"c","direct":2,"broad":1}}"#;
+        assert_eq!(serde_json::to_string(&e).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ServerMsg>(text).unwrap(), e);
+        let e = ServerMsg::MentionsChanged { head };
+        let text = r#"{"t":"mentions_changed","head":{"channel_id":"c","direct":2,"broad":1}}"#;
+        assert_eq!(serde_json::to_string(&e).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ServerMsg>(text).unwrap(), e);
+        let m = Message { mentions: BroadMentions { everyone: true, roles: vec!["moderator".into(), U1.into()] }, ..message(9, Some("x")) };
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(s.ends_with(&format!(r#""reactions":[],"mentions":{{"everyone":true,"roles":["moderator","{U1}"]}}}}"#)), "{s}");
+        assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), m);
+        assert!(BroadMentions::default().is_empty() && !m.mentions.is_empty());
+        // No shims: a message without what was honoured, a snapshot without its heads.
+        assert!(serde_json::from_str::<Message>(r#"{"origin":"srv","id":"m3","channel_id":"ch1","seq":3,"author":"a","at":1,"edited_at":null,"text":"x","reply":null,"files":[],"previews":[],"gif":null,"reactions":[]}"#).is_err());
+        let mut snapshot = serde_json::to_value(snap()).unwrap();
+        assert_eq!(snapshot["mentions"], serde_json::json!([]));
+        snapshot.as_object_mut().unwrap().remove("mentions");
+        assert!(serde_json::from_value::<Snapshot>(snapshot).is_err());
+        assert!(serde_json::from_str::<ClientFrame>(r#"{"req":5,"t":"mentions_read","channel_id":"c"}"#).is_err());
+    }
+
+    #[test]
+    fn viewers_have_a_fixed_wire_shape() {
+        let f = ClientFrame { req: 6, msg: ClientMsg::GetViewers { channel_id: "c".into() } };
+        let text = r#"{"req":6,"t":"get_viewers","channel_id":"c"}"#;
+        assert_eq!(serde_json::to_string(&f).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ClientFrame>(text).unwrap(), f);
+        let r = ServerMsg::Viewers { req: 6, channel_id: "c".into(), users: vec!["a".into(), "b".into()] };
+        let text = r#"{"t":"viewers","req":6,"channel_id":"c","users":["a","b"]}"#;
+        assert_eq!(serde_json::to_string(&r).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ServerMsg>(text).unwrap(), r);
+        let e = ServerMsg::ViewersChanged { channel_id: "c".into() };
+        let text = r#"{"t":"viewers_changed","channel_id":"c"}"#;
+        assert_eq!(serde_json::to_string(&e).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ServerMsg>(text).unwrap(), e);
+        // Neither changes the snapshot: the list is asked for when it is shown.
+        let mut s = snap();
+        let before = s.clone();
+        assert!(!s.apply(&r) && !s.apply(&e));
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn mention_heads_follow_the_events() {
+        let mut s = snap();
+        let head = |channel: &str, direct: u32, broad: u32| MentionHead { channel_id: channel.into(), direct, broad };
+        let mentioned = |h: MentionHead| ServerMsg::Mentioned { channel_id: h.channel_id.clone(), id: "m".into(), seq: 1, author: "b".into(), broad: false, head: h };
+        // A mention sets the head of its channel, the next one replaces it.
+        assert!(s.apply(&mentioned(head("h1", 1, 0))));
+        assert!(s.apply(&mentioned(head("h2", 0, 1))));
+        assert!(s.apply(&mentioned(head("h1", 2, 3))));
+        assert_eq!(s.mentions, vec![head("h2", 0, 1), head("h1", 2, 3)]);
+        // Read in part, then all of it: a head without a count is gone.
+        assert!(s.apply(&ServerMsg::MentionsChanged { head: head("h1", 0, 3) }));
+        assert_eq!(s.mentions, vec![head("h2", 0, 1), head("h1", 0, 3)]);
+        assert!(s.apply(&ServerMsg::MentionsChanged { head: head("h1", 0, 0) }));
+        assert_eq!(s.mentions, vec![head("h2", 0, 1)]);
+        assert!(s.apply(&ServerMsg::MentionsChanged { head: head("nope", 0, 0) }));
+        assert_eq!(s.mentions.len(), 1);
+        // A channel that is deleted, or hidden from now on, takes its head along.
+        assert!(s.apply(&ServerMsg::ChannelDeleted { id: "h2".into() }));
+        assert!(s.mentions.is_empty());
     }
 
     #[test]
@@ -1540,6 +2092,9 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         assert!(!may_shape_role(RANK_OWNER, perm::ALL, RANK_OWNER, 0));
         assert!(may_shape_role(RANK_OWNER, perm::ALL, RANK_MAX, perm::ALL));
         assert!(!may_shape_role(RANK_OWNER, u64::MAX, 1, 1 << 40));
+        // Bit 20 is a right since protocol 13, bit 21 is none.
+        assert!(may_shape_role(RANK_OWNER, perm::ALL, 1, perm::MENTION_ROLES));
+        assert!(!may_shape_role(RANK_OWNER, u64::MAX, 1, 1 << 21));
     }
 
     #[test]
@@ -1580,15 +2135,20 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
 
     #[test]
     fn version_and_perm_bits_part_4() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 12);
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 13);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
         assert_eq!(perm::MANAGE_MESSAGES, 131072);
         assert_eq!(perm::MOVE_MEMBERS, 262144);
         assert_eq!(perm::VIEW_AUDIT, 524288);
-        assert_eq!(perm::ALL, 1048575);
-        // Every member may write and attach from the start (part 4).
-        assert_eq!(perm::MEMBER_DEFAULT, 7 | perm::WRITE | perm::ATTACH);
+        assert_eq!(perm::MENTION_ROLES, 1048576);
+        assert_eq!(perm::ALL, 2097151);
+        assert_eq!(perm::ALL & perm::MENTION_ROLES, perm::MENTION_ROLES, "ALL covers bit 20");
+        // Every member may write and attach from the start (part 4), and
+        // mention roles and everyone until an admin takes that away
+        // (protocol 13).
+        assert_eq!(perm::MEMBER_DEFAULT, 7 | perm::WRITE | perm::ATTACH | perm::MENTION_ROLES);
+        assert_eq!(perm::MODERATOR_DEFAULT & perm::MENTION_ROLES, perm::MENTION_ROLES);
         assert_eq!(perm::MEMBER_DEFAULT & perm::MANAGE_MESSAGES, 0);
         // Until roles can be edited, only the owner whispers into channels or commands.
         assert_eq!(perm::MEMBER_DEFAULT & (perm::WHISPER_CHANNEL | perm::CHANNEL_COMMANDER | perm::MANAGE_COMMANDERS), 0);

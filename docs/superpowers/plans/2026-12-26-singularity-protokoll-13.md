@@ -8,7 +8,9 @@ Specs (German; read them first, they hold the decisions):
 
 Register entries B3, B11, B13, B15 in `2026-12-25-anforderungen.md`. The three items are bundled so that the protocol is bumped once.
 
-**State of this plan:** written 2026-12-25, nothing built. Eight questions are open (next section); Tasks 3, 4, 9, 10 and 11 contain steps that depend on them and are marked with the decision's number.
+**State of this plan:** written 2026-12-25. The eight questions are decided (next section). **Tasks 1 to 5 are built** (2026-12-25: protocol, schema, server, client core, `sg-smoke`; each task has a "Deviation" note where the code differs from what is written here). Tasks 6 to 13 are open.
+
+**Before any app is built from this state (hand-over to Tasks 6 and 7):** the webview does not know the new events yet. `applyDelta` in `apps/companion/src/lib/singularity.ts` ends in a `default` branch that returns the message in place of the snapshot, so a `msg_reaction`, `mentioned`, `mentions_changed` or `viewers_changed` from a protocol-13 server would break the view of that server. Task 7 adds them to the `ServerMsg` union; until then this branch is for the headless tools and the tests only. Of Task 6 only the arms of `valid_request` exist (the match is exhaustive): `MsgReact` and `MsgReactionRemove` are refused, `MentionsRead` and `GetViewers` pass with a valid id; no `sg_text_react` command yet.
 
 ## Decided by Torsten (2026-12-25, by dialog)
 
@@ -103,18 +105,20 @@ The specs do not answer these, and the plan must not answer them silently. Each 
 
 Files: `crates/singularity-protocol/src/lib.rs`, `server/singularity/src/db.rs`, `server/singularity/src/migrations/0012_reactions_mentions.sql` (new), `apps/companion/src/lib/singularity.ts`, `apps/companion/src/lib/moderation.ts`.
 
-- [ ] `SINGULARITY_PROTOCOL_VERSION = 13`.
-- [ ] `perm::MENTION_ROLES = 1 << 20`, `perm::ALL = (1 << 21) - 1`. `MODERATOR_DEFAULT` gains it if D5 = (a); `MEMBER_DEFAULT` if D5 = (c).
-- [ ] Migration 0012, registered in `MIGRATIONS`, `SCHEMA_VERSION = 12`:
+- [x] `SINGULARITY_PROTOCOL_VERSION = 13`.
+- [x] `perm::MENTION_ROLES = 1 << 20`, `perm::ALL = (1 << 21) - 1`. `MODERATOR_DEFAULT` gains it if D5 = (a); `MEMBER_DEFAULT` if D5 = (c).
+- [x] Migration 0012, registered in `MIGRATIONS`, `SCHEMA_VERSION = 12`:
   - `ALTER TABLE messages ADD COLUMN mentions TEXT;` (JSON of the honoured role and everyone mentions, `NULL` for none and after a deletion; the same pattern as `messages.gif`).
   - `CREATE TABLE reactions (origin, message_id, emoji TEXT NOT NULL, user_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (origin, message_id, emoji, user_id), FOREIGN KEY (origin, message_id) REFERENCES messages(origin, id) ON DELETE CASCADE)`. No reference to `users`: a member that left keeps its reactions, as `messages.author` does.
   - `CREATE TABLE mentions (user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE, origin TEXT NOT NULL, message_id TEXT NOT NULL, seq INTEGER NOT NULL, broad INTEGER NOT NULL CHECK (broad IN (0, 1)), PRIMARY KEY (user_id, origin, message_id), FOREIGN KEY (origin, message_id) REFERENCES messages(origin, id) ON DELETE CASCADE)` and `CREATE INDEX mentions_user_channel ON mentions(user_id, channel_id, seq)`.
   - `UPDATE roles SET perms = perms | 1048576 WHERE id IN ('owner', 'admin')`, plus `'moderator'` (D5 a) or `'member'` too (D5 c).
   - The comment on `message_events.kind` in 0004 says "'edit' or 'delete'"; there is no `CHECK`, so the new kinds need no table change. Say so in the migration's header comment.
-- [ ] Tests in `db.rs`: `migration_12_adds_reactions_and_mentions` (schema number, both tables, the column, the index, the right on the built-in roles as decided); the existing `fresh_db_ends_with_the_same_perms_as_a_migrated_one`, `migration_11_…` (its `assert_eq!(SCHEMA_VERSION, 11)` moves to the new test) and the `perm::ALL` assertions for owner and admin pass.
-- [ ] Protocol test: `perm::ALL` covers bit 20; `may_shape_role` refuses bit 21.
-- [ ] Frontend mirror: `PERM.MENTION_ROLES` in `singularity.ts`; `PERM_LIST` entry `{ bit: PERM.MENTION_ROLES, label: "Rollen und alle erwähnen" }` in `moderation.ts` (after "Schreiben"); the existing test that `PERM_LIST` covers every bit stays green.
-- [ ] Commit: `feat(singularity): protocol 13, schema 12, the right to mention roles`
+- [x] Tests in `db.rs`: `migration_12_adds_reactions_and_mentions` (schema number, both tables, the column, the index, the right on the built-in roles as decided); the existing `fresh_db_ends_with_the_same_perms_as_a_migrated_one`, `migration_11_…` (its `assert_eq!(SCHEMA_VERSION, 11)` moves to the new test) and the `perm::ALL` assertions for owner and admin pass.
+- [x] Protocol test: `perm::ALL` covers bit 20; `may_shape_role` refuses bit 21.
+- [x] Frontend mirror: `PERM.MENTION_ROLES` in `singularity.ts`; `PERM_LIST` entry `{ bit: PERM.MENTION_ROLES, label: "Rollen und alle erwähnen" }` in `moderation.ts` (after "Schreiben"); the existing test that `PERM_LIST` covers every bit stays green.
+- [x] Commit: `feat(singularity): protocol 13, schema 12, the right to mention roles`
+
+Deviation (Task 1): `ALL_PERMS` in `apps/companion/src/lib/moderation.ts` (the mirror of `perm::ALL` used by `mayShapeRole`) and the `ALL` constant of `moderation.test.ts` move to bit 20 as well; the plan lists only `PERM` and `PERM_LIST`, but without it the role editor would refuse the new right and the test "names every right once" fails. On macOS the server crate runs 3 tests fewer than the counts in CLAUDE.md (the `sendmmsg` tests are Linux only).
 
 ## Task 2: reactions on the server
 
@@ -122,28 +126,37 @@ Files: `crates/singularity-protocol/src/lib.rs`, `server/singularity/src/store.r
 
 Protocol:
 
-- [ ] `pub struct Reaction { pub emoji: String, pub users: Vec<Id> }` (users in the order they reacted); `Message.reactions: Vec<Reaction>` (in the order of each emoji's first reaction; empty once the message is deleted).
-- [ ] `MAX_MESSAGE_REACTIONS: usize = 20` (different emoji), `MAX_REACTION_ROWS: usize = 500`, `REACTION_MAX_BYTES: usize = 64`, `pub fn reaction_ok(emoji: &str) -> bool`.
-- [ ] `ClientMsg::MsgReact { channel_id: Id, id: Id, emoji: String, on: bool }` (answered with `Ok`); `ServerMsg::MsgReaction { channel_id: Id, id: Id, emoji: String, user_id: Id, on: bool }` (to everyone that may read the channel, the actor included).
-- [ ] D7 = (a): `ClientMsg::MsgReactionRemove { channel_id: Id, id: Id, emoji: String }` (answered with `Ok`; one `MsgReaction { on: false }` per removed reaction). D7 = (c): `MsgReactionsClear { channel_id, id }` instead. D7 = (b): neither.
-- [ ] Tests: wire shape of every new variant and of a `Message` with reactions; `reaction_ok` accepts a plain emoji, one with a skin tone, a ZWJ family, a flag, a keycap; refuses the empty string, a letter, a digit alone, two emoji, a space, a control and a bidi character, 65 bytes.
+- [x] `pub struct Reaction { pub emoji: String, pub users: Vec<Id> }` (users in the order they reacted); `Message.reactions: Vec<Reaction>` (in the order of each emoji's first reaction; empty once the message is deleted).
+- [x] `MAX_MESSAGE_REACTIONS: usize = 20` (different emoji), `MAX_REACTION_ROWS: usize = 500`, `REACTION_MAX_BYTES: usize = 64`, `pub fn reaction_ok(emoji: &str) -> bool`.
+- [x] `ClientMsg::MsgReact { channel_id: Id, id: Id, emoji: String, on: bool }` (answered with `Ok`); `ServerMsg::MsgReaction { channel_id: Id, id: Id, emoji: String, user_id: Id, on: bool }` (to everyone that may read the channel, the actor included).
+- [x] D7 = (a): `ClientMsg::MsgReactionRemove { channel_id: Id, id: Id, emoji: String }` (answered with `Ok`; one `MsgReaction { on: false }` per removed reaction). D7 = (c): `MsgReactionsClear { channel_id, id }` instead. D7 = (b): neither.
+- [x] Tests: wire shape of every new variant and of a `Message` with reactions; `reaction_ok` accepts a plain emoji, one with a skin tone, a ZWJ family, a flag, a keycap; refuses the empty string, a letter, a digit alone, two emoji, a space, a control and a bidi character, 65 bytes.
 
 Store (section "messages"):
 
-- [ ] `reactions_of(c, origin, id) -> R<Vec<Reaction>>`; `with_files` fills `reactions` as it fills files and previews (so history, search, replies and `MsgChanged` carry them); `message_row` starts with an empty list.
-- [ ] `pub fn react(c, user, channel_id, id, emoji, on, at) -> R<bool>` in one transaction: `may_text(&tx, user, channel_id, true)` (so a channel not seen is `NotFound`, no `WRITE` is `Forbidden`: "wer schreiben darf, darf reagieren"); `reaction_ok` or `Invalid`; `get_message`, deleted is `NotFound`; adding a 21st emoji or a 501st row is `Limit`; insert or delete the row; if a row changed, `INSERT INTO message_events (…, kind, at, by, text) VALUES (…, 'react' | 'unreact', at, user, emoji)`. Returns whether anything changed (the same reaction twice is `Ok` and no event).
-- [ ] `delete_message`: `DELETE FROM reactions WHERE origin = ?1 AND message_id = ?2`, `m.reactions.clear()`. The existing `UPDATE message_events SET text = NULL` already blanks the emoji of the events; assert it in a test.
-- [ ] D7 = (a): `pub fn remove_reaction(c, actor, channel_id, id, emoji, at) -> R<Vec<Id>>`: `seen_channel`, read rights, `MANAGE_MESSAGES` or `Forbidden`; removes the rows of members whose rank (`rank_of_user`, a departed one stands at 0) is strictly below the actor's; an `unreact` event per row with `by` = the actor; `audit(&tx, actor, "reaction-remove", &ch.name, emoji, at)`; `Forbidden` if rows exist and none could be removed.
-- [ ] Store tests: add, add twice, remove, remove twice; order of emoji and of users; the 21st emoji and the 501st row; without `WRITE`; in a channel not seen (`NotFound`, as for an unknown channel); on a deleted message; deletion removes rows and blanks event text; the events table holds one row per change; history and search return the reactions; D7: right without rank, rank without right, mixed ranks (the higher member's reaction stays), the audit line.
+- [x] `reactions_of(c, origin, id) -> R<Vec<Reaction>>`; `with_files` fills `reactions` as it fills files and previews (so history, search, replies and `MsgChanged` carry them); `message_row` starts with an empty list.
+- [x] `pub fn react(c, user, channel_id, id, emoji, on, at) -> R<bool>` in one transaction: `may_text(&tx, user, channel_id, true)` (so a channel not seen is `NotFound`, no `WRITE` is `Forbidden`: "wer schreiben darf, darf reagieren"); `reaction_ok` or `Invalid`; `get_message`, deleted is `NotFound`; adding a 21st emoji or a 501st row is `Limit`; insert or delete the row; if a row changed, `INSERT INTO message_events (…, kind, at, by, text) VALUES (…, 'react' | 'unreact', at, user, emoji)`. Returns whether anything changed (the same reaction twice is `Ok` and no event).
+- [x] `delete_message`: `DELETE FROM reactions WHERE origin = ?1 AND message_id = ?2`, `m.reactions.clear()`. The existing `UPDATE message_events SET text = NULL` already blanks the emoji of the events; assert it in a test.
+- [x] D7 = (a): `pub fn remove_reaction(c, actor, channel_id, id, emoji, at) -> R<Vec<Id>>`: `seen_channel`, read rights, `MANAGE_MESSAGES` or `Forbidden`; removes the rows of members whose rank (`rank_of_user`, a departed one stands at 0) is strictly below the actor's; an `unreact` event per row with `by` = the actor; `audit(&tx, actor, "reaction-remove", &ch.name, emoji, at)`; `Forbidden` if rows exist and none could be removed.
+- [x] Store tests: add, add twice, remove, remove twice; order of emoji and of users; the 21st emoji and the 501st row; without `WRITE`; in a channel not seen (`NotFound`, as for an unknown channel); on a deleted message; deletion removes rows and blanks event text; the events table holds one row per change; history and search return the reactions; D7: right without rank, rank without right, mixed ranks (the higher member's reaction stays), the audit line.
 
 Server:
 
-- [ ] `ws::msg_react` after the pattern of `msg_change`: `s.texts.take`, id and length checks before the store (`emoji.len() <= REACTION_MAX_BYTES`), `st.mutate` lock, `store::react` and `store::text_readers` in one `store_call`, `Ok` to the actor, `send_to_many(&readers, &ServerMsg::MsgReaction { … })` if it changed. Dispatch arm in `run`; `MsgReact` joins the lists of text commands in `mutate_locked` and `structure`.
-- [ ] `hub::for_everyone`: `MsgReaction` in the group "to who sees it" (`false`).
-- [ ] The test `the_tree_and_voice_states_leave_through_one_door`: the count of `store::text_readers(` rises from 3 to 4 (5 with D7 a or c); add that `ServerMsg::MsgReaction {` is built in `msg_react` (and the removal handler) only.
-- [ ] `moderation.ts` / `auditText`: line for `reaction-remove` (D7), "hat eine Reaktion {detail} in {target} entfernt".
-- [ ] WS tests (helpers `spawn_server`, `world`, `ask`, `answer`, `settle`, the text helpers around `ws.rs:5303`): A reacts, A gets `Ok`, A and B get `MsgReaction`; a member that does not see the channel gets nothing while reactions come and go, and its own `MsgReact` on that channel is `not-found`; a member without `WRITE` is `forbidden`; `limit` when the text rate is used up; the reaction is in the next `MsgHistory`; after `MsgDelete` the `MsgChanged` carries no reactions; D7 over real connections with owner, moderator, member.
-- [ ] Commit: `feat(singularity): reactions to messages (server)`
+- [x] `ws::msg_react` after the pattern of `msg_change`: `s.texts.take`, id and length checks before the store (`emoji.len() <= REACTION_MAX_BYTES`), `st.mutate` lock, `store::react` and `store::text_readers` in one `store_call`, `Ok` to the actor, `send_to_many(&readers, &ServerMsg::MsgReaction { … })` if it changed. Dispatch arm in `run`; `MsgReact` joins the lists of text commands in `mutate_locked` and `structure`.
+- [x] `hub::for_everyone`: `MsgReaction` in the group "to who sees it" (`false`).
+- [x] The test `the_tree_and_voice_states_leave_through_one_door`: the count of `store::text_readers(` rises from 3 to 4 (5 with D7 a or c); add that `ServerMsg::MsgReaction {` is built in `msg_react` (and the removal handler) only.
+- [x] `moderation.ts` / `auditText`: line for `reaction-remove` (D7), "hat eine Reaktion {detail} in {target} entfernt".
+- [x] WS tests (helpers `spawn_server`, `world`, `ask`, `answer`, `settle`, the text helpers around `ws.rs:5303`): A reacts, A gets `Ok`, A and B get `MsgReaction`; a member that does not see the channel gets nothing while reactions come and go, and its own `MsgReact` on that channel is `not-found`; a member without `WRITE` is `forbidden`; `limit` when the text rate is used up; the reaction is in the next `MsgHistory`; after `MsgDelete` the `MsgChanged` carries no reactions; D7 over real connections with owner, moderator, member.
+- [x] Commit: `feat(singularity): reactions to messages (server)`
+
+Deviations (Task 2):
+- `reaction_ok` (`crates/singularity-protocol/src/lib.rs`) also accepts the tag flags (England, Scotland, Wales) and takes copyright, registered, trade mark, information and circled M only with their variation selector (without it they are letters). A test in the protocol crate reads `apps/companion/src/lib/emoji-data.json` and checks that every emoji the app ships passes (the rule is still a shape, not the list).
+- The order of the emoji is that of the reactions that are left (`ORDER BY at, rowid`): when the first member takes its reaction back, that emoji moves behind those that were reacted with earlier by members still there.
+- `store::remove_reaction` answers `Ok` with nothing removed when nobody reacted with that emoji or only the actor itself did (its own it takes back with `MsgReact`); `Forbidden` only when other members' reactions exist and none is below the actor. The log line is written only when something was removed.
+- Taking a reaction back needs the right to write as well (the plan's `may_text(…, true)` for both directions): a member that lost `WRITE` cannot take its reaction back.
+- `store::cut_page` counts the reactions, so a page of messages with many reactions stays below `MAX_PAGE_BYTES`.
+- The one-door test counts `store::text_readers(` five times and also checks that `msg_react` and `msg_reaction_remove` each build `MsgReaction` once and read the readers once.
+- `valid_request` in `apps/companion/src-tauri/src/singularity.rs` got its arm for the two commands (`false`) here, because the match is exhaustive; the rest of Task 6 is not built.
 
 ## Task 3: mentions on the server
 
@@ -151,56 +164,78 @@ Files: `crates/singularity-protocol/src/lib.rs`, `server/singularity/src/store.r
 
 Protocol:
 
-- [ ] `pub struct MentionTokens { pub users: Vec<Id>, pub roles: Vec<Id>, pub everyone: bool }` and `pub fn mentions_in(text: &str) -> MentionTokens`: one forward scan for `<@uuid>`, `<@&role-id>`, `<@everyone>` (D6 b: also `<@here>`), each id once, in order, cut at `MAX_MESSAGE_MENTIONS = 50` and `MAX_ROLE_MENTIONS = 5`. `<#…>` is skipped: a channel mention notifies nobody.
-- [ ] `pub struct BroadMentions { pub everyone: bool, pub roles: Vec<Id> }`; `Message.mentions: BroadMentions` (what the server honoured; both empty for none and once deleted).
-- [ ] `pub struct MentionHead { pub channel_id: Id, pub direct: u32, pub broad: u32 }` (unread mentions of me in that channel: by name, and by role or everyone); `Snapshot.mentions: Vec<MentionHead>` (only channels with a count).
-- [ ] `ClientMsg::MentionsRead { channel_id: Id, upto: u64 }` (answered with `Ok`); `ServerMsg::Mentioned { channel_id: Id, id: Id, seq: u64, author: Id, broad: bool, head: MentionHead }` (to the mentioned member only); `ServerMsg::MentionsChanged { head: MentionHead }` (to the member whose count changed without a new mention: read, edit, deletion).
-- [ ] `Snapshot::apply`: `Mentioned` and `MentionsChanged` replace the head of that channel (a head with both counts 0 is removed); `ChannelDeleted` drops the channel's head.
-- [ ] Tests: `mentions_in` (each token kind, a built-in role id, repeated ids, a token inside other text and inside back-ticks, a cut token, upper-case hex refused, the two limits, `<@>` and `<@&>`); wire shapes; `apply` for the three cases; the cut of `excerpt_of` through a role token does not panic.
+- [x] `pub struct MentionTokens { pub users: Vec<Id>, pub roles: Vec<Id>, pub everyone: bool }` and `pub fn mentions_in(text: &str) -> MentionTokens`: one forward scan for `<@uuid>`, `<@&role-id>`, `<@everyone>` (D6 b: also `<@here>`), each id once, in order, cut at `MAX_MESSAGE_MENTIONS = 50` and `MAX_ROLE_MENTIONS = 5`. `<#…>` is skipped: a channel mention notifies nobody.
+- [x] `pub struct BroadMentions { pub everyone: bool, pub roles: Vec<Id> }`; `Message.mentions: BroadMentions` (what the server honoured; both empty for none and once deleted).
+- [x] `pub struct MentionHead { pub channel_id: Id, pub direct: u32, pub broad: u32 }` (unread mentions of me in that channel: by name, and by role or everyone); `Snapshot.mentions: Vec<MentionHead>` (only channels with a count).
+- [x] `ClientMsg::MentionsRead { channel_id: Id, upto: u64 }` (answered with `Ok`); `ServerMsg::Mentioned { channel_id: Id, id: Id, seq: u64, author: Id, broad: bool, head: MentionHead }` (to the mentioned member only); `ServerMsg::MentionsChanged { head: MentionHead }` (to the member whose count changed without a new mention: read, edit, deletion).
+- [x] `Snapshot::apply`: `Mentioned` and `MentionsChanged` replace the head of that channel (a head with both counts 0 is removed); `ChannelDeleted` drops the channel's head.
+- [x] Tests: `mentions_in` (each token kind, a built-in role id, repeated ids, a token inside other text and inside back-ticks, a cut token, upper-case hex refused, the two limits, `<@>` and `<@&>`); wire shapes; `apply` for the three cases; the cut of `excerpt_of` through a role token does not panic.
 
 Store:
 
-- [ ] `post_message_with` gains `broad_allowed: bool` (the caller's rate bucket had room) and returns the mentions it wrote. Inside its transaction, after the insert: `mentions_in(&text)`; `honoured` = the role and everyone tokens if the author holds `MENTION_ROLES` (`perms_of`) and `broad_allowed`, roles that do not exist dropped; store `messages.mentions`; recipients = `text_readers(&tx, channel_id)` cut with (named users) ∪ (holders of honoured roles, `user_roles`) ∪ (everyone, if honoured), without the author; one row per recipient, `broad = 0` if named, else 1; a recipient already holding 100 rows in that channel gets none. A repeated nonce writes nothing. `post_message` (the wrapper many tests use) keeps its shape and passes `true`.
-- [ ] `message_row` reads `m.mentions` (JSON; anything that does not parse is "none").
-- [ ] `pub fn mention_heads(c, user, channels: &[Channel]) -> R<Vec<MentionHead>>` and `mention_head(c, user, channel_id)`; `snapshot` fills `mentions` for the channels the member sees and may read (the same condition as `text_heads`).
-- [ ] `pub fn mentions_read(c, user, channel_id, upto) -> R<MentionHead>`: `may_text(c, user, channel_id, false)` first (not seen is `NotFound`), then delete the rows up to `upto`.
-- [ ] `edit_message`: delete the rows of this message whose recipient is no longer covered by the new text (named token gone; role or everyone token gone); `messages.mentions` becomes the old honoured set cut with the tokens still present; return the members whose head changed. Nothing is added.
-- [ ] `delete_message`: `DELETE FROM mentions …`, `UPDATE messages SET … mentions = NULL`; return the members whose head changed.
-- [ ] `leave` and `remove_member`: `DELETE FROM mentions WHERE user_id = ?1` (soft delete, no cascade fires).
-- [ ] Store tests: a named member gets a direct row, the author none; a role mention with and without the right, with `broad_allowed = false`; everyone reaches the readers only; **a member that does not see the channel gets no row and no head, by name, by role and by everyone**; a member without `SEE_CHANNEL` likewise; named and by role in one message is one direct row; the cap of 100; a repeated nonce; `mentions_read` partial and full, and `NotFound` for a hidden channel; edit removes and never adds; deletion clears rows and the column; leaving clears rows; the snapshot lists only visible channels, and a channel that becomes visible again shows its old rows.
+- [x] `post_message_with` gains `broad_allowed: bool` (the caller's rate bucket had room) and returns the mentions it wrote. Inside its transaction, after the insert: `mentions_in(&text)`; `honoured` = the role and everyone tokens if the author holds `MENTION_ROLES` (`perms_of`) and `broad_allowed`, roles that do not exist dropped; store `messages.mentions`; recipients = `text_readers(&tx, channel_id)` cut with (named users) ∪ (holders of honoured roles, `user_roles`) ∪ (everyone, if honoured), without the author; one row per recipient, `broad = 0` if named, else 1; a recipient already holding 100 rows in that channel gets none. A repeated nonce writes nothing. `post_message` (the wrapper many tests use) keeps its shape and passes `true`.
+- [x] `message_row` reads `m.mentions` (JSON; anything that does not parse is "none").
+- [x] `pub fn mention_heads(c, user, channels: &[Channel]) -> R<Vec<MentionHead>>` and `mention_head(c, user, channel_id)`; `snapshot` fills `mentions` for the channels the member sees and may read (the same condition as `text_heads`).
+- [x] `pub fn mentions_read(c, user, channel_id, upto) -> R<MentionHead>`: `may_text(c, user, channel_id, false)` first (not seen is `NotFound`), then delete the rows up to `upto`.
+- [x] `edit_message`: delete the rows of this message whose recipient is no longer covered by the new text (named token gone; role or everyone token gone); `messages.mentions` becomes the old honoured set cut with the tokens still present; return the members whose head changed. Nothing is added.
+- [x] `delete_message`: `DELETE FROM mentions …`, `UPDATE messages SET … mentions = NULL`; return the members whose head changed.
+- [x] `leave` and `remove_member`: `DELETE FROM mentions WHERE user_id = ?1` (soft delete, no cascade fires).
+- [x] Store tests: a named member gets a direct row, the author none; a role mention with and without the right, with `broad_allowed = false`; everyone reaches the readers only; **a member that does not see the channel gets no row and no head, by name, by role and by everyone**; a member without `SEE_CHANNEL` likewise; named and by role in one message is one direct row; the cap of 100; a repeated nonce; `mentions_read` partial and full, and `NotFound` for a hidden channel; edit removes and never adds; deletion clears rows and the column; leaving clears rows; the snapshot lists only visible channels, and a channel that becomes visible again shows its old rows.
 
 Server:
 
-- [ ] `Session` gets `broad: BroadBucket` (burst 3, 6 a minute; a small struct next to `TextBucket` with a unit test). `msg_send` asks it only when `mentions_in(&text)` holds a role or everyone token.
-- [ ] `msg_send`: after `MsgPosted`, one `st.hub.send_to(user, ServerMsg::Mentioned { … })` per written row, with the head read in the same `store_call`. The recipient is a reader, so it has received `MsgPosted` before.
-- [ ] `msg_change`: `MentionsChanged` to each member the store named.
-- [ ] `ws::mentions_read`: id check, `store::mentions_read`, `Ok`, then `MentionsChanged` to the same member. Dispatch arm; `MentionsRead` joins the lists in `mutate_locked` and `structure`.
-- [ ] `hub::for_everyone`: `Mentioned` and `MentionsChanged` in the group "to one member" (`false`).
-- [ ] One-door test: `ServerMsg::Mentioned {` is built in `msg_send` only.
-- [ ] WS tests: B is mentioned by name and gets `MsgPosted` then `Mentioned` with head 1/0; a second connection of B after a reconnect finds the head in `Welcome`; `MentionsRead` brings `MentionsChanged` 0/0; a role mention by a plain member reaches nobody and `MsgSent.message.mentions` is empty; by the owner it reaches the holders that read the channel and nobody else (the Warcrafter / Citizen world of the visibility tests: a citizen is never told about a mention in a WoW channel, also not by `<@everyone>`); the seventh broad mention within a minute is stored and not honoured; edit and delete send `MentionsChanged`; `MentionsRead` on a hidden channel is `not-found`.
-- [ ] Commit: `feat(singularity): mention counters, roles and everyone (server)`
+- [x] `Session` gets `broad: BroadBucket` (burst 3, 6 a minute; a small struct next to `TextBucket` with a unit test). `msg_send` asks it only when `mentions_in(&text)` holds a role or everyone token.
+- [x] `msg_send`: after `MsgPosted`, one `st.hub.send_to(user, ServerMsg::Mentioned { … })` per written row, with the head read in the same `store_call`. The recipient is a reader, so it has received `MsgPosted` before.
+- [x] `msg_change`: `MentionsChanged` to each member the store named.
+- [x] `ws::mentions_read`: id check, `store::mentions_read`, `Ok`, then `MentionsChanged` to the same member. Dispatch arm; `MentionsRead` joins the lists in `mutate_locked` and `structure`.
+- [x] `hub::for_everyone`: `Mentioned` and `MentionsChanged` in the group "to one member" (`false`).
+- [x] One-door test: `ServerMsg::Mentioned {` is built in `msg_send` only.
+- [x] WS tests: B is mentioned by name and gets `MsgPosted` then `Mentioned` with head 1/0; a second connection of B after a reconnect finds the head in `Welcome`; `MentionsRead` brings `MentionsChanged` 0/0; a role mention by a plain member reaches nobody and `MsgSent.message.mentions` is empty; by the owner it reaches the holders that read the channel and nobody else (the Warcrafter / Citizen world of the visibility tests: a citizen is never told about a mention in a WoW channel, also not by `<@everyone>`); the seventh broad mention within a minute is stored and not honoured; edit and delete send `MentionsChanged`; `MentionsRead` on a hidden channel is `not-found`.
+- [x] Commit: `feat(singularity): mention counters, roles and everyone (server)`
+
+Deviations (Task 3):
+- **The rate limit is kept per member, not per connection, and it is two windows, not a token bucket** (`BroadLimit`, `broad_fits` in `server/singularity/src/ws.rs`; `AppState.broad`): at most 3 honoured role or everyone mentions within 10 seconds and at most 6 within any 60 seconds. The plan asked for a bucket per connection (burst 3, 6 a minute). A bucket per connection starts afresh with every reconnect, and a bucket that refills lets 9 through in the first minute, which is neither "6 a minute per sender" (D5) nor the plan's own test "the seventh within a minute is not honoured". Only an honoured mention counts against the limit (the limit is asked before the store call and charged after it), so a member without the right spends nothing. A restart of the server forgets it.
+- `store::post_message_with` returns `Posted { message, new, mentioned }`. Edit and delete got `edit_message_told` / `delete_message_told` (returning `Changed { message, unmentioned }`); `edit_message` and `delete_message` keep their shape as wrappers, like `post_message`.
+- An edit that takes a member's name out while a role or everyone token that reaches it stays turns its row from direct into broad (the plan only names removal); the member is told the changed count.
+- `MentionsChanged` after an edit or a deletion goes only to those of the affected members that read the channel at that moment. A member that lost sight of the channel is told nothing; its rows change silently.
+- **Known gap:** when a hidden channel becomes visible again to a connected member, `resync` sends the channel but not its mention head (as it sends no text head); the count is right after the next login. Not built: it would need a database read inside `resync`.
+- `store::mention_heads` shows a head only where the member holds the read rights of that channel (`text_rights`), which is stricter than the condition of `text_heads` (`SEE_CHANNEL` only).
+- `mentions_read` runs under `st.mutate`, so its `MentionsChanged` cannot overtake the `Mentioned` of a message of the same moment.
+- D5 = (c) changes one planned WS test: a plain member's role mention IS honoured; the test takes the right from the role "member" (`UpdateRole`) and then shows that nothing is honoured.
+- Added constants: `MAX_UNREAD_MENTIONS = 100`, `MENTION_EVERYONE`. `valid_request` in src-tauri got its `MentionsRead` arm here (exhaustive match).
 
 ## Task 4: who has access to a channel (server)
 
 Files: `crates/singularity-protocol/src/lib.rs`, `server/singularity/src/view.rs`, `server/singularity/src/ws.rs`, `server/singularity/src/hub.rs`.
 
-- [ ] `ClientMsg::GetViewers { channel_id: Id }`; `ServerMsg::Viewers { req: u32, channel_id: Id, users: Vec<Id> }` (sorted); `ServerMsg::ViewersChanged { channel_id: Id }` (to a member that sees a restricted channel before and after: the set of members with access changed; the client asks again if it shows the list). Wire tests.
-- [ ] `view.rs`: `pub fn viewer_changes(old: &Visibility, new: &Visibility) -> Vec<(Id, Vec<Id>)>`: for every channel in both views that is restricted in at least one of them and whose `viewers_of_channel` differ, the channel and the members that see it in both. Pure, tested: a member added to the list, removed, a role gained, a role deleted, the category's access changed under an inheriting channel, a channel going from "everyone" to "only" and back, an unrestricted channel with a new member (no entry: the member list says it).
-- [ ] `ws::resync`: after the shifts, `for (channel, stayers) in view::viewer_changes(old, new)` send `ViewersChanged` to the attached among them. It is the only place the event is built (one-door test: `ServerMsg::ViewersChanged {` in `resync` only). Who gained the channel got an upsert and asks when it opens the column; who lost it got a deletion.
-- [ ] `GetViewers` handler in `mutate_locked` next to `GetAccess` (it needs `view(st)`, whose caller holds `st.mutate`): `id_ok`; `v.sees_channel(me, id)` or `not-found`; reply `Viewers { users: v.viewers_of_channel(id) }`. No right is needed beyond seeing the channel. The function that decides stays `Visibility::viewers_of_channel`; nothing new decides.
-- [ ] `hub::for_everyone`: `Viewers` (reply) and `ViewersChanged` (chosen members) are `false`.
-- [ ] WS tests: a listed member asks and gets the listed members plus the managers; a member that does not see the channel gets `not-found`, the same as for an unknown id; `SetAccess` that adds C sends `ViewersChanged` to A (stayed) and nothing of the kind to C (appeared) or to D (never saw it); `SetMemberRoles` that gives a listed role does the same; an unrestricted channel answers with every member and never produces `ViewersChanged`; a registration or a departure changes the answer for a restricted channel only if the newcomer is admitted (a kicked listed member: `ViewersChanged`).
-- [ ] Commit: `feat(singularity): who sees a restricted channel is told to who sees it`
+- [x] `ClientMsg::GetViewers { channel_id: Id }`; `ServerMsg::Viewers { req: u32, channel_id: Id, users: Vec<Id> }` (sorted); `ServerMsg::ViewersChanged { channel_id: Id }` (to a member that sees a restricted channel before and after: the set of members with access changed; the client asks again if it shows the list). Wire tests.
+- [x] `view.rs`: `pub fn viewer_changes(old: &Visibility, new: &Visibility) -> Vec<(Id, Vec<Id>)>`: for every channel in both views that is restricted in at least one of them and whose `viewers_of_channel` differ, the channel and the members that see it in both. Pure, tested: a member added to the list, removed, a role gained, a role deleted, the category's access changed under an inheriting channel, a channel going from "everyone" to "only" and back, an unrestricted channel with a new member (no entry: the member list says it).
+- [x] `ws::resync`: after the shifts, `for (channel, stayers) in view::viewer_changes(old, new)` send `ViewersChanged` to the attached among them. It is the only place the event is built (one-door test: `ServerMsg::ViewersChanged {` in `resync` only). Who gained the channel got an upsert and asks when it opens the column; who lost it got a deletion.
+- [x] `GetViewers` handler in `mutate_locked` next to `GetAccess` (it needs `view(st)`, whose caller holds `st.mutate`): `id_ok`; `v.sees_channel(me, id)` or `not-found`; reply `Viewers { users: v.viewers_of_channel(id) }`. No right is needed beyond seeing the channel. The function that decides stays `Visibility::viewers_of_channel`; nothing new decides.
+- [x] `hub::for_everyone`: `Viewers` (reply) and `ViewersChanged` (chosen members) are `false`.
+- [x] WS tests: a listed member asks and gets the listed members plus the managers; a member that does not see the channel gets `not-found`, the same as for an unknown id; `SetAccess` that adds C sends `ViewersChanged` to A (stayed) and nothing of the kind to C (appeared) or to D (never saw it); `SetMemberRoles` that gives a listed role does the same; an unrestricted channel answers with every member and never produces `ViewersChanged`; a registration or a departure changes the answer for a restricted channel only if the newcomer is admitted (a kicked listed member: `ViewersChanged`).
+- [x] Commit: `feat(singularity): who sees a restricted channel is told to who sees it`
+
+Deviations (Task 4):
+- The existing test `giving_and_taking_access_shows_and_hides_at_once` asserted that A hears nothing when B is put on the list of the channel A stands in; A now hears exactly one `ViewersChanged` for it, and the assertion says so.
+- A member that starts to manage channels sees every restricted channel from then on, so the viewers of each of them change and their stayers are told (covered in the `view.rs` test); the plan did not list the case.
+- `valid_request` in src-tauri got its `GetViewers` arm here (exhaustive match).
 
 ## Task 5: client core and headless tools
 
 Files: `apps/singularity-client/src/manager.rs`, `apps/singularity-client/src/bin/sg-smoke.rs`, `apps/singularity-client/src/bin/sg-load/` (only if it builds `Message` or `Snapshot` literals).
 
-- [ ] `reply_req` knows `Viewers`. `MsgReaction`, `Mentioned`, `MentionsChanged`, `ViewersChanged` are events: they reach the UI as `ClientEvent::Delta` through `apply`, and `Snapshot::apply` keeps the mention heads current. Check `msg_kind` and any exhaustive `match` on `ServerMsg`.
-- [ ] `Manager::text_react(server_id, channel_id, id, emoji, on) -> Result<(), SgError>` (checks `reaction_ok` before sending), and for D7 `text_reaction_remove`. Mentions-read and viewers go through `Manager::request` (plain requests).
-- [ ] Manager tests against the in-process server (`test_util.rs`): a reaction arrives at the other client as a `Delta`; a mention raises the head in the mentioned client's view (`state()`), `MentionsRead` clears it; `GetViewers` through `request`.
-- [ ] `sg-smoke`: `react --channel --id --emoji` and `unreact`; `mentions` (prints the heads of the snapshot as `channel direct broad`); `mentions-read --channel --upto`; `viewers --channel` (accepts `id:<channel id>` like the other text commands, so a hidden channel can be asked for); `history` prints reactions (`emoji=user,user`) and the honoured mentions after each message. Update the flag table at `sg-smoke.rs:137` and the usage text.
-- [ ] Commit: `feat(singularity-client): reactions, mention heads, viewers`
+- [x] `reply_req` knows `Viewers`. `MsgReaction`, `Mentioned`, `MentionsChanged`, `ViewersChanged` are events: they reach the UI as `ClientEvent::Delta` through `apply`, and `Snapshot::apply` keeps the mention heads current. Check `msg_kind` and any exhaustive `match` on `ServerMsg`.
+- [x] `Manager::text_react(server_id, channel_id, id, emoji, on) -> Result<(), SgError>` (checks `reaction_ok` before sending), and for D7 `text_reaction_remove`. Mentions-read and viewers go through `Manager::request` (plain requests).
+- [x] Manager tests against the in-process server (`test_util.rs`): a reaction arrives at the other client as a `Delta`; a mention raises the head in the mentioned client's view (`state()`), `MentionsRead` clears it; `GetViewers` through `request`.
+- [x] `sg-smoke`: `react --channel --id --emoji` and `unreact`; `mentions` (prints the heads of the snapshot as `channel direct broad`); `mentions-read --channel --upto`; `viewers --channel` (accepts `id:<channel id>` like the other text commands, so a hidden channel can be asked for); `history` prints reactions (`emoji=user,user`) and the honoured mentions after each message. Update the flag table at `sg-smoke.rs:137` and the usage text.
+- [x] Commit: `feat(singularity-client): reactions, mention heads, viewers`
+
+Deviations (Task 5):
+- `sg-smoke` keeps its rule "one JSON line per run": `mentions` prints `{"mentions":[{channel,channel_id,direct,broad}]}` (not lines of `channel direct broad`), `mentions-read` prints the head that is left (it waits for the `MentionsChanged` behind the `Ok`), `viewers` prints `{channel_id,users,names}`. `history` needed no change: the page is printed as JSON and every message carries `reactions` and `mentions` now.
+- `MsgReact` and `MsgReactionRemove` are refused by `Manager::request` (they have their own calls, like the other text commands); `MentionsRead` and `GetViewers` pass through it.
+- `sg-load` builds no `Message` or `Snapshot`; nothing changed there.
+- Checked by hand on this machine (native binaries, a server and three members): react, unreact, the history with reactions, a mention by name and by everyone that is still counted at the next login, mentions-read, viewers of a private channel for its two viewers, `not-found` for the third member by `id:`.
 
 ## Task 6: shell (src-tauri)
 

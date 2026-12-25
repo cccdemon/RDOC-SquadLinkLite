@@ -238,6 +238,13 @@ describe("buildTree", () => {
 });
 
 describe("applyDelta / reduce", () => {
+  it("keeps the snapshot on protocol 13 events the view does not draw yet", () => {
+    const s = { server_name: "x" } as unknown as Parameters<typeof applyDelta>[0];
+    for (const t of ["msg_reaction", "mentioned", "mentions_changed", "viewers_changed"]) {
+      expect(applyDelta(s, { t, channel_id: "c" } as unknown as Parameters<typeof applyDelta>[1])).toBe(s);
+    }
+  });
+
   it("mirrors the Rust reducer", () => {
     let s: Snapshot = deepFreeze(snap());
     const step = (m: ServerMsg) => {

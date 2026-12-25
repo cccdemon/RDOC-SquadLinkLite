@@ -7,7 +7,8 @@ use std::fmt;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use singularity_protocol::{
-    clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, valid_text_nonce,
+    clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, reaction_ok, valid_text_nonce, Reaction, MAX_MESSAGE_REACTIONS, MAX_REACTION_ROWS,
+    mentions_in, BroadMentions, MentionHead, MentionTokens, MAX_UNREAD_MENTIONS,
     clean_reason, may_shape_role, member_fingerprint, rank_of, Access, AccessTarget, AuditEntry, Ban, MAX_ACCESS_USERS, FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
     KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_AUDIT_ENTRIES, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, MAX_ROLES, ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN, ERR_BANNED,
@@ -195,8 +196,9 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
     // Heads only for someone who may read the channels, and only of those it sees.
     let mut text_heads = if perms_of(c, me).is_ok_and(|p| p & perm::SEE_CHANNEL != 0) { text_heads(c)? } else { Vec::new() };
     text_heads.retain(|h| channels.iter().any(|ch| ch.id == h.channel_id));
+    let mentions = mention_heads(c, me, &channels)?;
     // `gif_key` is the caller's to fill in: it comes from the configuration.
-    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, gif_key: None, password_set: false })
+    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, mentions, gif_key: None, password_set: false })
 }
 
 /// (id, expires_at, max_uses, uses, revoked)
@@ -301,6 +303,7 @@ pub fn leave(c: &mut Connection, user_id: &str, now: i64) -> R<()> {
     // Leaving is a soft delete, so no cascade removes these.
     tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![user_id])?;
     tx.execute("DELETE FROM access_users WHERE user_id = ?1", params![user_id])?;
+    tx.execute("DELETE FROM mentions WHERE user_id = ?1", params![user_id])?;
     tx.commit()?;
     Ok(())
 }
@@ -556,6 +559,8 @@ pub fn remove_member(c: &mut Connection, actor_id: &str, target_id: &str, ban: b
     tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![target_id])?;
     // Who comes back with an invite is a new member: it is on no list.
     tx.execute("DELETE FROM access_users WHERE user_id = ?1", params![target_id])?;
+    // Nor does it come back to the mentions of the member it was.
+    tx.execute("DELETE FROM mentions WHERE user_id = ?1", params![target_id])?;
     audit(&tx, actor_id, if with_addr { "ban-address" } else if ban { "ban" } else { "kick" }, &name, &reason, at)?;
     tx.commit()?;
     Ok(())
@@ -1235,7 +1240,7 @@ pub fn delete_channel(c: &mut Connection, id: &str) -> R<Vec<Channel>> {
 
 /// A message with the message it answers joined in (same origin, same
 /// channel): columns 8.. are the answered one's id, seq, author and text.
-const MESSAGE_FROM: &str = "SELECT m.origin, m.id, m.channel_id, m.seq, m.author, m.at, m.edited_at, m.text, p.id, p.seq, p.author, p.text, m.gif \
+const MESSAGE_FROM: &str = "SELECT m.origin, m.id, m.channel_id, m.seq, m.author, m.at, m.edited_at, m.text, p.id, p.seq, p.author, p.text, m.gif, m.mentions \
      FROM messages m LEFT JOIN messages p ON p.origin = m.origin AND p.id = m.reply_id AND p.channel_id = m.channel_id";
 
 fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
@@ -1264,7 +1269,28 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         previews: Vec::new(),
         // What does not read as a valid reference is not passed on.
         gif: r.get::<_, Option<String>>(12)?.and_then(|j| serde_json::from_str::<GifRef>(&j).ok()).filter(gif_ok),
+        // Filled in by `with_files`.
+        reactions: Vec::new(),
+        // What does not read is "none": then every such token is text.
+        mentions: r.get::<_, Option<String>>(13)?.and_then(|j| serde_json::from_str::<BroadMentions>(&j).ok()).unwrap_or_default(),
     })
+}
+
+/// The reactions to a message: the emoji in the order of their first
+/// reaction, the members of each in the order they reacted.
+fn reactions_of(c: &Connection, origin: &str, id: &str) -> R<Vec<Reaction>> {
+    // Two reactions may carry the same millisecond: the row id, which
+    // grows with every insert, orders those.
+    let mut s = c.prepare("SELECT emoji, user_id FROM reactions WHERE origin = ?1 AND message_id = ?2 ORDER BY at, rowid")?;
+    let rows = s.query_map(params![origin, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let mut out: Vec<Reaction> = Vec::new();
+    for (emoji, user) in rows {
+        match out.iter_mut().find(|r| r.emoji == emoji) {
+            Some(r) => r.users.push(user),
+            None => out.push(Reaction { emoji, users: vec![user] }),
+        }
+    }
+    Ok(out)
 }
 
 /// The files of a message, in the order they were attached.
@@ -1284,10 +1310,12 @@ fn previews_of(c: &Connection, origin: &str, id: &str) -> R<Vec<LinkPreview>> {
     Ok(rows)
 }
 
-/// Adds what hangs on a message: its files and its link previews.
+/// Adds what hangs on a message: its files, its link previews and the
+/// reactions to it.
 fn with_files(c: &Connection, mut m: Message) -> R<Message> {
     m.files = files_of(c, &m.origin, &m.id)?;
     m.previews = previews_of(c, &m.origin, &m.id)?;
+    m.reactions = reactions_of(c, &m.origin, &m.id)?;
     Ok(m)
 }
 
@@ -1352,11 +1380,33 @@ pub fn post_message(
     files: &[String],
     at: i64,
 ) -> R<(Message, bool)> {
-    post_message_with(c, author, channel_id, nonce, text, reply_to, files, None, at)
+    post_message_with(c, author, channel_id, nonce, text, reply_to, files, None, true, at).map(|p| (p.message, p.new))
 }
 
-/// `post_message` with a GIF reference (`Invalid` unless `gif_ok`); with
-/// one the text may be empty, as with files.
+/// What `post_message_with` did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Posted {
+    pub message: Message,
+    /// False: the nonce was known, `message` is the one stored then.
+    pub new: bool,
+    /// The members that got an unread mention by this message, and
+    /// whether through a role or everyone (`true`) or by name.
+    pub mentioned: Vec<(String, bool)>,
+}
+
+/// `post_message` with a GIF reference (`Invalid` unless `gif_ok`; with
+/// one the text may be empty, as with files) and with the mentions.
+///
+/// The text is read for mention tokens (`mentions_in`). A role or
+/// everyone token is honoured only if the author holds `MENTION_ROLES`
+/// and `broad_allowed` (the caller's rate limit had room); what was
+/// honoured is stored with the message (`Message.mentions`), a role that
+/// does not exist is not. An unread mention is written for the members
+/// that may read the channel (`text_readers`) and are named, hold an
+/// honoured role, or (everyone honoured) just read it; never for the
+/// author, and for nobody that holds `MAX_UNREAD_MENTIONS` in this
+/// channel already. Mentioning someone who cannot read the channel does
+/// nothing and tells the author nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn post_message_with(
     c: &mut Connection,
@@ -1367,8 +1417,9 @@ pub fn post_message_with(
     reply_to: Option<&str>,
     files: &[String],
     gif: Option<&GifRef>,
+    broad_allowed: bool,
     at: i64,
-) -> R<(Message, bool)> {
+) -> R<Posted> {
     if gif.is_some_and(|g| !gif_ok(g)) {
         return Err(StoreError::Invalid);
     }
@@ -1384,7 +1435,7 @@ pub fn post_message_with(
     may_text(&tx, author, channel_id, true)?;
     let before = tx.query_row(&format!("{MESSAGE_FROM} WHERE m.author = ?1 AND m.nonce = ?2"), params![author, nonce], message_row).optional()?;
     if let Some(m) = before {
-        return if m.channel_id == channel_id { Ok((with_files(&tx, m)?, false)) } else { Err(StoreError::Invalid) };
+        return if m.channel_id == channel_id { Ok(Posted { message: with_files(&tx, m)?, new: false, mentioned: Vec::new() }) } else { Err(StoreError::Invalid) };
     }
     if !files.is_empty() && perms_of(&tx, author)? & perm::ATTACH == 0 {
         return Err(StoreError::Forbidden);
@@ -1400,10 +1451,13 @@ pub fn post_message_with(
         }
     };
     let id = new_id();
+    let tokens = mentions_in(&text);
+    let honoured = honoured_mentions(&tx, author, &tokens, broad_allowed)?;
     tx.execute(
-        "INSERT INTO messages (origin, id, channel_id, seq, author, at, text, nonce, reply_id, gif) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![origin, id, channel_id, seq, author, at, text, nonce, reply.as_ref().map(|r| r.id.as_str()), gif.map(|g| serde_json::to_string(g).unwrap_or_default())],
+        "INSERT INTO messages (origin, id, channel_id, seq, author, at, text, nonce, reply_id, gif, mentions) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![origin, id, channel_id, seq, author, at, text, nonce, reply.as_ref().map(|r| r.id.as_str()), gif.map(|g| serde_json::to_string(g).unwrap_or_default()), mentions_json(&honoured)],
     )?;
+    let mentioned = write_mentions(&tx, author, channel_id, &origin, &id, seq, &tokens, &honoured)?;
     for (position, file) in files.iter().enumerate() {
         let taken = tx.execute(
             "UPDATE files SET state = 'attached', message_origin = ?1, message_id = ?2, position = ?3 \
@@ -1417,10 +1471,146 @@ pub fn post_message_with(
     }
     let attached = files_of(&tx, &origin, &id)?;
     tx.commit()?;
-    Ok((
-        Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply, files: attached, previews: Vec::new(), gif: gif.cloned() },
-        true,
-    ))
+    Ok(Posted {
+        message: Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply, files: attached, previews: Vec::new(), gif: gif.cloned(), reactions: Vec::new(), mentions: honoured },
+        new: true,
+        mentioned,
+    })
+}
+
+// --------------------------------------------------------------- mentions
+
+/// `messages.mentions`: the honoured role and everyone mentions, `NULL` for none.
+fn mentions_json(honoured: &BroadMentions) -> Option<String> {
+    (!honoured.is_empty()).then(|| serde_json::to_string(honoured).unwrap_or_default())
+}
+
+/// The role and everyone mentions among `tokens` that count: all of them
+/// if `author` holds `MENTION_ROLES` and `allowed`, none otherwise. Roles
+/// that do not exist are left out. Any existing role may be mentioned,
+/// also one above the author: mentioning a role is not acting on it.
+fn honoured_mentions(c: &Connection, author: &str, tokens: &MentionTokens, allowed: bool) -> R<BroadMentions> {
+    if !(tokens.everyone || !tokens.roles.is_empty()) || !allowed || perms_of(c, author)? & perm::MENTION_ROLES == 0 {
+        return Ok(BroadMentions::default());
+    }
+    let known = roles(c)?;
+    Ok(BroadMentions { everyone: tokens.everyone, roles: tokens.roles.iter().filter(|id| known.iter().any(|r| &r.id == *id)).cloned().collect() })
+}
+
+/// The live members that hold one of `roles`.
+fn holders_of(c: &Connection, roles: &[String]) -> R<std::collections::HashSet<String>> {
+    let mut out = std::collections::HashSet::new();
+    let mut s = c.prepare("SELECT user_id FROM user_roles WHERE role_id = ?1")?;
+    for role in roles {
+        for user in s.query_map(params![role], |r| r.get::<_, String>(0))? {
+            out.insert(user?);
+        }
+    }
+    Ok(out)
+}
+
+/// Writes the unread mentions of a new message and returns them (member,
+/// broad): see `post_message_with`. Only readers of the channel get one.
+#[allow(clippy::too_many_arguments)]
+fn write_mentions(tx: &Transaction<'_>, author: &str, channel_id: &str, origin: &str, id: &str, seq: i64, tokens: &MentionTokens, honoured: &BroadMentions) -> R<Vec<(String, bool)>> {
+    if tokens.users.is_empty() && honoured.is_empty() {
+        return Ok(Vec::new());
+    }
+    let by_role = holders_of(tx, &honoured.roles)?;
+    let mut out = Vec::new();
+    for reader in text_readers(tx, channel_id)? {
+        if reader == author {
+            continue;
+        }
+        // Named and through a role: one mention, and it is the direct one.
+        let broad = if tokens.users.contains(&reader) {
+            false
+        } else if honoured.everyone || by_role.contains(&reader) {
+            true
+        } else {
+            continue;
+        };
+        let unread: i64 = tx.query_row("SELECT count(*) FROM mentions WHERE user_id = ?1 AND channel_id = ?2", params![reader, channel_id], |r| r.get(0))?;
+        if unread >= MAX_UNREAD_MENTIONS as i64 {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO mentions (user_id, channel_id, origin, message_id, seq, broad) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![reader, channel_id, origin, id, seq, broad],
+        )?;
+        out.push((reader, broad));
+    }
+    Ok(out)
+}
+
+/// The unread mentions of `user` in `channel_id`, as they are stored.
+/// Whether the member may know of the channel is the caller's to decide.
+pub fn mention_head(c: &Connection, user: &str, channel_id: &str) -> R<MentionHead> {
+    let (direct, broad): (i64, i64) = c.query_row(
+        "SELECT COALESCE(SUM(broad = 0), 0), COALESCE(SUM(broad = 1), 0) FROM mentions WHERE user_id = ?1 AND channel_id = ?2",
+        params![user, channel_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(MentionHead { channel_id: channel_id.to_string(), direct: direct as u32, broad: broad as u32 })
+}
+
+/// The unread mentions of `user` in those of `channels` (the ones it
+/// sees) that it may read right now; only channels that have any. A
+/// mention in a channel that is hidden from the member stays stored and
+/// is not told until the member sees the channel again.
+pub fn mention_heads(c: &Connection, user: &str, channels: &[Channel]) -> R<Vec<MentionHead>> {
+    let Ok(have) = perms_of(c, user) else { return Ok(Vec::new()) };
+    let mut s = c.prepare("SELECT channel_id, SUM(broad = 0), SUM(broad = 1) FROM mentions WHERE user_id = ?1 GROUP BY channel_id ORDER BY channel_id")?;
+    let rows = s
+        .query_map(params![user], |r| Ok(MentionHead { channel_id: r.get(0)?, direct: r.get::<_, i64>(1)? as u32, broad: r.get::<_, i64>(2)? as u32 }))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.into_iter().filter(|h| channels.iter().any(|ch| ch.id == h.channel_id && ch.kind != ChannelKind::Forum && have & text_rights(ch, false) == text_rights(ch, false))).collect())
+}
+
+/// `user` has read `channel_id` up to sequence `upto`: its unread
+/// mentions up to there are forgotten. Returns what is left. `NotFound`
+/// for a channel it does not see, as for one that does not exist;
+/// `Forbidden` if it may not read it.
+pub fn mentions_read(c: &mut Connection, user: &str, channel_id: &str, upto: u64) -> R<MentionHead> {
+    let tx = begin(c)?;
+    may_text(&tx, user, channel_id, false)?;
+    tx.execute("DELETE FROM mentions WHERE user_id = ?1 AND channel_id = ?2 AND seq <= ?3", params![user, channel_id, upto.min(i64::MAX as u64) as i64])?;
+    let head = mention_head(&tx, user, channel_id)?;
+    tx.commit()?;
+    Ok(head)
+}
+
+/// After an edit: the unread mentions of the message that its new text no
+/// longer covers go, and what was honoured shrinks to the tokens that are
+/// still there. Nothing is added: an edit never notifies, and a role or
+/// everyone token it brings in is not honoured. Returns what is honoured
+/// now and the members whose unread mentions changed.
+fn shrink_mentions(tx: &Transaction<'_>, m: &Message, text: &str) -> R<(BroadMentions, Vec<String>)> {
+    let tokens = mentions_in(text);
+    let honoured = BroadMentions { everyone: m.mentions.everyone && tokens.everyone, roles: m.mentions.roles.iter().filter(|r| tokens.roles.contains(r)).cloned().collect() };
+    let by_role = holders_of(tx, &honoured.roles)?;
+    let rows = {
+        let mut s = tx.prepare("SELECT user_id, broad FROM mentions WHERE origin = ?1 AND message_id = ?2 ORDER BY user_id")?;
+        let rows = s.query_map(params![m.origin, m.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let mut changed = Vec::new();
+    for (user, broad) in rows {
+        let named = tokens.users.contains(&user);
+        let through = honoured.everyone || by_role.contains(&user);
+        if (!broad && named) || (broad && through) {
+            continue;
+        }
+        if !broad && through {
+            // No longer named, still reached through a role or everyone.
+            tx.execute("UPDATE mentions SET broad = 1 WHERE user_id = ?1 AND origin = ?2 AND message_id = ?3", params![user, m.origin, m.id])?;
+        } else {
+            tx.execute("DELETE FROM mentions WHERE user_id = ?1 AND origin = ?2 AND message_id = ?3", params![user, m.origin, m.id])?;
+        }
+        changed.push(user);
+    }
+    tx.execute("UPDATE messages SET mentions = ?1 WHERE origin = ?2 AND id = ?3", params![mentions_json(&honoured), m.origin, m.id])?;
+    Ok((honoured, changed))
 }
 
 fn get_message(c: &Connection, channel_id: &str, id: &str) -> R<Message> {
@@ -1431,9 +1621,28 @@ fn get_message(c: &Connection, channel_id: &str, id: &str) -> R<Message> {
     with_files(c, m)
 }
 
-/// Replaces the text of `user`'s own message. `NotFound` for an unknown or
-/// deleted message, `Forbidden` for another member's.
+/// A changed message, and the members whose unread mentions changed with
+/// it (an edit took their mention out, or the message was deleted).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Changed {
+    pub message: Message,
+    pub unmentioned: Vec<String>,
+}
+
+/// `edit_message_told` for who only wants the message.
 pub fn edit_message(c: &mut Connection, user: &str, channel_id: &str, id: &str, text: &str, at: i64) -> R<Message> {
+    edit_message_told(c, user, channel_id, id, text, at).map(|c| c.message)
+}
+
+/// `delete_message_told` for who only wants the message.
+pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str, at: i64) -> R<Message> {
+    delete_message_told(c, user, channel_id, id, at).map(|c| c.message)
+}
+
+/// Replaces the text of `user`'s own message. `NotFound` for an unknown or
+/// deleted message, `Forbidden` for another member's. Mentions only ever
+/// shrink by an edit (`shrink_mentions`).
+pub fn edit_message_told(c: &mut Connection, user: &str, channel_id: &str, id: &str, text: &str, at: i64) -> R<Changed> {
     let tx = begin(c)?;
     may_text(&tx, user, channel_id, true)?;
     let mut m = get_message(&tx, channel_id, id)?;
@@ -1453,16 +1662,19 @@ pub fn edit_message(c: &mut Connection, user: &str, channel_id: &str, id: &str, 
     // The links may have changed: the old previews go, new ones are fetched.
     drop_previews(&tx, &m.origin, &m.id)?;
     m.previews.clear();
+    let (honoured, unmentioned) = shrink_mentions(&tx, &m, &text)?;
     tx.commit()?;
     m.text = Some(text);
     m.edited_at = Some(at);
-    Ok(m)
+    m.mentions = honoured;
+    Ok(Changed { message: m, unmentioned })
 }
 
 /// Deletes a message: `user`'s own, or anyone's with `MANAGE_MESSAGES`.
 /// The text is erased, here and in the stored edits; the entry stays so
 /// the sequence has no hole. `NotFound` if it is unknown or already deleted.
-pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str, at: i64) -> R<Message> {
+/// Its reactions and the unread mentions it caused go with it.
+pub fn delete_message_told(c: &mut Connection, user: &str, channel_id: &str, id: &str, at: i64) -> R<Changed> {
     let tx = begin(c)?;
     let have = perms_of(&tx, user)?;
     seen_channel(&tx, user, channel_id)?;
@@ -1490,13 +1702,23 @@ pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str
             return Err(StoreError::Forbidden);
         }
     }
-    tx.execute("UPDATE messages SET text = NULL, gif = NULL, edited_at = ?1 WHERE origin = ?2 AND id = ?3", params![at, m.origin, m.id])?;
+    tx.execute("UPDATE messages SET text = NULL, gif = NULL, mentions = NULL, edited_at = ?1 WHERE origin = ?2 AND id = ?3", params![at, m.origin, m.id])?;
+    let unmentioned = {
+        let mut s = tx.prepare("SELECT user_id FROM mentions WHERE origin = ?1 AND message_id = ?2 ORDER BY user_id")?;
+        let rows = s.query_map(params![m.origin, m.id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    tx.execute("DELETE FROM mentions WHERE origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
     tx.execute("UPDATE message_events SET text = NULL WHERE origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
     // Its files go with it: the rows here, the bytes with the next sweep.
     tx.execute("DELETE FROM files WHERE message_origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
     tx.execute("DELETE FROM previews WHERE message_origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
+    // The reactions go with it; their emoji in the events were blanked above.
+    tx.execute("DELETE FROM reactions WHERE origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
     m.files.clear();
     m.previews.clear();
+    m.reactions.clear();
+    m.mentions = BroadMentions::default();
     m.gif = None;
     tx.execute(
         "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, 'delete', ?3, ?4, NULL)",
@@ -1509,7 +1731,104 @@ pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str
     tx.commit()?;
     m.text = None;
     m.edited_at = Some(at);
-    Ok(m)
+    Ok(Changed { message: m, unmentioned })
+}
+
+/// Adds (`on`) or takes back `user`'s reaction `emoji` to a message of
+/// `channel_id`. Who may write there may react (a channel it does not see
+/// is `NotFound`, missing rights `Forbidden`). `Invalid` unless
+/// `reaction_ok`; `NotFound` for an unknown or deleted message; `Limit`
+/// for one emoji more than `MAX_MESSAGE_REACTIONS` on the message or one
+/// reaction more than `MAX_REACTION_ROWS`. True if something changed: the
+/// same reaction twice, or taking back one that is not there, is fine and
+/// changes nothing. A change is written as an event of the message
+/// (`react`, `unreact`) with the emoji as its text.
+pub fn react(c: &mut Connection, user: &str, channel_id: &str, id: &str, emoji: &str, on: bool, at: i64) -> R<bool> {
+    let tx = begin(c)?;
+    may_text(&tx, user, channel_id, true)?;
+    if !reaction_ok(emoji) {
+        return Err(StoreError::Invalid);
+    }
+    let m = get_message(&tx, channel_id, id)?;
+    if m.text.is_none() {
+        return Err(StoreError::NotFound);
+    }
+    let changed = if on {
+        let mine = m.reactions.iter().any(|r| r.emoji == emoji && r.users.iter().any(|u| u == user));
+        if !mine {
+            let known = m.reactions.iter().any(|r| r.emoji == emoji);
+            let rows: usize = m.reactions.iter().map(|r| r.users.len()).sum();
+            if (!known && m.reactions.len() >= MAX_MESSAGE_REACTIONS) || rows >= MAX_REACTION_ROWS {
+                return Err(StoreError::Limit);
+            }
+            tx.execute("INSERT INTO reactions (origin, message_id, emoji, user_id, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![m.origin, m.id, emoji, user, at])?;
+        }
+        !mine
+    } else {
+        tx.execute("DELETE FROM reactions WHERE origin = ?1 AND message_id = ?2 AND emoji = ?3 AND user_id = ?4", params![m.origin, m.id, emoji, user])? > 0
+    };
+    if changed {
+        tx.execute(
+            "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![m.origin, m.id, if on { "react" } else { "unreact" }, at, user, emoji],
+        )?;
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
+/// A moderator removes the reactions `emoji` of other members from a
+/// message: `MANAGE_MESSAGES`, and only those of members that stand
+/// strictly below the actor (who left stands at rank 0), the same rule as
+/// for deleting another member's message. Returns whose reactions went.
+/// `Forbidden` without the right, and when there are such reactions but
+/// none of a member below the actor; no reaction with that emoji at all
+/// is fine and changes nothing. Each removal is an `unreact` event by the
+/// actor, and the act is one line in the moderation log.
+pub fn remove_reaction(c: &mut Connection, actor_id: &str, channel_id: &str, id: &str, emoji: &str, at: i64) -> R<Vec<String>> {
+    let tx = begin(c)?;
+    let have = perms_of(&tx, actor_id)?;
+    seen_channel(&tx, actor_id, channel_id)?;
+    let ch = text_channel(&tx, channel_id)?;
+    let read = text_rights(&ch, false);
+    if have & read != read || have & perm::MANAGE_MESSAGES == 0 {
+        return Err(StoreError::Forbidden);
+    }
+    if !reaction_ok(emoji) {
+        return Err(StoreError::Invalid);
+    }
+    let m = get_message(&tx, channel_id, id)?;
+    if m.text.is_none() {
+        return Err(StoreError::NotFound);
+    }
+    let Some(theirs) = m.reactions.iter().find(|r| r.emoji == emoji) else { return Ok(Vec::new()) };
+    let mine = rank_of_user(&tx, actor_id)?;
+    let mut removed = Vec::new();
+    for user in &theirs.users {
+        let rank = match rank_of_user(&tx, user) {
+            Ok(r) => r,
+            Err(StoreError::Left | StoreError::NotFound) => 0,
+            Err(e) => return Err(e),
+        };
+        if user != actor_id && rank < mine {
+            removed.push(user.clone());
+        }
+    }
+    // The actor's own reaction is not another member's: it takes that
+    // back with `react`.
+    if removed.is_empty() {
+        return if theirs.users.iter().all(|u| u == actor_id) { Ok(removed) } else { Err(StoreError::Forbidden) };
+    }
+    for user in &removed {
+        tx.execute("DELETE FROM reactions WHERE origin = ?1 AND message_id = ?2 AND emoji = ?3 AND user_id = ?4", params![m.origin, m.id, emoji, user])?;
+        tx.execute(
+            "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, 'unreact', ?3, ?4, ?5)",
+            params![m.origin, m.id, at, actor_id, emoji],
+        )?;
+    }
+    audit(&tx, actor_id, "reaction-remove", &ch.name, emoji, at)?;
+    tx.commit()?;
+    Ok(removed)
 }
 
 /// The newest `limit` messages of `channel_id` below sequence `before`
@@ -1541,6 +1860,7 @@ fn cut_page(messages: Vec<Message>, max_bytes: usize) -> Vec<Message> {
         let json_len = |t: &String| serde_json::to_string(t).map_or(t.len() * 6, |s| s.len());
         used += 300 + m.text.as_ref().map_or(0, json_len) + m.reply.as_ref().and_then(|r| r.excerpt.as_ref()).map_or(0, json_len);
         used += m.files.iter().map(|f| 120 + json_len(&f.name)).sum::<usize>();
+        used += m.reactions.iter().map(|r| 30 + json_len(&r.emoji) + r.users.iter().map(|u| u.len() + 3).sum::<usize>()).sum::<usize>();
         if used > max_bytes && !out.is_empty() {
             break;
         }
@@ -2397,6 +2717,529 @@ mod tests {
         assert_eq!(delete_message(&mut c, &mod1.user_id, &log.id, &m.id, 56).unwrap().text, None);
     }
 
+    // --- reactions ---
+
+    fn shown(m: &Message) -> Vec<(String, Vec<String>)> {
+        m.reactions.iter().map(|r| (r.emoji.clone(), r.users.clone())).collect()
+    }
+
+    fn the_message(c: &Connection, user: &str, channel: &str, id: &str) -> Message {
+        history(c, user, channel, None, 50).unwrap().0.into_iter().find(|m| m.id == id).unwrap()
+    }
+
+    fn events(c: &Connection) -> Vec<(String, String, Option<String>)> {
+        c.prepare("SELECT kind, by, text FROM message_events ORDER BY n").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn reactions_are_added_once_taken_back_once_and_keep_their_order() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let (a, b) = (a.user_id, b.user_id);
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "wer kommt?", None, &[], 1).unwrap();
+        assert!(m.reactions.is_empty());
+        assert!(react(&mut c, &b, &log.id, &m.id, "👍", true, 10).unwrap());
+        assert!(!react(&mut c, &b, &log.id, &m.id, "👍", true, 11).unwrap(), "the same reaction twice changes nothing");
+        assert!(react(&mut c, &a, &log.id, &m.id, "🎉", true, 12).unwrap(), "the author may react to its own message");
+        assert!(react(&mut c, &a, &log.id, &m.id, "👍", true, 12).unwrap());
+        assert!(react(&mut c, &b, &log.id, &m.id, "🎉", true, 12).unwrap());
+        // The emoji in the order of their first reaction, the members in the order they reacted.
+        let want = vec![("👍".to_string(), vec![b.clone(), a.clone()]), ("🎉".to_string(), vec![a.clone(), b.clone()])];
+        assert_eq!(shown(&the_message(&c, &a, &log.id, &m.id)), want);
+        // History, search, a reply's own copy and an edit carry them.
+        assert_eq!(shown(&search(&c, &b, "kommt", None, 50, 1000).unwrap().0[0]), want);
+        assert_eq!(shown(&edit_message(&mut c, &a, &log.id, &m.id, "wer kommt heute?", 13).unwrap()), want);
+        let (again, new) = post_message(&mut c, &a, &log.id, &nonce(1), "x", None, &[], 14).unwrap();
+        assert!(!new);
+        assert_eq!(shown(&again), want);
+        // Taken back once; the second time nothing changes. Someone else's stays.
+        assert!(react(&mut c, &b, &log.id, &m.id, "👍", false, 15).unwrap());
+        assert!(!react(&mut c, &b, &log.id, &m.id, "👍", false, 16).unwrap());
+        assert!(!react(&mut c, &b, &log.id, &m.id, "😀", false, 16).unwrap(), "taking back what was never there");
+        // (The order is that of the reactions that are left: the first 👍 is gone.)
+        assert_eq!(shown(&the_message(&c, &a, &log.id, &m.id)), vec![("🎉".to_string(), vec![a.clone(), b.clone()]), ("👍".to_string(), vec![a.clone()])]);
+        // An emoji whose last reaction went and comes back stands at the end.
+        assert!(react(&mut c, &a, &log.id, &m.id, "👍", false, 17).unwrap());
+        assert!(react(&mut c, &b, &log.id, &m.id, "👍", true, 18).unwrap());
+        assert_eq!(shown(&the_message(&c, &a, &log.id, &m.id)).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["🎉", "👍"]);
+        // One event per change, none for what changed nothing: who, and the emoji.
+        let ev: Vec<(String, String, Option<String>)> = events(&c).into_iter().filter(|e| e.0 != "edit").collect();
+        let line = |kind: &str, by: &String, emoji: &str| (kind.to_string(), by.clone(), Some(emoji.to_string()));
+        assert_eq!(ev, vec![line("react", &b, "👍"), line("react", &a, "🎉"), line("react", &a, "👍"), line("react", &b, "🎉"), line("unreact", &b, "👍"), line("unreact", &a, "👍"), line("react", &b, "👍")]);
+        // The chat of a voice channel takes reactions too; a message of another channel is not found there.
+        let (v, _) = post_message(&mut c, &a, &funk.id, &nonce(2), "im Funk", None, &[], 20).unwrap();
+        assert!(react(&mut c, &b, &funk.id, &v.id, "👍", true, 21).unwrap());
+        assert!(matches!(react(&mut c, &b, &funk.id, &m.id, "👍", true, 21), Err(StoreError::NotFound)));
+        assert!(matches!(react(&mut c, &b, &log.id, "nope", "👍", true, 21), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn a_reaction_needs_an_emoji_the_right_to_write_and_sight_of_the_channel() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, _funk) = access_world(&mut c);
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "x", None, &[], 1).unwrap();
+        for bad in ["", "a", "ok", "👍👍", " ", "👍\u{202E}", "<b>", &"👍".repeat(17)] {
+            assert!(matches!(react(&mut c, &b, &log.id, &m.id, bad, true, 2), Err(StoreError::Invalid)), "{bad:?}");
+            assert!(matches!(react(&mut c, &b, &log.id, &m.id, bad, false, 2), Err(StoreError::Invalid)), "{bad:?}");
+        }
+        // Who may not write may not react, and not take a reaction back either.
+        assert!(react(&mut c, &b, &log.id, &m.id, "👍", true, 3).unwrap());
+        set_member_perms(&c, perm::SEE_CHANNEL | perm::JOIN);
+        assert!(matches!(react(&mut c, &b, &log.id, &m.id, "🎉", true, 4), Err(StoreError::Forbidden)));
+        assert!(matches!(react(&mut c, &b, &log.id, &m.id, "👍", false, 4), Err(StoreError::Forbidden)));
+        set_member_perms(&c, perm::MEMBER_DEFAULT);
+        // A channel the member does not see answers like one that does not
+        // exist, whatever else is wrong with the command.
+        set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&a]), 5).unwrap();
+        let unknown = "00000000-0000-4000-8000-000000000000";
+        for channel in [log.id.as_str(), unknown] {
+            for emoji in ["🎉", "kein Emoji"] {
+                for on in [true, false] {
+                    assert!(matches!(react(&mut c, &b, channel, &m.id, emoji, on, 6), Err(StoreError::NotFound)), "{channel} {emoji} {on}");
+                }
+                assert!(matches!(remove_reaction(&mut c, &b, channel, &m.id, emoji, 6), Err(StoreError::NotFound)));
+            }
+        }
+        // B's reaction from before is still there for who sees the channel, and nothing was written.
+        assert_eq!(shown(&the_message(&c, &a, &log.id, &m.id)), vec![("👍".to_string(), vec![b.clone()])]);
+        assert_eq!(events(&c).len(), 1);
+        // Who left writes nothing.
+        leave(&mut c, &a, 7).unwrap();
+        assert!(matches!(react(&mut c, &a, &log.id, &m.id, "👍", true, 8), Err(StoreError::Left)));
+        // Its reactions stay, like its messages.
+        set_access(&mut c, &o, &ch(&log.id), &Access::Inherit, 9).unwrap();
+        let (m2, _) = post_message(&mut c, &b, &log.id, &nonce(2), "y", None, &[], 10).unwrap();
+        assert!(react(&mut c, &b, &log.id, &m2.id, "👍", true, 11).unwrap());
+        leave(&mut c, &b, 12).unwrap();
+        assert_eq!(shown(&the_message(&c, &o, &log.id, &m2.id)), vec![("👍".to_string(), vec![b.clone()])]);
+    }
+
+    #[test]
+    fn reactions_are_bounded_per_message() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let (a, b) = (a.user_id, b.user_id);
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "x", None, &[], 1).unwrap();
+        // Twenty different emoji, not one more; one of the twenty by another member is fine.
+        let emoji: Vec<String> = (0..=MAX_MESSAGE_REACTIONS as u32).map(|i| char::from_u32(0x1F600 + i).unwrap().to_string()).collect();
+        for e in &emoji[..MAX_MESSAGE_REACTIONS] {
+            assert!(react(&mut c, &a, &log.id, &m.id, e, true, 2).unwrap());
+        }
+        assert!(matches!(react(&mut c, &a, &log.id, &m.id, &emoji[MAX_MESSAGE_REACTIONS], true, 3), Err(StoreError::Limit)));
+        assert!(matches!(react(&mut c, &b, &log.id, &m.id, &emoji[MAX_MESSAGE_REACTIONS], true, 3), Err(StoreError::Limit)));
+        assert!(react(&mut c, &b, &log.id, &m.id, &emoji[0], true, 3).unwrap());
+        // One goes, another may come.
+        assert!(react(&mut c, &a, &log.id, &m.id, &emoji[1], false, 4).unwrap());
+        assert!(react(&mut c, &b, &log.id, &m.id, &emoji[MAX_MESSAGE_REACTIONS], true, 5).unwrap());
+        assert_eq!(the_message(&c, &a, &log.id, &m.id).reactions.len(), MAX_MESSAGE_REACTIONS);
+        // Five hundred reactions in all: the rows of members that reacted
+        // before (written straight into the table, they need no account).
+        let (m2, _) = post_message(&mut c, &a, &log.id, &nonce(2), "y", None, &[], 6).unwrap();
+        for i in 0..MAX_REACTION_ROWS - 1 {
+            c.execute("INSERT INTO reactions (origin, message_id, emoji, user_id, at) VALUES (?1, ?2, '👍', ?3, 7)", params![m2.origin, m2.id, format!("u{i}")]).unwrap();
+        }
+        assert!(react(&mut c, &a, &log.id, &m2.id, "👍", true, 8).unwrap(), "the 500th");
+        assert!(matches!(react(&mut c, &b, &log.id, &m2.id, "👍", true, 9), Err(StoreError::Limit)), "the 501st");
+        assert!(matches!(react(&mut c, &b, &log.id, &m2.id, "🎉", true, 9), Err(StoreError::Limit)));
+        // Taking back is never refused for the limit, and a refusal wrote nothing.
+        assert!(react(&mut c, &a, &log.id, &m2.id, "👍", false, 10).unwrap());
+        assert_eq!(count(&c, "reactions"), (MAX_MESSAGE_REACTIONS + 1 + MAX_REACTION_ROWS - 1) as i64);
+        // A full message still fits a page (a frame holds 64 KiB).
+        for i in 0..MAX_REACTION_ROWS - 1 {
+            c.execute("UPDATE reactions SET user_id = ?1 WHERE user_id = ?2", params![new_id(), format!("u{i}")]).unwrap();
+        }
+        let page = history(&c, &a, &log.id, None, 50).unwrap().0;
+        assert!(serde_json::to_string(&page).unwrap().len() < 60 * 1024);
+    }
+
+    #[test]
+    fn a_deleted_message_loses_its_reactions_everywhere() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let (a, b) = (a.user_id, b.user_id);
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "x", None, &[], 1).unwrap();
+        let (keep, _) = post_message(&mut c, &a, &log.id, &nonce(2), "y", None, &[], 1).unwrap();
+        for (who, emoji) in [(&a, "👍"), (&b, "👍"), (&b, "🎉")] {
+            react(&mut c, who, &log.id, &m.id, emoji, true, 2).unwrap();
+        }
+        react(&mut c, &b, &log.id, &m.id, "🎉", false, 3).unwrap();
+        react(&mut c, &b, &log.id, &keep.id, "🎉", true, 3).unwrap();
+        let d = delete_message(&mut c, &a, &log.id, &m.id, 4).unwrap();
+        assert!(d.reactions.is_empty());
+        assert!(the_message(&c, &b, &log.id, &m.id).reactions.is_empty());
+        // No row and no emoji in an event is left of it; the other message keeps its own.
+        let left: i64 = c.query_row("SELECT count(*) FROM reactions WHERE message_id = ?1", params![m.id], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        let texts: i64 = c.query_row("SELECT count(*) FROM message_events WHERE message_id = ?1 AND text IS NOT NULL", params![m.id], |r| r.get(0)).unwrap();
+        assert_eq!(texts, 0, "the emoji in the events are erased with the text");
+        let kinds: Vec<String> = events(&c).into_iter().map(|e| e.0).collect();
+        assert_eq!(kinds, ["react", "react", "react", "unreact", "react", "delete"]);
+        assert_eq!(shown(&the_message(&c, &a, &log.id, &keep.id)), vec![("🎉".to_string(), vec![b.clone()])]);
+        // Nothing is added to what is deleted.
+        assert!(matches!(react(&mut c, &b, &log.id, &m.id, "👍", true, 5), Err(StoreError::NotFound)));
+        assert!(matches!(react(&mut c, &b, &log.id, &m.id, "👍", false, 5), Err(StoreError::NotFound)));
+        // The reactions go with the channel as well.
+        delete_channel(&mut c, &log.id).unwrap();
+        assert_eq!(count(&c, "reactions"), 0);
+    }
+
+    #[test]
+    fn a_moderator_removes_reactions_of_members_below_it_only() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let (a, b) = (a.user_id, b.user_id);
+        let (owner, mod1, mod2) = (user(&mut c, "O").user_id, user(&mut c, "M1").user_id, user(&mut c, "M2").user_id);
+        claim_owner_for_test(&mut c, &owner);
+        give(&c, &mod1, "moderator");
+        give(&c, &mod2, "moderator");
+        // A role with the right and the rank of a plain member, and one with a rank and without the right.
+        new_role(&c, "janitor", perm::MANAGE_MESSAGES);
+        c.execute("UPDATE roles SET rank = 0 WHERE id = 'janitor'", []).unwrap();
+        new_role(&c, "elder", 0);
+        let (janitor, elder) = (user(&mut c, "J").user_id, user(&mut c, "E").user_id);
+        give(&c, &janitor, "janitor");
+        give(&c, &elder, "elder");
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "x", None, &[], 1).unwrap();
+        let all = [&a, &b, &mod1, &mod2, &owner];
+        let fill = |c: &mut Connection| {
+            for who in all {
+                react(c, who, &log.id, &m.id, "💩", true, 2).unwrap();
+            }
+        };
+        fill(&mut c);
+        let users = |c: &Connection| shown(&the_message(c, &a, &log.id, &m.id)).into_iter().find(|r| r.0 == "💩").map(|r| r.1).unwrap_or_default();
+        let logged = |c: &Connection| audit_log(c, &owner).unwrap().into_iter().filter(|e| e.action == "reaction-remove").map(|e| (e.actor_name, e.target, e.detail)).collect::<Vec<_>>();
+        // The right without the rank; the rank without the right; neither.
+        assert!(matches!(remove_reaction(&mut c, &janitor, &log.id, &m.id, "💩", 3), Err(StoreError::Forbidden)));
+        assert!(matches!(remove_reaction(&mut c, &elder, &log.id, &m.id, "💩", 3), Err(StoreError::Forbidden)));
+        assert!(matches!(remove_reaction(&mut c, &b, &log.id, &m.id, "💩", 3), Err(StoreError::Forbidden)));
+        assert_eq!(users(&c).len(), 5);
+        assert!(logged(&c).is_empty(), "a refusal is not logged");
+        let before = events(&c).len();
+        // A moderator: the members' go; its own, its equal's and the owner's stay.
+        let mut removed = remove_reaction(&mut c, &mod1, &log.id, &m.id, "💩", 4).unwrap();
+        removed.sort();
+        let mut want = vec![a.clone(), b.clone()];
+        want.sort();
+        assert_eq!(removed, want);
+        assert_eq!(users(&c), vec![mod1.clone(), mod2.clone(), owner.clone()]);
+        // Each removal is an event by the moderator, the act one line in the log.
+        let ev = events(&c);
+        assert_eq!(ev.len(), before + 2);
+        assert!(ev[before..].iter().all(|e| *e == ("unreact".to_string(), mod1.clone(), Some("💩".to_string()))));
+        assert_eq!(logged(&c), vec![("M1".to_string(), "Log".to_string(), "💩".to_string())]);
+        // Nobody below it is left: refused, and not logged again.
+        assert!(matches!(remove_reaction(&mut c, &mod1, &log.id, &m.id, "💩", 5), Err(StoreError::Forbidden)));
+        assert_eq!(logged(&c).len(), 1);
+        // The owner removes the moderators'; its own stays (it takes that back itself).
+        assert_eq!(remove_reaction(&mut c, &owner, &log.id, &m.id, "💩", 6).unwrap().len(), 2);
+        assert_eq!(users(&c), vec![owner.clone()]);
+        assert!(remove_reaction(&mut c, &owner, &log.id, &m.id, "💩", 7).unwrap().is_empty(), "only its own is left: nothing to do");
+        assert!(remove_reaction(&mut c, &owner, &log.id, &m.id, "🎉", 7).unwrap().is_empty(), "nobody reacted with that");
+        assert_eq!(logged(&c).len(), 2);
+        // Who left stands at rank 0, whatever it was before.
+        react(&mut c, &mod2, &log.id, &m.id, "💩", true, 8).unwrap();
+        leave(&mut c, &mod2, 9).unwrap();
+        assert_eq!(remove_reaction(&mut c, &mod1, &log.id, &m.id, "💩", 10).unwrap(), vec![mod2.clone()]);
+        // Bad input, an unknown and a deleted message.
+        assert!(matches!(remove_reaction(&mut c, &owner, &log.id, &m.id, "kein Emoji", 11), Err(StoreError::Invalid)));
+        assert!(matches!(remove_reaction(&mut c, &owner, &log.id, "nope", "💩", 11), Err(StoreError::NotFound)));
+        assert!(matches!(remove_reaction(&mut c, &owner, "nope", &m.id, "💩", 11), Err(StoreError::NotFound)));
+        delete_message(&mut c, &a, &log.id, &m.id, 12).unwrap();
+        assert!(matches!(remove_reaction(&mut c, &owner, &log.id, &m.id, "💩", 13), Err(StoreError::NotFound)));
+    }
+
+    // --- mentions ---
+
+    const ROLE_A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const ROLE_B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+
+    fn at(user: &str) -> String {
+        format!("<@{user}>")
+    }
+    fn at_role(role: &str) -> String {
+        format!("<@&{role}>")
+    }
+    fn head_of(c: &Connection, user: &str, channel: &str) -> (u32, u32) {
+        let h = mention_head(c, user, channel).unwrap();
+        (h.direct, h.broad)
+    }
+    /// Posts with the mentions allowed and returns who got one.
+    fn mention(c: &mut Connection, author: &str, channel: &str, n: u32, text: &str) -> Posted {
+        post_message_with(c, author, channel, &nonce(n), text, None, &[], None, true, n as i64).unwrap()
+    }
+    fn sorted(mut v: Vec<(String, bool)>) -> Vec<(String, bool)> {
+        v.sort();
+        v
+    }
+    fn snapshot_heads(c: &Connection, user: &str) -> Vec<(String, u32, u32)> {
+        snapshot(c, user, &|_| false).unwrap().mentions.into_iter().map(|h| (h.channel_id, h.direct, h.broad)).collect()
+    }
+
+    #[test]
+    fn a_named_member_gets_an_unread_mention_and_the_author_none() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        let p = mention(&mut c, &a, &log.id, 1, &format!("hallo {} und {}", at(&b), at(&a)));
+        assert!(p.new);
+        assert_eq!(p.mentioned, vec![(b.clone(), false)]);
+        assert!(p.message.mentions.is_empty(), "nothing broad was asked for");
+        assert_eq!((head_of(&c, &b, &log.id), head_of(&c, &a, &log.id), head_of(&c, &o, &log.id)), ((1, 0), (0, 0), (0, 0)));
+        // Named twice in one message is one mention; a second message a second one.
+        assert_eq!(mention(&mut c, &o, &log.id, 2, &format!("{0} {0}", at(&b))).mentioned.len(), 1);
+        assert_eq!(head_of(&c, &b, &log.id), (2, 0));
+        // Per channel: the chat of the voice channel counts on its own.
+        mention(&mut c, &a, &funk.id, 3, &at(&b));
+        assert_eq!((head_of(&c, &b, &log.id), head_of(&c, &b, &funk.id)), ((2, 0), (1, 0)));
+        let mut want = vec![(log.id.clone(), 2, 0), (funk.id.clone(), 1, 0)];
+        want.sort();
+        assert_eq!(snapshot_heads(&c, &b), want);
+        assert!(snapshot_heads(&c, &a).is_empty() && snapshot_heads(&c, &o).is_empty());
+        // The same nonce again writes nothing and names nobody.
+        let again = post_message_with(&mut c, &a, &log.id, &nonce(1), &at(&b), None, &[], None, true, 9).unwrap();
+        assert!(!again.new && again.mentioned.is_empty());
+        assert_eq!(head_of(&c, &b, &log.id), (2, 0));
+        // Someone that does not exist, a channel token and a name typed by hand mention nobody.
+        let p = mention(&mut c, &a, &log.id, 4, &format!("<@00000000-0000-4000-8000-000000000000> <#{}> @B @alle", log.id));
+        assert!(p.mentioned.is_empty());
+        assert_eq!(count(&c, "mentions"), 3);
+    }
+
+    #[test]
+    fn roles_and_everyone_are_mentioned_with_the_right_and_within_the_rate() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, _funk) = access_world(&mut c);
+        let x = user(&mut c, "X").user_id;
+        new_role(&c, ROLE_A, 0);
+        give(&c, &b, ROLE_A);
+        give(&c, &x, "moderator");
+        let text = format!("{} {} {} <@everyone>", at_role(ROLE_A), at_role("moderator"), at_role(ROLE_B));
+        // Every member holds the right from the start (decision D5 c).
+        assert_eq!(perms_of(&c, &a).unwrap() & perm::MENTION_ROLES, perm::MENTION_ROLES);
+        // Outside the sender's rate: stored as it is, honoured not at all.
+        let p = post_message_with(&mut c, &a, &log.id, &nonce(1), &text, None, &[], None, false, 1).unwrap();
+        assert_eq!((p.message.text.as_deref(), p.message.mentions.is_empty(), p.mentioned.len()), (Some(text.as_str()), true, 0));
+        // Without the right: the same, whatever the rate says. A name still works.
+        set_member_perms(&c, perm::MEMBER_DEFAULT & !perm::MENTION_ROLES);
+        let p = mention(&mut c, &a, &log.id, 2, &format!("{text} {}", at(&b)));
+        assert!(p.message.mentions.is_empty());
+        assert_eq!(p.mentioned, vec![(b.clone(), false)]);
+        assert_eq!(the_message(&c, &b, &log.id, &p.message.id).mentions, BroadMentions::default());
+        assert_eq!(count(&c, "mentions"), 1);
+        mentions_read(&mut c, &b, &log.id, 99).unwrap();
+        // With it: the roles that exist are honoured, in the order of the text.
+        set_member_perms(&c, perm::MEMBER_DEFAULT);
+        let roles_only = format!("{} {} {}", at_role(ROLE_A), at_role("moderator"), at_role(ROLE_B));
+        let p = mention(&mut c, &a, &log.id, 3, &roles_only);
+        assert_eq!(p.message.mentions, BroadMentions { everyone: false, roles: vec![ROLE_A.to_string(), "moderator".to_string()] });
+        assert_eq!(sorted(p.mentioned), sorted(vec![(b.clone(), true), (x.clone(), true)]));
+        assert_eq!((head_of(&c, &b, &log.id), head_of(&c, &x, &log.id), head_of(&c, &o, &log.id), head_of(&c, &a, &log.id)), ((0, 1), (0, 1), (0, 0), (0, 0)));
+        // What was honoured is read back with the message, also by a search.
+        assert_eq!(the_message(&c, &o, &log.id, &p.message.id).mentions, p.message.mentions);
+        assert_eq!(search(&c, &o, "moderator", None, 50, 1000).unwrap().0.iter().find(|m| m.id == p.message.id).unwrap().mentions, p.message.mentions);
+        // Everyone: all that read the channel, but not the author.
+        let p = mention(&mut c, &a, &log.id, 4, "<@everyone> antreten");
+        assert_eq!(p.message.mentions, BroadMentions { everyone: true, roles: vec![] });
+        assert_eq!(sorted(p.mentioned), sorted(vec![(o.clone(), true), (b.clone(), true), (x.clone(), true)]));
+        // Named and reached through a role in one message: one mention, the direct one.
+        let p = mention(&mut c, &a, &log.id, 5, &format!("{} {} <@everyone>", at_role(ROLE_A), at(&b)));
+        assert_eq!(sorted(p.mentioned), sorted(vec![(o.clone(), true), (b.clone(), false), (x.clone(), true)]));
+        assert_eq!(head_of(&c, &b, &log.id), (1, 2));
+        // A role above the author may be mentioned: that is not acting on it.
+        assert_eq!(mention(&mut c, &a, &log.id, 6, &at_role("owner")).mentioned, vec![(o.clone(), true)]);
+        // The role every member holds reaches every reader, like everyone.
+        assert_eq!(mention(&mut c, &a, &log.id, 7, &at_role("member")).mentioned.len(), 3);
+        // A sixth role token is text (five count).
+        for i in 1..=5 {
+            new_role(&c, &format!("11111111-0000-4000-8000-00000000000{i}"), 0);
+        }
+        let six: String = (1..=5).map(|i| at_role(&format!("11111111-0000-4000-8000-00000000000{i}"))).chain([at_role(ROLE_A)]).collect();
+        let p = mention(&mut c, &a, &log.id, 8, &six);
+        assert_eq!(p.message.mentions.roles.len(), 5);
+        assert!(p.mentioned.is_empty(), "the sixth role, the one someone holds, did not count");
+    }
+
+    #[test]
+    fn a_mention_never_reaches_someone_that_cannot_read_the_channel() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        new_role(&c, ROLE_A, 0);
+        give(&c, &b, ROLE_A);
+        // Only A (and the owner, who manages channels) sees "Log".
+        set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&a]), 1).unwrap();
+        // By name, by role and by everyone: B gets no row, no head, nothing in its snapshot.
+        for (n, text) in [(1, at(&b)), (2, at_role(ROLE_A)), (3, "<@everyone>".to_string()), (4, format!("{} {} <@everyone>", at(&b), at_role(ROLE_A)))] {
+            let p = mention(&mut c, &o, &log.id, n, &text);
+            assert!(p.mentioned.iter().all(|(u, _)| *u == a), "{text}: {:?}", p.mentioned);
+            assert_eq!(head_of(&c, &b, &log.id), (0, 0), "{text}");
+        }
+        assert_eq!(count(&c, "mentions"), 2, "the two times everyone was honoured, for A");
+        assert!(snapshot_heads(&c, &b).is_empty());
+        let rows: i64 = c.query_row("SELECT count(*) FROM mentions WHERE user_id = ?1", params![b], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+        // The sender is told nothing about it: what it asked for is honoured all the same.
+        assert_eq!(mention(&mut c, &o, &log.id, 5, &at_role(ROLE_A)).message.mentions.roles, vec![ROLE_A.to_string()]);
+        // Reading and "read up to" in the hidden channel: no such channel.
+        let unknown = "00000000-0000-4000-8000-000000000000";
+        for id in [log.id.as_str(), unknown] {
+            assert!(matches!(mentions_read(&mut c, &b, id, 99), Err(StoreError::NotFound)), "{id}");
+        }
+        // Seeing is not enough: who may not read gets none either. The chat
+        // of a voice channel belongs to who may enter it.
+        set_member_perms(&c, (perm::MEMBER_DEFAULT & !perm::JOIN) | perm::MENTION_ROLES);
+        let p = mention(&mut c, &o, &funk.id, 6, &format!("{} {} <@everyone>", at(&a), at(&b)));
+        assert!(p.mentioned.is_empty(), "{:?}", p.mentioned);
+        assert!(matches!(mentions_read(&mut c, &b, &funk.id, 99), Err(StoreError::Forbidden)));
+        // Without SEE_CHANNEL: nothing anywhere.
+        set_access(&mut c, &o, &ch(&log.id), &Access::Inherit, 7).unwrap();
+        set_member_perms(&c, perm::MEMBER_DEFAULT & !perm::SEE_CHANNEL);
+        let before = count(&c, "mentions");
+        let p = mention(&mut c, &o, &log.id, 7, &format!("{} {} {} <@everyone>", at(&a), at(&b), at_role(ROLE_A)));
+        assert!(p.mentioned.is_empty());
+        assert_eq!(count(&c, "mentions"), before);
+        assert!(snapshot_heads(&c, &a).is_empty(), "and what A had is not shown while it may not read");
+        set_member_perms(&c, perm::MEMBER_DEFAULT);
+        assert_eq!(snapshot_heads(&c, &a), vec![(log.id.clone(), 0, 2)]);
+    }
+
+    #[test]
+    fn unread_mentions_are_capped_read_and_gone_with_the_member() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        // A hundred are kept per member and channel; the next ones are not written.
+        for n in 1..=(MAX_UNREAD_MENTIONS as u32 + 3) {
+            let p = mention(&mut c, &a, &log.id, n, &at(&b));
+            assert_eq!(p.mentioned.len(), usize::from(n <= MAX_UNREAD_MENTIONS as u32), "{n}");
+        }
+        assert_eq!(head_of(&c, &b, &log.id), (MAX_UNREAD_MENTIONS as u32, 0));
+        // Another channel and another member have their own count.
+        assert_eq!(mention(&mut c, &a, &funk.id, 500, &at(&b)).mentioned.len(), 1);
+        assert_eq!(mention(&mut c, &a, &log.id, 501, &format!("{} {}", at(&b), at(&o))).mentioned, vec![(o.clone(), false)]);
+        // Read up to a sequence: those go, the later ones stay.
+        assert_eq!(mentions_read(&mut c, &b, &log.id, 40).unwrap(), MentionHead { channel_id: log.id.clone(), direct: 60, broad: 0 });
+        assert_eq!(mentions_read(&mut c, &b, &log.id, 40).unwrap().direct, 60, "again changes nothing");
+        assert_eq!(mentions_read(&mut c, &b, &log.id, 0).unwrap().direct, 60);
+        // There is room again.
+        assert_eq!(mention(&mut c, &a, &log.id, 502, &at(&b)).mentioned.len(), 1);
+        assert_eq!(mentions_read(&mut c, &b, &log.id, u64::MAX).unwrap(), MentionHead { channel_id: log.id.clone(), direct: 0, broad: 0 });
+        assert_eq!(head_of(&c, &b, &funk.id), (1, 0), "the other channel was not read");
+        assert_eq!(snapshot_heads(&c, &b), vec![(funk.id.clone(), 1, 0)]);
+        // Nobody reads for someone else.
+        assert_eq!(head_of(&c, &o, &log.id), (1, 0));
+        assert!(matches!(mentions_read(&mut c, "nobody", &log.id, 99), Err(StoreError::NotFound)));
+        // Who leaves, and who is removed, leaves no row behind.
+        mention(&mut c, &o, &log.id, 503, &format!("{} {}", at(&a), at(&b)));
+        leave(&mut c, &b, 600).unwrap();
+        let rows = |c: &Connection, user: &str| c.query_row("SELECT count(*) FROM mentions WHERE user_id = ?1", params![user], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((rows(&c, &b), rows(&c, &a)), (0, 1));
+        remove_member(&mut c, &o, &a, false, None, "", 601).unwrap();
+        assert_eq!(rows(&c, &a), 0);
+        assert!(matches!(mentions_read(&mut c, &b, &log.id, 99), Err(StoreError::Left)));
+        // The rows go with the channel.
+        delete_channel(&mut c, &log.id).unwrap();
+        delete_channel(&mut c, &funk.id).unwrap();
+        assert_eq!(count(&c, "mentions"), 0);
+    }
+
+    #[test]
+    fn an_edit_takes_mentions_away_and_never_adds_one() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, _funk) = access_world(&mut c);
+        let x = user(&mut c, "X").user_id;
+        new_role(&c, ROLE_A, 0);
+        give(&c, &b, ROLE_A);
+        give(&c, &x, ROLE_A);
+        let text = format!("{} {} {}", at(&b), at(&o), at_role(ROLE_A));
+        let m = mention(&mut c, &a, &log.id, 1, &text).message;
+        assert_eq!((head_of(&c, &b, &log.id), head_of(&c, &o, &log.id), head_of(&c, &x, &log.id)), ((1, 0), (1, 0), (0, 1)));
+        // Nothing about the mentions changed: nobody's count changes.
+        let e = edit_message_told(&mut c, &a, &log.id, &m.id, &format!("neu: {text}"), 2).unwrap();
+        assert!(e.unmentioned.is_empty());
+        assert_eq!(e.message.mentions.roles, vec![ROLE_A.to_string()]);
+        // B is no longer named but still reached through its role: one
+        // mention still, a broad one now. The owner's is gone.
+        let e = edit_message_told(&mut c, &a, &log.id, &m.id, &format!("nur noch {}", at_role(ROLE_A)), 3).unwrap();
+        let mut want = vec![b.clone(), o.clone()];
+        want.sort();
+        assert_eq!(e.unmentioned, want);
+        assert_eq!((head_of(&c, &b, &log.id), head_of(&c, &o, &log.id), head_of(&c, &x, &log.id)), ((0, 1), (0, 0), (0, 1)));
+        // An edit adds nothing: not a name, not a role, not everyone.
+        new_role(&c, ROLE_B, 0);
+        give(&c, &o, ROLE_B);
+        let e = edit_message_told(&mut c, &a, &log.id, &m.id, &format!("{} {} {} {} <@everyone>", at_role(ROLE_A), at(&b), at(&o), at_role(ROLE_B)), 4).unwrap();
+        assert!(e.unmentioned.is_empty());
+        assert_eq!(e.message.mentions, BroadMentions { everyone: false, roles: vec![ROLE_A.to_string()] }, "what the edit brought in is not honoured");
+        assert_eq!((head_of(&c, &b, &log.id), head_of(&c, &o, &log.id), head_of(&c, &x, &log.id)), ((0, 1), (0, 0), (0, 1)));
+        assert_eq!(the_message(&c, &o, &log.id, &m.id).mentions, e.message.mentions);
+        // The role token goes: its mentions go, and it does not come back with a later edit.
+        let e = edit_message_told(&mut c, &a, &log.id, &m.id, "ohne alles", 5).unwrap();
+        let mut want = vec![b.clone(), x.clone()];
+        want.sort();
+        assert_eq!(e.unmentioned, want);
+        assert!(e.message.mentions.is_empty());
+        assert_eq!(count(&c, "mentions"), 0);
+        let stored: Option<String> = c.query_row("SELECT mentions FROM messages WHERE id = ?1", params![m.id], |r| r.get(0)).unwrap();
+        assert_eq!(stored, None);
+        let e = edit_message_told(&mut c, &a, &log.id, &m.id, &text, 6).unwrap();
+        assert!(e.unmentioned.is_empty() && e.message.mentions.is_empty());
+        assert_eq!(count(&c, "mentions"), 0);
+        // A mention that was read is not counted again by an edit either.
+        let m2 = mention(&mut c, &a, &log.id, 2, &at(&b)).message;
+        mentions_read(&mut c, &b, &log.id, m2.seq).unwrap();
+        assert!(edit_message_told(&mut c, &a, &log.id, &m2.id, &format!("{} nochmal", at(&b)), 7).unwrap().unmentioned.is_empty());
+        assert_eq!(head_of(&c, &b, &log.id), (0, 0));
+    }
+
+    #[test]
+    fn a_deleted_message_mentions_nobody_any_more() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, _funk) = access_world(&mut c);
+        let m = mention(&mut c, &a, &log.id, 1, &format!("{} <@everyone>", at(&b))).message;
+        let keep = mention(&mut c, &a, &log.id, 2, &at(&b)).message;
+        assert_eq!((head_of(&c, &b, &log.id), head_of(&c, &o, &log.id)), ((2, 0), (0, 1)));
+        let d = delete_message_told(&mut c, &a, &log.id, &m.id, 3).unwrap();
+        let mut want = vec![b.clone(), o.clone()];
+        want.sort();
+        assert_eq!(d.unmentioned, want);
+        assert!(d.message.mentions.is_empty());
+        assert_eq!((head_of(&c, &b, &log.id), head_of(&c, &o, &log.id)), ((1, 0), (0, 0)));
+        // Nothing of it is left: not the rows, not what was honoured.
+        let rows: i64 = c.query_row("SELECT count(*) FROM mentions WHERE message_id = ?1", params![m.id], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+        let stored: Option<String> = c.query_row("SELECT mentions FROM messages WHERE id = ?1", params![m.id], |r| r.get(0)).unwrap();
+        assert_eq!(stored, None);
+        assert!(the_message(&c, &b, &log.id, &m.id).mentions.is_empty());
+        // The other message's mention stays until it is read.
+        assert_eq!(mentions_read(&mut c, &b, &log.id, keep.seq).unwrap().direct, 0);
+        // A moderator's deletion does the same.
+        let m3 = mention(&mut c, &a, &log.id, 3, &at(&b)).message;
+        assert_eq!(delete_message_told(&mut c, &o, &log.id, &m3.id, 4).unwrap().unmentioned, vec![b.clone()]);
+        assert_eq!(count(&c, "mentions"), 0);
+    }
+
+    #[test]
+    fn the_snapshot_shows_the_mentions_of_visible_channels_only() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        mention(&mut c, &o, &log.id, 1, &format!("{} {}", at(&a), at(&b)));
+        mention(&mut c, &o, &funk.id, 2, &format!("{} <@everyone>", at(&a)));
+        let mut both = vec![(log.id.clone(), 1, 0), (funk.id.clone(), 1, 0)];
+        both.sort();
+        assert_eq!(snapshot_heads(&c, &a), both);
+        let mut of_b = vec![(log.id.clone(), 1, 0), (funk.id.clone(), 0, 1)];
+        of_b.sort();
+        assert_eq!(snapshot_heads(&c, &b), of_b);
+        // "Log" is hidden from A: its mention there is not told ...
+        set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&b]), 3).unwrap();
+        assert_eq!(snapshot_heads(&c, &a), vec![(funk.id.clone(), 1, 0)]);
+        assert!(!serde_json::to_string(&snapshot(&c, &a, &|_| false).unwrap()).unwrap().contains(&log.id));
+        // ... and it comes back, as it was, when A sees the channel again.
+        set_access(&mut c, &o, &ch(&log.id), &Access::Inherit, 4).unwrap();
+        assert_eq!(snapshot_heads(&c, &a), both);
+        // Someone who is no member has none.
+        assert!(snapshot(&c, "nobody", &|_| false).unwrap().mentions.is_empty());
+    }
+
     fn claim_owner_for_test(c: &mut Connection, user_id: &str) {
         c.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, 'owner')", params![user_id]).unwrap();
     }
@@ -2612,14 +3455,14 @@ mod tests {
         let (a, b, log, _funk) = text_world(&mut c);
         let gif = GifRef { provider: "klipy".into(), id: "42".into(), title: "Hallo".into(), url: "https://static.klipy.com/ii/ab/cd/x.webp".into(), width: 320, height: 240 };
         // A GIF alone is a message.
-        let (m, _) = post_message_with(&mut c, &a.user_id, &log.id, &nonce(1), "", None, &[], Some(&gif), 1).unwrap();
+        let m = post_message_with(&mut c, &a.user_id, &log.id, &nonce(1), "", None, &[], Some(&gif), true, 1).unwrap().message;
         assert_eq!((m.text.as_deref(), m.gif.as_ref()), (Some(""), Some(&gif)));
         assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].gif.as_ref(), Some(&gif));
-        assert_eq!(post_message_with(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], None, 9).unwrap().0, m, "a repeated nonce");
+        assert_eq!(post_message_with(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], None, true, 9).unwrap().message, m, "a repeated nonce");
         // A reference that does not point at the provider is refused.
         for bad in ["https://evil.example/x.gif", "http://static.klipy.com/x.gif", "https://static.klipy.com/x.gif?u=1", "javascript:alert(1)"] {
             let g = GifRef { url: bad.into(), ..gif.clone() };
-            assert!(matches!(post_message_with(&mut c, &a.user_id, &log.id, &nonce(2), "", None, &[], Some(&g), 2), Err(StoreError::Invalid)), "{bad}");
+            assert!(matches!(post_message_with(&mut c, &a.user_id, &log.id, &nonce(2), "", None, &[], Some(&g), true, 2), Err(StoreError::Invalid)), "{bad}");
         }
         // One that is stored damaged (or by an older rule) is not passed on.
         c.execute("UPDATE messages SET gif = ?1 WHERE id = ?2", params![r#"{"provider":"klipy","id":"1","title":"","url":"https://evil.example/x.gif","width":1,"height":1}"#, m.id]).unwrap();
@@ -2627,7 +3470,7 @@ mod tests {
         c.execute("UPDATE messages SET gif = 'kein json' WHERE id = ?1", params![m.id]).unwrap();
         assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].gif, None);
         // Deleted: the reference is gone from the database.
-        let (m2, _) = post_message_with(&mut c, &a.user_id, &log.id, &nonce(3), "mit Text", None, &[], Some(&gif), 3).unwrap();
+        let m2 = post_message_with(&mut c, &a.user_id, &log.id, &nonce(3), "mit Text", None, &[], Some(&gif), true, 3).unwrap().message;
         assert_eq!(delete_message(&mut c, &a.user_id, &log.id, &m2.id, 4).unwrap().gif, None);
         let left: i64 = c.query_row("SELECT count(*) FROM messages WHERE id = ?1 AND gif IS NOT NULL", params![m2.id], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);

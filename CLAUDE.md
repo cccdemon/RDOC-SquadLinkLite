@@ -87,15 +87,16 @@ no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `main` (2026-12-25): init 145,
-singularity-protocol 68, subraum-singularity 379 + 4 (with `test-hooks`, as
-`test-all.sh` runs it), singularity-client 284 + 30 (sg-load),
+singularity-protocol 76, subraum-singularity 402 + 4 on macOS (with
+`test-hooks`, as `test-all.sh` runs it; three more tests exist on Linux only),
+singularity-client 287 + 30 (sg-load),
 src-tauri 130; companion-core 224 (after the webrtc 0.21 port) and protocol 18. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 400). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 401). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -381,9 +382,13 @@ selection and mic gain versus a webview-based client).
   `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (12
-  since the visibility of categories and channels was added on 2026-12-25,
-  schema 11; 11 was the mute by a moderator, address bans and the owner
+  `SINGULARITY_PROTOCOL_VERSION` (13
+  since reactions, mention counters with roles and everyone, and the
+  viewers of a restricted channel were added on 2026-12-25, schema 12:
+  server, client core and `sg-smoke` only, the app's UI for them is Tasks 6
+  to 10 of `plans/2026-12-26-singularity-protokoll-13.md` and until then
+  `applyDelta` skips the new events (`NOT_DRAWN_YET`); 12 was the
+  visibility of categories and channels, schema 11; 11 was the mute by a moderator, address bans and the owner
   transfer; 10 was roles with a rank, kick, ban, moving members
   and the settable server password; what the test
   server LXC 115 runs is in the newest rollout note of

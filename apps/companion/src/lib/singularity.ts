@@ -363,7 +363,7 @@ export type ClientEvent =
 
 /** Permission bitfield. Persisted on the server — never renumber.
  *  Note: Rust holds these in a u64; JS `|` works on 32-bit ints, so combining
- *  with `|` is only safe below bit 31 (today the highest bit is 16). */
+ *  with `|` is only safe below bit 31 (today the highest bit is 20). */
 export const PERM = {
   SEE_CHANNEL: 1,
   JOIN: 2,
@@ -385,6 +385,7 @@ export const PERM = {
   MANAGE_MESSAGES: 131072,
   MOVE_MEMBERS: 262144,
   VIEW_AUDIT: 524288,
+  MENTION_ROLES: 1048576,
 } as const;
 
 export const NAME_MAX = 64;
@@ -403,7 +404,13 @@ function upsert<T>(list: readonly T[], item: T, id: (x: T) => string): T[] {
 
 /** Same rules as Snapshot::apply in Rust, but pure. Non-event messages return
  *  the very same snapshot object. */
+/** Events of protocol 13 the view does not draw yet (plan
+ *  `2026-12-26-singularity-protokoll-13.md`, Task 7 gives them types and
+ *  state). Until then they must leave the snapshot as it is. */
+export const NOT_DRAWN_YET: readonly string[] = ["msg_reaction", "mentioned", "mentions_changed", "viewers_changed"];
+
 export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
+  if (NOT_DRAWN_YET.includes((msg as { t: string }).t)) return s;
   switch (msg.t) {
     case "server_renamed":
       return { ...s, server_name: msg.name };

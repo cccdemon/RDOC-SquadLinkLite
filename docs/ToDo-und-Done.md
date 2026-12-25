@@ -1,6 +1,6 @@
 # subraum: Erledigt und offen
 
-Stand: 2026-12-25, 20:30 UTC. Diese Seite ist der Überblick. Einzelheiten
+Stand: 2026-12-25, 21:00 UTC. Diese Seite ist der Überblick. Einzelheiten
 stehen in der Anforderungsliste
 ([`superpowers/plans/2026-12-25-anforderungen.md`](superpowers/plans/2026-12-25-anforderungen.md),
 Nummern A1 bis B21) und in den einzelnen Plänen unter `superpowers/plans/`.
@@ -79,7 +79,7 @@ Anforderungsliste, dann hierher.
 
 ## 3. In Arbeit
 
-- [~] **Protokoll 13, Serverseite** (Aufgaben 1 bis 5 des Plans): wird in einer eigenen Arbeitskopie gebaut; noch nichts auf `main`. Bit 20 gehört damit dem Recht „Rollen und alle erwähnen“; Bots, Bildschirm und Einstieg nehmen das jeweils nächste freie.
+- [~] **Protokoll 13:** Aufgaben 1 bis 5 (Protokoll, Schema 12, Reaktionen, Erwähnungen mit Zählern, „wer hat Zugang“, Client-Kern, `sg-smoke`) sind gebaut, geprüft und auf `main`. **Offen: Aufgaben 6 bis 13** (App-Hülle, Oberfläche, Systemmeldung und Ton, Test über alles, Ausrollen). Der Testserver LXC 115 läuft weiter mit Protokoll 12; eine App von `main` verbindet sich deshalb erst nach dem Ausrollen wieder mit ihm. Bit 20 gehört dem Recht „Rollen und alle erwähnen“.
 
 ## 4. Offen
 

@@ -390,7 +390,8 @@ pub fn for_everyone(msg: &ServerMsg) -> bool {
         | ServerMsg::VoiceState { .. }
         | ServerMsg::VoiceModeChanged { .. }
         | ServerMsg::MsgPosted { .. }
-        | ServerMsg::MsgChanged { .. } => false,
+        | ServerMsg::MsgChanged { .. }
+        | ServerMsg::MsgReaction { .. } => false,
         // To one member, or to the members of one voice session.
         ServerMsg::Challenge { .. }
         | ServerMsg::Welcome { .. }
@@ -416,6 +417,10 @@ pub fn for_everyone(msg: &ServerMsg) -> bool {
         | ServerMsg::VoiceSource { .. }
         | ServerMsg::WhisperBlock { .. }
         | ServerMsg::MsgSent { .. }
+        | ServerMsg::Mentioned { .. }
+        | ServerMsg::MentionsChanged { .. }
+        | ServerMsg::Viewers { .. }
+        | ServerMsg::ViewersChanged { .. }
         | ServerMsg::MsgFound { .. }
         | ServerMsg::FileTicket { .. }
         | ServerMsg::MsgPage { .. } => false,
