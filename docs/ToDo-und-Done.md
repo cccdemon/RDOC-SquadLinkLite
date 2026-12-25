@@ -1,9 +1,9 @@
 # subraum: Erledigt und offen
 
-Stand: 2026-12-25, 19:15 UTC. Diese Seite ist der Überblick. Einzelheiten
+Stand: 2026-12-25, 20:30 UTC. Diese Seite ist der Überblick. Einzelheiten
 stehen in der Anforderungsliste
 ([`superpowers/plans/2026-12-25-anforderungen.md`](superpowers/plans/2026-12-25-anforderungen.md),
-Nummern A1 bis B18) und in den einzelnen Plänen unter `superpowers/plans/`.
+Nummern A1 bis B21) und in den einzelnen Plänen unter `superpowers/plans/`.
 
 Zeichen: `[x]` erledigt, `[~]` in Arbeit oder nur zum Teil erledigt, `[ ]` offen.
 „Am Bildschirm ungesehen“ heißt: gebaut und automatisch getestet, aber noch
@@ -64,6 +64,7 @@ Anforderungsliste, dann hierher.
 - [x] Codex-Dokumente gegengeprüft; daraus der Fehler bei Dateiübertragungen behoben (`4d8f87e`)
 - [x] B12: Projektdoku, erste Fassung in `docs/projekt/` (Pflegeregeln von Torsten nicht bestätigt)
 - [x] B13, B14: Gestaltungs- und Flüsterfragen entschieden
+- [x] B21: Kosten der Mobil-Stores recherchiert (99 USD im Jahr bei Apple, 25 USD einmalig bei Google; `specs/2026-12-25-steam-signatur-stores-design.md`)
 
 ### Website und Aufräumen (2026-12-25)
 - [x] subraum.cc: Statustabelle, laufende Arbeiten, Docker-Anleitung für den Server, sechs neue Bildschirmfotos in zwei Gruppen
@@ -101,6 +102,7 @@ Anforderungsliste, dann hierher.
 - [ ] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): Plan liegt vor (12 Aufgaben), Festlegungen entschieden (Nachweis ein Jahr nach Austritt gelöscht), nichts gebaut
 - [ ] **A2 und B6 Bots:** Entwurf ist umgearbeitet, alle Punkte entschieden (volle Moderation als zweite Lieferung, Übergangszeit bei neuer Schnittstellen-Version). Nächster Schritt: Entwurf an die Entscheidungen angleichen, dann Plan
 - [ ] **B11, B15:** die weiteren Schritte nach Schritt 1
+- [ ] **B19 Steam** und **B20 Signieren der Pakete:** entschieden und geplant (`plans/2026-12-25-steam-signatur.md`), nichts gebaut. Teil A (Herkunftsnachweis mit Build-Bescheinigungen und cosign) kann sofort beginnen; Windows wartet auf das Zertifikat, Steam auf Konto, Impressum und den veröffentlichten Server-Modus
 - [ ] **B16 Personalisierbare Einladungslinks:** Entwurf fehlt
 - [ ] **Fehler im Discord melden** (Entwurf vom 2026-11-23): kein Plan, kein Code, steht nicht in der Anforderungsliste
 - [ ] **Singularity-Cloud** (Plan von Codex, 16 Punkte): nicht begonnen, nicht beauftragt
@@ -114,7 +116,8 @@ Anforderungsliste, dann hierher.
 ### 4.5 Entscheidungen, die bei Torsten liegen
 - [ ] Bildschirmübertragung: Pflicht-Codec, Webview ohne Decoder, C-Bibliothek im Paket (erst nach den Vorversuchen)
 - [ ] SUB-07 und SUB-02 aus der Sicherheitsprüfung
-- [ ] Build-Bescheinigungen (attestations) in den Workflows
+- [x] Build-Bescheinigungen (attestations) in den Workflows: ja, zusammen mit cosign (2026-12-25, B20)
+- [ ] Für B19 und B20 zu erledigen: OV-Zertifikat für Windows kaufen; Steamworks-Konto anlegen, 100 USD zahlen, App-ID nennen; Android-Signierschlüssel erzeugen und sichern (Plan `2026-12-25-steam-signatur.md`, Schritte B1, C1 bis C4, D1)
 - [ ] e2e-Skripte in der CI laufen lassen
 - [ ] KLIPY-Produktivzugang für die GIF-Suche
 - [ ] Pflegeregeln für `docs/projekt/` bestätigen
@@ -125,4 +128,4 @@ Anforderungsliste, dann hierher.
 - [ ] TURN ist nicht in Betrieb; der Schalter in der App bewirkt nichts
 - [ ] Impressum (einziger offener Punkt des Audits)
 - [ ] Messung zum Bündeln von Sprachpaketen (`Enhancements.md`), zurückgestellt
-- [ ] macOS-, Android- und Flatpak-Pakete sind unsigniert
+- [ ] macOS-, Android- und Flatpak-Pakete sind unsigniert (Plan in B20; macOS bei Apple erst mit dem iOS-Build)
