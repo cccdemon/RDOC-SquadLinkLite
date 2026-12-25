@@ -1475,8 +1475,20 @@ pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str
     if m.text.is_none() {
         return Err(StoreError::NotFound);
     }
-    if m.author != user && have & perm::MANAGE_MESSAGES == 0 {
-        return Err(StoreError::Forbidden);
+    if m.author != user {
+        // Someone else's message: the right, and a rank above the author's.
+        // An author that is no longer a member stands at rank 0.
+        if have & perm::MANAGE_MESSAGES == 0 {
+            return Err(StoreError::Forbidden);
+        }
+        let theirs = match rank_of_user(&tx, &m.author) {
+            Ok(r) => r,
+            Err(StoreError::Left | StoreError::NotFound) => 0,
+            Err(e) => return Err(e),
+        };
+        if rank_of_user(&tx, user)? <= theirs {
+            return Err(StoreError::Forbidden);
+        }
     }
     tx.execute("UPDATE messages SET text = NULL, gif = NULL, edited_at = ?1 WHERE origin = ?2 AND id = ?3", params![at, m.origin, m.id])?;
     tx.execute("UPDATE message_events SET text = NULL WHERE origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
@@ -2347,6 +2359,42 @@ mod tests {
         let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "weg damit", None, &[], 1).unwrap();
         assert!(matches!(edit_message(&mut c, &b.user_id, &log.id, &m.id, "x", 2), Err(StoreError::Forbidden)), "editing stays the author's");
         assert_eq!(delete_message(&mut c, &b.user_id, &log.id, &m.id, 3).unwrap().text, None);
+    }
+
+    #[test]
+    fn deleting_anothers_message_needs_a_higher_rank() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let (owner, admin, mod1, mod2) = (user(&mut c, "O"), user(&mut c, "Ad"), user(&mut c, "M1"), user(&mut c, "M2"));
+        claim_owner_for_test(&mut c, &owner.user_id);
+        give(&c, &admin.user_id, "admin");
+        give(&c, &mod1.user_id, "moderator");
+        give(&c, &mod2.user_id, "moderator");
+        let mut n = 0;
+        let mut post = |c: &mut Connection, who: &str| {
+            n += 1;
+            post_message(c, who, &log.id, &nonce(n), "x", None, &[], n as i64).unwrap().0
+        };
+        // A moderator: not the owner's, not an admin's, not its equal's.
+        for author in [&owner.user_id, &admin.user_id, &mod2.user_id] {
+            let m = post(&mut c, author);
+            assert!(matches!(delete_message(&mut c, &mod1.user_id, &log.id, &m.id, 50), Err(StoreError::Forbidden)));
+            assert!(history(&c, &a.user_id, &log.id, None, 50).unwrap().0.iter().any(|x| x.id == m.id && x.text.is_some()));
+        }
+        // A member's, and its own.
+        let m = post(&mut c, &a.user_id);
+        assert_eq!(delete_message(&mut c, &mod1.user_id, &log.id, &m.id, 51).unwrap().text, None);
+        let m = post(&mut c, &mod1.user_id);
+        assert_eq!(delete_message(&mut c, &mod1.user_id, &log.id, &m.id, 52).unwrap().text, None);
+        // An admin a moderator's, the owner an admin's.
+        let m = post(&mut c, &mod2.user_id);
+        assert_eq!(delete_message(&mut c, &admin.user_id, &log.id, &m.id, 53).unwrap().text, None);
+        let m = post(&mut c, &admin.user_id);
+        assert_eq!(delete_message(&mut c, &owner.user_id, &log.id, &m.id, 54).unwrap().text, None);
+        // Who left stands at rank 0, whatever it was before.
+        let m = post(&mut c, &b.user_id);
+        leave(&mut c, &b.user_id, 55).unwrap();
+        assert_eq!(delete_message(&mut c, &mod1.user_id, &log.id, &m.id, 56).unwrap().text, None);
     }
 
     fn claim_owner_for_test(c: &mut Connection, user_id: &str) {

@@ -37,6 +37,14 @@ export interface MemberActions {
   transferOwner: boolean;
 }
 
+/** Whether I may delete a message of `author`: my own always; another
+ *  member's with the right and a rank above the author's. An author that
+ *  is no longer a member stands at rank 0, as on the server. */
+export function mayDeleteMessage(s: Snapshot, me: string, author: string): boolean {
+  if (me === author) return true;
+  return (permsOf(s, me) & PERM.MANAGE_MESSAGES) !== 0 && rankOf(s, me) > rankOf(s, author);
+}
+
 /** What I may do to `target`: nothing to myself and nothing to anyone of my
  *  rank or above. */
 export function memberActions(s: Snapshot, me: string, target: string): MemberActions {

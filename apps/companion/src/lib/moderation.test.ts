@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PERM, applyDelta, type Member, type Role, type Snapshot } from "./singularity";
-import { banAddressText, passwordProblem } from "./moderation";
+import { banAddressText, mayDeleteMessage, passwordProblem } from "./moderation";
 import { PERM_LIST, assignableRoles, auditText, cleanReason, editableRoles, mayShapeRole, memberActions, moveTargets, rankOf, rolesToSet, topRole } from "./moderation";
 
 const ALL = 2 ** 20 - 1;
@@ -46,6 +46,19 @@ describe("moderation", () => {
     expect(rankOf(s, "m1")).toBe(500);
     expect(rankOf(s, "u")).toBe(0);
     expect(rankOf(s, "nobody")).toBe(0);
+  });
+
+  it("deletes messages of lower ranks only", () => {
+    const s = snap();
+    expect(mayDeleteMessage(s, "u", "u")).toBe(true);
+    expect(mayDeleteMessage(s, "u", "rl")).toBe(false);
+    expect(mayDeleteMessage(s, "m1", "u")).toBe(true);
+    expect(mayDeleteMessage(s, "m1", "gone")).toBe(true);
+    expect(mayDeleteMessage(s, "m1", "m2")).toBe(false);
+    expect(mayDeleteMessage(s, "m1", "a")).toBe(false);
+    expect(mayDeleteMessage(s, "m1", "o")).toBe(false);
+    expect(mayDeleteMessage(s, "a", "m1")).toBe(true);
+    expect(mayDeleteMessage(s, "o", "a")).toBe(true);
   });
 
   it("offers nothing against oneself, equals and superiors", () => {

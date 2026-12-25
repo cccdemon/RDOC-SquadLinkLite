@@ -35,10 +35,10 @@ Spec: `docs/superpowers/specs/2026-12-25-singularity-symbole-erwaehnungen-design
 
 ## Task 4: rank rule on deleting another member's message (B8)
 
-- [ ] `store::delete_message`: someone else's message needs `MANAGE_MESSAGES` **and** a rank strictly above the author's. An author who is no longer a member counts as rank 0. Own messages as before. `Forbidden` otherwise.
-- [ ] Store tests: moderator cannot delete an owner's, an admin's or another moderator's message; can delete a member's and a departed member's; owner can delete anyone's; own message always.
-- [ ] One test over a real connection in `ws.rs` (answer `forbidden`, message still there for everyone).
-- [ ] UI: `mayDeleteMessage(snapshot, me, author)` in `src/lib/moderation.ts` (+ test); `TextView.tsx` offers "Löschen" by it instead of by the bare right.
+- [x] `store::delete_message`: someone else's message needs `MANAGE_MESSAGES` **and** a rank strictly above the author's. An author who is no longer a member counts as rank 0. Own messages as before. `Forbidden` otherwise.
+- [x] Store tests: moderator cannot delete an owner's, an admin's or another moderator's message; can delete a member's and a departed member's; owner can delete anyone's; own message always.
+- [x] One test over a real connection in `ws.rs` (answer `forbidden`, message still there for everyone).
+- [x] UI: `mayDeleteMessage(snapshot, me, author)` in `src/lib/moderation.ts` (+ test); `TextView.tsx` offers "Löschen" by it instead of by the bare right.
 
 ## Task 5: docs, checks, rollout
 

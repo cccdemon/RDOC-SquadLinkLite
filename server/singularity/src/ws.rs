@@ -5431,6 +5431,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_moderator_does_not_delete_the_owners_message() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let a_id = w.m[0].1.clone();
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: a_id, roles: vec![ROLE_MODERATOR.into()] }).await));
+        let top = say(&mut w.o, &log, 1, "vom Besitzer").await;
+        let low = say(&mut w.m[1].0, &log, 2, "vom Mitglied").await;
+        let del = |id: &str| ClientMsg::MsgDelete { channel_id: log.clone(), id: id.into() };
+        assert_eq!(code(&ask(&mut w.m[0].0, del(&top.id)).await), ERR_FORBIDDEN);
+        assert!(is_ok(&ask(&mut w.m[0].0, del(&low.id)).await));
+        let (msgs, _) = page(&mut w.m[1].0, &log, None, 10).await;
+        assert_eq!(msgs.iter().map(|m| m.text.as_deref()).collect::<Vec<_>>(), vec![Some("vom Besitzer"), None]);
+    }
+
+    #[tokio::test]
     async fn bad_text_commands_are_refused() {
         let (run, _d) = spawn(None).await;
         let mut w = world(&run, &["A"]).await;

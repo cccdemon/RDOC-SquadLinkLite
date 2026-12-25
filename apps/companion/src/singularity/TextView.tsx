@@ -22,6 +22,7 @@ import {
   type GifRef,
 } from "../lib/gifs";
 import { parseMarkdown, type Block, type Inline } from "../lib/markdown";
+import { mayDeleteMessage } from "../lib/moderation";
 import {
   MESSAGE_FILES_MAX,
   TAKE_NAME_HEADER,
@@ -548,7 +549,6 @@ export function TextView(props: {
   const voice = channel.kind === "voice";
   const need = PERM.SEE_CHANNEL | PERM.WRITE | (voice ? PERM.JOIN : 0);
   const canWrite = (props.perms & need) === need;
-  const canManage = (props.perms & PERM.MANAGE_MESSAGES) !== 0;
   const canAttach = (props.perms & PERM.ATTACH) !== 0;
   const nameOf = (userId: string) => props.snapshot.members.find((m) => m.user_id === userId)?.name ?? null;
   const now = Date.now();
@@ -768,7 +768,7 @@ export function TextView(props: {
                         Bearbeiten
                       </button>
                     )}
-                    {(mine || canManage) &&
+                    {mayDeleteMessage(props.snapshot, props.me, m.author) &&
                       (deleteAsk === m.id ? (
                         <>
                           <button type="button" className="sg-link" onClick={() => remove(m.id)}>
