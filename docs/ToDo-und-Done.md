@@ -95,7 +95,7 @@ Nichts. Die am 2026-12-25 verteilten Arbeiten sind geprüft und auf `main`.
 - [ ] Nach den Bibliothekswechseln auf LXC 115: Login, Text, Datei, Funk einmal von Hand
 
 ### 4.3 Geplant oder entschieden, noch nicht gebaut
-- [ ] **Protokoll 13:** B3 Stufe 2 (Benachrichtigung bei Erwähnung, Rollen, alle), Reaktionen (B15), Mitgliederspalte. Plan liegt vor (`superpowers/plans/2026-12-26-singularity-protokoll-13.md`, 13 Aufgaben, nichts gebaut); acht Entscheidungen von Torsten stehen am Anfang des Plans und sind vor dem Bau zu treffen.
+- [ ] **Protokoll 13:** B3 Stufe 2 (Erwähnungen mit Hinweis in der App, Systemmeldung und Ton; Rollen und @alle), Reaktionen, Mitgliederspalte. Plan liegt vor (`superpowers/plans/2026-12-26-singularity-protokoll-13.md`, 13 Aufgaben), **alle acht Fragen am 2026-12-25 entschieden**, nichts gebaut. Das ist der nächste Bauschritt.
 - [ ] **B4 Forum** (Teil 5): Entwurf ist umgearbeitet; sechs offene Punkte entscheiden, dann Plan. Beginnt bei Protokoll 14.
 - [ ] **B5 Bildschirmübertragung** (Teil 8): Entwurf ist umgearbeitet; sechs offene Punkte entscheiden, dann vier Vorversuche (Codec, Webview), dann Plan
 - [ ] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): Plan liegt vor (12 Aufgaben), nichts gebaut; fünf Festlegungen des Plans brauchen dein Ja
@@ -112,7 +112,7 @@ Nichts. Die am 2026-12-25 verteilten Arbeiten sind geprüft und auf `main`.
 - [ ] B18: React 19, TypeScript 7, Vite 8
 
 ### 4.5 Entscheidungen, die bei Torsten liegen
-- [ ] Die offenen Punkte aus Protokoll 13 (8), Forum (6), Bildschirmübertragung (6), Bots (7) und Community-Einstieg (5); jeweils im Dokument unter „Offene Punkte“ oder „Open decisions“
+- [ ] Die offenen Punkte aus Forum (6), Bildschirmübertragung (6), Bots (7) und Community-Einstieg (5); jeweils im Dokument unter „Offene Punkte“ oder „Open decisions“
 - [ ] Das Recht mit Bit 20 ist viermal versprochen (Erwähnungen, Bots, Bildschirm, Einstieg): wer zuerst gebaut wird, bekommt es; die anderen Dokumente müssen dann nachziehen
 - [ ] SUB-07 und SUB-02 aus der Sicherheitsprüfung
 - [ ] Build-Bescheinigungen (attestations) in den Workflows

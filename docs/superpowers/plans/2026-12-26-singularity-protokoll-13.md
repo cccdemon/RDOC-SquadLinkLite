@@ -10,7 +10,22 @@ Register entries B3, B11, B13, B15 in `2026-12-25-anforderungen.md`. The three i
 
 **State of this plan:** written 2026-12-25, nothing built. Eight questions are open (next section); Tasks 3, 4, 9, 10 and 11 contain steps that depend on them and are marked with the decision's number.
 
-## Open decisions for Torsten
+## Decided by Torsten (2026-12-25, by dialog)
+
+All eight questions below are answered; build the branch named here wherever a task says "D<n> = (x)". The question texts stay for reference.
+
+| | Decision | Consequence for the plan |
+| --- | --- | --- |
+| D1 | **(d) all three**: mark in the app, OS notification, sound | against the recommendation. `tauri-plugin-notification` is a new dependency (a download; behind `cfg(desktop)`; check the unsigned macOS build and the MSIX), and a cue path in Rust that plays without a voice session has to be built (Task 6 and Task 9 grow by both). |
+| D2 | **(b)** the notification also shows the first 140 characters | against the recommendation. Message text leaves the app window (lock screen, streams): only through `plainMentions`, as plain text, never as markup; the switch "Benachrichtigung bei Erwähnung" turns it off. |
+| D3 | **(c)** "stumm" switches off notification, mark and the highlight of the message | against the recommendation. |
+| D4 | **(a)** the roles-and-all switch is one per server | as recommended. |
+| D5 | **(c)** every member holds "Rollen und alle erwähnen" until an admin takes it away | against the recommendation. `MEMBER_DEFAULT` and the migration give it to `member` too. The guard against mass mentions is then the rate limit of Task 3 (at most 3 broad mentions at once, 6 a minute per sender) and the per-server mute of D4: do not weaken either. |
+| D6 | **(a)** "@alle" reaches everyone who may read the channel | as recommended; no `<@here>`. |
+| D7 | **(a)** moderators remove reactions per emoji, rank rule, audit line | as recommended. |
+| D8 | **(a)** offline members in a group of their own at the end | as recommended. |
+
+## The questions as they were asked
 
 The specs do not answer these, and the plan must not answer them silently. Each has a recommendation; they are meant to be asked as a dialog in two blocks of four.
 
