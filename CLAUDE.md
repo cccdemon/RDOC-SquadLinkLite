@@ -90,13 +90,13 @@ it is out of the workspace). Counts on
 singularity-protocol 76, subraum-singularity 402 + 4 on macOS (with
 `test-hooks`, as `test-all.sh` runs it; three more tests exist on Linux only),
 singularity-client 287 + 30 (sg-load),
-src-tauri 130; companion-core 224 (after the webrtc 0.21 port) and protocol 18. Where a function's env/IO access got in
+src-tauri 133; companion-core 227 (after the webrtc 0.21 port) and protocol 18. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 401). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 454). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -341,8 +341,8 @@ selection and mic gain versus a webview-based client).
     two-`RTCPeerConnection` DataChannel echo proves send/receive, a public STUN
     reflexive candidate proves outbound UDP works, plus a signaling reachability
     probe.
-- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~86 `#[tauri::command]`
-  handlers (43 in `lib.rs`, 43 `sg_*` in `singularity.rs`) that validate input at the IPC boundary and drive the engine. Windows-only
+- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~89 `#[tauri::command]`
+  handlers (44 in `lib.rs`, 45 `sg_*` in `singularity.rs`) that validate input at the IPC boundary and drive the engine. Windows-only
   extras live here behind `#[cfg(windows)]` — Raw Input PTT (a `WH_KEYBOARD_LL` hook
   does *not* keep firing under a fullscreen/elevated game) and WASAPI per-session
   audio ducking. `main.rs` is a stub that calls `lib.rs::run()`; `run()` carries
@@ -392,10 +392,9 @@ selection and mic gain versus a webview-based client).
   client and `sg-load` share one implementation. It has its **own**
   `SINGULARITY_PROTOCOL_VERSION` (13
   since reactions, mention counters with roles and everyone, and the
-  viewers of a restricted channel were added on 2026-12-25, schema 12:
-  server, client core and `sg-smoke` only, the app's UI for them is Tasks 6
-  to 10 of `plans/2026-12-26-singularity-protokoll-13.md` and until then
-  `applyDelta` skips the new events (`NOT_DRAWN_YET`); 12 was the
+  viewers of a restricted channel were added on 2026-12-25, schema 12
+  (`plans/2026-12-26-singularity-protokoll-13.md`; built up to the UI, the
+  UI unseen on a screen); 12 was the
   visibility of categories and channels, schema 11; 11 was the mute by a moderator, address bans and the owner
   transfer; 10 was roles with a rank, kick, ban, moving members
   and the settable server password; what the test
@@ -541,8 +540,18 @@ filter without repeating that measurement.
   system browser. A mention is a token naming an id (`<@user-id>`,
   `<#channel-id>`, `src/lib/mentions.ts`) and one more node of that tree:
   the name shown comes from the reader's own snapshot, never from the
-  message, and a name typed by hand is plain text (stage 1, UI only; the
-  server does not read the token yet, and its shape must not change).
+  message, and a name typed by hand is plain text. Since protocol 13 the
+  server reads the tokens (`mentions_in`): `<@user-id>`, `<@&role-id>` and
+  `<@everyone>` make unread-mention rows for who may read the channel and
+  nobody else; the shapes must not change. Role and everyone mentions need
+  `MENTION_ROLES`, which every member holds (owner decision), so the guard
+  is the limit per member in `ws.rs` (`BroadLimit`: 3 in 10 s, 6 in 60 s;
+  the message is stored, the mention not honoured): do not weaken it. An
+  edit never adds a mention. The OS notification for a mention is built
+  only by `notifyText` (`src/lib/notify.ts`, plain text, 140 characters);
+  the mention sound comes from Rust (`mention_cue`, `audio.rs::play_cue`
+  opens the output device alone when no session runs), never from the
+  webview.
   The same holds for coloured code: `src/lib/highlight.ts` turns the
   highlighter's tree (lowlight, a fixed set of grammars) into its own
   node type and the view draws React elements; never add

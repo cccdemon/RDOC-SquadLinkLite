@@ -6,6 +6,13 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
+- **Singularity-Protokoll 13 (Reaktionen, Erwähnungen mit Zähler,
+  Mitgliederspalte): Server und Client gemeinsam aktualisieren.** Ein Server
+  oder Client mit einem älteren Protokoll wird beim Verbinden abgewiesen. Die
+  Datenbank geht beim ersten Start auf Schema 12, wieder nur in eine
+  Richtung: vorher das Daten-Volume sichern. Das neue Recht „Rollen und alle
+  erwähnen“ bekommt jede eingebaute Rolle, auch „Mitglied“; wer das nicht
+  will, nimmt es der Rolle nach dem Update.
 - **Singularity-Protokoll 12 (Sichtbarkeit von Kategorien und Kanälen):
   Server und Client gemeinsam aktualisieren.** Ein Server oder Client mit
   einem älteren Protokoll wird beim Verbinden abgewiesen. Die Datenbank geht
@@ -36,6 +43,39 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Server-Modus: Reaktionen.** Unter einer Nachricht stehen die Emoji, mit
+  denen reagiert wurde, mit Anzahl; ein Klick setzt oder nimmt die eigene
+  Reaktion. Wer reagiert hat, sehen alle Leser des Kanals. Höchstens 20
+  verschiedene Emoji und 500 Reaktionen je Nachricht. Wer Nachrichten
+  verwalten darf, entfernt die Reaktionen von Mitgliedern mit niedrigerem
+  Rang, je Emoji und mit Eintrag im Moderationsprotokoll. Mit der Nachricht
+  werden auch ihre Reaktionen gelöscht.
+- **Server-Modus: Erwähnungen, Stufe 2.** Eine Erwähnung zählt jetzt: am
+  Kanal und am Server-Tab steht „@ n“, das Fenster meldet sich, dazu kommen
+  eine Benachrichtigung des Betriebssystems (wer, wo und die ersten 140
+  Zeichen) und ein kurzer Ton. Neu sind Erwähnungen einer Rolle und von
+  allen; sie erreichen nur, wer den Kanal lesen darf.
+  - Abschalten: „Benachrichtigung bei Erwähnung“ und „Ton bei Erwähnung“
+    je Gerät; je Server „Erwähnungen dieses Servers stumm“ und „Erwähnungen
+    von Rollen und allen stumm“. Stumm heißt: kein Hinweis, keine Marke und
+    keine Hervorhebung der Nachricht.
+  - Die Benachrichtigung zeigt Text außerhalb der App, auch auf einem
+    Sperrbildschirm oder in einem Stream. Wer das nicht will, schaltet sie
+    ab.
+  - Schutz vor Massen-Erwähnungen: Je Mitglied gelten höchstens drei
+    Erwähnungen von Rollen oder allen in zehn Sekunden und sechs in einer
+    Minute; was darüber liegt, wird als Nachricht gespeichert, erreicht aber
+    niemanden als Erwähnung. Eine nachträglich bearbeitete Nachricht erwähnt
+    niemanden neu.
+  - In einem Kanal, den ein Mitglied nicht sieht, zählt für es nichts, auch
+    nicht nachträglich, wenn es später Zugang bekommt.
+- **Server-Modus: Mitgliederspalte.** Rechts neben einem offenen Kanal
+  steht, wer Zugang zu ihm hat, nach Rolle gruppiert, Abwesende in einer
+  eigenen Gruppe am Ende. Bei einem eingeschränkten Kanal erfährt das nur,
+  wer ihn selbst sieht. In schmalen Fenstern öffnet der Knopf „Mitglieder“
+  die Spalte über dem Text.
+- Alle drei sind gebaut und automatisch getestet, aber noch von keinem
+  Menschen am Bildschirm gesehen; der Ton wurde noch nie gehört.
 - **Server-Modus: Formatierungsleiste, Emoji und mehr Markdown im Chat.**
   - Über dem Eingabefeld steht eine Leiste: Fett, Kursiv, Durchgestrichen,
     Code, Zitat, Liste, Link, Spoiler und Emoji. Sie setzt die
@@ -66,9 +106,6 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   - Vorgeschlagen werden nur Kanäle, die du siehst. Ein Kanal, den der Leser
     nicht sieht, erscheint bei ihm als „#unbekannter-kanal“: Der Name kommt
     aus der eigenen Kanalliste, nie aus der Nachricht.
-  - Noch nicht dabei: ein Zähler für ungelesene Erwähnungen, eine
-    Benachrichtigung und das Erwähnen von Rollen oder allen. Ein älterer
-    Client zeigt eine Erwähnung als Zeichenfolge in spitzen Klammern.
 - **Server-Modus: Kanalsymbole.** Textkanäle tragen eine Raute, Funkkanäle
   einen Lautsprecher, Foren eine Themenliste; die bisherigen Wortschilder
   FUNK, TEXT und FORUM sind nur noch Tooltip und Beschriftung für

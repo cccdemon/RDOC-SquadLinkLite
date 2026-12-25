@@ -6,6 +6,15 @@ Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
 mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
 Teil 4) ist für den Betreiber lesbar.
 
+**Update (Reaktionen, Erwähnungen mit Zähler, Mitgliederspalte):** Protokoll
+13, Schema 12. Die Umstellung legt Tabellen für Reaktionen und ungelesene
+Erwähnungen an und gibt jeder eingebauten Rolle, auch „Mitglied“, das neue
+Recht „Rollen und alle erwähnen“. Vorher das Daten-Volume sichern, ein
+Zurück gibt es nur mit der Sicherung. Server und Clients müssen zusammen
+aktualisiert werden. Der Server merkt sich je Mitglied und Kanal, welche
+Erwähnungen ungelesen sind; wie Text und Dateien kann das der Betreiber
+lesen.
+
 **Update (Sichtbarkeit von Kategorien und Kanälen):** Protokoll 12, Schema
 11. Die Umstellung ergänzt die Freigabe an Kategorien und Kanälen und
 entfernt eine nie benutzte Tabelle; alles, was es schon gibt, bleibt für
