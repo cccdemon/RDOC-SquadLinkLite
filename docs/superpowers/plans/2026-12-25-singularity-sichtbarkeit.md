@@ -107,3 +107,10 @@ Not done: `e2e/test-all.sh`, `e2e/singularity.sh` and `e2e/whisper.sh` were not 
 ## Rollout
 
 Not part of the build. After review: back up the volume on LXC 115, build the image, switch (schema 11 is one-way), note it here.
+
+## Review and rollout (coordinator)
+
+- Review 2026-12-25: the agent's report and its list of every place a channel reaches a member were read; `view.rs` and the rule `sees` were read in full; the rest by diff overview. The branch was merged by cherry-pick (one conflict, in the register) and **every check was rerun on the merged state**: protocol 68, server 373 + 4, client 283 + 30, src-tauri 130, vitest 358, clippy clean in both roots, `e2e/text.sh` PASS (24 checks, with the private channel), `e2e/whisper.sh` PASS over UDP and the fallback (run because `voice_targets.rs` changed). Not run: `e2e/test-all.sh`, `e2e/singularity.sh`.
+- Decided by the user on 2026-12-25 after the build: whispering to a person in a channel the sender does not see stays possible (register B14); admins see every private channel.
+
+> **Rolled out 2026-12-25, 09:55 UTC** (standing permission for LXC 115): `subraum-singularity:vis-389c59c` (also `latest`), protocol 12 / schema 11. Volume saved before the switch to `/root/backups/singularity-data-20261225-095534.tgz`; the previous image is tagged `before-vis-20261225-095534` (= `mod2-d1c30a0`). Checked: same server id, `healthz` 200, a headless member (plain member, no channel restricted yet) logged in with protocol 12 and sees 3 categories and 12 channels as before. Not checked there: restricting anything, the dialog, voice after the switch. Matching app: `test-build/0.5.0-vis-389c59c`.

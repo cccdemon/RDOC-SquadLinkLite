@@ -1,5 +1,7 @@
 # Stand: Singularity (Server-Modus von subraum)
 
+> **Nachtrag 2026-12-25, 09:55 UTC:** Nach dem Schreiben dieses Berichts wurde die Sichtbarkeit von Kategorien und Kanälen (B1) zusammengeführt, auf dem zusammengeführten Stand neu geprüft (Server 373 + 4, Protokoll 68, Client 283 + 30, Tauri-Schicht 130, Frontend 358, `e2e/text.sh` 24 Prüfungen, `e2e/whisper.sh` bestanden) und auf LXC 115 ausgerollt: Protokoll 12, Schema 11. Wo der Bericht unten „nicht ausgerollt“ und „Protokoll 11“ für den Testserver sagt, gilt das nicht mehr. Passende App: `test-build/0.5.0-vis-389c59c`. Gesehen hat die neue Oberfläche weiterhin niemand.
+
 Stand: 2026-12-25, Commit `389c59c` (01:26 Uhr) auf dem Branch
 `feat/singularity-fluestern`. Der Verlauf dahin steht in
 [`Taetigkeiten.md`](Taetigkeiten.md).
