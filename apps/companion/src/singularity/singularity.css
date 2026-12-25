@@ -119,14 +119,17 @@
 }
 .sg-catblock:first-child .sg-cat { margin-top: 0; }
 .sg-catname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A row is 228 px wide and a voice row carries icon, E2E mark, name, lock,
+   count, "Chat" and "⋯". Everything but the name has a fixed width, so the
+   gaps here are what the name gets: keep them tight. */
 .sg-ch {
-  position: relative; display: flex; align-items: center; gap: 4px;
-  border: 1px solid var(--line); border-radius: 6px; padding: 0 4px 0 0;
+  position: relative; display: flex; align-items: center; gap: 4px 2px;
+  border: 1px solid var(--line); border-radius: 6px; padding: 0 2px 0 0;
 }
 .sg-ch:hover { border-color: var(--steel); }
 .sg-ch.sel { border-color: var(--patina); background: var(--fill); }
 .sg-chbtn {
-  flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px;
   background: none; border: none; color: var(--txt); padding: 6px 0 6px 9px;
   font-family: var(--sans); font-size: 13px; text-align: left; cursor: pointer;
 }
@@ -153,6 +156,7 @@
   color: var(--dim); cursor: pointer; font-size: 12px; line-height: 1; padding: 3px 6px; font-family: var(--sans);
 }
 .sg-ibtn:hover { border-color: var(--line); color: var(--txt); }
+.sg-ch > .sg-ibtn { padding: 3px 4px; }
 .sg-gear { font-size: 14px; }
 
 .sg-right { flex: 1; min-width: 0; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
@@ -387,7 +391,7 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-tcomposerow .btn.sm { margin-top: 0; }
 .sg-dim.bad { color: var(--err); }
 .sg-kind.sg-new { color: var(--copper); border-color: var(--copper); }
-.sg-ibtn.sg-chatbtn { font-size: 11px; padding: 0 5px; }
+.sg-ibtn.sg-chatbtn { font-size: 11px; padding: 0 4px; }
 .sg-ibtn.sg-chatbtn.on { border-color: var(--line); color: var(--txt); }
 /* Replies: the answered message as one quoted line above the answer. */
 .sg-reply { display: flex; align-items: baseline; gap: 6px; background: none; border: 0; border-left: 2px solid var(--steel); padding: 0 0 0 6px; font: inherit; font-size: 12px; color: var(--dim); text-align: left; cursor: pointer; min-width: 0; }
@@ -440,6 +444,7 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 /* Visibility: the lock on what not every member sees, and its dialog. */
 .sg-lock { display: inline-flex; align-items: center; margin-left: 5px; color: var(--copper); flex: none; }
 .sg-cat .sg-lock { margin: 0 6px 0 4px; }
+.sg-chbtn .sg-lock { margin-left: 0; }
 .sg-acc-modes { flex-wrap: wrap; margin-bottom: 6px; }
 .sg-acc-list { list-style: none; margin: 4px 0; padding: 0; max-height: 120px; overflow-y: auto; }
 .sg-acc-list li, .sg-acc-row { display: flex; align-items: baseline; gap: 8px; font-size: 13px; padding: 1px 0; }

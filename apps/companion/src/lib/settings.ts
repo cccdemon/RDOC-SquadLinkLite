@@ -18,6 +18,24 @@ export function uiScaleFromStored(raw: string | null | undefined): number {
   return UI_SCALES.includes(v as UiScale) ? v : UI_SCALE_DEFAULT;
 }
 
+// Ducking: how much quieter other apps get while voice is active, in percent
+// (0 = unchanged, 100 = silent). The default matches DUCK_PERCENT in
+// src-tauri/src/lib.rs.
+export const DUCK_AMOUNT_DEFAULT = 75;
+
+/** The ducking amount to use for a stored raw value. A key that was never
+ *  written (null), an empty or blank string, garbage and anything outside
+ *  0..100 give the default; a stored "0" is a choice and stays 0.
+ *  `Number(null)` and `Number("")` are both 0, so the raw value is checked
+ *  before it is converted. The result is a whole number: the Rust command
+ *  takes a u32. */
+export function duckAmountFromStored(raw: string | null | undefined): number {
+  if (raw == null || raw.trim() === "") return DUCK_AMOUNT_DEFAULT;
+  const v = Number(raw);
+  if (!Number.isFinite(v) || v < 0 || v > 100) return DUCK_AMOUNT_DEFAULT;
+  return Math.round(v);
+}
+
 /** Capture-path DSP (must match companion_core::audio::DspConfig field names). */
 export type DspConfig = {
   gate: boolean;

@@ -359,6 +359,19 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 - **Ein zweiter Verbindungsaufbau zum Mesh wartet**, bis der erste fertig
   ist, statt gleichzeitig ein zweites Mal Mikrofon und Lautsprecher zu öffnen.
 
+### Behoben
+- **„Um wie viel leiser“ steht bei einer frischen Installation auf 75 %.**
+  Bisher zeigte der Regler 0 %, solange ihn noch niemand bewegt hatte: Andere
+  Apps wurden dann gar nicht leiser, obwohl die Absenkung eingeschaltet war.
+  Wer 0 % selbst eingestellt hat, behält 0 %.
+- **Fußzeile zur Verschlüsselung:** Vor „· Schlüssel-Generation“ fehlte das
+  Leerzeichen („by session· Schlüssel-Generation“).
+- **Server-Modus: Mehr Platz für den Kanalnamen im Kanalbaum.** In einem
+  Funkkanal mit E2E-Marke und Schloss blieb für den Namen so wenig Breite,
+  dass er ab etwa 12 Zeichen abgeschnitten wurde. Die Abstände in der Zeile
+  sind enger, der Name bekommt rund ein Drittel mehr Platz. Wird er trotzdem
+  gekürzt, zeigt der Tooltip den vollen Namen.
+
 ### Sicherheit
 - **Angeheftetes Zertifikat (`CERT_SHA256`): Die Gegenstelle muss jetzt auch
   den Schlüssel dazu besitzen.** Betrifft nur, wer für den
