@@ -97,8 +97,8 @@ sinnvoll, weil der Server sie auflösen und begrenzen muss.
 
 1. **Forensymbol:** ~~zwei überlappende Sprechblasen~~ **aufgehoben am
    2026-12-25:** keine Sprechblasen (Regel vom 2026-12-21 „darf nicht wie
-   Discord aussehen … keine Sprechblasen“). Ein anderes Zeichen ist noch zu
-   wählen. Die Raute für Textkanäle bleibt.
+   Discord aussehen … keine Sprechblasen“). Gewählt per Dialog am 2026-12-25: die
+   **Themenliste** (drei Zeilen mit je einem Punkt davor). Die Raute für Textkanäle bleibt.
 2. **Funk:** Lautsprecher, kein Mikrofon.
 3. **Erwähnungen benachrichtigen, ein- und ausschaltbar.** Beide Stufen
    werden gebaut. Zur Stufe 2 gehören der Zähler im Kanalbaum und eine
