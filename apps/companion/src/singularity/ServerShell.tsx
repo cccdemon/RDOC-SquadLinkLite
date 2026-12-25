@@ -55,6 +55,7 @@ import { keyOf, useFingerprints } from "./MemberList";
 import { VaultDialog } from "./VaultDialog";
 import { ServerView, readLastRead } from "./ServerView";
 import { ErrorLine, Modal, asCode, isBusy, useAlive } from "./common";
+import { drafts } from "../lib/sgdrafts";
 import { useSingularity } from "./useSingularity";
 import "./singularity.css";
 
@@ -195,6 +196,17 @@ export function ServerShell(props: {
     audioRef.current.pushSettings();
   });
   const { vault, vaultError, views, call, failure, funk } = sg;
+  // A server that left the list takes its unsent drafts with it; the files
+  // they held in the shell are released.
+  const knownServers = useRef<string[]>([]);
+  useEffect(() => {
+    const now = Object.keys(views);
+    for (const id of knownServers.current) {
+      if (now.includes(id)) continue;
+      for (const handle of drafts.dropServer(id)) call<void>("sg_file_forget", { handle }).catch(() => {});
+    }
+    knownServers.current = now;
+  }, [views, call]);
   const alive = useAlive();
 
   // A file dropped anywhere but on a text view is refused: left to itself

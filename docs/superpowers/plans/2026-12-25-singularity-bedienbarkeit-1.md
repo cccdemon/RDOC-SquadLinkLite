@@ -12,10 +12,12 @@ Source: `docs/superpowers/specs/2026-12-25-bedienbarkeit-review.md` (German; the
 
 ## Task 1: nothing typed is lost (J2-3, J5-1)
 
-- [ ] Draft, mention picks, the reply target and picked files are kept **per channel** while the server view lives (a store above `TextView`, keyed by server and channel), so a channel change and a reconnect bring them back. Files held by the shell under a handle stay held; they are forgotten when the draft is sent or discarded, and when the server tab closes.
-- [ ] A message that failed stays in its channel's list across a channel change, with "Erneut senden" and "Verwerfen" as today.
-- [ ] While offline the field stays editable (sending stays off) instead of being disabled with its text greyed.
-- [ ] Pure part (`sgtext.ts`): the per-channel draft record and its reducer, tested.
+- [x] Draft, mention picks, the reply target and picked files are kept **per channel** while the server view lives (a store above `TextView`, keyed by server and channel), so a channel change and a reconnect bring them back. Files held by the shell under a handle stay held; they are forgotten when the draft is sent or discarded, and when the server tab closes.
+- [x] A message that failed stays in its channel's list across a channel change, with "Erneut senden" and "Verwerfen" as today.
+- [x] While offline the field stays editable (sending stays off) instead of being disabled with its text greyed.
+- [x] Pure part (`sgtext.ts`): the per-channel draft record and its reducer, tested.
+
+**Done.** The store is `src/lib/sgdrafts.ts` (`DraftStore`, one per window), not a reducer in `sgtext.ts`: the view writes its unsent state into it as it changes and starts from it when it is rebuilt. A send that outlives its view reports to the store (`applyPending`). While offline with a text or voice-chat channel open, `ServerView` keeps the channel and shows the connection notice above it. Held files are released when a server leaves the list (`ServerShell`), which includes locking the vault. Not seen on screen yet.
 
 ## Task 2: the server password is asked only when needed (J1-4)
 

@@ -149,13 +149,17 @@ export function ServerView({
   const category = channel ? snap?.categories.find((c) => c.id === channel.category_id) : undefined;
 
   let right: JSX.Element;
-  if (!online) {
+  // Offline with a text or voice-chat channel open: the notice goes above
+  // the channel, which stays, so nothing typed or attached is lost.
+  const keepChannel = !online && !!snap && !!channel && channel.kind !== "forum";
+  if (!online && !keepChannel) {
     right = <ConnNotice view={view} call={call} />;
   } else if (!snap) {
     right = <div className="sg-dim">Lade …</div>;
   } else if (channel) {
     right = (
       <>
+        {!online && <ConnNotice view={view} call={call} />}
         <div className="sg-ttl">
           <b className="sg-ttlname">
             <ChannelIcon kind={channel.kind} />
