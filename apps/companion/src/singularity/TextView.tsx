@@ -24,7 +24,9 @@ import {
 import { highlightTree, type HNode } from "../lib/highlight";
 import { coverSpoilers, parseMarkdown, type Block, type Inline } from "../lib/markdown";
 import {
+  BROAD_REFUSED_TEXT,
   EVERYONE_NAME,
+  broadRefused,
   decodeMentions,
   encodeMentions,
   honoured,
@@ -550,6 +552,9 @@ export function TextView(props: {
   /** The mute switches for mentions on this server (`lib/notify.ts`). */
   mentionMute: { muted: boolean; broadMuted: boolean };
 }) {
+  // The server decides; this only keeps the list from offering what would
+  // stay text.
+  const canMentionRoles = (props.perms & PERM.MENTION_ROLES) !== 0;
   const { serverId, channel, call, state, online } = props;
   const channelId = channel.id;
   const dispatchRef = useRef(props.dispatch);
@@ -637,6 +642,7 @@ export function TextView(props: {
   // Reactions: the message whose emoji picker is open, a chip's menu, and
   // why the last reaction did not work. Nothing changes on screen before
   // the server's event arrives.
+  const [broadNote, setBroadNote] = useState(false);
   const [reactFor, setReactFor] = useState<string | null>(null);
   const [reactMenu, setReactMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[]; label: string } | null>(null);
   const [reactErr, setReactErr] = useState<string | null>(null);
@@ -691,6 +697,9 @@ export function TextView(props: {
       const m = await call<TextMessage>("sg_text_send", { serverId, channelId: p.channelId, nonce: p.nonce, text: p.text, replyTo: p.replyTo, files: ids });
       applyPending((ps) => ps.filter((x) => x.nonce !== p.nonce));
       dispatchRef.current({ t: "message", message: m });
+      // A role or everyone mention the server did not honour (no right, or
+      // too many in a short time): the message is out, the mention is not.
+      if (mounted.current && broadRefused(m.text ?? "", m.mentions)) setBroadNote(true);
     } catch (e: unknown) {
       const code = asCode(e);
       applyPending((ps) => ps.map((x) => (x.nonce === p.nonce ? { ...x, files, state: "failed", code } : x)));
@@ -723,6 +732,7 @@ export function TextView(props: {
     setReplyTo(null);
     setPicked([]);
     setErr(null);
+    setBroadNote(false);
     stick.current = true;
     call<string>("sg_text_nonce")
       .then((nonce) => {
@@ -1200,6 +1210,14 @@ export function TextView(props: {
           </button>
         </div>
       )}
+      {broadNote && (
+        <div className="sg-notice warn sg-notice-row" role="status">
+          <span>{BROAD_REFUSED_TEXT}</span>
+          <button type="button" className="sg-link" onClick={() => setBroadNote(false)}>
+            Schließen
+          </button>
+        </div>
+      )}
       {reactErr && (
         <div className="sg-notice warn sg-notice-row" role="alert">
           <span>{reactionErrorText(reactErr)}</span>
@@ -1240,6 +1258,7 @@ export function TextView(props: {
           <MentionInput
             inputRef={inputRef}
             bar
+            canMentionRoles={canMentionRoles}
             value={draft}
             picks={picks}
             snapshot={props.snapshot}

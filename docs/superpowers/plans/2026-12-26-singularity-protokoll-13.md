@@ -306,15 +306,28 @@ Deviations (Task 8):
 
 Files: `MentionInput.tsx`, `TextView.tsx`, `ChannelTree.tsx`, `ServerShell.tsx`, `ServerView.tsx`, `ServerMenu.tsx`, `Moderation.tsx` (role editor shows the new right through `PERM_LIST`), `App.tsx` (the settings block that holds "Server-Modus (experimentell)"), `singularity.css`.
 
-- [ ] Suggestions after `@` list roles and "alle" for holders of the right; the fingerprint rule for equal member names stays.
-- [ ] A honoured role or everyone mention is drawn like a member mention; one that is not honoured is plain text. A message that mentions me (`mentionsMe`) keeps the stage-1 background.
-- [ ] Channel tree: "@ n" next to a channel with unread mentions (`shownCount`), also on the "Chat" entry of a voice channel, with an `aria-label` ("3 ungelesene Erwähnungen"); the server tab shows the sum (`tabCount`) next to its unread dot.
-- [ ] Reading: when `onRead(channelId, seq)` fires for a channel with a head, send `{ t: "mentions_read", channel_id, upto: seq }` through `sg_request`; failures are silent (the next read tries again).
-- [ ] Notification per D1 on a `mentioned` delta when `shouldNotify` says so; never built from the message text unless D2 = (b), and then through `plainMentions` and as plain text.
-- [ ] Switches: "Benachrichtigung bei Erwähnung" in the app settings (device); in the server's menu "Erwähnungen dieses Servers stumm" and "Erwähnungen von Rollen und allen stumm" (D4 decides where the second one lives).
-- [ ] After a broad mention that was not honoured (`MsgSent.message.mentions` lacks what the text holds) the composer shows one line: "Die Erwähnung von Rollen oder allen wurde nicht zugestellt." (no right, or too many in a short time).
-- [ ] Browser check with sample data; note it.
-- [ ] Commit: `feat(app): mention counters, role and everyone mentions, notification switches`
+- [x] Suggestions after `@` list roles and "alle" for holders of the right; the fingerprint rule for equal member names stays.
+- [x] A honoured role or everyone mention is drawn like a member mention; one that is not honoured is plain text. A message that mentions me (`mentionsMe`) keeps the stage-1 background.
+- [x] Channel tree: "@ n" next to a channel with unread mentions (`shownCount`), also on the "Chat" entry of a voice channel, with an `aria-label` ("3 ungelesene Erwähnungen"); the server tab shows the sum (`tabCount`) next to its unread dot.
+- [x] Reading: when `onRead(channelId, seq)` fires for a channel with a head, send `{ t: "mentions_read", channel_id, upto: seq }` through `sg_request`; failures are silent (the next read tries again).
+- [x] Notification per D1 on a `mentioned` delta when `shouldNotify` says so; never built from the message text unless D2 = (b), and then through `plainMentions` and as plain text.
+- [x] Switches: "Benachrichtigung bei Erwähnung" in the app settings (device); in the server's menu "Erwähnungen dieses Servers stumm" and "Erwähnungen von Rollen und allen stumm" (D4 decides where the second one lives).
+- [x] After a broad mention that was not honoured (`MsgSent.message.mentions` lacks what the text holds) the composer shows one line: "Die Erwähnung von Rollen oder allen wurde nicht zugestellt." (no right, or too many in a short time).
+- [ ] Browser check with sample data; note it. **Not done** (as for Task 8: no screen, and no server tab without the shell).
+- [x] Commit: `feat(app): mention counters, role and everyone mentions, notification switches`
+
+Deviations (Task 9):
+- **Not seen on a screen, not heard, and no notification was ever shown** by the agent that built it. See the checklist at the end.
+- **Reading is reported from `ServerView.tsx` by an effect, not from `onRead`:** whenever the open channel has a head and a read mark, `mentions_read` goes out with the read mark as `upto` (once per mark and count; a failure is silent and the next change tries again). `onRead` alone would miss the mention whose `mentioned` event arrives after its message was already marked read. It is sent **only while the window has the focus**: a mention that arrives while the window is in the background keeps its "@ n" also in the open channel, until the window is focused again. Reading clears the server's rows whether the server is muted or not.
+- The notification is triggered in `ServerShell.tsx` (`onMention`), fed by `useSingularity` (third argument). The hook keeps the last 40 posted messages by id (`recentPut`), because `mentioned` names its message and does not carry it. If the text is not at hand the notification has a title and no body.
+- What happens when: `mentionSignals` (Task 7). The window asks for attention with `UserAttentionType.Informational` (one bounce on macOS, a flashing taskbar entry on Windows).
+- **The sound plays at a fixed volume** (`volume: 1`, through the output device chosen in the settings, `sa.audio`). Inside a session the master volume applies to it like to every source; the click's volume slider does not. A slider of its own is not built.
+- The first OS notification asks the system for its permission (`requestPermission`); on macOS that is the system's own question. If it is refused, nothing is shown and nothing is said about it in the app.
+- The switches: "Benachrichtigung bei Erwähnung" and "Ton bei Erwähnung" stand in the app's settings panel in a section "Erwähnungen (Server)" that `ServerShell` puts there (the slot the whisper section already uses), with a sentence saying that the notification shows the beginning of the message. The two "stumm" switches are entries with AN / AUS in the server's menu (the gear). All four are written in one place (`singularity/mentionPrefs.ts`), so tabs, tree and history redraw at once.
+- The "@ n" on a tab is shown for the open server too (the unread dot is not): its tree may be scrolled away from the channel.
+- Role and everyone suggestions are offered in the composer only, **not while editing** a message: the server honours no role or everyone mention that an edit adds.
+- The line "Die Erwähnung von Rollen oder allen wurde nicht zugestellt." appears after `sg_text_send` answered with a message whose text holds a role or everyone token that `Message.mentions` lacks (`broadRefused`); it goes with the next send or by "Schließen".
+- `App.tsx` and `Moderation.tsx` needed no change (the settings section is portalled in; the role editor lists the right through `PERM_LIST` since Task 1).
 
 ## Task 10: UI — member column
 

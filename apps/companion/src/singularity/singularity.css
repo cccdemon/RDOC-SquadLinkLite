@@ -465,3 +465,10 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 /* The picker for a reaction stands in the flow under the message, so the
    list scrolls to it and nothing is cut off at the list's edge. */
 .sg-reactpick .sg-emojipick { position: static; margin: 0; }
+
+/* Unread mentions: "@ n" in the tree, on a voice channel's Chat button and
+   on a server's tab. The sign and the number are the word; Copper repeats
+   it (the same colour as NEU). */
+.sg-kind.sg-atn { color: var(--copper); border-color: var(--copper); width: auto; white-space: nowrap; }
+.sg-chatbtn .sg-atn { color: var(--copper); font-family: var(--mono); }
+.sg-tabatn { font-family: var(--mono); font-size: 10px; font-weight: 400; color: var(--copper); margin-left: 6px; }

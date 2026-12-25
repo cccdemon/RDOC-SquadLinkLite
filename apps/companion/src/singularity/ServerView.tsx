@@ -24,7 +24,8 @@ import {
 } from "../lib/singularity";
 import { topRole } from "../lib/moderation";
 import { lastReadKey, loadLastRead, markRead, unreadChannels, unreadMark, type TextAction, type TextState } from "../lib/sgtext";
-import { loadMentionPrefs } from "../lib/notify";
+import { shownCount } from "../lib/notify";
+import { readMentionPrefs, useMentionSwitches } from "./mentionPrefs";
 import { ChannelTree } from "./ChannelTree";
 import { TextView } from "./TextView";
 import { ConnNotice, UnsavedNotice } from "./ConnNotice";
@@ -148,7 +149,50 @@ export function ServerView({
     if (selected !== null) u.delete(selected);
     return u;
   }, [snap?.text_heads, read, selected]);
-  const mentionPrefs = loadMentionPrefs((k) => localStorage.getItem(k), view.server_id);
+  // Unread mentions: what the tree shows (the mute switches take a kind
+  // out), and the report to the server that the open channel is read.
+  const switches = useMentionSwitches();
+  const mentionPrefs = useMemo(() => readMentionPrefs(view.server_id), [view.server_id, switches]);
+  const heads = snap?.mentions;
+  const mentionCounts = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const h of heads ?? []) {
+      const n = shownCount(h, mentionPrefs);
+      if (n > 0) out[h.channel_id] = n;
+    }
+    return out;
+  }, [heads, mentionPrefs]);
+  // The open channel is read as far as the read mark goes: the server
+  // forgets my mentions up to there (muted or not: read is read). A
+  // failure is silent; the next change of the mark, the count or the
+  // focus tries again.
+  const openHead = shownId !== null ? heads?.find((h) => h.channel_id === shownId) : undefined;
+  const readUpto = shownId !== null && channel?.kind !== "forum" ? (read[shownId] ?? 0) : 0;
+  const headKey = openHead ? `${openHead.direct}:${openHead.broad}` : null;
+  const reported = useRef("");
+  const serverId = view.server_id;
+  // Only while the window has the focus: a mention that arrives while I
+  // am away keeps its mark until I am back, also in the open channel.
+  const [focused, setFocused] = useState(() => document.hasFocus());
+  useEffect(() => {
+    const on = () => setFocused(true);
+    const off = () => setFocused(false);
+    window.addEventListener("focus", on);
+    window.addEventListener("blur", off);
+    return () => {
+      window.removeEventListener("focus", on);
+      window.removeEventListener("blur", off);
+    };
+  }, []);
+  useEffect(() => {
+    if (!focused || !online || shownId === null || headKey === null || readUpto <= 0) return;
+    const key = `${shownId}:${readUpto}:${headKey}`;
+    if (reported.current === key) return;
+    reported.current = key;
+    call<ServerMsg>("sg_request", { serverId, msg: { t: "mentions_read", channel_id: shownId, upto: readUpto } satisfies ClientMsg }).catch(() => {
+      if (reported.current === key) reported.current = "";
+    });
+  }, [focused, online, shownId, headKey, readUpto, serverId, call]);
   const category = channel ? snap?.categories.find((c) => c.id === channel.category_id) : undefined;
 
   let right: JSX.Element;
@@ -248,6 +292,7 @@ export function ServerView({
           perms={online ? perms : 0}
           selected={channel?.id ?? null}
           unread={unread}
+          mentions={mentionCounts}
           onSelect={(id) => {
             setMenuErr(null);
             setSelected((s) => (s === id ? null : id));
