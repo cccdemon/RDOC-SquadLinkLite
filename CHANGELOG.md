@@ -364,6 +364,8 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   Bisher zeigte der Regler 0 %, solange ihn noch niemand bewegt hatte: Andere
   Apps wurden dann gar nicht leiser, obwohl die Absenkung eingeschaltet war.
   Wer 0 % selbst eingestellt hat, behält 0 %.
+- **Fußzeile zur Verschlüsselung:** Vor „· Schlüssel-Generation“ fehlte das
+  Leerzeichen („by session· Schlüssel-Generation“).
 
 ### Sicherheit
 - **Abhängigkeiten mit bekannten Lücken aktualisiert.** Singularity-Server:

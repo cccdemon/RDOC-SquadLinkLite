@@ -1934,7 +1934,7 @@ PIN: ${sessionInfo.pin}`);
       🔒 Encryption: <b>DTLS-SRTP{pqcVoice ? " + PQC" : ""}</b> (Audio) · <b>DTLS-SCTP</b> (Chat) · <b>TLS/wss</b> (Signaling)
       — Ende-zu-Ende P2P, encrypted by default &amp; by session
       <span className="keygen">
-        · Schlüssel-Generation <b>#{keyInfo.gen}</b>
+        {" · "}Schlüssel-Generation <b>#{keyInfo.gen}</b>
         {rotatedAt ? ` (rotiert ${rotatedAt})` : ""}
       </span>
       {connected && (
