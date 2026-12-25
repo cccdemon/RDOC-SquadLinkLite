@@ -89,13 +89,13 @@ it is out of the workspace). Counts on
 `main` (2026-12-25): init 145,
 singularity-protocol 68, subraum-singularity 379 + 4 (with `test-hooks`, as
 `test-all.sh` runs it), singularity-client 284 + 30 (sg-load),
-src-tauri 130; companion-core 220 (after the webrtc 0.21 port) and protocol 18. Where a function's env/IO access got in
+src-tauri 130; companion-core 224 (after the webrtc 0.21 port) and protocol 18. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 392). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 400). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -730,12 +730,16 @@ filter without repeating that measurement.
     `path "/d/Projekte/…/e2e" not found`; without the export it passes. The
     scripts set the variable themselves where they need it. Only the bare
     `docker run` examples above need it set.
-- **Pinned TLS: Singularity verifies, the mesh does not (known open issue).** The
+- **Pinned TLS verifies the handshake signature on both sides.** The
   Singularity client's pinned-cert verifier (`apps/singularity-client/src/tls.rs`)
-  checks the fingerprint **and** the handshake signature against the pinned
-  cert's key. `companion-core/src/signaling.rs`'s pinning verifier still does NOT
-  verify the handshake signature — don't copy it as a template, and fix it there
-  rather than here.
+  and, since 2026-12-25, the mesh's (`companion-core/src/signaling.rs`,
+  `pinned_config`) check the fingerprint **and** the handshake signature
+  against the pinned cert's key; before that the mesh accepted anyone who
+  showed the public certificate. The mesh's pinned connection builds its
+  config with the aws-lc-rs provider (ring's `default_provider` is
+  deprecated in rustls); the process default stays ring. Never return
+  `HandshakeSignatureValid::assertion()` unconditionally again; the test
+  `the_pinned_certificate_without_its_key_is_refused` guards it.
 - **TURN is not deployed.** Production `subraum-init` runs without
   `TURN_SECRET`/`TURN_URLS` and no coturn exists, so `ServerMsg::Turn` is never
   sent and the client's "TURN-Relay-Fallback" toggle does nothing (verified

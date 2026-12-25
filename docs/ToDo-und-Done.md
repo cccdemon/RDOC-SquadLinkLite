@@ -1,6 +1,6 @@
 # subraum: Erledigt und offen
 
-Stand: 2026-12-25, 16:40 UTC. Diese Seite ist der Überblick. Einzelheiten
+Stand: 2026-12-25, 18:30 UTC. Diese Seite ist der Überblick. Einzelheiten
 stehen in der Anforderungsliste
 ([`superpowers/plans/2026-12-25-anforderungen.md`](superpowers/plans/2026-12-25-anforderungen.md),
 Nummern A1 bis B18) und in den einzelnen Plänen unter `superpowers/plans/`.
@@ -46,6 +46,18 @@ Anforderungsliste, dann hierher.
 - [x] B15 Schritt 1: Chat-Gestaltung, Emoji, Formatierung, Syntaxfarben (Plan `2026-12-25-singularity-chat-1.md`, 15 von 15)
 - [x] Dateien per Ziehen-und-Ablegen und Einfügen, Chat-Knopf in der Funkleiste
 
+### Korrekturen vom 2026-12-25 abends
+- [x] Mesh-Client prüft beim festgelegten Zertifikat jetzt auch die Signatur des Handshakes (`signaling.rs`)
+- [x] Abdämpfen steht bei frischer Installation auf 75 % statt 0 %
+- [x] Leerzeichen vor „·“ in der Fußzeile zur Verschlüsselung (am Bildschirm ungesehen)
+
+### Pläne und Entwürfe vom 2026-12-25 abends (nur Dokumente, nichts gebaut)
+- [x] Plan Protokoll 13 (`plans/2026-12-26-singularity-protokoll-13.md`), acht Entscheidungen offen
+- [x] Entwurf Forum auf die Entscheidungen umgearbeitet, sechs Punkte offen
+- [x] Entwurf Bildschirmübertragung umgearbeitet, sechs Punkte offen
+- [x] Bot-Entwurf auf die HTTP-Schnittstelle mit Token umgearbeitet, sieben Punkte offen
+- [x] Entwurf und Plan Community-Einstieg (`plans/2026-12-26-singularity-onboarding.md`)
+
 ### Prüfungen und Dokumente
 - [x] Sicherheitsprüfung (`plans/2026-12-22-security-review.md`, 36 von 39; die drei offenen stehen in 4.2 und 4.5)
 - [x] B7: Bedienbarkeits-Prüfung, 68 Befunde (`specs/2026-12-25-bedienbarkeit-review.md`)
@@ -66,12 +78,7 @@ Anforderungsliste, dann hierher.
 
 ## 3. In Arbeit
 
-- [~] **Verteilt auf Agenten am 2026-12-25 abends**, jeder in einer eigenen Arbeitskopie; auf `main` kommt nichts ungeprüft:
-  1. Sicherheit: Signaturprüfung beim festgelegten Zertifikat im Mesh-Client (`signaling.rs`)
-  2. Plan für Protokoll 13 (Erwähnungen Stufe 2, Reaktionen, Mitgliederspalte)
-  3. Entwürfe Forum (B4) und Bildschirmübertragung (B5) auf die Entscheidungen umarbeiten
-  4. Bot-Entwurf (A2) auf die HTTP-Schnittstelle umarbeiten; Plan für den Community-Einstieg (B9)
-  5. Drei kleine Mängel der Oberfläche (Abdämpfen 0 %, Leerzeichen, abgeschnittene Kanalnamen)
+Nichts. Die am 2026-12-25 verteilten Arbeiten sind geprüft und auf `main`.
 
 ## 4. Offen
 
@@ -89,10 +96,10 @@ Anforderungsliste, dann hierher.
 
 ### 4.3 Geplant oder entschieden, noch nicht gebaut
 - [ ] **Protokoll 13:** B3 Stufe 2 (Benachrichtigung bei Erwähnung, Rollen, alle), Reaktionen (B15), Mitgliederspalte. Plan liegt vor (`superpowers/plans/2026-12-26-singularity-protokoll-13.md`, 13 Aufgaben, nichts gebaut); acht Entscheidungen von Torsten stehen am Anfang des Plans und sind vor dem Bau zu treffen.
-- [ ] **B4 Forum** (Teil 5): Entwurf auf Seitenaufteilung umarbeiten, dann Plan
-- [ ] **B5 Bildschirmübertragung** (Teil 8): Entwurf umarbeiten, dann Plan
-- [ ] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): Plan fehlt
-- [ ] **A2 und B6 Bots:** Entwurf auf die HTTP-Schnittstelle mit Token umarbeiten, dann Plan, dann Bau
+- [ ] **B4 Forum** (Teil 5): Entwurf ist umgearbeitet; sechs offene Punkte entscheiden, dann Plan. Beginnt bei Protokoll 14.
+- [ ] **B5 Bildschirmübertragung** (Teil 8): Entwurf ist umgearbeitet; sechs offene Punkte entscheiden, dann vier Vorversuche (Codec, Webview), dann Plan
+- [ ] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): Plan liegt vor (12 Aufgaben), nichts gebaut; fünf Festlegungen des Plans brauchen dein Ja
+- [ ] **A2 und B6 Bots:** Entwurf ist umgearbeitet; sieben offene Punkte entscheiden, dann Plan, dann Bau
 - [ ] **B11, B15:** die weiteren Schritte nach Schritt 1
 - [ ] **B16 Personalisierbare Einladungslinks:** Entwurf fehlt
 - [ ] **Fehler im Discord melden** (Entwurf vom 2026-11-23): kein Plan, kein Code, steht nicht in der Anforderungsliste
@@ -105,6 +112,8 @@ Anforderungsliste, dann hierher.
 - [ ] B18: React 19, TypeScript 7, Vite 8
 
 ### 4.5 Entscheidungen, die bei Torsten liegen
+- [ ] Die offenen Punkte aus Protokoll 13 (8), Forum (6), Bildschirmübertragung (6), Bots (7) und Community-Einstieg (5); jeweils im Dokument unter „Offene Punkte“ oder „Open decisions“
+- [ ] Das Recht mit Bit 20 ist dreimal versprochen (Erwähnungen, Bots, Bildschirm, Einstieg): wer zuerst gebaut wird, bekommt es; die anderen Dokumente müssen dann nachziehen
 - [ ] SUB-07 und SUB-02 aus der Sicherheitsprüfung
 - [ ] Build-Bescheinigungen (attestations) in den Workflows
 - [ ] e2e-Skripte in der CI laufen lassen
@@ -113,10 +122,7 @@ Anforderungsliste, dann hierher.
 
 ### 4.6 Bekannte Mängel und Kleinigkeiten
 - [ ] B10 Doku aufräumen: 28 gesammelte Widersprüche; `docs/projekt/Stand.md` ist veraltet
-- [ ] Abdämpfen steht bei frischer Installation auf 0 % statt 75 % (`App.tsx`, etwa Zeile 599)
-- [ ] Fehlendes Leerzeichen vor „·“ in der Fußzeile zur Verschlüsselung (Mesh)
-- [ ] Kanalnamen ab etwa 13 Zeichen werden im Baum abgeschnitten
-- [ ] Der Mesh-Client prüft bei festgelegtem Zertifikat die Signatur des Handshakes nicht (`companion-core/src/signaling.rs`)
+- [~] Kanalnamen im Baum: mehr Platz geschaffen und Tooltip ergänzt; lange Namen in einer vollen Funkzeile werden weiter gekürzt (mehr braucht eine Gestaltungsentscheidung, etwa ein Symbol statt des Worts „Chat“)
 - [ ] TURN ist nicht in Betrieb; der Schalter in der App bewirkt nichts
 - [ ] Impressum (einziger offener Punkt des Audits)
 - [ ] Messung zum Bündeln von Sprachpaketen (`Enhancements.md`), zurückgestellt
