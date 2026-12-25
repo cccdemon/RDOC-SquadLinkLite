@@ -223,11 +223,17 @@ Deviations (Task 4):
 
 Files: `apps/singularity-client/src/manager.rs`, `apps/singularity-client/src/bin/sg-smoke.rs`, `apps/singularity-client/src/bin/sg-load/` (only if it builds `Message` or `Snapshot` literals).
 
-- [ ] `reply_req` knows `Viewers`. `MsgReaction`, `Mentioned`, `MentionsChanged`, `ViewersChanged` are events: they reach the UI as `ClientEvent::Delta` through `apply`, and `Snapshot::apply` keeps the mention heads current. Check `msg_kind` and any exhaustive `match` on `ServerMsg`.
-- [ ] `Manager::text_react(server_id, channel_id, id, emoji, on) -> Result<(), SgError>` (checks `reaction_ok` before sending), and for D7 `text_reaction_remove`. Mentions-read and viewers go through `Manager::request` (plain requests).
-- [ ] Manager tests against the in-process server (`test_util.rs`): a reaction arrives at the other client as a `Delta`; a mention raises the head in the mentioned client's view (`state()`), `MentionsRead` clears it; `GetViewers` through `request`.
-- [ ] `sg-smoke`: `react --channel --id --emoji` and `unreact`; `mentions` (prints the heads of the snapshot as `channel direct broad`); `mentions-read --channel --upto`; `viewers --channel` (accepts `id:<channel id>` like the other text commands, so a hidden channel can be asked for); `history` prints reactions (`emoji=user,user`) and the honoured mentions after each message. Update the flag table at `sg-smoke.rs:137` and the usage text.
-- [ ] Commit: `feat(singularity-client): reactions, mention heads, viewers`
+- [x] `reply_req` knows `Viewers`. `MsgReaction`, `Mentioned`, `MentionsChanged`, `ViewersChanged` are events: they reach the UI as `ClientEvent::Delta` through `apply`, and `Snapshot::apply` keeps the mention heads current. Check `msg_kind` and any exhaustive `match` on `ServerMsg`.
+- [x] `Manager::text_react(server_id, channel_id, id, emoji, on) -> Result<(), SgError>` (checks `reaction_ok` before sending), and for D7 `text_reaction_remove`. Mentions-read and viewers go through `Manager::request` (plain requests).
+- [x] Manager tests against the in-process server (`test_util.rs`): a reaction arrives at the other client as a `Delta`; a mention raises the head in the mentioned client's view (`state()`), `MentionsRead` clears it; `GetViewers` through `request`.
+- [x] `sg-smoke`: `react --channel --id --emoji` and `unreact`; `mentions` (prints the heads of the snapshot as `channel direct broad`); `mentions-read --channel --upto`; `viewers --channel` (accepts `id:<channel id>` like the other text commands, so a hidden channel can be asked for); `history` prints reactions (`emoji=user,user`) and the honoured mentions after each message. Update the flag table at `sg-smoke.rs:137` and the usage text.
+- [x] Commit: `feat(singularity-client): reactions, mention heads, viewers`
+
+Deviations (Task 5):
+- `sg-smoke` keeps its rule "one JSON line per run": `mentions` prints `{"mentions":[{channel,channel_id,direct,broad}]}` (not lines of `channel direct broad`), `mentions-read` prints the head that is left (it waits for the `MentionsChanged` behind the `Ok`), `viewers` prints `{channel_id,users,names}`. `history` needed no change: the page is printed as JSON and every message carries `reactions` and `mentions` now.
+- `MsgReact` and `MsgReactionRemove` are refused by `Manager::request` (they have their own calls, like the other text commands); `MentionsRead` and `GetViewers` pass through it.
+- `sg-load` builds no `Message` or `Snapshot`; nothing changed there.
+- Checked by hand on this machine (native binaries, a server and three members): react, unreact, the history with reactions, a mention by name and by everyone that is still counted at the next login, mentions-read, viewers of a private channel for its two viewers, `not-found` for the third member by `id:`.
 
 ## Task 6: shell (src-tauri)
 

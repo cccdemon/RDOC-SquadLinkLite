@@ -1083,6 +1083,8 @@ impl Manager {
                 | ClientMsg::MsgDelete { .. }
                 | ClientMsg::MsgHistory { .. }
                 | ClientMsg::MsgSearch { .. }
+                | ClientMsg::MsgReact { .. }
+                | ClientMsg::MsgReactionRemove { .. }
                 // Files have their own calls (`file_*`).
                 | ClientMsg::FileBegin { .. }
                 | ClientMsg::FileGet { .. }
@@ -1387,6 +1389,31 @@ impl Manager {
     pub async fn text_delete(&self, server_id: &str, channel_id: &str, id: &str) -> Result<(), SgError> {
         self.check_unlocked()?;
         self.send_request(server_id, ClientMsg::MsgDelete { channel_id: channel_id.to_string(), id: id.to_string() }).await.map(|_| ())
+    }
+
+    /// Adds (`on`) or takes back my reaction `emoji` to a message. Who may
+    /// write in the channel may react. Everyone that may read the channel,
+    /// me included, gets the change as a `Delta` (`MsgReaction`); the same
+    /// reaction twice is fine and tells nobody. What is no single emoji
+    /// (`reaction_ok`) never leaves the client.
+    pub async fn text_react(&self, server_id: &str, channel_id: &str, id: &str, emoji: &str, on: bool) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        if !singularity_protocol::reaction_ok(emoji) {
+            return Err(other("invalid reaction"));
+        }
+        self.send_request(server_id, ClientMsg::MsgReact { channel_id: channel_id.to_string(), id: id.to_string(), emoji: emoji.to_string(), on }).await.map(|_| ())
+    }
+
+    /// As a moderator (`MANAGE_MESSAGES`): removes the reactions `emoji`
+    /// of the members that stand below me from a message. The server
+    /// decides by right and rank; each removed reaction comes as a
+    /// `Delta` (`MsgReaction`).
+    pub async fn text_reaction_remove(&self, server_id: &str, channel_id: &str, id: &str, emoji: &str) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        if !singularity_protocol::reaction_ok(emoji) {
+            return Err(other("invalid reaction"));
+        }
+        self.send_request(server_id, ClientMsg::MsgReactionRemove { channel_id: channel_id.to_string(), id: id.to_string(), emoji: emoji.to_string() }).await.map(|_| ())
     }
 
     /// One page of a channel's history: the messages before sequence
@@ -2505,6 +2532,7 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
         | ServerMsg::MsgSent { req, .. }
         | ServerMsg::MsgPage { req, .. }
         | ServerMsg::MsgFound { req, .. }
+        | ServerMsg::Viewers { req, .. }
         | ServerMsg::FileTicket { req, .. } => Some(*req),
         ServerMsg::Error { req, .. } => *req,
         _ => None,
@@ -5412,6 +5440,111 @@ mod tests {
         let ev = wait_for(&mut f.b.rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgChanged { message }) if message.id == m.id)).await;
         assert!(matches!(delta_text(&ev), Some(ServerMsg::MsgChanged { message }) if message.text.is_none()));
         assert_eq!(f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap().messages[0].text, None);
+        f.run.shutdown().await;
+    }
+
+    fn reaction_of(e: &ClientEvent) -> Option<(&str, &str, &str, bool)> {
+        match e {
+            ClientEvent::Delta { msg: ServerMsg::MsgReaction { id, emoji, user_id, on, .. }, .. } => Some((id.as_str(), emoji.as_str(), user_id.as_str(), *on)),
+            _ => None,
+        }
+    }
+
+    fn mention_heads(mgr: &Manager) -> Vec<(String, u32, u32)> {
+        mgr.state()[0].snapshot.as_ref().unwrap().mentions.iter().map(|h| (h.channel_id.clone(), h.direct, h.broad)).collect()
+    }
+
+    #[tokio::test]
+    async fn reactions_reach_the_other_client_as_deltas() {
+        let (mut f, _sd) = funk().await;
+        let ch = f.chans[0].clone();
+        let m = f.a.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "wer kommt?", None, &[]).await.unwrap();
+        assert!(m.reactions.is_empty() && m.mentions.is_empty());
+        // B reacts: both hear it, B after its own `Ok`.
+        f.b.m.text_react(&f.id, &ch, &m.id, "👍", true).await.unwrap();
+        for rx in [&mut f.a.rx, &mut f.b.rx] {
+            let ev = wait_for(rx, 5, |e| reaction_of(e).is_some()).await;
+            assert_eq!(reaction_of(&ev), Some((m.id.as_str(), "👍", f.b_id.as_str(), true)));
+        }
+        // The same again is fine and tells nobody; the history carries it.
+        f.b.m.text_react(&f.id, &ch, &m.id, "👍", true).await.unwrap();
+        f.a.m.text_react(&f.id, &ch, &m.id, "🎉", true).await.unwrap();
+        let ev = wait_for(&mut f.b.rx, 5, |e| reaction_of(e).is_some()).await;
+        assert_eq!(reaction_of(&ev), Some((m.id.as_str(), "🎉", f.a_id.as_str(), true)), "no second event for the repeated reaction");
+        let page = f.a.m.text_history(&f.id, &ch, None, 10).await.unwrap();
+        let shown: Vec<(&str, Vec<&str>)> = page.messages[0].reactions.iter().map(|r| (r.emoji.as_str(), r.users.iter().map(String::as_str).collect())).collect();
+        assert_eq!(shown, vec![("👍", vec![f.b_id.as_str()]), ("🎉", vec![f.a_id.as_str()])]);
+        // A (the owner) removes B's as a moderator; B cannot remove A's.
+        assert!(matches!(f.b.m.text_reaction_remove(&f.id, &ch, &m.id, "🎉").await, Err(SgError::Server { code, .. }) if code == "forbidden"));
+        f.a.m.text_reaction_remove(&f.id, &ch, &m.id, "👍").await.unwrap();
+        let ev = wait_for(&mut f.b.rx, 5, |e| matches!(reaction_of(e), Some((_, _, _, false)))).await;
+        assert_eq!(reaction_of(&ev), Some((m.id.as_str(), "👍", f.b_id.as_str(), false)));
+        // Taking one's own back.
+        f.a.m.text_react(&f.id, &ch, &m.id, "🎉", false).await.unwrap();
+        wait_for(&mut f.b.rx, 5, |e| reaction_of(e) == Some((m.id.as_str(), "🎉", f.a_id.as_str(), false))).await;
+        assert!(f.b.m.text_history(&f.id, &ch, None, 10).await.unwrap().messages[0].reactions.is_empty());
+        // What is no emoji never leaves the client; the plain request path carries no reaction.
+        for bad in ["", "ok", "👍👍", " "] {
+            assert!(matches!(f.a.m.text_react(&f.id, &ch, &m.id, bad, true).await, Err(SgError::Other(_))), "{bad:?}");
+            assert!(matches!(f.a.m.text_reaction_remove(&f.id, &ch, &m.id, bad).await, Err(SgError::Other(_))), "{bad:?}");
+        }
+        assert!(f.a.m.request(&f.id, ClientMsg::MsgReact { channel_id: ch.clone(), id: m.id.clone(), emoji: "👍".into(), on: true }).await.is_err());
+        assert!(f.a.m.request(&f.id, ClientMsg::MsgReactionRemove { channel_id: ch.clone(), id: m.id.clone(), emoji: "👍".into() }).await.is_err());
+        assert!(matches!(f.b.m.text_react(&f.id, &ch, "nope", "👍", true).await, Err(SgError::Server { code, .. }) if code == "not-found"));
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_mention_raises_the_head_in_the_view_until_it_is_read() {
+        let (mut f, _sd) = funk().await;
+        let ch = f.chans[0].clone();
+        assert!(mention_heads(&f.b.m).is_empty());
+        let m = f.a.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), &format!("<@{}> kommst du?", f.b_id), None, &[]).await.unwrap();
+        // The mention is a delta, and the view counts it.
+        let ev = wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::Mentioned { .. }, .. })).await;
+        assert!(matches!(&ev, ClientEvent::Delta { msg: ServerMsg::Mentioned { id, author, broad: false, head, .. }, .. } if *id == m.id && *author == f.a_id && (head.direct, head.broad) == (1, 0)));
+        assert_eq!(mention_heads(&f.b.m), vec![(ch.clone(), 1, 0)]);
+        assert!(mention_heads(&f.a.m).is_empty(), "the author has none");
+        // Everyone, by the owner: honoured, and a broad one for B.
+        let all = f.a.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "<@everyone> antreten", None, &[]).await.unwrap();
+        assert!(all.mentions.everyone);
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::Mentioned { broad: true, .. }, .. })).await;
+        assert_eq!(mention_heads(&f.b.m), vec![(ch.clone(), 1, 1)]);
+        // Read up to the first: a plain request; the answer is `Ok`, the new count a delta.
+        assert!(matches!(f.b.m.request(&f.id, ClientMsg::MentionsRead { channel_id: ch.clone(), upto: m.seq }).await, Ok(ServerMsg::Ok { .. })));
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::MentionsChanged { .. }, .. })).await;
+        assert_eq!(mention_heads(&f.b.m), vec![(ch.clone(), 0, 1)]);
+        f.b.m.request(&f.id, ClientMsg::MentionsRead { channel_id: ch.clone(), upto: all.seq }).await.unwrap();
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::MentionsChanged { head }, .. } if head.broad == 0)).await;
+        assert!(mention_heads(&f.b.m).is_empty(), "a head without a count is gone from the view");
+        assert!(matches!(f.b.m.request(&f.id, ClientMsg::MentionsRead { channel_id: "nope".into(), upto: 1 }).await, Err(SgError::Server { code, .. }) if code == "not-found"));
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn viewers_are_asked_through_a_plain_request() {
+        let (mut f, _sd) = funk().await;
+        let ch = f.chans[0].clone();
+        let mut both = vec![f.a_id.clone(), f.b_id.clone()];
+        both.sort();
+        match f.b.m.request(&f.id, ClientMsg::GetViewers { channel_id: ch.clone() }).await.unwrap() {
+            ServerMsg::Viewers { channel_id, users, .. } => assert_eq!((channel_id, users), (ch.clone(), both)),
+            other => panic!("{other:?}"),
+        }
+        // The owner restricts the channel to itself: B loses it, and asking answers like for no channel.
+        let only_me = singularity_protocol::Access::Only { roles: vec![], users: vec![f.a_id.clone()] };
+        f.a.m.request(&f.id, ClientMsg::SetAccess { target: singularity_protocol::AccessTarget::Channel { id: ch.clone() }, access: only_me }).await.unwrap();
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::ChannelDeleted { id }, .. } if *id == ch)).await;
+        assert!(matches!(f.b.m.request(&f.id, ClientMsg::GetViewers { channel_id: ch.clone() }).await, Err(SgError::Server { code, .. }) if code == "not-found"));
+        // B is let in again: the owner, who saw the channel all along, is
+        // told that the set changed, as a delta.
+        let with_b = singularity_protocol::Access::Only { roles: vec![], users: vec![f.a_id.clone(), f.b_id.clone()] };
+        f.a.m.request(&f.id, ClientMsg::SetAccess { target: singularity_protocol::AccessTarget::Channel { id: ch.clone() }, access: with_b }).await.unwrap();
+        wait_for(&mut f.a.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::ViewersChanged { channel_id }, .. } if *channel_id == ch)).await;
+        match f.a.m.request(&f.id, ClientMsg::GetViewers { channel_id: ch.clone() }).await.unwrap() {
+            ServerMsg::Viewers { users, .. } => assert_eq!(users.len(), 2),
+            other => panic!("{other:?}"),
+        }
         f.run.shutdown().await;
     }
 

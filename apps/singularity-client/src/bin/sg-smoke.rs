@@ -44,20 +44,40 @@ commands:
                   write a message (the server can read it), with --reply as an
                   answer to a message of that channel, with --file with that
                   file attached (uploaded first); prints the stored
-                  message {origin,id,channel_id,seq,author,at,edited_at,text,reply}
+                  message {origin,id,channel_id,seq,author,at,edited_at,text,reply,
+                  files,previews,gif,reactions,mentions}; mentions is what the
+                  server honoured of the role and everyone mentions in the text
+                  (a member is mentioned as <@user-id>, a role as <@&role-id>,
+                  everyone as <@everyone>)
   fetch           --channel <name> --file <file id> --out <path>
                   download a file of a message; prints {\"bytes\":n}
   search          --query <text> [--channel <name>]
                   print {messages,more}: the messages I may read that contain
                   the text, newest first
-                  For say, fetch, search, history, edit and unsay a channel
-                  may be given as id:<channel id> instead of its name: that
-                  asks the server about a channel my snapshot does not show
+                  For say, fetch, search, history, edit, unsay, react,
+                  unreact, mentions-read and viewers a channel may be given
+                  as id:<channel id> instead of its name: that asks the
+                  server about a channel my snapshot does not show
   history         --channel <name> [--limit <n>]
-                  print {messages,more}: the newest messages, oldest first
+                  print {messages,more}: the newest messages, oldest first,
+                  each with its reactions ([{emoji,users}], users as ids) and
+                  the honoured mentions ({everyone,roles})
   edit            --channel <name> --id <message id> --text <text>
   unsay           --channel <name> --id <message id>
                   delete a message; both print {\"ok\":true}
+  react           --channel <name> --id <message id> --emoji <emoji>
+  unreact         --channel <name> --id <message id> --emoji <emoji>
+                  add my reaction to a message or take it back; both print
+                  {\"ok\":true} (also when nothing changed)
+  mentions        print {mentions:[{channel,channel_id,direct,broad}]}: my
+                  unread mentions per channel as the snapshot has them
+                  (direct: by name; broad: through a role or everyone)
+  mentions-read   --channel <name> --upto <sequence number>
+                  tell the server I read the channel up to that message;
+                  prints what is left, {channel_id,direct,broad}
+  viewers         --channel <channel name>
+                  print {channel_id,users,names}: who sees the channel (ids
+                  sorted; names from my snapshot, in the same order)
   snapshot        print the snapshot of the single server in the vault
   leave           leave the single server in the vault (removes this member on the
                   server and the vault entry); prints {\"left\":\"<server_id>\"}
@@ -148,6 +168,10 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "history" => &["channel", "limit"],
         "edit" => &["channel", "id", "text"],
         "unsay" => &["channel", "id"],
+        "react" | "unreact" => &["channel", "id", "emoji"],
+        "mentions" => &[],
+        "mentions-read" => &["channel", "upto"],
+        "viewers" => &["channel"],
         "snapshot" | "status" | "leave" => &[],
         _ => return None,
     })
@@ -336,6 +360,18 @@ fn text_channel_id(v: &ServerView, name: &str) -> Result<String, Failure> {
     match snap(v).channels.iter().find(|c| c.kind != ChannelKind::Forum && c.name == name) {
         Some(c) => Ok(c.id.clone()),
         None => run_err(format!("no text or voice channel named {name:?}")),
+    }
+}
+
+/// The id of the channel of any kind called `name` in my snapshot, or
+/// `id:<channel id>` as it stands.
+fn any_channel_id(v: &ServerView, name: &str) -> Result<String, Failure> {
+    if let Some(id) = name.strip_prefix("id:") {
+        return Ok(id.to_string());
+    }
+    match snap(v).channels.iter().find(|c| c.name == name) {
+        Some(c) => Ok(c.id.clone()),
+        None => run_err(format!("no channel named {name:?}")),
     }
 }
 
@@ -572,9 +608,10 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
 
 async fn run(args: Args) -> Result<(), Failure> {
     std::fs::create_dir_all(&args.dir)?;
-    // Only `voice` looks at the events; the other commands poll the view.
+    // Only `voice` and `mentions-read` look at the events; the other
+    // commands poll the view.
     let (ev_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let sink: singularity_client::manager::Sink = if args.cmd == "voice" {
+    let sink: singularity_client::manager::Sink = if args.cmd == "voice" || args.cmd == "mentions-read" {
         Arc::new(move |e| {
             let _ = ev_tx.send(e);
         })
@@ -684,6 +721,54 @@ async fn run(args: Args) -> Result<(), Failure> {
                 Some(name) => Some(text_channel_id(&v, name)?),
             };
             print_json(&m.text_search(&sid, args.need("query")?, channel.as_deref()).await.map_err(server_err)?)?;
+        }
+        "mentions" => {
+            let s = snap(&v);
+            let heads: Vec<serde_json::Value> = s
+                .mentions
+                .iter()
+                .map(|h| {
+                    let name = s.channels.iter().find(|c| c.id == h.channel_id).map(|c| c.name.clone());
+                    serde_json::json!({ "channel": name, "channel_id": h.channel_id, "direct": h.direct, "broad": h.broad })
+                })
+                .collect();
+            return print_json(&serde_json::json!({ "mentions": heads }));
+        }
+        "mentions-read" => {
+            let ch = text_channel_id(&v, args.need("channel")?)?;
+            let upto = args.need("upto")?;
+            let upto: u64 = upto.parse().map_err(|_| Failure::Usage(format!("--upto must be a sequence number, not {upto:?}")))?;
+            send(&m, &sid, ClientMsg::MentionsRead { channel_id: ch.clone(), upto }).await?;
+            // What is left comes as an event behind the `Ok`, changed or not.
+            let left = async {
+                loop {
+                    match events.recv().await {
+                        Some(ClientEvent::Delta { msg: ServerMsg::MentionsChanged { head }, .. }) if head.channel_id == ch => return Some(head),
+                        Some(_) => {}
+                        None => return None,
+                    }
+                }
+            };
+            return match tokio::time::timeout(SETTLE_WAIT, left).await {
+                Ok(Some(head)) => print_json(&head),
+                _ => run_err("the server did not say what is left"),
+            };
+        }
+        "viewers" => {
+            let ch = any_channel_id(&v, args.need("channel")?)?;
+            return match m.request(&sid, ClientMsg::GetViewers { channel_id: ch }).await {
+                Ok(ServerMsg::Viewers { channel_id, users, .. }) => {
+                    let names: Vec<String> = users.iter().map(|u| snap(&v).members.iter().find(|x| &x.user_id == u).map(|x| x.name.clone()).unwrap_or_default()).collect();
+                    print_json(&serde_json::json!({ "channel_id": channel_id, "users": users, "names": names }))
+                }
+                Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(server_err(e)),
+            };
+        }
+        "react" | "unreact" => {
+            let ch = text_channel_id(&v, args.need("channel")?)?;
+            m.text_react(&sid, &ch, args.need("id")?, args.need("emoji")?, args.cmd == "react").await.map_err(server_err)?;
+            return print_json(&serde_json::json!({ "ok": true }));
         }
         "say" | "history" | "edit" | "unsay" | "fetch" => {
             let ch = text_channel_id(&v, args.need("channel")?)?;
