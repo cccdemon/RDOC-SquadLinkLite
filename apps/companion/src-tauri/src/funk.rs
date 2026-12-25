@@ -223,6 +223,9 @@ impl Funk {
     pub(crate) fn ptt_latch_cue(&self, on: bool) {
         self.earcon.latch_cue(on);
     }
+    pub(crate) fn mention_cue(&self, volume: f32) {
+        self.earcon.mention_cue(volume);
+    }
 }
 
 /// Open the audio rig on the blocking pool, split it, and hand the transport
@@ -1141,6 +1144,21 @@ mod tests {
         f.set_output_device(None);
         assert!(matches!(dev.try_recv(), Ok(audio::DevCmd::SetInput(Some(n))) if n == "Mic"));
         assert!(matches!(dev.try_recv(), Ok(audio::DevCmd::SetOutput(None))));
+    }
+
+    #[test]
+    fn the_mention_cue_is_mixed_into_the_running_session() {
+        let (f, _io, mix, _dev) = funk();
+        let state = app_state(Some(f));
+        assert_eq!(busy(&state), Busy::Funk);
+        crate::route_audio(&state, |_| panic!("no engine"), |f| f.mention_cue(1.0));
+        let cue = |mix: &audio::MixMap| mix.lock().unwrap().get(audio::CUE_KEY).map(|b| b.len()).unwrap_or(0);
+        assert_eq!(cue(&mix), audio::mention_cue_samples(1.0).len());
+        assert_eq!(earcon_len(&mix), 0, "the click's buffer is left alone");
+        // Muted: nothing is queued.
+        mix.lock().unwrap().clear();
+        crate::route_audio(&state, |_| panic!("no engine"), |f| f.mention_cue(0.0));
+        assert_eq!(cue(&mix), 0);
     }
 
     #[test]

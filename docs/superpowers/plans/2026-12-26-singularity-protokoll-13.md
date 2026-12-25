@@ -8,7 +8,7 @@ Specs (German; read them first, they hold the decisions):
 
 Register entries B3, B11, B13, B15 in `2026-12-25-anforderungen.md`. The three items are bundled so that the protocol is bumped once.
 
-**State of this plan:** written 2026-12-25. The eight questions are decided (next section). **Tasks 1 to 5 are built** (2026-12-25: protocol, schema, server, client core, `sg-smoke`; each task has a "Deviation" note where the code differs from what is written here). Tasks 6 to 13 are open.
+**State of this plan:** written 2026-12-25. The eight questions are decided (next section). **Tasks 1 to 5 are built** (2026-12-25: protocol, schema, server, client core, `sg-smoke`; each task has a "Deviation" note where the code differs from what is written here). **Tasks 6 to 10 are built** (2026-12-25: shell, pure frontend logic, the three UI parts); nobody has seen them on a screen yet, the checklist for that is at the end of this plan. Tasks 11 to 13 are open.
 
 **Before any app is built from this state (hand-over to Tasks 6 and 7):** the webview does not know the new events yet. `applyDelta` in `apps/companion/src/lib/singularity.ts` ends in a `default` branch that returns the message in place of the snapshot, so a `msg_reaction`, `mentioned`, `mentions_changed` or `viewers_changed` from a protocol-13 server would break the view of that server. Task 7 adds them to the `ServerMsg` union; until then this branch is for the headless tools and the tests only. Of Task 6 only the arms of `valid_request` exist (the match is exhaustive): `MsgReact` and `MsgReactionRemove` are refused, `MentionsRead` and `GetViewers` pass with a valid id; no `sg_text_react` command yet.
 
@@ -241,12 +241,22 @@ Deviations (Task 5):
 
 Files: `apps/companion/src-tauri/src/singularity.rs`, `apps/companion/src-tauri/src/lib.rs`, `apps/companion/src-tauri/capabilities/default.json`.
 
-- [ ] `valid_request`: `MsgReact { .. }` (and the D7 command) `=> false` (text goes through `sg_text_*`); `MentionsRead { channel_id, .. } => valid_id(channel_id)`; `GetViewers { channel_id } => valid_id(channel_id)`.
-- [ ] `#[tauri::command] sg_text_react(app, server_id, channel_id, id, emoji, on)`: `valid_id` on the three ids, `singularity_protocol::reaction_ok(&emoji)`, then `Manager::text_react`. D7: `sg_text_reaction_remove`. Register in `generate_handler!` next to `sg_text_delete`.
-- [ ] D1 (a): `core:window:allow-request-user-attention` in `capabilities/default.json` (the webview calls `getCurrentWindow().requestUserAttention(…)`; no Rust code). D1 (b): `tauri-plugin-notification` behind `cfg(desktop)`, its permission, and a check on all three desktop systems; ask before the download. D1 (c): a cue command that plays without a voice session; write a short design note into this plan before building it.
-- [ ] Tests next to the existing validator tests: the new `valid_request` arms; `sg_text_react`'s validation as a pure function (`react_args_ok`), following the pattern of the other IPC validators.
-- [ ] `cargo test` and `cargo clippy --all-targets -- -D warnings` in `apps/companion/src-tauri`.
-- [ ] Commit: `feat(app): shell commands for reactions, mention read marks, viewers`
+- [x] `valid_request`: `MsgReact { .. }` (and the D7 command) `=> false` (text goes through `sg_text_*`); `MentionsRead { channel_id, .. } => valid_id(channel_id)`; `GetViewers { channel_id } => valid_id(channel_id)`.
+- [x] `#[tauri::command] sg_text_react(app, server_id, channel_id, id, emoji, on)`: `valid_id` on the three ids, `singularity_protocol::reaction_ok(&emoji)`, then `Manager::text_react`. D7: `sg_text_reaction_remove`. Register in `generate_handler!` next to `sg_text_delete`.
+- [x] D1 (a): `core:window:allow-request-user-attention` in `capabilities/default.json` (the webview calls `getCurrentWindow().requestUserAttention(…)`; no Rust code). D1 (b): `tauri-plugin-notification` behind `cfg(desktop)`, its permission, and a check on all three desktop systems; ask before the download. D1 (c): a cue command that plays without a voice session; write a short design note into this plan before building it.
+- [x] Tests next to the existing validator tests: the new `valid_request` arms; `sg_text_react`'s validation as a pure function (`react_args_ok`), following the pattern of the other IPC validators.
+- [x] `cargo test` and `cargo clippy --all-targets -- -D warnings` in `apps/companion/src-tauri`.
+- [x] Commit: `feat(app): shell commands for reactions, mention read marks, viewers`
+
+Design note for the sound (D1 c), written before it was built: all audio stays in Rust. With a voice session running (mesh or server voice) the cue is one more source of that session's mixer (`Earcon::mention_cue`, mix key `CUE_KEY`, apart from the click's key): nothing is opened, closed or interrupted. Without a session `companion_core::audio::play_cue` opens the output device alone (never the microphone), plays about 0.3 s and closes it. `AppState.audio_owner` says who owns the audio path, so the command `mention_cue` takes it with `try_lock` for exactly that time: a session start that arrives in that moment waits for the cue instead of opening the device a second time, and a cue that finds the lock taken (a start under way, or another cue) is dropped.
+
+Deviations (Task 6):
+- The `valid_request` arms existed already (Tasks 2 to 4); this task added their tests (`reactions_mentions_and_viewers_at_the_boundary`) and `react_args_ok` with `react_args` (`apps/companion/src-tauri/src/singularity.rs`).
+- **The sound is built** (`mention_cue` in `src-tauri/src/lib.rs`, `play_cue`, `mention_cue_samples`, `Earcon::mention_cue` in `apps/companion-core/src/audio.rs`, `Engine::mention_cue`, `Funk::mention_cue`). Tested: the samples, the resampling to the device rate, that the cue is a mixer source of its own, that it reaches a running Funk session. **Not tested and not heard:** `play_cue` itself (it needs an output device), on any system. In a serverless 1:1 session there is no cue (that mode exposes no mixer input). `audio_owner` has one more taker than its comment said; the comment in `AppState` names it.
+- **New dependencies:** `tauri-plugin-notification` 2.8.1 (Rust, in the desktop-only target table of `src-tauri/Cargo.toml`, registered under `cfg(desktop)`) and `@tauri-apps/plugin-notification` 2.8.1 (`package.json`). `Cargo.lock` grew by the plugin and what it pulls in (`notify-rust`, `mac-notification-sys`, `tauri-winrt-notification` and their parts). `pnpm audit --audit-level moderate`: no known vulnerabilities.
+- The permissions are in a capability of their own, `capabilities/desktop.json` (`platforms`: linux, macOS, windows; window `main` only): `core:window:allow-request-user-attention` and three of the plugin (`allow-notify`, `allow-is-permission-granted`, `allow-request-permission`), not `notification:default`. `default.json` is untouched, so the Android build meets no permission of a plugin it does not have. **Not checked:** an Android build, the unsigned macOS build (a notification of an unsigned app may be dropped by the system or shown under another name) and the MSIX.
+- The tracked files under `src-tauri/gen/schemas/` changed with the plugin (generated by the build).
+- Commit message: `feat(app): shell commands for reactions, the mention cue and the notification plugin`.
 
 ## Task 7: frontend logic (pure, vitest)
 

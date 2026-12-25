@@ -1335,6 +1335,35 @@ pub async fn sg_text_delete(app: AppHandle, server_id: String, channel_id: Strin
     mgr(&app).await?.text_delete(&server_id, &channel_id, &id).await.map_err(|e| err_string(&e))
 }
 
+/// What `sg_text_react` and `sg_text_reaction_remove` accept: ids of a
+/// plausible length and an emoji that passes the protocol's shape check
+/// (one emoji, at most `REACTION_MAX_BYTES`). The server checks again.
+fn react_args_ok(server_id: &str, channel_id: &str, id: &str, emoji: &str) -> bool {
+    valid_text_target(server_id, channel_id) && valid_id(id) && singularity_protocol::reaction_ok(emoji)
+}
+
+/// Async worker: adds (`on`) or takes back my reaction to a message. The
+/// view changes with the server's event, not with this call.
+#[tauri::command]
+pub async fn sg_text_react(app: AppHandle, server_id: String, channel_id: String, id: String, emoji: String, on: bool) -> Result<(), String> {
+    state(&app)?;
+    if !react_args_ok(&server_id, &channel_id, &id, &emoji) {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_react(&server_id, &channel_id, &id, &emoji, on).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: a moderator removes the reactions of members below its
+/// rank with one emoji from a message. Right and rank are the server's.
+#[tauri::command]
+pub async fn sg_text_reaction_remove(app: AppHandle, server_id: String, channel_id: String, id: String, emoji: String) -> Result<(), String> {
+    state(&app)?;
+    if !react_args_ok(&server_id, &channel_id, &id, &emoji) {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_reaction_remove(&server_id, &channel_id, &id, &emoji).await.map_err(|e| err_string(&e))
+}
+
 /// Async worker: one page of a channel's history, `{ messages, more }`,
 /// ascending: the messages before sequence `before` (`null`: the newest).
 #[tauri::command]
@@ -1647,6 +1676,41 @@ mod tests {
             sig: "c".into()
         }));
         assert!(!ok(ClientMsg::DeleteChannel { id: "x".repeat(65) }));
+    }
+
+    #[test]
+    fn reactions_mentions_and_viewers_at_the_boundary() {
+        let ok = |m: ClientMsg| valid_request(&m);
+        // Reactions never pass as a plain request: they have their commands.
+        assert!(!ok(ClientMsg::MsgReact { channel_id: "c".into(), id: "m".into(), emoji: "👍".into(), on: true }));
+        assert!(!ok(ClientMsg::MsgReactionRemove { channel_id: "c".into(), id: "m".into(), emoji: "👍".into() }));
+        // The read mark of the mentions and the viewers of a channel do.
+        assert!(ok(ClientMsg::MentionsRead { channel_id: "c".into(), upto: 0 }));
+        assert!(ok(ClientMsg::MentionsRead { channel_id: "c".into(), upto: u64::MAX }));
+        assert!(!ok(ClientMsg::MentionsRead { channel_id: "".into(), upto: 1 }));
+        assert!(!ok(ClientMsg::MentionsRead { channel_id: "x".repeat(65), upto: 1 }));
+        assert!(ok(ClientMsg::GetViewers { channel_id: "c".into() }));
+        assert!(!ok(ClientMsg::GetViewers { channel_id: "".into() }));
+        assert!(!ok(ClientMsg::GetViewers { channel_id: "x".repeat(65) }));
+    }
+
+    #[test]
+    fn react_args() {
+        let server = "a".repeat(64);
+        assert!(react_args_ok(&server, "c", "m", "👍"));
+        assert!(react_args_ok(&server, "c", "m", "👍🏽"));
+        assert!(react_args_ok(&server, "c", "m", "👨‍👩‍👧"));
+        assert!(react_args_ok(&server, "c", "m", "🇩🇪"));
+        // Not an emoji, more than one, or nothing.
+        for emoji in ["", "a", "1", " ", "👍👍", "👍 ", "<b>", "\u{202e}"] {
+            assert!(!react_args_ok(&server, "c", "m", emoji), "{emoji:?}");
+        }
+        assert!(!react_args_ok(&server, "c", "m", &"👍".repeat(17)));
+        // The ids.
+        assert!(!react_args_ok("nope", "c", "m", "👍"));
+        assert!(!react_args_ok(&server, "", "m", "👍"));
+        assert!(!react_args_ok(&server, "c", "", "👍"));
+        assert!(!react_args_ok(&server, "c", &"x".repeat(65), "👍"));
     }
 
     #[test]

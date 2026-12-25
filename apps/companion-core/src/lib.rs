@@ -682,6 +682,10 @@ impl Engine {
     pub fn ptt_latch_cue(&self, on: bool) {
         self.earcon.latch_cue(on);
     }
+    /// The mention cue, mixed into this session's output.
+    pub fn mention_cue(&self, volume: f32) {
+        self.earcon.mention_cue(volume);
+    }
 }
 
 /// The running audio pipeline: devices, encoder, decoder, mixer. Transport-
