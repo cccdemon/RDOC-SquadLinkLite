@@ -79,7 +79,7 @@ Anforderungsliste, dann hierher.
 
 ## 3. In Arbeit
 
-- [~] **Protokoll 13:** Aufgaben 1 bis 12 sind gebaut, geprüft und auf `main`: Reaktionen, Erwähnungen mit Zähler, Systemmeldung und Ton, Mitgliederspalte; Test Server gegen Client mit 47 Prüfungen. **Am Bildschirm hat es niemand gesehen, der Ton wurde nie gehört.** Offen: Ausrollen auf LXC 115 und eine App nach `test-build/` (Aufgabe 13), dann deine Prüfung nach der Liste am Ende des Plans.
+- [~] **Protokoll 13:** gebaut, geprüft, auf `main`, auf LXC 115 ausgerollt (21:38 UTC), macOS-App in `test-build/0.5.0-p13-f71e4ac/`. Reaktionen, Erwähnungen mit Zähler, Systemmeldung und Ton, Mitgliederspalte; Test Server gegen Client mit 47 Prüfungen. **Am Bildschirm hat es niemand gesehen, der Ton wurde nie gehört.** Offen ist nur noch deine Prüfung nach der Liste „Am Bildschirm zu prüfen“ am Ende des Plans.
 
 ## 4. Offen
 
