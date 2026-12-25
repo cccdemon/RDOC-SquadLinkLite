@@ -271,6 +271,7 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
       } else if (ev.t === "delta") {
         const m = ev.msg;
         if (m.t === "msg_posted" || m.t === "msg_sent" || m.t === "msg_changed") textDispatch(ev.server_id, { t: "message", message: m.message });
+        else if (m.t === "msg_reaction") textDispatch(ev.server_id, { t: "reaction", channelId: m.channel_id, id: m.id, emoji: m.emoji, userId: m.user_id, on: m.on });
         else if (m.t === "channel_deleted") textDispatch(ev.server_id, { t: "drop", channelId: m.id });
         else if (m.t === "voice_moved") setFunkMoved((prev) => ({ serverId: ev.server_id, channelId: m.channel_id, seq: (prev?.seq ?? 0) + 1 }));
       }

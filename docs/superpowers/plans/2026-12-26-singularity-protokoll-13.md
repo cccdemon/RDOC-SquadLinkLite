@@ -286,13 +286,21 @@ Deviations (Task 7; `pnpm test`: 453 tests in 22 files, 401 before):
 
 Files: `apps/companion/src/singularity/TextView.tsx`, `EmojiPicker.tsx`, `ServerShell.tsx` or `useSingularity.ts` (where `msg_posted` / `msg_changed` deltas are turned into `textDispatch`), `singularity.css`.
 
-- [ ] The delta `msg_reaction` dispatches the `reaction` action.
-- [ ] Under a message: one chip per emoji ("👍 3"), marked when I reacted, `title` and `aria-label` from `whoText`; a click toggles through `sg_text_react`; a "+" chip opens the existing `EmojiPicker` (and feeds "zuletzt benutzt"). The message's menu gets "Reagieren". Nothing is offered offline, on a deleted message, or without the write right.
-- [ ] Errors go through `textErrorText` (`limit`: "Mehr Reaktionen passen nicht an diese Nachricht."); a failed toggle changes nothing on screen (the chip follows the server's event, not the click).
-- [ ] D7: the chip's right-click menu offers "Reaktion entfernen (Moderation)" to who may.
-- [ ] Emoji are text in a `<span>`; no `dangerouslySetInnerHTML`; a reaction that fails `reactionOk` is not drawn.
-- [ ] Look at it once in the browser with sample data (`pnpm dev`) and say so in the "Done" note; say plainly that it was not seen in the app.
-- [ ] Commit: `feat(app): reactions under messages`
+- [x] The delta `msg_reaction` dispatches the `reaction` action.
+- [x] Under a message: one chip per emoji ("👍 3"), marked when I reacted, `title` and `aria-label` from `whoText`; a click toggles through `sg_text_react`; a "+" chip opens the existing `EmojiPicker` (and feeds "zuletzt benutzt"). The message's menu gets "Reagieren". Nothing is offered offline, on a deleted message, or without the write right.
+- [x] Errors go through `textErrorText` (`limit`: "Mehr Reaktionen passen nicht an diese Nachricht."); a failed toggle changes nothing on screen (the chip follows the server's event, not the click).
+- [x] D7: the chip's right-click menu offers "Reaktion entfernen (Moderation)" to who may.
+- [x] Emoji are text in a `<span>`; no `dangerouslySetInnerHTML`; a reaction that fails `reactionOk` is not drawn.
+- [ ] Look at it once in the browser with sample data (`pnpm dev`) and say so in the "Done" note; say plainly that it was not seen in the app. **Not done:** see the deviation below.
+- [x] Commit: `feat(app): reactions under messages`
+
+Deviations (Task 8):
+- **Nobody has seen it, not in a browser either.** `pnpm dev` without the Tauri shell shows no server tab (every `sg_*` call fails), and a page with sample data would have been a harness of its own; the agent that built this has no screen. What stands behind it: `tsc`, the build, and the vitest tests of the pure parts. The points to look at are in "For Torsten, at the screen" at the end of this plan.
+- The delta is turned into the `reaction` action in `apps/companion/src/singularity/useSingularity.ts` (where `msg_posted` is handled).
+- The chips are the component `Reactions` in `TextView.tsx`. A chip of mine carries the word "ich" (a coloured state has its word in this app). Without the write right or offline the chips are shown and do nothing (`aria-disabled`), so that the right click of a moderator still works.
+- "Reagieren" stands with "Antworten" in the message's head (shown on hover, like the others); the "+" chip appears only once a message has a reaction. The picker opens in the flow under the message (not floating), so the list scrolls to it; picking an emoji I already reacted with does not take it back.
+- The moderation entry is offered only when one of the reactors other than me stands below me (`mayRemoveReaction`), and only online.
+- A failed reaction shows its own line (`reactionErrorText`), apart from the composer's error.
 
 ## Task 9: UI — mentions stage 2
 
