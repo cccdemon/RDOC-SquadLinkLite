@@ -109,62 +109,96 @@ impl Lang {
     }
 }
 
+/// Screenshots per group of the gallery: the mesh first, then the server mode.
+const SHOTS_PER_GROUP: usize = 3;
+
 /// Screenshot gallery for the home page. The images ship inside the binary and
 /// are served from `/assets/shot/<n>`; `count` says how many exist. Captions
 /// describe the actual screenshots, so adding one means adding its caption here
-/// in the same position.
+/// in the same position. The pictures are the real UI rendered with sample
+/// data (invented names, no real server).
 pub fn screenshots(l: Lang, count: usize) -> String {
     if count == 0 {
         return String::new();
     }
-    let caps: [&str; 5] = match l {
-        Lang::De => [
-            "In der Session: Kanäle, Teilnehmer, Push-to-Talk, Chat",
-            "Start: Session hosten oder mit Link und PIN beitreten",
-            "Mehrere Funkkanäle, Wechsel per Hotkey",
-            "Audio: Mikrofon, Push-to-Talk, App-Ducking, Funk-Klick",
-            "Experte: Overlay, Kanal-Hotkeys, neu verschlüsseln, Selbsttest",
-        ],
-        Lang::It => [
-            "In sessione: canali, partecipanti, push-to-talk, chat",
-            "Avvio: ospita una sessione o entra con link e PIN",
-            "Più canali radio, cambio con tasto rapido",
-            "Audio: microfono, push-to-talk, abbassamento app, clic radio",
-            "Esperto: overlay, tasti canale, nuova cifratura, autotest",
-        ],
-        Lang::Es => [
-            "En sesión: canales, participantes, pulsar para hablar, chat",
-            "Inicio: alojar una sesión o entrar con enlace y PIN",
-            "Varios canales de radio, cambio por atajo",
-            "Audio: micrófono, pulsar para hablar, atenuar apps, clic de radio",
-            "Experto: superposición, atajos de canal, recifrar, autodiagnóstico",
-        ],
-        Lang::Fr => [
-            "En session: canaux, participants, push-to-talk, chat",
-            "Démarrage: héberger une session ou rejoindre avec lien et PIN",
-            "Plusieurs canaux radio, changement par raccourci",
-            "Audio: micro, push-to-talk, atténuation des apps, clic radio",
-            "Expert: overlay, raccourcis de canal, rechiffrer, autotest",
-        ],
-        Lang::En => [
-            "In a session: channels, roster, push-to-talk, chat",
-            "Start: host a session or join with link and PIN",
-            "Several radio channels, switched by hotkey",
-            "Audio: mic, push-to-talk, app ducking, radio click",
-            "Expert: overlay, channel hotkeys, re-encrypt, self-check",
-        ],
+    // Three of the mesh, then three of the server mode: `SHOTS_PER_GROUP`.
+    let (groups, caps): ([&str; 2], [&str; 6]) = match l {
+        Lang::De => (
+            ["Direktverbindung, Ende-zu-Ende: das Mesh", "Dauerhafter Server: Singularity, in Entwicklung"],
+            [
+                "Start: Session hosten oder mit Link und PIN beitreten",
+                "In der Session: Kanäle, Teilnehmer mit Fingerabdruck, Push-to-Talk, Chat",
+                "Einstellungen: Mikrofon, Ausgabe, Push-to-Talk, App-Ducking",
+                "Ein Server: Kategorien, Funk- und Textkanäle, private Kanäle, Mitglieder mit Rollen",
+                "Textkanal: Verlauf mit Markdown, Erwähnungen, Antworten und Dateien",
+                "Im Funk auf dem Server: Sprechtaste, Flüsterlisten, Führungskreis",
+            ],
+        ),
+        Lang::It => (
+            ["Connessione diretta, end-to-end: la mesh", "Server permanente: Singularity, in sviluppo"],
+            [
+                "Avvio: ospita una sessione o entra con link e PIN",
+                "In sessione: canali, partecipanti con impronta, push-to-talk, chat",
+                "Impostazioni: microfono, uscita, push-to-talk, abbassamento app",
+                "Un server: categorie, canali vocali e di testo, canali privati, membri con ruoli",
+                "Canale di testo: cronologia con Markdown, menzioni, risposte e file",
+                "In voce sul server: tasto per parlare, liste di sussurro, circolo di comando",
+            ],
+        ),
+        Lang::Es => (
+            ["Conexión directa, de extremo a extremo: la malla", "Servidor permanente: Singularity, en desarrollo"],
+            [
+                "Inicio: alojar una sesión o entrar con enlace y PIN",
+                "En sesión: canales, participantes con huella, pulsar para hablar, chat",
+                "Ajustes: micrófono, salida, pulsar para hablar, atenuar apps",
+                "Un servidor: categorías, canales de voz y de texto, canales privados, miembros con roles",
+                "Canal de texto: historial con Markdown, menciones, respuestas y archivos",
+                "En voz en el servidor: tecla de habla, listas de susurro, círculo de mando",
+            ],
+        ),
+        Lang::Fr => (
+            ["Connexion directe, de bout en bout : le maillage", "Serveur permanent : Singularity, en développement"],
+            [
+                "Démarrage : héberger une session ou rejoindre avec lien et PIN",
+                "En session : canaux, participants avec empreinte, push-to-talk, chat",
+                "Réglages : micro, sortie, push-to-talk, atténuation des apps",
+                "Un serveur : catégories, canaux vocaux et de texte, canaux privés, membres avec rôles",
+                "Canal de texte : historique avec Markdown, mentions, réponses et fichiers",
+                "En vocal sur le serveur : touche de parole, listes de chuchotement, cercle de commandement",
+            ],
+        ),
+        Lang::En => (
+            ["Direct connection, end to end: the mesh", "Persistent server: Singularity, in development"],
+            [
+                "Start: host a session or join with link and PIN",
+                "In a session: channels, roster with fingerprints, push-to-talk, chat",
+                "Settings: microphone, output, push-to-talk, app ducking",
+                "A server: categories, voice and text channels, private channels, members with roles",
+                "Text channel: history with Markdown, mentions, replies and files",
+                "In voice on the server: talk key, whisper lists, command circle",
+            ],
+        ),
     };
-    let mut grid = String::new();
-    for n in 1..=count.min(caps.len()) {
-        let cap = caps[n - 1];
-        grid.push_str(&format!(
-            // Relative on purpose: with an absolute {base} URL the CSP (img-src 'self')
-            // breaks the gallery whenever PUBLIC_BASE and the page origin differ —
-            // e.g. a proxy host or a local test rig.
-            r#"<figure class="shot"><a href="/assets/shot/{n}" target="_blank" rel="noopener"><img src="/assets/shot/{n}" alt="{cap}" loading="lazy"></a><figcaption>{cap}</figcaption></figure>"#
-        ));
+    let mut out = String::new();
+    for (g, title) in groups.iter().enumerate() {
+        let from = g * SHOTS_PER_GROUP + 1;
+        let to = ((g + 1) * SHOTS_PER_GROUP).min(count).min(caps.len());
+        if from > to {
+            break;
+        }
+        let mut grid = String::new();
+        for n in from..=to {
+            let cap = caps[n - 1];
+            grid.push_str(&format!(
+                // Relative on purpose: with an absolute base URL the CSP (img-src 'self')
+                // breaks the gallery whenever PUBLIC_BASE and the page origin differ,
+                // e.g. a proxy host or a local test rig.
+                r#"<figure class="shot"><a href="/assets/shot/{n}" target="_blank" rel="noopener"><img src="/assets/shot/{n}" alt="{cap}" loading="lazy"></a><figcaption>{cap}</figcaption></figure>"#
+            ));
+        }
+        out.push_str(&format!(r#"<h3>{title}</h3><div class="shots">{grid}</div>"#));
     }
-    format!(r#"<div class="shots">{grid}</div>"#)
+    out
 }
 
 /// Short social-share (OpenGraph) description, one line per language. No quotes
@@ -1889,7 +1923,7 @@ mod tests {
     #[test]
     fn home_renders_every_language_with_shared_structure() {
         for l in Lang::all() {
-            let (title, body) = home(l, "https://x.test", 5);
+            let (title, body) = home(l, "https://x.test", 6);
             assert!(!title.is_empty());
             // The structure every language must carry.
             assert!(body.contains("<h1>subraum</h1>"), "{}", l.code());
@@ -1905,7 +1939,8 @@ mod tests {
             assert_eq!(body.matches("<pre class=\"cmd\">").count(), 6, "{}: one command block per installation step", l.code());
             assert_eq!(body.matches("class=\"v yes\"").count(), 3, "{}: three visible spec rows", l.code());
             assert_eq!(body.matches("class=\"v no\"").count(), 3, "{}: three never-seen spec rows", l.code());
-            assert_eq!(body.matches("<figure class=\"shot\">").count(), 5, "{}", l.code());
+            assert_eq!(body.matches("<figure class=\"shot\">").count(), 6, "{}", l.code());
+            assert_eq!(body.matches("<div class=\"shots\">").count(), 2, "{}: the mesh and the server mode apart", l.code());
             assert!(!body.contains('{'), "{}: unexpanded placeholder", l.code());
         }
     }
@@ -1936,9 +1971,10 @@ mod tests {
         assert!(two.contains("src=\"/assets/shot/1\"") && two.contains("src=\"/assets/shot/2\""));
         assert!(!two.contains("/assets/shot/3"));
         let many = screenshots(Lang::En, 50);
-        assert_eq!(many.matches("<figure").count(), 5, "only five captions exist");
+        assert_eq!(many.matches("<figure").count(), 6, "only six captions exist");
+        assert_eq!(screenshots(Lang::En, 3).matches("<h3>").count(), 1, "no heading over an empty group");
         for l in Lang::all() {
-            let s = screenshots(l, 5);
+            let s = screenshots(l, 6);
             assert!(s.contains("loading=\"lazy\""));
             assert!(!s.contains("alt=\"\""), "{}: empty caption", l.code());
         }
