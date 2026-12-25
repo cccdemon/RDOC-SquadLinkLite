@@ -80,7 +80,7 @@ no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-25): init 145,
-singularity-protocol 68, subraum-singularity 373 + 4 (with `test-hooks`, as
+singularity-protocol 68, subraum-singularity 375 + 4 (with `test-hooks`, as
 `test-all.sh` runs it), singularity-client 283 + 30 (sg-load),
 src-tauri 130; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
@@ -88,7 +88,7 @@ tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 358). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 368). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -503,7 +503,12 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   (no HTML node, no image node) as React elements, never as HTML; the
   webview never fetches an address because a message contains it; links go
   through the `open_link` command (`link_ok`, http/https only) to the
-  system browser. Messages are named `(origin server, id)` and edits and
+  system browser. A mention is a token naming an id (`<@user-id>`,
+  `<#channel-id>`, `src/lib/mentions.ts`) and one more node of that tree:
+  the name shown comes from the reader's own snapshot, never from the
+  message, and a name typed by hand is plain text (stage 1, UI only; the
+  server does not read the token yet, and its shape must not change).
+  Messages are named `(origin server, id)` and edits and
   deletions are stored as events (`message_events`), for the federation of
   part 7; a deletion erases every stored copy of the text. Spec and plan:
   `docs/superpowers/specs/2026-12-23-singularity-4-text-design.md`,
@@ -549,6 +554,9 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
 - **Singularity moderation rules:** every role has a `rank`; a member
   acts only on members and roles strictly below its own highest rank and
   never hands out a right it does not hold (`may_shape_role`, `rank_of`).
+  Deleting another member's message follows the same rule
+  (`delete_message`: `MANAGE_MESSAGES` and a higher rank than the
+  author's; a departed author stands at rank 0).
   The checks live in the store functions, inside the transaction that
   makes the change (`store.rs`, section "moderation": `above`, `actor`),
   not in `ws.rs` and never in the UI alone (`src/lib/moderation.ts` only

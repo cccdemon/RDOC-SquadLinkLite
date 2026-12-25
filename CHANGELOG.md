@@ -36,6 +36,25 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Server-Modus: Erwähnungen mit @ und #.** Nach einem `@` oder `#` am
+  Wortanfang schlägt das Eingabefeld Mitglieder oder Kanäle vor (Pfeiltasten
+  und Enter, Tab oder ein Klick wählen aus). Eine gewählte Erwähnung ist im
+  Verlauf hervorgehoben und zeigt immer den aktuellen Namen; eine
+  Kanalerwähnung öffnet den Kanal, bei einem Funkkanal dessen Chat. Eine
+  Nachricht, die dich erwähnt, ist farbig hinterlegt.
+  - Eine Erwähnung nennt die Kennung, nicht den Namen: Ein von Hand
+    getipptes „@Kira“ bleibt normaler Text. Tragen zwei Mitglieder denselben
+    Namen, zeigt die Vorschlagsliste den Anfang ihres Fingerprints.
+  - Vorgeschlagen werden nur Kanäle, die du siehst. Ein Kanal, den der Leser
+    nicht sieht, erscheint bei ihm als „#unbekannter-kanal“: Der Name kommt
+    aus der eigenen Kanalliste, nie aus der Nachricht.
+  - Noch nicht dabei: ein Zähler für ungelesene Erwähnungen, eine
+    Benachrichtigung und das Erwähnen von Rollen oder allen. Ein älterer
+    Client zeigt eine Erwähnung als Zeichenfolge in spitzen Klammern.
+- **Server-Modus: Kanalsymbole.** Textkanäle tragen eine Raute, Funkkanäle
+  einen Lautsprecher, Foren eine Themenliste; die bisherigen Wortschilder
+  FUNK, TEXT und FORUM sind nur noch Tooltip und Beschriftung für
+  Bildschirmleser.
 - **Server-Modus: Sichtbarkeit von Kategorien und Kanälen.** Eine Kategorie
   oder ein Kanal (Text, Funk, Forum) ist entweder für alle sichtbar oder
   nur für bestimmte Rollen und einzelne Mitglieder. So entstehen private
@@ -272,6 +291,12 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 - **Server-Verbindung trotz totem IPv6-Eintrag.** Hat ein Server eine IPv6-Adresse im DNS, die nicht erreichbar ist, probiert die App nach 2 Sekunden die nächste Adresse, statt nach 10 Sekunden mit „no answer“ aufzugeben.
 
 ### Geändert
+- **Server-Modus: Fremde Nachrichten löscht nur, wer im Rang höher steht.**
+  Bisher reichte das Recht „Nachrichten anderer löschen“, sodass ein
+  Moderator die Nachricht eines Besitzers löschen konnte. Jetzt gilt die
+  Rangregel der übrigen Moderation: Das Recht und ein höherer Rang als der
+  Verfasser. Eigene Nachrichten löscht weiterhin jeder selbst. Die Regel
+  prüft der Server; ein Server-Update genügt, das Protokoll bleibt 12.
 - **Webseite: Entwicklungsstand und Zielbild.** Die Startseite zeigt jetzt,
   was veröffentlicht ist, was im Test läuft und was geplant ist, und
   beschreibt das Zielbild: das Mesh für die spontane Session, daneben
