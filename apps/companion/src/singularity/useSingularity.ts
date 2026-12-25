@@ -10,6 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   funkReducer,
+  readE2eOnly,
   reduce,
   voiceCurrentGone,
   voiceLeftText,
@@ -21,6 +22,7 @@ import {
   type VoiceCurrent,
   type Views,
 } from "../lib/singularity";
+import { textReducer, type TextAction, type TextState } from "../lib/sgtext";
 import { asCode, type Call } from "./common";
 
 export interface Singularity {
@@ -44,9 +46,19 @@ export interface Singularity {
   leaveFunk(): Promise<void>;
   dismissFunkNotice(index: number): void;
   dismissCommanderLost(): void;
+  /** The shell confirmed my agreement to send in the standard mode. */
+  funkStandardAllowed(): void;
+  /** The shell answered a hand-over of the whisper setup. */
+  funkTrustAck(distrusted: string[]): void;
   /** Why the last voice session ended without my doing (`voiceLeftText`). */
   funkEnded: string | null;
   clearFunkEnded(): void;
+  /** Set when a moderator moved me: the channel to join now. */
+  funkMoved: { serverId: string; channelId: string; seq: number } | null;
+  /** The loaded text history per server and channel (only channels that
+   *  were opened). New, edited and deleted messages arrive by themselves. */
+  texts: Record<string, TextState>;
+  textDispatch(serverId: string, a: TextAction): void;
 }
 
 function toViews(list: ServerView[]): Views {
@@ -78,8 +90,8 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
   const [views, setViews] = useState<Views>({});
   const [failure, setFailure] = useState<string | null>(null);
 
-  const call = useCallback(<T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
-    return invoke<T>(cmd, args).catch((e: unknown) => {
+  const call = useCallback(<T,>(cmd: string, args?: Record<string, unknown> | Uint8Array, options?: { headers: Record<string, string> }): Promise<T> => {
+    return invoke<T>(cmd, args, options).catch((e: unknown) => {
       const code = asCode(e);
       if (code === "unavailable") setFailure(code);
       throw code;
@@ -142,6 +154,9 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
     [commitFunk],
   );
   const [funkEnded, setFunkEnded] = useState<string | null>(null);
+  // A moderator moved me: the server ended my session and named the channel
+  // to join. `seq` makes two moves into the same channel two events.
+  const [funkMoved, setFunkMoved] = useState<{ serverId: string; channelId: string; seq: number } | null>(null);
 
   /** The session ended without my doing: fold a `left` and say why. */
   const endFunk = useCallback(
@@ -179,7 +194,9 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
         // audio devices once per session.
         if (prev) await call("sg_voice_leave").catch(() => {});
         if (joinSeq.current !== seq) return;
-        await call("sg_voice_join", { serverId, channelId, ...storedDevices() });
+        // "Nur E2E senden" goes along: the session starts locked, the voice
+        // core enforces it from the first frame.
+        await call("sg_voice_join", { serverId, channelId, ...storedDevices(), e2eOnly: readE2eOnly(serverId) });
         if (joinSeq.current !== seq) {
           // Left while the join was on its way: undo it, and only then let
           // the next join start.
@@ -214,7 +231,19 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
 
   const dismissFunkNotice = useCallback((index: number) => dispatchFunk({ t: "dismiss_notice", index }), [dispatchFunk]);
   const dismissCommanderLost = useCallback(() => dispatchFunk({ t: "dismiss_commander_lost" }), [dispatchFunk]);
+  const funkStandardAllowed = useCallback(() => dispatchFunk({ t: "standard_allowed" }), [dispatchFunk]);
+  const funkTrustAck = useCallback((distrusted: string[]) => dispatchFunk({ t: "trust_ack", distrusted }), [dispatchFunk]);
   const clearFunkEnded = useCallback(() => setFunkEnded(null), []);
+
+  // ---------------------------------------------------------------- text
+  const [texts, setTexts] = useState<Record<string, TextState>>({});
+  const textDispatch = useCallback((serverId: string, a: TextAction) => {
+    setTexts((all) => {
+      const cur = all[serverId] ?? {};
+      const next = textReducer(cur, a);
+      return next === cur ? all : { ...all, [serverId]: next };
+    });
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
@@ -234,6 +263,16 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
         else dispatchFunk({ t: "voice", serverId: ev.server_id, ev: ev.ev });
       } else if (ev.t === "removed") {
         dispatchFunk({ t: "removed", serverId: ev.server_id });
+        setTexts((all) => {
+          if (!(ev.server_id in all)) return all;
+          const { [ev.server_id]: _gone, ...rest } = all;
+          return rest;
+        });
+      } else if (ev.t === "delta") {
+        const m = ev.msg;
+        if (m.t === "msg_posted" || m.t === "msg_sent" || m.t === "msg_changed") textDispatch(ev.server_id, { t: "message", message: m.message });
+        else if (m.t === "channel_deleted") textDispatch(ev.server_id, { t: "drop", channelId: m.id });
+        else if (m.t === "voice_moved") setFunkMoved((prev) => ({ serverId: ev.server_id, channelId: m.channel_id, seq: (prev?.seq ?? 0) + 1 }));
       }
     });
     // Seed only once the listener is in place, so nothing falls in between.
@@ -255,7 +294,7 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
       alive = false;
       off.then((f) => f());
     };
-  }, [enabled, refreshVault, seed, call, dispatchFunk, endFunk]);
+  }, [enabled, refreshVault, seed, call, dispatchFunk, endFunk, textDispatch]);
 
   // Re-seed when the vault flips to unlocked (the servers start then).
   const unlocked = vault?.unlocked === true;
@@ -277,7 +316,12 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
     leaveFunk,
     dismissFunkNotice,
     dismissCommanderLost,
+    funkStandardAllowed,
+    funkTrustAck,
     funkEnded,
     clearFunkEnded,
+    funkMoved,
+    texts,
+    textDispatch,
   };
 }

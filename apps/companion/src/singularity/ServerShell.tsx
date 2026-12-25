@@ -11,14 +11,13 @@
 
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { isFileDrag, unreadChannels, type TextState } from "../lib/sgtext";
 import {
   CMD_KEY_STORAGE,
   confirmedKey,
-  distrustedUsers,
   e2eOnlyKey,
   errorText,
   freeSlot,
-  pinMismatches,
   PERM,
   permsOf,
   WHISPER_MODE_LABEL,
@@ -26,14 +25,16 @@ import {
   funkEndsTransmit,
   funkTalkKeys,
   isCommander,
-  listsForShell,
+  isServerMuted,
+  nextTrustRev,
+  readE2eOnly,
   loadConfirmed,
   loadWhisperLists,
   longHidden,
   nextHiddenDue,
   shortId,
   standardBlocked,
-  standardConsentKey,
+  trustForShell,
   tabMark,
   trackSince,
   unlistedPeers,
@@ -52,7 +53,7 @@ import { FunkBar, readPeerVol, storePeerVol } from "./FunkBar";
 import { CommanderKeyDialog, WhisperEditor, type WhisperKeys } from "./WhisperEditor";
 import { keyOf, useFingerprints } from "./MemberList";
 import { VaultDialog } from "./VaultDialog";
-import { ServerView } from "./ServerView";
+import { ServerView, readLastRead } from "./ServerView";
 import { ErrorLine, Modal, asCode, isBusy, useAlive } from "./common";
 import { useSingularity } from "./useSingularity";
 import "./singularity.css";
@@ -148,15 +149,8 @@ function readConfirmed(serverId: string): Confirmed {
   }
 }
 
-function readE2eOnly(serverId: string): boolean {
-  try {
-    return localStorage.getItem(e2eOnlyKey(serverId)) === "1";
-  } catch {
-    return false;
-  }
-}
-
 const NO_MEMBERS: Member[] = [];
+const NO_TEXTS: TextState = {};
 
 function readLists(serverId: string): WhisperList[] {
   try {
@@ -202,6 +196,26 @@ export function ServerShell(props: {
   });
   const { vault, vaultError, views, call, failure, funk } = sg;
   const alive = useAlive();
+
+  // A file dropped anywhere but on a text view is refused: left to itself
+  // the webview would open the file in place of the app. The text view
+  // handles its own drops first (these listeners run after React's).
+  useEffect(() => {
+    const over = (e: DragEvent) => {
+      if (e.defaultPrevented || !isFileDrag(e.dataTransfer?.types)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+    };
+    const drop = (e: DragEvent) => {
+      if (isFileDrag(e.dataTransfer?.types)) e.preventDefault();
+    };
+    window.addEventListener("dragover", over);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("drop", drop);
+    };
+  }, []);
 
   const [tab, setTabState] = useState<string>(storedTab);
   const setTab = (t: string) => {
@@ -265,6 +279,21 @@ export function ServerShell(props: {
   }
   const current = shown !== MESH && shown !== ADD && shown !== UNLOCK ? views[shown] : undefined;
 
+  // The Funk bar's "Chat": a channel the server view is asked to open
+  // (taken once), and which channel the shown server view has open.
+  const [openChat, setOpenChat] = useState<{ serverId: string; channelId: string } | null>(null);
+  const [shownChannel, setShownChannel] = useState<{ serverId: string; channelId: string | null } | null>(null);
+  const funkChatOpen = !!funk && shown === funk.serverId && shownChannel?.serverId === funk.serverId && shownChannel.channelId === funk.channelId;
+  // Read marks live per device in localStorage; the server view writes
+  // them, and while the chat is open it counts as read.
+  const funkChatUnread =
+    !!funk && !funkChatOpen && unreadChannels(views[funk.serverId]?.snapshot?.text_heads ?? [], readLastRead(funk.serverId)).has(funk.channelId);
+  const openFunkChat = () => {
+    if (!funk) return;
+    setOpenChat({ serverId: funk.serverId, channelId: funk.channelId });
+    setTab(funk.serverId);
+  };
+
   // ------------------------------------------------------------------ funk
   const [voiceAsk, setVoiceAsk] = useState<{ serverId: string; channelId: string } | null>(null);
   const [voiceErr, setVoiceErr] = useState<string | null>(null);
@@ -286,6 +315,19 @@ export function ServerShell(props: {
       joining.current = false;
     }
   };
+  // A moderator moved me into another channel: join it like a click would.
+  // Shortly after, so the end of the old session has been reported first.
+  const joinRef = useRef(join);
+  joinRef.current = join;
+  const moved = sg.funkMoved;
+  const movedSeq = moved?.seq;
+  useEffect(() => {
+    if (!moved) return;
+    const t = setTimeout(() => void joinRef.current(moved.serverId, moved.channelId, false), 200);
+    return () => clearTimeout(t);
+    // Only a new move, not a re-render, starts a join.
+  }, [movedSeq]);
+
   const onVoice = (serverId: string, channelId: string) => {
     if (joining.current) return;
     if (funk && funk.serverId === serverId && funk.channelId === channelId) return;
@@ -370,14 +412,14 @@ export function ServerShell(props: {
       /* ignore */
     }
   };
-  // "Nur E2E senden", per server; the agreement to send into one standard
-  // channel anyway lasts until the app restarts.
+  // "Nur E2E senden", per server. The voice core holds the lock and the
+  // agreement to send into a standard channel anyway (one session, one
+  // mode); the bar shows what the core reports.
   const [e2eOnly, setE2eOnly] = useState(false);
   useEffect(() => {
     setE2eOnly(funkServer !== null && readE2eOnly(funkServer));
   }, [funkServer]);
-  const [standardOk, setStandardOk] = useState<string | null>(null);
-  const channelBlocked = standardBlocked(funk, e2eOnly, standardOk);
+  const channelBlocked = standardBlocked(funk, e2eOnly);
   const toggleE2eOnly = () => {
     if (funkServer === null) return;
     const next = !e2eOnly;
@@ -388,19 +430,22 @@ export function ServerShell(props: {
     } catch {
       /* ignore */
     }
+    // The core takes it over at once and reports its lock. If this fails
+    // the bar keeps showing the channel as blocked until the core says
+    // otherwise.
+    call("sg_voice_set_e2e_only", { serverId: funkServer, on: next }).catch(() => {});
+  };
+  const allowStandard = () => {
+    if (!funk) return;
+    call("sg_voice_allow_standard", { serverId: funk.serverId, channelId: funk.channelId })
+      .then(() => sg.funkStandardAllowed())
+      .catch(() => {});
   };
   // Blocked from now on: whatever is held or latched stops at once.
   useEffect(() => {
     if (channelBlocked) audioRef.current.stopTransmit();
   }, [channelBlocked]);
   const [editing, setEditing] = useState<{ list: WhisperList; isNew: boolean } | null>(null);
-  // Announced after every join (also the rejoin after an interruption) and
-  // after every save. The shell sends only the slots that changed.
-  const listsJson = JSON.stringify(listsForShell(lists));
-  useEffect(() => {
-    if (!inVoice) return;
-    call("sg_voice_set_lists", { lists: JSON.parse(listsJson) }).catch(() => {});
-  }, [inVoice, listsJson, call]);
   const saveLists = (next: WhisperList[]) => {
     const sorted = [...next].sort((a, b) => a.slot - b.slot);
     setLists(sorted);
@@ -448,18 +493,49 @@ export function ServerShell(props: {
     const fp = m ? funkFps.get(keyOf(m)) : undefined;
     return fp && fp !== "—" ? fp : null;
   };
-  // No whisper key for: a confirmed contact that shows other keys, and a
-  // person of a whisper list that no longer shows the fingerprint it was
-  // chosen with. The name never identifies anyone.
-  const distrustedJson = JSON.stringify(
-    funkServer === null ? [] : [...new Set([...distrustedUsers(readConfirmed(funkServer), currentFp), ...pinMismatches(lists, currentFp)])].sort(),
-  );
+  // The whole whisper setup goes to the voice core in one step: the lists
+  // and, with them, the fingerprint each person was chosen with and each
+  // contact was confirmed with. The core compares them with its own member
+  // list; the name never identifies anyone. Handed over after every join
+  // (also the rejoin after an interruption) and after every change, each
+  // time with a newer revision. Until the core has answered for exactly
+  // the setup shown here, the whisper keys and buttons are off.
+  const trustJson = JSON.stringify(funkServer === null ? null : trustForShell(lists, readConfirmed(funkServer)));
+  const trustRev = useRef(0);
+  const [trustState, setTrustState] = useState<"ok" | "pending" | "failed">("pending");
+  const [trustRetry, setTrustRetry] = useState(0);
+  const trustAck = sg.funkTrustAck;
   useEffect(() => {
-    if (!inVoice) return;
-    call("sg_voice_set_distrusted", { users: JSON.parse(distrustedJson) }).catch(() => {});
+    if (!inVoice || funkServer === null) {
+      setTrustState("pending");
+      return;
+    }
+    const rev = (trustRev.current = nextTrustRev(trustRev.current, Date.now()));
+    setTrustState((s) => (s === "failed" ? s : "pending"));
+    let timer: number | undefined;
+    call<{ rev: number; distrusted: string[] }>("sg_voice_set_trust", { serverId: funkServer, rev, ...JSON.parse(trustJson) })
+      .then((ack) => {
+        if (trustRev.current !== rev) return;
+        trustAck(ack.distrusted);
+        setTrustState("ok");
+      })
+      .catch(() => {
+        if (trustRev.current !== rev) return;
+        setTrustState("failed");
+        timer = window.setTimeout(() => setTrustRetry((n) => n + 1), 2000);
+      });
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
     // `confirmedRev`: a confirmation changes what the storage holds.
-  }, [inVoice, distrustedJson, confirmedRev, call]);
-  const talkKeysJson = JSON.stringify(inVoice ? funkTalkKeys(lists, cmdKey, amCommander) : []);
+  }, [inVoice, funkServer, trustJson, confirmedRev, trustRetry, call, trustAck]);
+  const whisperReady = inVoice && trustState === "ok";
+  // No longer confirmed: a whisper that is held or latched stops at once.
+  useEffect(() => {
+    const t = audioRef.current.target;
+    if (!whisperReady && t !== null && t !== 0) audioRef.current.stopTransmit();
+  }, [whisperReady]);
+  const talkKeysJson = JSON.stringify(whisperReady ? funkTalkKeys(lists, cmdKey, amCommander) : []);
   const whisperLines = (funk?.whispers ?? []).map((w) => whisperLine(nameOf(w.userId), w.kind, w.keyMissing && !w.active));
   const whisperLinesJson = JSON.stringify(whisperLines);
 
@@ -548,6 +624,11 @@ export function ServerShell(props: {
         confirmed={readConfirmed(sid)}
         onConfirm={(userId, fingerprint) => confirm(sid, userId, fingerprint)}
         onSettings={props.onSettings}
+        texts={sg.texts[sid] ?? NO_TEXTS}
+        textDispatch={(a) => sg.textDispatch(sid, a)}
+        open={openChat && openChat.serverId === sid ? openChat.channelId : null}
+        onOpened={() => setOpenChat(null)}
+        onShown={(channelId) => setShownChannel({ serverId: sid, channelId })}
       />
     );
   }
@@ -602,9 +683,13 @@ export function ServerShell(props: {
           channelE2e={funkChannel?.e2e}
           unlistedCount={unlisted.long.length}
           serverName={funkView?.server_name ?? "…"}
+          onChat={openFunkChat}
+          chatOpen={funkChatOpen}
+          chatUnread={funkChatUnread}
           audio={audio}
           lists={lists}
           commander={amCommander}
+          serverMuted={!!(funkSnapshot && meId && isServerMuted(funkSnapshot, meId))}
           nameOf={nameOf}
           onEditList={editList}
           onEditCommandKey={() => setEditingCmdKey(true)}
@@ -614,7 +699,9 @@ export function ServerShell(props: {
           e2eOnly={e2eOnly}
           onToggleE2eOnly={toggleE2eOnly}
           channelBlocked={channelBlocked}
-          onAllowStandard={() => setStandardOk(standardConsentKey(funk))}
+          onAllowStandard={allowStandard}
+          whisperOff={!whisperReady}
+          whisperFailed={trustState === "failed"}
         />
       )}
       {props.settings}

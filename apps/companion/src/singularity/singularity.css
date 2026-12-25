@@ -133,6 +133,10 @@
   border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; width: 44px; text-align: center; flex: none;
 }
 .sg-ch.sel .sg-kind { color: var(--txt); border-color: var(--steel); }
+.sg-chicon { flex: none; color: var(--dim); vertical-align: -3px; }
+.sg-ch.sel .sg-chicon, .sg-ch.in .sg-chicon { color: var(--txt); }
+.sg-ttlname { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.sg-inch { display: inline-flex; align-items: center; gap: 4px; }
 /* Drop position while dragging: a Patina line on the edge it will land on. */
 .sg-ch.drop-before::before, .sg-ch.drop-after::after, .sg-cat.drop-before::before, .sg-cat.drop-after::after {
   content: ""; position: absolute; left: 0; right: 0; height: 2px; background: var(--patina);
@@ -281,3 +285,157 @@
 .sg-wl-r { margin-top: 4px; }
 .sg-cmd { color: var(--copper); margin-left: 4px; font-size: 11px; }
 .badge.sg-changed { border-color: var(--err); color: var(--err); }
+
+/* ---- Text channels and the chat of voice channels ---- */
+.sg-text { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; position: relative; }
+/* Shown while files are dragged over the view; it never takes the pointer,
+   so the drag events stay with the view under it. */
+.sg-tdrop {
+  position: absolute; inset: 0; z-index: 5; pointer-events: none;
+  display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px;
+  border: 2px dashed var(--patina); border-radius: 6px;
+  background: color-mix(in srgb, var(--space) 82%, transparent);
+  font-family: var(--mono); font-size: 13px; color: var(--patina);
+}
+.sg-tdrop.no { border-color: var(--warn); color: var(--warn); }
+.sg-tnotice { flex-direction: column; gap: 2px; font-size: 11px; color: var(--dim); }
+.sg-tlist { flex: 1; min-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 4px; }
+.sg-tmore { align-self: center; }
+.sg-tstart { align-self: center; }
+.sg-tday { margin: 6px 0 2px; font-family: var(--mono); font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.06em; border-bottom: 1px solid var(--line); padding-bottom: 2px; }
+.sg-msg { border: 1px solid var(--line); padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
+.sg-msg.mine { border-left-color: var(--copper); }
+.sg-msg.pending { opacity: 0.7; border-style: dashed; }
+/* A message that mentions me, and mentions inside a text. */
+.sg-msg.mentioned { border-left: 2px solid var(--patina); background: color-mix(in srgb, var(--patina) 9%, transparent); }
+.sg-mention { color: var(--patina); background: color-mix(in srgb, var(--patina) 14%, transparent); border-radius: 3px; padding: 0 3px; font: inherit; }
+.sg-mention.me { color: var(--txt); background: color-mix(in srgb, var(--patina) 34%, transparent); }
+.sg-mention.unknown { color: var(--dim); background: none; padding: 0; }
+button.sg-mention-ch { border: none; cursor: pointer; display: inline-flex; align-items: center; gap: 3px; vertical-align: baseline; }
+button.sg-mention-ch:hover { text-decoration: underline; }
+.sg-mention-ch .sg-chicon { color: inherit; width: 12px; height: 12px; }
+/* The formatting bar above the composer. */
+.sg-fmtbar { display: flex; flex-wrap: wrap; gap: 2px; margin-bottom: 3px; }
+.sg-fmt { background: none; border: 1px solid transparent; border-radius: 3px; color: var(--dim); font-family: var(--sans); font-size: 12px; line-height: 1; padding: 4px 7px; cursor: pointer; min-width: 26px; }
+.sg-fmt:hover:not(:disabled), .sg-fmt:focus-visible { color: var(--txt); border-color: var(--line); background: var(--fill); }
+.sg-fmt:disabled { opacity: 0.5; cursor: default; }
+.sg-fmt-b { font-weight: 700; }
+.sg-fmt-i { font-style: italic; }
+.sg-fmt-s { text-decoration: line-through; }
+.sg-fmt-c { font-family: var(--mono); font-size: 11px; }
+.sg-fmt.on { color: var(--txt); border-color: var(--steel); background: var(--fill); }
+/* Emoji: drawn by the system's emoji font. */
+.sg-emoji, .sg-emojicell { font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif; }
+.sg-emoji { font-size: 16px; line-height: 1; width: 20px; text-align: center; flex: none; }
+.sg-emojipick { position: absolute; left: 0; bottom: 100%; z-index: 6; width: min(340px, 100%); margin-bottom: 2px; padding: 6px; box-sizing: border-box; background: var(--panel); border: 1px solid var(--steel); display: flex; flex-direction: column; gap: 6px; }
+.sg-emojisearch { flex: none; }
+.sg-emojiscroll { max-height: 240px; overflow-y: auto; }
+.sg-emojihead { font-family: var(--mono); font-size: 10px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--dim); margin: 6px 0 2px; position: sticky; top: 0; background: var(--panel); }
+.sg-emojigrid { display: grid; grid-template-columns: repeat(auto-fill, 30px); gap: 1px; content-visibility: auto; }
+.sg-emojicell { width: 30px; height: 30px; font-size: 19px; line-height: 1; padding: 0; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; }
+.sg-emojicell:hover, .sg-emojicell:focus-visible { background: var(--fill); border-color: var(--line); outline: none; }
+.sg-emojifoot { font-size: 11px; }
+/* The suggestion list above a text field. */
+.sg-mwrap { position: relative; }
+.sg-msugg { position: absolute; left: 0; bottom: 100%; margin: 0 0 2px; padding: 3px; list-style: none; z-index: 5; min-width: 220px; max-width: 100%; background: var(--panel); border: 1px solid var(--steel); box-sizing: border-box; }
+.sg-msuggbtn { width: 100%; display: flex; align-items: center; gap: 8px; background: none; border: none; color: var(--txt); font-family: var(--sans); font-size: 13px; text-align: left; padding: 4px 6px; cursor: pointer; }
+.sg-msuggbtn.on, .sg-msuggbtn:hover { background: color-mix(in srgb, var(--patina) 18%, transparent); }
+.sg-msuggname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg-msg.failed { opacity: 1; border-color: var(--warn); }
+.sg-msghead { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.sg-msgname { font-family: var(--mono); font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.sg-msgacts { margin-left: auto; display: flex; gap: 10px; visibility: hidden; }
+.sg-msg:hover .sg-msgacts, .sg-msg:focus-within .sg-msgacts, .sg-msg.failed .sg-msgacts { visibility: visible; }
+.sg-tbody { font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.sg-tbody p, .sg-tbody ul, .sg-tbody ol, .sg-tbody blockquote, .sg-tbody pre { margin: 0 0 4px; }
+.sg-tbody > :last-child { margin-bottom: 0; }
+.sg-tbody ul, .sg-tbody ol { padding-left: 20px; }
+.sg-tbody blockquote { border-left: 2px solid var(--steel); padding-left: 8px; color: var(--dim); }
+.sg-tcode, .sg-tpre { font-family: var(--mono); font-size: 12px; background: var(--fill); }
+.sg-tcode { padding: 0 3px; }
+.sg-tpre { padding: 6px 8px; overflow-x: auto; white-space: pre; }
+/* Headings of a message: a little larger, never page-sized. */
+.sg-th { font-weight: 600; line-height: 1.3; }
+.sg-th1 { font-size: 16px; }
+.sg-th2 { font-size: 14px; }
+/* Covered text until it is asked for. */
+.sg-spoiler { background: var(--steel); color: transparent; border-radius: 3px; cursor: pointer; user-select: none; }
+.sg-spoiler > span { visibility: hidden; }
+.sg-spoiler:focus-visible { outline: 1px solid var(--focus); }
+.sg-spoiler.open { background: color-mix(in srgb, var(--steel) 22%, transparent); color: inherit; cursor: auto; user-select: auto; }
+/* Code colours, from the app's own palette. */
+.sg-tpre .hljs-comment, .sg-tpre .hljs-quote, .sg-tpre .hljs-meta { color: var(--dim); }
+.sg-tpre .hljs-keyword, .sg-tpre .hljs-selector-tag, .sg-tpre .hljs-literal, .sg-tpre .hljs-built_in, .sg-tpre .hljs-doctag { color: var(--patina); }
+.sg-tpre .hljs-string, .sg-tpre .hljs-regexp, .sg-tpre .hljs-addition, .sg-tpre .hljs-attr, .sg-tpre .hljs-attribute { color: var(--ok); }
+.sg-tpre .hljs-number, .sg-tpre .hljs-symbol, .sg-tpre .hljs-bullet, .sg-tpre .hljs-variable, .sg-tpre .hljs-template-variable { color: var(--copper); }
+.sg-tpre .hljs-title, .sg-tpre .hljs-section, .sg-tpre .hljs-name, .sg-tpre .hljs-type, .sg-tpre .hljs-selector-id, .sg-tpre .hljs-selector-class { color: var(--info); }
+.sg-tpre .hljs-deletion { color: var(--err); }
+.sg-tpre .hljs-emphasis { font-style: italic; }
+.sg-tpre .hljs-strong { font-weight: 600; }
+.sg-tlink { background: none; border: 0; padding: 0; font: inherit; color: var(--info); text-decoration: underline; cursor: pointer; text-align: left; overflow-wrap: anywhere; }
+.sg-tlink:hover { color: var(--txt); }
+.sg-tlinkaddr { overflow-wrap: anywhere; color: var(--txt); }
+.sg-tcompose, .sg-tedit { display: flex; flex-direction: column; gap: 4px; }
+.sg-tinput { width: 100%; box-sizing: border-box; resize: none; background: var(--panel); color: var(--txt); border: 1px solid var(--line); padding: 6px 8px; font-family: var(--sans); font-size: 13px; line-height: 1.4; }
+.sg-tinput:focus { outline: 1px solid var(--focus); }
+.sg-tcomposerow { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.sg-tcomposerow .btn.sm { margin-top: 0; }
+.sg-dim.bad { color: var(--err); }
+.sg-kind.sg-new { color: var(--copper); border-color: var(--copper); }
+.sg-ibtn.sg-chatbtn { font-size: 11px; padding: 0 5px; }
+.sg-ibtn.sg-chatbtn.on { border-color: var(--line); color: var(--txt); }
+/* Replies: the answered message as one quoted line above the answer. */
+.sg-reply { display: flex; align-items: baseline; gap: 6px; background: none; border: 0; border-left: 2px solid var(--steel); padding: 0 0 0 6px; font: inherit; font-size: 12px; color: var(--dim); text-align: left; cursor: pointer; min-width: 0; }
+.sg-reply:disabled { cursor: default; }
+.sg-reply:hover:not(:disabled) .sg-replytext { color: var(--txt); }
+.sg-replytext { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.sg-replying { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 12px; color: var(--dim); border-left: 2px solid var(--copper); padding-left: 6px; min-width: 0; }
+.sg-msg.flash { border-color: var(--focus); }
+/* Files and pictures of a message. */
+.sg-tfile { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 12px; min-width: 0; }
+.sg-tfilename { overflow-wrap: anywhere; }
+.sg-tpicked { display: flex; flex-direction: column; gap: 2px; }
+.sg-timgwrap { display: flex; flex-direction: column; gap: 2px; align-items: flex-start; }
+.sg-timgload { width: 200px; height: 80px; border: 1px dashed var(--line); display: flex; align-items: center; justify-content: center; }
+.sg-timgbtn { background: none; border: 1px solid var(--line); padding: 0; cursor: zoom-in; line-height: 0; max-width: 100%; }
+.sg-timgbtn.big { cursor: zoom-out; }
+.sg-timg { display: block; max-width: min(360px, 100%); max-height: 260px; object-fit: contain; }
+.sg-timgbtn.big .sg-timg { max-width: 100%; max-height: 80vh; }
+.sg-tfilemeta { display: flex; align-items: baseline; gap: 8px; font-size: 11px; flex-wrap: wrap; }
+.sg-tcomposerow .sg-btnrow { align-items: center; }
+/* Search above the history, and link previews under a message. */
+.sg-tsearch { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sg-tsearchin { flex: 1; min-width: 140px; width: auto; }
+.sg-tsearchall { display: flex; align-items: center; gap: 4px; }
+.sg-tsearch .btn.sm { margin-top: 0; }
+.sg-tlist[hidden] { display: none; }
+.sg-msg.sg-found { background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.sg-msg.sg-found:hover { border-color: var(--steel); }
+.sg-prev { display: flex; gap: 10px; align-items: flex-start; border-left: 2px solid var(--steel); padding-left: 8px; min-width: 0; }
+.sg-prevtext { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; font-size: 12px; }
+.sg-prevtitle { font-weight: 600; }
+.sg-prevdesc { color: var(--dim); overflow-wrap: anywhere; }
+.sg-previmg { max-width: 120px; max-height: 90px; object-fit: contain; border: 1px solid var(--line); flex: none; }
+/* GIF search at KLIPY. */
+.sg-gifpick { border: 1px solid var(--line); padding: 8px; display: flex; flex-direction: column; gap: 6px; max-height: 320px; }
+.sg-gifgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; overflow-y: auto; }
+.sg-gifcell { background: var(--fill); border: 1px solid var(--line); padding: 0; cursor: pointer; aspect-ratio: 1; overflow: hidden; }
+.sg-gifcell:hover { border-color: var(--copper); }
+.sg-gifcell img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.sg-gifvia { font-size: 10px; }
+
+/* Moderation: role and right checklists. */
+.sg-checks { display: flex; flex-direction: column; gap: 4px; max-height: 42vh; overflow-y: auto; margin: 8px 0; }
+.sg-check { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.sg-check input { width: auto; margin: 0; }
+.sg-check.off { opacity: 0.5; }
+.sg-ch.drop-into { outline: 2px solid var(--accent, currentColor); outline-offset: -2px; }
+.sg-occ[draggable="true"] { cursor: grab; }
+
+/* Visibility: the lock on what not every member sees, and its dialog. */
+.sg-lock { display: inline-flex; align-items: center; margin-left: 5px; color: var(--copper); flex: none; }
+.sg-cat .sg-lock { margin: 0 6px 0 4px; }
+.sg-acc-modes { flex-wrap: wrap; margin-bottom: 6px; }
+.sg-acc-list { list-style: none; margin: 4px 0; padding: 0; max-height: 120px; overflow-y: auto; }
+.sg-acc-list li, .sg-acc-row { display: flex; align-items: baseline; gap: 8px; font-size: 13px; padding: 1px 0; }
+.sg-acc-who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

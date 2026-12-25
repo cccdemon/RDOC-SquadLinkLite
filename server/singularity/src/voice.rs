@@ -34,6 +34,7 @@ use singularity_protocol::{
 };
 use zeroize::Zeroizing;
 
+use crate::view::Visibility;
 use crate::voice_targets::{Changes, ListSpec, Targets, World};
 use crate::voice_udp::{Dest, Media, Outbound, VoiceQueue, MODE_GRACE, ROOM_FRAMES_MAX};
 
@@ -52,6 +53,10 @@ pub const ENDED_CHANNEL_DELETED: &str = "channel-deleted";
 /// The channel's secret generation is exhausted: everyone was taken out of
 /// voice, the next join starts a fresh room.
 pub const ENDED_RESET: &str = "reset";
+/// The member no longer sees the channel it was in.
+pub const ENDED_NO_ACCESS: &str = "no-access";
+/// A moderator moved the member; `VoiceMoved` follows.
+pub const ENDED_MOVED: &str = "moved";
 
 /// A 32-byte key, wiped on drop.
 pub type Key = Zeroizing<[u8; 32]>;
@@ -376,12 +381,20 @@ struct Inner {
     /// Whisper frames accepted since the last tick; seats point into it.
     whispers: Vec<TickWhisper>,
     targets: Targets,
+    /// Members a moderator muted, in voice or not: `route` drops every
+    /// frame of theirs. Kept by user, not by seat, so leaving voice and
+    /// coming back changes nothing.
+    server_muted: HashSet<Id>,
+    /// Who sees which channel, as of the last [`VoiceHub::set_view`]. The
+    /// empty view of a new hub hides everything from everyone.
+    view: Arc<Visibility>,
 }
 
 /// The seats and rooms as the target rules read them.
 struct View<'a> {
     seats: &'a HashMap<Id, Seat>,
     rooms: &'a HashMap<Id, Room>,
+    view: &'a Visibility,
 }
 
 impl World for View<'_> {
@@ -404,6 +417,10 @@ impl World for View<'_> {
     fn category_of(&self, channel: &str) -> Option<&Id> {
         self.rooms.get(channel).map(|r| &r.category_id)
     }
+
+    fn sees(&self, user: &str, channel: &str) -> bool {
+        self.view.sees_channel(user, channel)
+    }
 }
 
 impl Inner {
@@ -415,7 +432,14 @@ impl Inner {
     /// be end-to-end, the target must exist and reach someone, and slot 9
     /// needs the commander status. A refused frame never falls back to the
     /// room. Every slot draws on the same rate bucket.
+    ///
+    /// A member a moderator muted reaches nobody on any slot. Both
+    /// transports end here (`udp_in`, `ws_frame`), so this is the one place
+    /// that rule is enforced.
     fn route(&mut self, user_id: &str, body: Vec<u8>, now: Instant) -> bool {
+        if self.server_muted.contains(user_id) {
+            return false;
+        }
         let Inner { seats, rooms, targets, whispers, .. } = self;
         let Some(seat) = seats.get_mut(user_id) else { return false };
         let Some(room) = rooms.get_mut(&seat.channel_id) else { return false };
@@ -462,15 +486,15 @@ impl Inner {
 
     /// The target changes after `user_id` joined, left or got new rights.
     fn user_changed(&mut self, user_id: &str) -> Changes {
-        let Inner { seats, rooms, targets, .. } = self;
-        targets.user_changed(&View { seats, rooms }, user_id)
+        let Inner { seats, rooms, targets, view, .. } = self;
+        targets.user_changed(&View { seats, rooms, view }, user_id)
     }
 
     /// The target changes after a commander status or a channel's category
     /// changed.
     fn refresh_command(&mut self, category_id: &str) -> Changes {
-        let Inner { seats, rooms, targets, .. } = self;
-        targets.refresh_command(&View { seats, rooms }, category_id)
+        let Inner { seats, rooms, targets, view, .. } = self;
+        targets.refresh_command(&View { seats, rooms, view }, category_id)
     }
 
     /// The messages for `changes`. `gone`: the voice sessions that have
@@ -616,6 +640,7 @@ impl Inner {
             muted: seat.occ.muted,
             deafened: seat.occ.deafened,
             commander: self.rooms.get(&seat.channel_id).is_some_and(|r| r.commander.as_ref().is_some_and(|c| c.user_id == seat.occ.user_id)),
+            server_muted: self.server_muted.contains(&seat.occ.user_id),
         }
     }
 }
@@ -659,8 +684,18 @@ pub struct VoiceHub {
 
 impl VoiceHub {
     pub fn new(channel_max: usize, public_port: u16) -> Self {
+        #[allow(unused_mut)]
+        let mut inner = Inner::default();
+        // The unit tests of this crate drive the hub without a channel
+        // tree: there everyone sees every channel until a test (or the
+        // server it starts) says otherwise with `set_view`. Outside tests
+        // a new hub hides everything until the server hands in the view.
+        #[cfg(test)]
+        {
+            inner.view = Arc::new(Visibility::open());
+        }
         VoiceHub {
-            inner: Arc::default(),
+            inner: Arc::new(Mutex::new(inner)),
             channel_max,
             public_port,
             #[cfg(feature = "test-hooks")]
@@ -876,17 +911,30 @@ impl VoiceHub {
         g.news(changed, &[], None)
     }
 
+    /// Who sees which channel changed (or is known for the first time).
+    /// The whisper lists and command circles follow at once: a channel a
+    /// sender no longer sees leaves its targets. Returns what that did.
+    pub fn set_view(&self, view: Arc<Visibility>) -> TargetNews {
+        let mut g = self.lock();
+        g.view = view;
+        let changed = {
+            let Inner { seats, rooms, targets, view, .. } = &mut *g;
+            targets.view_changed(&View { seats, rooms, view })
+        };
+        g.news(changed, &[], None)
+    }
+
     /// Sets, replaces or (empty `spec`) deletes the whisper list in `slot`
     /// of `sender`'s voice session. `not-in-voice` without one; `invalid`
     /// as [`Targets::set_list`] says.
     pub fn set_list(&self, sender: &str, slot: u8, spec: ListSpec) -> Result<ListSet, &'static str> {
         let mut g = self.lock();
         let changed = {
-            let Inner { seats, rooms, targets, .. } = &mut *g;
+            let Inner { seats, rooms, targets, view, .. } = &mut *g;
             if !seats.contains_key(sender) {
                 return Err(ERR_NOT_IN_VOICE);
             }
-            targets.set_list(&View { seats, rooms }, sender, slot, spec)?
+            targets.set_list(&View { seats, rooms, view }, sender, slot, spec)?
         };
         let (members, dropped) = {
             let Inner { seats, targets, .. } = &mut *g;
@@ -900,8 +948,8 @@ impl VoiceHub {
     pub fn set_block(&self, blocker: &str, blocked: &str, on: bool) -> TargetNews {
         let mut g = self.lock();
         let changed = {
-            let Inner { seats, rooms, targets, .. } = &mut *g;
-            targets.set_block(&View { seats, rooms }, blocker, blocked, on)
+            let Inner { seats, rooms, targets, view, .. } = &mut *g;
+            targets.set_block(&View { seats, rooms, view }, blocker, blocked, on)
         };
         g.news(changed, &[], None)
     }
@@ -911,9 +959,30 @@ impl VoiceHub {
         self.lock().targets.load_blocks(blocks);
     }
 
-    /// A member left the server: its blocks and those against it are gone.
+    /// A member left the server: its blocks and those against it are gone,
+    /// and so is a moderator's mute (it belonged to that membership).
     pub fn forget_blocks(&self, user_id: &str) {
-        self.lock().targets.forget_member(user_id);
+        let mut g = self.lock();
+        g.targets.forget_member(user_id);
+        g.server_muted.remove(user_id);
+    }
+
+    /// The members a moderator muted, as stored, at start.
+    pub fn load_server_mutes(&self, users: Vec<Id>) {
+        self.lock().server_muted.extend(users);
+    }
+
+    /// A moderator muted `user_id` or lifted that. From this call on every
+    /// frame of a muted member is dropped. Returns the member's voice state
+    /// if it is in voice, for everyone's channel list.
+    pub fn set_server_mute(&self, user_id: &str, on: bool) -> Option<VoiceStateInfo> {
+        let mut g = self.lock();
+        if on {
+            g.server_muted.insert(user_id.to_string());
+        } else {
+            g.server_muted.remove(user_id);
+        }
+        g.seats.get(user_id).map(|s| g.state_of(s))
     }
 
     /// Whether a frame of `sender` to `slot` reaches `user_id` right now.
@@ -1330,7 +1399,7 @@ mod tests {
     use crate::voice_targets::Delta;
 
     fn chan(id: &str, e2e: bool) -> Channel {
-        Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e }
+        Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e, restricted: false }
     }
 
     fn sid(n: u8) -> [u8; 8] {
@@ -1634,6 +1703,49 @@ mod tests {
         hub.leave("a").unwrap();
         assert!(hub.ws_frame("s", &conn, frame(1, true), now));
         assert_eq!(whisper_tick(&hub).1, vec![(index_of(&hub, 4), vec![0])]);
+    }
+
+    #[test]
+    fn a_server_mute_drops_every_slot_and_stays_with_the_member() {
+        let hub = VoiceHub::new(100, 9000);
+        let now = Instant::now();
+        let home = chan_in("home", "cat");
+        let conn = join_conn(&hub, "s", &home, 1, Perms { commander: true, ..WHISPER });
+        join(&hub, "h", &home, 2);
+        join(&hub, "a", &chan("x", false), 3);
+        join_as(&hub, "k", &chan_in("y", "cat"), 4, Perms { commander: true, ..SPEAK });
+        let _ = hub.set_list("s", 1, list(&[], &["a"])).unwrap();
+        cmd(&hub, "s", "s", true).unwrap();
+        cmd(&hub, "k", "k", true).unwrap();
+        let all = |conn: &Arc<VoiceQueue>| [hub.ws_frame("s", conn, frame(TARGET_CHANNEL, false), now), hub.ws_frame("s", conn, frame(1, true), now), hub.ws_frame("s", conn, frame(TARGET_COMMAND, true), now)];
+        assert_eq!(all(&conn), [true, true, true], "unmuted, every slot is routed");
+        let _ = hub.take_tick();
+        // Muted: the channel, a whisper list and the command circle are all shut.
+        let st = hub.set_server_mute("s", true).expect("in voice");
+        assert!(st.server_muted && st.commander);
+        assert_eq!(all(&conn), [false, false, false]);
+        assert!(hub.take_tick().is_empty(), "nothing waits for anyone");
+        assert!(hub.states().iter().all(|v| v.server_muted == (v.user_id == "s")));
+        // Others are not affected, and the muted member still hears.
+        let other = join_conn(&hub, "h", &home, 5, SPEAK);
+        assert!(hub.ws_frame("h", &other, frame(TARGET_CHANNEL, false), now));
+        let _ = hub.take_tick();
+        // Leaving voice and coming back, also elsewhere, changes nothing.
+        hub.leave("s").unwrap();
+        assert!(hub.set_server_mute("s", true).is_none(), "not in voice: nothing to show, still muted");
+        let conn = join_conn(&hub, "s", &chan("x", false), 6, WHISPER);
+        assert!(hub.state("s").unwrap().server_muted);
+        assert!(!hub.ws_frame("s", &conn, frame(TARGET_CHANNEL, false), now));
+        // Only the unmute ends it.
+        assert!(!hub.set_server_mute("s", false).unwrap().server_muted);
+        assert!(hub.ws_frame("s", &conn, frame(TARGET_CHANNEL, false), now));
+        // A mute stored before the start applies to a member that joins later.
+        hub.load_server_mutes(vec!["late".into()]);
+        let late = join_conn(&hub, "late", &chan("x", false), 7, SPEAK);
+        assert!(!hub.ws_frame("late", &late, frame(TARGET_CHANNEL, false), now));
+        // It ends with the membership.
+        hub.forget_blocks("late");
+        assert!(hub.ws_frame("late", &late, frame(TARGET_CHANNEL, false), now));
     }
 
     #[test]
@@ -2184,7 +2296,7 @@ mod tests {
         let hub = VoiceHub::new(100, 9000);
         join(&hub, "a", &chan("h", false), 1);
         let st = hub.set_state("a", true, false).unwrap();
-        assert_eq!(st, VoiceStateInfo { user_id: "a".into(), channel_id: "h".into(), muted: true, deafened: false, commander: false });
+        assert_eq!(st, VoiceStateInfo { user_id: "a".into(), channel_id: "h".into(), muted: true, deafened: false, commander: false, server_muted: false });
         assert_eq!(hub.states(), vec![st]);
         assert!(hub.set_state("b", true, true).is_none());
         hub.set_perms("a", Perms { speak: false, ..SPEAK });

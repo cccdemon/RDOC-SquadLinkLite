@@ -1,6 +1,6 @@
 # SubraumSingularity — Dach-Entwurf
 
-Stand: 2026-12-21 · Größe: sechs aufeinander aufbauende Projekte
+Stand: 2026-12-21, Teileliste ergänzt am 2026-12-23 · Größe: sechs aufeinander aufbauende Projekte, dazu Föderation (Teil 7) und Bildschirmfreigabe (Teil 8)
 
 Dieses Dokument hält die Entscheidungen fest, die für alle sechs Teile gelten.
 Aus ihm wird nichts direkt gebaut: Jeder Teil bekommt einen eigenen
@@ -40,7 +40,9 @@ Verlauf, Rollen und Identitäten bleiben. subraum bleibt der Client.
 - Kein horizontales Skalieren.
 - Kein Server-Installer für Windows/Linux-Pakete: Auslieferung nur als
   Container.
-- Kein Video, kein Screensharing.
+- Kein Kamera-Video. Bildschirm- und App-Freigabe war hier ebenfalls
+  ausgeschlossen und ist seit 2026-12-23 auf Torstens Wunsch als Teil 8
+  vorgesehen (siehe unten).
 - Keine Kompatibilität mit TeamSpeak-, Mumble- oder Discord-Clients.
 
 ## Anti-Ziele
@@ -199,10 +201,44 @@ Jede Zeile: was gilt, und wer entschieden hat.
 | 1 | Fundament | Server `server/singularity` als Docker-Image, SQLite, Identität, Besitzer-Token, Einladungslink. Client: Serverliste, verbinden, Kategorien und Kanäle sehen, Kanal anlegen. Rollen nur Besitzer/Mitglied, Datenmodell für volle Rollen schon angelegt |
 | 2 | Voice | UDP-Protokoll, Router, Sender-Schlüssel, Reden im Kanal E2E, TCP-Rückfall, Lastmessung. Paketformat trägt Ziel-Nummer schon |
 | 3 | Flüstern + Commander | Ziel-Listen auf Knopf A/B, Channel Commander |
-| 4 | Text | Textkanäle mit Verlauf, Anhänge, Suche |
+| 4 | Text | Textkanäle mit Verlauf, Anhänge, Suche. Dazu (Torsten, 2026-12-23): Dateien teilen, GIFs im Chat, Linkvorschau im Chat, und ein Chat je Funkkanal |
 | 5 | Forum | Themen, Antworten, Anhänge |
 | 6 | Rechte + Moderation + Betrieb | Volle Rollen mit Kanal-Ausnahmen, Stummschalten/Kick/Bann, Blocken, Melden, Kubernetes-Manifest, Betreiber-Doku |
 | 7 | Föderation | Erlaubte Server koppeln sich und teilen einzelne Textkanäle, jeder hält eine Kopie. Kein Funk. Entwurf offen |
+| 8 | Bildschirm- und App-Freigabe | Einen Bildschirm oder ein einzelnes Programmfenster in einen Funkkanal freigeben, in Stufen von 420p bis 4K. Entwurf offen |
+
+### Ergänzungen vom 2026-12-23 (Torsten)
+
+Gewünscht, noch ohne Entwurf. Was jeweils vor dem Bauen zu klären ist:
+
+- **Bildschirm- und App-Freigabe bis 4K, in Stufen ab 420p** (Teil 8).
+  Offen: die Stufen dazwischen und die Bildrate je Stufe; ob der Server die
+  Freigabe wie den Funk nur durchreicht und ob sie Ende-zu-Ende verschlüsselt
+  ist; die Bandbreite je Zuschauer und was das für die Leitung des Servers
+  heißt (eine 4K-Freigabe braucht ein Vielfaches eines vollen Funkkanals);
+  Aufnahme und Kodierung je Plattform im Rust-Teil, nicht im Webview.
+  `docs/NATIVE-VIDEO-CONCEPT.md` und `docs/VIDEO-FILESHARING-CONCEPT.md`
+  sind Vorüberlegungen für den Mesh-Modus ohne Code dahinter.
+- **Dateien teilen** (Teil 4). Im Entwurf bisher als „Anhänge“ geführt
+  (Übertragung über HTTPS, der Server darf sie lesen); jetzt ausdrücklich
+  gewünscht, auch im Chat eines Funkkanals. Offen: Größengrenze je Datei und
+  Speichergrenze je Server und je Mitglied, wie lange Dateien liegen bleiben
+  und wer sie löschen darf, welche Dateitypen der Client direkt anzeigt und
+  welche er nur zum Herunterladen anbietet, und ob eine Datei nur für die
+  Mitglieder des Kanals abrufbar ist oder für jeden mit dem Link.
+- **GIFs im Chat** (Teil 4). Offen: nur hochgeladene GIFs als Anhang, oder
+  auch eine Suche bei einem GIF-Anbieter. Ein Anbieter von außen sähe
+  Suchbegriffe und IP-Adressen der Nutzer; das berührt die
+  Datenschutzerklärung und die strikte CSP des Clients.
+- **Linkvorschau im Chat** (Teil 4). Offen: wer die Vorschau abruft. Ruft
+  der Client sie ab, erfährt die verlinkte Seite die IP-Adresse jedes
+  Lesers. Ruft der Server sie ab, braucht er Schutz davor, als Abrufer für
+  interne Adressen missbraucht zu werden, und Grenzen für Größe und Zeit.
+- **Chat je Funkkanal** (Teil 4). Jeder Funkkanal bekommt einen eigenen
+  Textverlauf. Offen: ob ihn nur liest und schreibt, wer gerade im Kanal
+  ist, und ob der Verlauf bleibt oder mit dem Leeren des Kanals endet. Wie
+  aller Text ist er nicht Ende-zu-Ende verschlüsselt; das muss im Kanal
+  sichtbar sein, gerade neben einem E2E-Funkkanal.
 
 Voice kommt vor Text, weil dort das technische Risiko liegt.
 

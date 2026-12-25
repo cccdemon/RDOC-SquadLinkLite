@@ -48,6 +48,20 @@ socket2 = "0.6"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ipnet = "2"
 zeroize = "1"
+# Link previews fetch pages from the outside (all already in the tree).
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+webpki-roots = "0.26"
+bytes = "1"
+# Files at rest are sealed like the client's vault (both already in the tree).
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+
+# `sendmmsg` for the batched voice send path (already in the tree).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

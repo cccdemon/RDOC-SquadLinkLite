@@ -22,6 +22,19 @@ pub struct Config {
     pub voice_public_port: u16,
     /// Hard cap on simultaneous participants in one voice channel.
     pub voice_channel_max: usize,
+    /// Voice datagrams handed to the OS per send call: 1 = one by one,
+    /// more = batched (`sendmmsg`, Linux only).
+    pub voice_send_batch: usize,
+    /// Seconds between two lines of voice send counters in the log; 0 = none.
+    pub voice_stats_secs: u64,
+    /// Bytes one attached file may have, and all stored files together.
+    pub file_max_bytes: u64,
+    pub files_max_bytes: u64,
+    /// The server fetches the pages messages link to (`LINK_PREVIEW`).
+    pub link_preview: bool,
+    /// The operator's KLIPY key (`GIF_API_KEY`): handed to members so their
+    /// clients can search GIFs at KLIPY themselves. `None`: no GIF search.
+    pub gif_key: Option<String>,
     pub tls: TlsMode,
     pub server_password: Option<String>,
     pub data_key: Option<String>,
@@ -37,6 +50,12 @@ pub struct RawEnv<'a> {
     pub voice_port: Option<&'a str>,
     pub voice_public_port: Option<&'a str>,
     pub voice_channel_max: Option<&'a str>,
+    pub voice_send_batch: Option<&'a str>,
+    pub voice_stats_secs: Option<&'a str>,
+    pub file_max_mb: Option<&'a str>,
+    pub files_max_gb: Option<&'a str>,
+    pub link_preview: Option<&'a str>,
+    pub gif_api_key: Option<&'a str>,
     pub tls_cert: Option<&'a str>,
     pub tls_key: Option<&'a str>,
     pub tls_san: Option<&'a str>,
@@ -91,6 +110,42 @@ fn voice_channel_max(v: Option<&str>) -> Result<usize> {
     }
 }
 
+/// `VOICE_SEND_BATCH`: 1 (the default) to [`crate::voice_send::MAX_BATCH`].
+fn voice_send_batch(v: Option<&str>) -> Result<usize> {
+    let max = crate::voice_send::MAX_BATCH;
+    match set(v) {
+        None => Ok(1),
+        Some(s) => s
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(|| anyhow!("VOICE_SEND_BATCH must be a number from 1 to {max}: {s:?}")),
+    }
+}
+
+/// `VOICE_STATS_SECS`: 0 (the default, no counters in the log) to 3600.
+fn voice_stats_secs(v: Option<&str>) -> Result<u64> {
+    match set(v) {
+        None => Ok(0),
+        Some(s) => s.parse::<u64>().ok().filter(|n| *n <= 3600).ok_or_else(|| anyhow!("VOICE_STATS_SECS must be a number from 0 to 3600: {s:?}")),
+    }
+}
+
+pub const DEFAULT_FILE_MAX_MB: u64 = 25;
+pub const DEFAULT_FILES_MAX_GB: u64 = 10;
+
+/// A whole number within `range`, or the default when unset.
+fn bounded(name: &str, v: Option<&str>, default: u64, range: std::ops::RangeInclusive<u64>) -> Result<u64> {
+    match set(v) {
+        None => Ok(default),
+        Some(s) => s
+            .parse::<u64>()
+            .ok()
+            .filter(|n| range.contains(n))
+            .ok_or_else(|| anyhow!("{name} must be a number from {} to {}: {s:?}", range.start(), range.end())),
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Config> {
         let get = |k: &str| std::env::var(k).ok();
@@ -100,12 +155,22 @@ impl Config {
         let (plain_http, server_password) = (get("PLAIN_HTTP"), get("SERVER_PASSWORD"));
         let (data_key, allow_plaintext_data) = (get("DATA_KEY"), get("ALLOW_PLAINTEXT_DATA"));
         let trusted_proxies = get("TRUSTED_PROXIES");
+        let (voice_send_batch, voice_stats_secs) = (get("VOICE_SEND_BATCH"), get("VOICE_STATS_SECS"));
+        let (file_max_mb, files_max_gb) = (get("FILE_MAX_MB"), get("FILES_MAX_GB"));
+        let link_preview = get("LINK_PREVIEW");
+        let gif_api_key = get("GIF_API_KEY");
         Self::from_values(RawEnv {
             data_dir: data_dir.as_deref(),
             port: port.as_deref(),
             voice_port: voice_port.as_deref(),
             voice_public_port: voice_public_port.as_deref(),
             voice_channel_max: voice_channel_max.as_deref(),
+            voice_send_batch: voice_send_batch.as_deref(),
+            voice_stats_secs: voice_stats_secs.as_deref(),
+            file_max_mb: file_max_mb.as_deref(),
+            files_max_gb: files_max_gb.as_deref(),
+            link_preview: link_preview.as_deref(),
+            gif_api_key: gif_api_key.as_deref(),
             tls_cert: tls_cert.as_deref(),
             tls_key: tls_key.as_deref(),
             tls_san: tls_san.as_deref(),
@@ -167,6 +232,23 @@ Set DATA_KEY=<at least 16 characters>, or ALLOW_PLAINTEXT_DATA=1 for local dev o
             voice_port,
             voice_public_port,
             voice_channel_max: voice_channel_max(raw.voice_channel_max)?,
+            voice_send_batch: voice_send_batch(raw.voice_send_batch)?,
+            voice_stats_secs: voice_stats_secs(raw.voice_stats_secs)?,
+            // A whole file is held in memory while it is sealed: 512 MB is the ceiling.
+            file_max_bytes: bounded("FILE_MAX_MB", raw.file_max_mb, DEFAULT_FILE_MAX_MB, 1..=512)? * 1024 * 1024,
+            files_max_bytes: bounded("FILES_MAX_GB", raw.files_max_gb, DEFAULT_FILES_MAX_GB, 1..=100_000)? * 1024 * 1024 * 1024,
+            // On unless switched off; anything but 0 or 1 is a start error.
+            link_preview: match set(raw.link_preview) {
+                None | Some("1") => true,
+                Some("0") => false,
+                Some(other) => bail!("LINK_PREVIEW must be 0 or 1: {other:?}"),
+            },
+            // It goes into an address at the provider: letters and digits only.
+            gif_key: match set(raw.gif_api_key) {
+                None => None,
+                Some(k) if (16..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric()) => Some(k.to_string()),
+                Some(_) => bail!("GIF_API_KEY must be 16 to 128 letters and digits"),
+            },
             tls,
             server_password: set(raw.server_password).map(String::from),
             data_key,
@@ -186,6 +268,12 @@ mod tests {
             voice_port: None,
             voice_public_port: None,
             voice_channel_max: None,
+            voice_send_batch: None,
+            voice_stats_secs: None,
+            file_max_mb: None,
+            files_max_gb: None,
+            link_preview: None,
+            gif_api_key: None,
             tls_cert: None,
             tls_key: None,
             tls_san: None,
@@ -222,6 +310,61 @@ mod tests {
         for bad in ["1", "1001", "x"] {
             let e = Config::from_values(RawEnv { voice_channel_max: Some(bad), ..raw() }).err().unwrap().to_string();
             assert!(e.contains("VOICE_CHANNEL_MAX"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn voice_send_options_are_validated() {
+        let c = Config::from_values(raw()).unwrap();
+        assert_eq!((c.voice_send_batch, c.voice_stats_secs), (1, 0), "one by one and silent unless asked");
+        let c = Config::from_values(RawEnv { voice_send_batch: Some(" 64 "), voice_stats_secs: Some("10"), ..raw() }).unwrap();
+        assert_eq!((c.voice_send_batch, c.voice_stats_secs), (64, 10));
+        assert_eq!(Config::from_values(RawEnv { voice_send_batch: Some("32"), ..raw() }).unwrap().voice_send_batch, 32);
+        for bad in ["0", "65", "-1", "x", "1.5"] {
+            let e = Config::from_values(RawEnv { voice_send_batch: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("VOICE_SEND_BATCH"), "{bad}: {e}");
+        }
+        for bad in ["3601", "-1", "x"] {
+            let e = Config::from_values(RawEnv { voice_stats_secs: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("VOICE_STATS_SECS"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_gif_key_is_optional_and_plain() {
+        assert_eq!(Config::from_values(raw()).unwrap().gif_key, None);
+        let key = "nNru7roHuMEyzOvP0123456789abcdef";
+        assert_eq!(Config::from_values(RawEnv { gif_api_key: Some(key), ..raw() }).unwrap().gif_key.as_deref(), Some(key));
+        for bad in ["kurz", "mit/schraegstrich0000000", "mit leerzeichen 00000000", &"x".repeat(129)] {
+            let e = Config::from_values(RawEnv { gif_api_key: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("GIF_API_KEY") && !e.contains(bad), "the message must not repeat the key: {e}");
+        }
+    }
+
+    #[test]
+    fn link_preview_is_on_unless_switched_off() {
+        assert!(Config::from_values(raw()).unwrap().link_preview);
+        assert!(Config::from_values(RawEnv { link_preview: Some("1"), ..raw() }).unwrap().link_preview);
+        assert!(!Config::from_values(RawEnv { link_preview: Some(" 0 "), ..raw() }).unwrap().link_preview);
+        for bad in ["ja", "true", "2"] {
+            let e = Config::from_values(RawEnv { link_preview: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("LINK_PREVIEW"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn file_limits_are_validated() {
+        let c = Config::from_values(raw()).unwrap();
+        assert_eq!((c.file_max_bytes, c.files_max_bytes), (25 << 20, 10 << 30));
+        let c = Config::from_values(RawEnv { file_max_mb: Some("100"), files_max_gb: Some("2"), ..raw() }).unwrap();
+        assert_eq!((c.file_max_bytes, c.files_max_bytes), (100 << 20, 2 << 30));
+        for bad in ["0", "513", "-1", "x", "2.5"] {
+            let e = Config::from_values(RawEnv { file_max_mb: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("FILE_MAX_MB"), "{bad}: {e}");
+        }
+        for bad in ["0", "100001", "x"] {
+            let e = Config::from_values(RawEnv { files_max_gb: Some(bad), ..raw() }).err().unwrap().to_string();
+            assert!(e.contains("FILES_MAX_GB"), "{bad}: {e}");
         }
     }
 

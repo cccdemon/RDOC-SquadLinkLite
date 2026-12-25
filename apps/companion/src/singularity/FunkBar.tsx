@@ -12,8 +12,10 @@ import {
   COMMAND_SLOT,
   NOBODY_REACHABLE,
   STANDARD_BLOCKED_TEXT,
+  TRUST_FAILED_TEXT,
   WHISPER_FOOTER,
   WHISPER_LISTS_MAX,
+  SERVER_MUTED_TEXT,
   clampPeerVol,
   commanderLostText,
   funkStatusLabel,
@@ -91,11 +93,19 @@ export function FunkBar(props: {
   /** Peers my client has in the channel that the server has long not shown. */
   unlistedCount: number;
   serverName: string;
+  /** The chat of my voice channel: opens it, wherever the app is now. */
+  onChat(): void;
+  /** That chat is what the app shows right now. */
+  chatOpen: boolean;
+  /** It has messages I have not read. */
+  chatUnread: boolean;
   audio: FunkAudio;
   /** My whisper lists on this server. */
   lists: WhisperList[];
   /** The channel list shows me as commander: the circle button exists. */
   commander: boolean;
+  /** A moderator muted me: the server drops what I send. */
+  serverMuted: boolean;
   nameOf(userId: string): string;
   /** Opens the list editor; null = a new list. */
   onEditList(slot: number | null): void;
@@ -110,6 +120,10 @@ export function FunkBar(props: {
   /** Sending into the channel is blocked by that switch until I agree. */
   channelBlocked: boolean;
   onAllowStandard(): void;
+  /** The voice core has not confirmed the whisper setup shown here: the
+   *  whisper buttons are off. `whisperFailed`: handing it over failed. */
+  whisperOff: boolean;
+  whisperFailed: boolean;
 }) {
   const { funk, audio } = props;
   const status = funkStatusLabel(funk);
@@ -120,7 +134,7 @@ export function FunkBar(props: {
   // commander key is held the voice goes to that target and not here.
   const live = !audio.micMuted && audio.transmitting && (audio.target === 0 || audio.target === null);
   const unlisted = unlistedNotice(props.unlistedCount, funk.e2e);
-  const holdOff = audio.micMuted || funk.state !== "in";
+  const holdOff = audio.micMuted || funk.state !== "in" || props.whisperOff;
   const sendingTo = (slot: number) => (audio.target === slot ? sendingLabel(slot, props.lists) : null);
 
   return (
@@ -160,6 +174,16 @@ export function FunkBar(props: {
             onClick={props.onToggleE2eOnly}
           >
             Nur E2E senden <i>{props.e2eOnly ? "AN" : "AUS"}</i>
+          </button>
+          <button
+            type="button"
+            className={`btn sm sg-tog${props.chatOpen ? " on" : ""}`}
+            title="Chat dieses Funkkanals öffnen"
+            aria-label={`Chat von ${props.channelName}${props.chatUnread ? ", ungelesene Nachrichten" : ""}`}
+            aria-pressed={props.chatOpen}
+            onClick={props.onChat}
+          >
+            Chat{props.chatUnread ? " ●" : ""}
           </button>
           <button type="button" className="btn sm" onClick={props.onLeave}>
             Verlassen
@@ -210,6 +234,11 @@ export function FunkBar(props: {
           {whisperLine(props.nameOf(w.userId), w.kind, w.keyMissing && !w.active)}
         </div>
       ))}
+      {props.serverMuted && (
+        <div className="sg-notice warn" role="alert">
+          {SERVER_MUTED_TEXT}
+        </div>
+      )}
       {funk.commanderLost && (
         <div className="sg-notice sg-notice-row warn" role="alert">
           <span>{commanderLostText(funk.commanderLost)}</span>
@@ -224,6 +253,11 @@ export function FunkBar(props: {
           <button type="button" className="btn sm" onClick={props.onAllowStandard}>
             In diesem Kanal trotzdem senden
           </button>
+        </div>
+      )}
+      {props.whisperFailed && funk.state === "in" && (
+        <div className="sg-notice warn" role="alert">
+          {TRUST_FAILED_TEXT}
         </div>
       )}
       {funk.lossBad && <div className="sg-notice warn">Leitung reicht nicht, Stimmen setzen aus.</div>}

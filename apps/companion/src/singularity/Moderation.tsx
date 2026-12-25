@@ -1,0 +1,533 @@
+// Moderation dialogs: a member's roles, kick and ban, moving a member into
+// another voice channel, the roles of the server, the ban list and the
+// moderation log. What is offered follows `lib/moderation.ts`; what is
+// allowed is decided by the server on every command.
+
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { permsOf, type AuditEntry, type Ban, type ClientMsg, type Member, type Role, type ServerMsg, type Snapshot } from "../lib/singularity";
+import {
+  BAN_ADDRESS_HINT,
+  BAN_ADDRESS_LABEL,
+  PERM_LIST,
+  RANK_MAX,
+  TRANSFER_OWNER_TEXT,
+  banAddressText,
+  REASON_MAX,
+  assignableRoles,
+  auditText,
+  cleanReason,
+  editableRoles,
+  mayShapeRole,
+  moveTargets,
+  passwordProblem,
+  rankOf,
+  rolesByRank,
+  rolesToSet,
+} from "../lib/moderation";
+import { ChannelIcon, ErrorLine, Modal, asCode, useAlive } from "./common";
+
+type Request = (msg: ClientMsg) => Promise<ServerMsg>;
+
+function when(secs: number): string {
+  return new Date(secs * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" });
+}
+
+/** Runs one command; reports its error code, calls `done` on success. */
+function useCommand(done: () => void) {
+  const alive = useAlive();
+  const [err, setErr] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const run = async (send: () => Promise<ServerMsg>) => {
+    if (working) return;
+    setErr(null);
+    setWorking(true);
+    try {
+      await send();
+      if (alive.current) done();
+    } catch (e) {
+      if (alive.current) setErr(asCode(e));
+    } finally {
+      if (alive.current) setWorking(false);
+    }
+  };
+  return { err, working, run };
+}
+
+export function MemberRolesDialog(props: { snapshot: Snapshot; me: string; target: Member; request: Request; onClose(): void }) {
+  const { snapshot, me, target, request } = props;
+  const mine = assignableRoles(snapshot, me);
+  const [chosen, setChosen] = useState<string[]>(() => target.roles.filter((r) => mine.some((x) => x.id === r)));
+  const cmd = useCommand(props.onClose);
+  const fixed = snapshot.roles.filter((r) => r.id !== "member" && target.roles.includes(r.id) && !mine.some((x) => x.id === r.id));
+  return (
+    <Modal label="Rollen" onClose={props.onClose}>
+      <h4>
+        Rollen von <bdi>{target.name}</bdi>
+      </h4>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void cmd.run(() => request({ t: "set_member_roles", user_id: target.user_id, roles: rolesToSet(snapshot, me, target, chosen) }));
+        }}
+      >
+        <div className="sg-checks">
+          {mine.map((r) => (
+            <label key={r.id} className="sg-check">
+              <input
+                type="checkbox"
+                checked={chosen.includes(r.id)}
+                onChange={(e) => setChosen((c) => (e.target.checked ? [...c, r.id] : c.filter((x) => x !== r.id)))}
+              />
+              <bdi>{r.name}</bdi>
+              <span className="sg-dim">Rang {r.rank}</span>
+            </label>
+          ))}
+        </div>
+        {fixed.length > 0 && (
+          <div className="sg-dim">
+            Bleibt, weil du diese Rolle nicht vergeben darfst: {fixed.map((r) => r.name).join(", ")}
+          </div>
+        )}
+        <div className="sg-dim">Du kannst nur Rollen unterhalb deines eigenen Rangs vergeben.</div>
+        <ErrorLine code={cmd.err} />
+        <button className="btn primary sg-wide" type="submit" disabled={cmd.working}>
+          Speichern
+        </button>
+      </form>
+    </Modal>
+  );
+}
+
+export function RemoveDialog(props: { target: Member; fingerprint: string | null; ban: boolean; request: Request; onClose(): void }) {
+  const { target, ban, request } = props;
+  const [reason, setReason] = useState("");
+  const [withAddress, setWithAddress] = useState(false);
+  const [local, setLocal] = useState<string | null>(null);
+  const cmd = useCommand(props.onClose);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const r = cleanReason(reason);
+    if (r === null) {
+      setLocal(`Der Grund darf höchstens ${REASON_MAX} Zeichen in einer Zeile haben.`);
+      return;
+    }
+    setLocal(null);
+    void cmd.run(() => request(ban ? { t: "ban", user_id: target.user_id, reason: r, ip: withAddress } : { t: "kick", user_id: target.user_id, reason: r }));
+  };
+  return (
+    <Modal label={ban ? "Bannen" : "Entfernen"} onClose={props.onClose}>
+      <h4>
+        <bdi>{target.name}</bdi> {ban ? "bannen" : "entfernen"}
+      </h4>
+      <form onSubmit={submit}>
+        <div>
+          {ban
+            ? "Das Mitglied wird entfernt und sein Schlüssel gesperrt. Mit dieser Identität kommt es nicht mehr auf den Server, auch nicht mit einer Einladung."
+            : "Das Mitglied wird entfernt. Mit einer neuen Einladung kann es wieder beitreten."}
+        </div>
+        {props.fingerprint && (
+          <div className="sg-dim">
+            Fingerprint: <span className="mono">{props.fingerprint}</span>
+          </div>
+        )}
+        <label htmlFor="sg-mod-reason">Grund (optional, steht im Protokoll)</label>
+        <input id="sg-mod-reason" autoComplete="off" maxLength={REASON_MAX} value={reason} onChange={(e) => setReason(e.target.value)} autoFocus />
+        {ban && (
+          <>
+            <label className="sg-check">
+              <input type="checkbox" checked={withAddress} onChange={(e) => setWithAddress(e.target.checked)} />
+              {BAN_ADDRESS_LABEL}
+            </label>
+            {withAddress && <div className="sg-dim">{target.online ? BAN_ADDRESS_HINT : `Das Mitglied ist gerade nicht verbunden. ${BAN_ADDRESS_HINT}`}</div>}
+          </>
+        )}
+        {local && <div className="sg-notice warn">{local}</div>}
+        <ErrorLine code={cmd.err} />
+        <button className="btn sg-danger sg-wide" type="submit" disabled={cmd.working}>
+          {ban ? "Bannen" : "Entfernen"}
+        </button>
+      </form>
+    </Modal>
+  );
+}
+
+/** Hands the owner role to `target`, after a plain warning. */
+export function TransferOwnerDialog(props: { target: Member; fingerprint: string | null; request: Request; onClose(): void }) {
+  const { target, request } = props;
+  const [sure, setSure] = useState(false);
+  const cmd = useCommand(props.onClose);
+  return (
+    <Modal label="Besitz übertragen" onClose={props.onClose}>
+      <h4>
+        Besitz an <bdi>{target.name}</bdi> übertragen
+      </h4>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (sure) void cmd.run(() => request({ t: "transfer_owner", user_id: target.user_id }));
+        }}
+      >
+        <div className="sg-notice warn">{TRANSFER_OWNER_TEXT}</div>
+        {props.fingerprint && (
+          <div className="sg-dim">
+            Der Name allein sagt nicht, wer das ist. Fingerprint: <span className="mono">{props.fingerprint}</span>
+          </div>
+        )}
+        <label className="sg-check">
+          <input type="checkbox" checked={sure} onChange={(e) => setSure(e.target.checked)} />
+          Ich habe verstanden, dass ich das nicht selbst rückgängig machen kann.
+        </label>
+        <ErrorLine code={cmd.err} />
+        <button className="btn sg-danger sg-wide" type="submit" disabled={!sure || cmd.working}>
+          Besitz übertragen
+        </button>
+      </form>
+    </Modal>
+  );
+}
+
+export function MoveDialog(props: { snapshot: Snapshot; target: Member; request: Request; onClose(): void }) {
+  const { snapshot, target, request } = props;
+  const cmd = useCommand(props.onClose);
+  const targets = moveTargets(snapshot, target.user_id);
+  return (
+    <Modal label="Verschieben" onClose={props.onClose}>
+      <h4>
+        <bdi>{target.name}</bdi> verschieben nach
+      </h4>
+      {targets.length === 0 && <div className="sg-dim">Das Mitglied ist in keinem Funkkanal, oder es gibt keinen anderen.</div>}
+      <div className="sg-invlist">
+        {targets.map((c) => (
+          <button
+            key={c.id}
+            type="button"
+            className="btn alt"
+            disabled={cmd.working}
+            onClick={() => void cmd.run(() => request({ t: "voice_move", user_id: target.user_id, channel_id: c.id }))}
+          >
+            <ChannelIcon kind="voice" /> <bdi>{c.name}</bdi>
+          </button>
+        ))}
+      </div>
+      <ErrorLine code={cmd.err} />
+    </Modal>
+  );
+}
+
+export function PasswordDialog(props: { snapshot: Snapshot; request: Request; onClose(): void }) {
+  const { snapshot, request } = props;
+  const [password, setPassword] = useState("");
+  const [show, setShow] = useState(false);
+  const [local, setLocal] = useState<string | null>(null);
+  const cmd = useCommand(props.onClose);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const problem = passwordProblem(password);
+    setLocal(problem);
+    if (problem === null) void cmd.run(() => request({ t: "set_server_password", password }));
+  };
+  return (
+    <Modal label="Serverpasswort" onClose={props.onClose}>
+      <h4>Serverpasswort</h4>
+      <div>
+        {snapshot.password_set
+          ? "Zurzeit ist ein Passwort gesetzt: Wer beitreten will, braucht es zusätzlich zur Einladung."
+          : "Zurzeit ist kein Passwort gesetzt: Eine Einladung genügt zum Beitreten."}
+      </div>
+      <div className="sg-dim">Wer schon Mitglied ist, bleibt es. Das Passwort gilt nur für neue Beitritte; das bisherige lässt sich nicht anzeigen.</div>
+      <form onSubmit={submit}>
+        <label htmlFor="sg-srv-pw">Neues Passwort</label>
+        <input
+          id="sg-srv-pw"
+          type={show ? "text" : "password"}
+          autoComplete="new-password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          autoFocus
+        />
+        <label className="sg-check">
+          <input type="checkbox" checked={show} onChange={(e) => setShow(e.target.checked)} />
+          Passwort anzeigen
+        </label>
+        {local && <div className="sg-notice warn">{local}</div>}
+        <ErrorLine code={cmd.err} />
+        <button className="btn primary sg-wide" type="submit" disabled={cmd.working}>
+          {snapshot.password_set ? "Passwort ändern" : "Passwort setzen"}
+        </button>
+        {snapshot.password_set && (
+          <div className="sg-row">
+            <span />
+            <button type="button" className="sg-link sg-danger" disabled={cmd.working} onClick={() => void cmd.run(() => request({ t: "set_server_password", password: null }))}>
+              Passwort entfernen
+            </button>
+          </div>
+        )}
+      </form>
+    </Modal>
+  );
+}
+
+interface Draft {
+  /** null: a new role. */
+  id: string | null;
+  name: string;
+  rank: string;
+  perms: number;
+  builtin: boolean;
+}
+
+function draftOf(r: Role): Draft {
+  return { id: r.id, name: r.name, rank: String(r.rank), perms: r.perms, builtin: r.builtin };
+}
+
+export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Request; onClose(): void }) {
+  const { snapshot, me, request } = props;
+  const myRank = rankOf(snapshot, me);
+  const myPerms = permsOf(snapshot, me);
+  const editable = editableRoles(snapshot, me);
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [local, setLocal] = useState<string | null>(null);
+  const [deleteAsk, setDeleteAsk] = useState(false);
+  const cmd = useCommand(() => {
+    setDraft(null);
+    setDeleteAsk(false);
+  });
+  const open = (d: Draft) => {
+    setLocal(null);
+    setDeleteAsk(false);
+    setDraft(d);
+  };
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    if (!draft) return;
+    const name = draft.name.trim();
+    const rank = /^\d+$/.test(draft.rank.trim()) ? Number(draft.rank.trim()) : NaN;
+    if (name === "" || [...name].length > 64) {
+      setLocal("Der Name braucht 1 bis 64 Zeichen.");
+      return;
+    }
+    if (!mayShapeRole(myRank, myPerms, rank, draft.perms)) {
+      setLocal(`Der Rang muss eine ganze Zahl von 0 bis ${Math.min(RANK_MAX, myRank - 1)} sein (unter deinem eigenen: ${myRank}).`);
+      return;
+    }
+    setLocal(null);
+    const id = draft.id;
+    void cmd.run(() =>
+      request(id === null ? { t: "create_role", name, perms: draft.perms, rank } : { t: "update_role", id, name, perms: draft.perms, rank }),
+    );
+  };
+  return (
+    <Modal label="Rollen" onClose={props.onClose}>
+      <h4>Rollen</h4>
+      {draft === null ? (
+        <>
+          <div className="sg-dim">
+            Wer einen höheren Rang hat, steht über den anderen: Entfernen, Bannen, Verschieben und Rollen vergeben geht nur nach unten. Dein Rang: {myRank}.
+          </div>
+          <div className="sg-invlist">
+            {rolesByRank(snapshot.roles).map((r) => {
+              const can = editable.some((x) => x.id === r.id);
+              const holders = snapshot.members.filter((m) => m.roles.includes(r.id)).length;
+              return (
+                <div key={r.id} className="sg-inv">
+                  <div className="sg-invmeta">
+                    <span>
+                      <bdi>{r.name}</bdi>
+                      {r.builtin && <span className="sg-dim"> · fest eingebaut</span>}
+                    </span>
+                    <span className="sg-dim">
+                      Rang {r.rank} · {holders} {holders === 1 ? "Mitglied" : "Mitglieder"}
+                    </span>
+                  </div>
+                  {can && (
+                    <button type="button" className="btn alt sm" onClick={() => open(draftOf(r))}>
+                      Bearbeiten
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <button type="button" className="btn primary sg-wide" onClick={() => open({ id: null, name: "", rank: "100", perms: 31 & myPerms, builtin: false })}>
+            Neue Rolle
+          </button>
+        </>
+      ) : (
+        <form onSubmit={save}>
+          <label htmlFor="sg-role-name">Name</label>
+          <input id="sg-role-name" autoComplete="off" maxLength={64} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} autoFocus />
+          <label htmlFor="sg-role-rank">Rang (0 bis {Math.min(RANK_MAX, myRank - 1)})</label>
+          <input
+            id="sg-role-rank"
+            inputMode="numeric"
+            autoComplete="off"
+            value={draft.rank}
+            disabled={draft.builtin}
+            onChange={(e) => setDraft({ ...draft, rank: e.target.value })}
+          />
+          {draft.builtin && <div className="sg-dim">Der Rang einer fest eingebauten Rolle ist fest.</div>}
+          <div className="hsec">Rechte</div>
+          <div className="sg-checks">
+            {PERM_LIST.map((p) => {
+              const mineToo = (myPerms & p.bit) !== 0;
+              return (
+                <label key={p.bit} className={`sg-check${mineToo ? "" : " off"}`} title={mineToo ? undefined : "Dieses Recht hast du selbst nicht."}>
+                  <input
+                    type="checkbox"
+                    checked={(draft.perms & p.bit) !== 0}
+                    disabled={!mineToo}
+                    onChange={(e) => setDraft({ ...draft, perms: e.target.checked ? draft.perms | p.bit : draft.perms & ~p.bit })}
+                  />
+                  {p.label}
+                </label>
+              );
+            })}
+          </div>
+          {local && <div className="sg-notice warn">{local}</div>}
+          <ErrorLine code={cmd.err} />
+          <button className="btn primary sg-wide" type="submit" disabled={cmd.working}>
+            {draft.id === null ? "Anlegen" : "Speichern"}
+          </button>
+          <div className="sg-row">
+            <button type="button" className="sg-link" onClick={() => setDraft(null)}>
+              Zurück
+            </button>
+            {draft.id !== null && !draft.builtin && !deleteAsk && (
+              <button type="button" className="sg-link sg-danger" onClick={() => setDeleteAsk(true)}>
+                Rolle löschen
+              </button>
+            )}
+            {draft.id !== null && deleteAsk && (
+              <button
+                type="button"
+                className="btn sm sg-danger"
+                disabled={cmd.working}
+                onClick={() => {
+                  const id = draft.id;
+                  if (id !== null) void cmd.run(() => request({ t: "delete_role", id }));
+                }}
+              >
+                Wirklich löschen
+              </button>
+            )}
+          </div>
+        </form>
+      )}
+    </Modal>
+  );
+}
+
+/** Loads a list once per opening; the latest load wins. */
+function useLoaded<T>(load: () => Promise<T>): { data: T | null; err: string | null; reload(): void } {
+  const alive = useAlive();
+  const [data, setData] = useState<T | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const seq = useRef(0);
+  const reload = () => {
+    const mine = ++seq.current;
+    setErr(null);
+    load()
+      .then((d) => {
+        if (alive.current && mine === seq.current) setData(d);
+      })
+      .catch((e) => {
+        if (alive.current && mine === seq.current) setErr(asCode(e));
+      });
+  };
+  useEffect(() => {
+    reload(); // once per opening
+  }, []);
+  return { data, err, reload };
+}
+
+export function BansDialog(props: { request: Request; onClose(): void }) {
+  const { request } = props;
+  const alive = useAlive();
+  const list = useLoaded<Ban[]>(async () => {
+    const r = await request({ t: "list_bans" });
+    if (r.t !== "bans") throw `error:unerwartete Antwort (${r.t})`;
+    return r.bans;
+  });
+  const [err, setErr] = useState<string | null>(null);
+  const [lifting, setLifting] = useState<string | null>(null);
+  const lift = async (id: string) => {
+    if (lifting) return;
+    setLifting(id);
+    setErr(null);
+    try {
+      await request({ t: "unban", id });
+      if (alive.current) list.reload();
+    } catch (e) {
+      if (alive.current) setErr(asCode(e));
+    } finally {
+      if (alive.current) setLifting(null);
+    }
+  };
+  return (
+    <Modal label="Bannliste" onClose={props.onClose}>
+      <h4>Bannliste</h4>
+      <div className="sg-dim">
+        Gesperrt ist der Schlüssel, nicht der Name, und bei manchen Einträgen zusätzlich eine Adresse. Wer den Bann aufhebt, hebt beides auf und lässt die
+        Person mit einer Einladung wieder herein.
+      </div>
+      <ErrorLine code={list.err} />
+      <ErrorLine code={err} />
+      {list.data === null && !list.err && <div className="sg-dim">Lade …</div>}
+      {list.data !== null && list.data.length === 0 && <div className="sg-dim">Niemand ist gebannt.</div>}
+      <div className="sg-invlist">
+        {(list.data ?? []).map((b) => (
+          <div key={b.id} className="sg-inv">
+            <div className="sg-invmeta">
+              <span>
+                <bdi>{b.name}</bdi> · <span className="mono">{b.fingerprint}</span>
+              </span>
+              <span className="sg-dim">
+                {when(b.at)} von <bdi>{b.by_name}</bdi>
+                {b.reason && (
+                  <>
+                    {" "}
+                    · <bdi>{b.reason}</bdi>
+                  </>
+                )}
+              </span>
+              {banAddressText(b) && <span className="sg-dim mono">{banAddressText(b)}</span>}
+            </div>
+            <button type="button" className="btn alt sm" disabled={lifting !== null} onClick={() => void lift(b.id)}>
+              Aufheben
+            </button>
+          </div>
+        ))}
+      </div>
+    </Modal>
+  );
+}
+
+export function AuditDialog(props: { request: Request; onClose(): void }) {
+  const { request } = props;
+  const list = useLoaded<AuditEntry[]>(async () => {
+    const r = await request({ t: "list_audit" });
+    if (r.t !== "audit") throw `error:unerwartete Antwort (${r.t})`;
+    return r.entries;
+  });
+  return (
+    <Modal label="Moderationsprotokoll" onClose={props.onClose}>
+      <h4>Moderationsprotokoll</h4>
+      <div className="sg-dim">Die letzten 200 Einträge, neueste zuerst. Namen stehen so da, wie sie zum Zeitpunkt lauteten.</div>
+      <ErrorLine code={list.err} />
+      {list.data === null && !list.err && <div className="sg-dim">Lade …</div>}
+      {list.data !== null && list.data.length === 0 && <div className="sg-dim">Noch keine Einträge.</div>}
+      <div className="sg-invlist">
+        {(list.data ?? []).map((e) => (
+          <div key={e.id} className="sg-inv">
+            <div className="sg-invmeta">
+              <span>
+                <bdi>{e.actor_name}</bdi> <bdi>{auditText(e)}</bdi>
+              </span>
+              <span className="sg-dim">{when(e.at)}</span>
+            </div>
+          </div>
+        ))}
+      </div>
+    </Modal>
+  );
+}

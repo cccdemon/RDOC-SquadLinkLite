@@ -9,18 +9,23 @@
 // everyone my client treats as in it (its key recipients in the encrypted
 // mode), tagged "nicht in der Kanalliste" when the server does not show them.
 //
+// A category or channel that not every member sees carries a lock. What I do
+// not see is simply not in the tree: the server never sent it. With
+// MANAGE_CHANNELS the menus offer "Sichtbarkeit".
+//
 // The tree only ever renders the server's state: a move or rename sends a
 // request and waits for the server's event; nothing is reordered locally.
 
+import { memberActions, moveTargets } from "../lib/moderation";
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
+  SERVER_MUTED_TAG,
   UNLISTED_TAG,
   blockItem,
   channelOccupants,
   commanderItems,
   dropTarget,
   encryptionItem,
-  kindLabel,
   occupantTags,
   shortId,
   type Category,
@@ -30,9 +35,11 @@ import {
   type Funk,
   type ServerMsg,
   type Snapshot,
+  type AccessTarget,
   type TreeCategory,
 } from "../lib/singularity";
-import { ErrorLine, Menu, Modal, NameDialog, asCode, useAlive, type MenuItem } from "./common";
+import { AccessDialog, Lock, NewChannelDialog } from "./AccessDialog";
+import { ChannelIcon, ErrorLine, Menu, Modal, NameDialog, asCode, useAlive, type MenuItem } from "./common";
 import { VolumeDialog } from "./FunkBar";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
@@ -43,6 +50,7 @@ type Dialog =
   | { k: "rename-category"; category: Category }
   | { k: "rename-channel"; channel: Channel }
   | { k: "delete"; item: DragItem; name: string }
+  | { k: "access"; target: AccessTarget; name: string }
   | { k: "volume"; serverId: string; userId: string; name: string }
   | { k: "encryption-off"; channel: Channel };
 
@@ -64,6 +72,8 @@ export function ChannelTree(props: {
   perms: number;
   selected: string | null;
   onSelect(channelId: string): void;
+  /** Channels with messages I have not read here. */
+  unread: Set<string>;
   /** Occupants of the voice channels come from here. */
   snapshot: Snapshot | null;
   /** My voice session if it is on this server. */
@@ -96,6 +106,9 @@ export function ChannelTree(props: {
   const [err, setErr] = useState<string | null>(null);
   const [hover, setHover] = useState<Hover | null>(null);
   const dragged = useRef<DragItem | null>(null);
+  // A member dragged out of a voice channel, to be dropped on another one.
+  const draggedMember = useRef<string | null>(null);
+  const [memberOver, setMemberOver] = useState<string | null>(null);
   const alive = useAlive();
 
   // A menu was built from the tree and rights it was opened with: once either
@@ -111,7 +124,9 @@ export function ChannelTree(props: {
   );
   const endDrag = () => {
     dragged.current = null;
+    draggedMember.current = null;
     setHover(null);
+    setMemberOver(null);
   };
 
   /** Fire-and-report for menu and drop actions; the tree follows the event. */
@@ -129,6 +144,7 @@ export function ChannelTree(props: {
     const items: MenuItem[] = [
       { label: "Kanal anlegen", onSelect: () => setDialog({ k: "new-channel", category: c }) },
       { label: "Umbenennen", onSelect: () => setDialog({ k: "rename-category", category: c }) },
+      { label: "Sichtbarkeit", onSelect: () => setDialog({ k: "access", target: { kind: "category", id: c.id }, name: c.name }) },
     ];
     if (i > 0) items.push({ label: "Nach oben", onSelect: () => send({ t: "move_category", id: c.id, position: i - 1 }) });
     if (i < tree.length - 1) items.push({ label: "Nach unten", onSelect: () => send({ t: "move_category", id: c.id, position: i + 1 }) });
@@ -138,7 +154,10 @@ export function ChannelTree(props: {
 
   const channelItems = (ci: number, ch: Channel, j: number): MenuItem[] => {
     const own = tree[ci].channels;
-    const items: MenuItem[] = [{ label: "Umbenennen", onSelect: () => setDialog({ k: "rename-channel", channel: ch }) }];
+    const items: MenuItem[] = [
+      { label: "Umbenennen", onSelect: () => setDialog({ k: "rename-channel", channel: ch }) },
+      { label: "Sichtbarkeit", onSelect: () => setDialog({ k: "access", target: { kind: "channel", id: ch.id }, name: ch.name }) },
+    ];
     // Up and down stay inside the category; at its edge they cross into the
     // neighbouring one, so every place is reachable without dragging.
     if (j > 0) {
@@ -242,6 +261,44 @@ export function ChannelTree(props: {
         }
       : {};
 
+  /** Whether I may drag `userId` into another voice channel. */
+  const mayMove = (userId: string) => props.snapshot !== null && memberActions(props.snapshot, props.me, userId).move;
+
+  /** A channel row: takes a dragged member if it is a voice channel the
+   *  member is not in; everything else is the structure drag above. */
+  const rowDragProps = (ch: Channel) => {
+    const base = dragProps({ kind: "channel", id: ch.id });
+    const takes = () => {
+      const u = draggedMember.current;
+      if (!u || ch.kind !== "voice" || !props.snapshot) return null;
+      return moveTargets(props.snapshot, u).some((t) => t.id === ch.id) ? u : null;
+    };
+    return {
+      ...base,
+      onDragOver: (e: DragEvent<HTMLElement>) => {
+        if (draggedMember.current) {
+          if (takes()) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+            if (memberOver !== ch.id) setMemberOver(ch.id);
+          } else if (memberOver !== null) setMemberOver(null);
+          return;
+        }
+        base.onDragOver?.(e);
+      },
+      onDrop: (e: DragEvent<HTMLElement>) => {
+        if (draggedMember.current) {
+          e.preventDefault();
+          const u = takes();
+          endDrag();
+          if (u) send({ t: "voice_move", user_id: u, channel_id: ch.id });
+          return;
+        }
+        base.onDrop?.(e);
+      },
+    };
+  };
+
   const dropClass = (kind: DragItem["kind"], id: string) =>
     hover && hover.kind === kind && hover.id === id ? (hover.after ? " drop-after" : " drop-before") : "";
 
@@ -262,25 +319,13 @@ export function ChannelTree(props: {
           />
         );
         break;
-      case "new-channel": {
-        const category_id = dialog.category.id;
-        dialogEl = (
-          <NameDialog
-            title="Kanal anlegen"
-            note={
-              <>
-                In <bdi>{dialog.category.name}</bdi>
-              </>
-            }
-            label="Name"
-            submitLabel="Anlegen"
-            withKind
-            onSubmit={(name, kind) => request({ t: "create_channel", category_id, kind, name })}
-            onClose={close}
-          />
-        );
+      case "new-channel":
+        // Without a snapshot there is no tree, so no way to get here.
+        dialogEl = props.snapshot && <NewChannelDialog snapshot={props.snapshot} category={dialog.category} request={request} onClose={close} />;
         break;
-      }
+      case "access":
+        dialogEl = props.snapshot && <AccessDialog snapshot={props.snapshot} target={dialog.target} name={dialog.name} request={request} onClose={close} />;
+        break;
       case "rename-category": {
         const id = dialog.category.id;
         dialogEl = (
@@ -367,6 +412,7 @@ export function ChannelTree(props: {
             onContextMenu={(e) => onContext(e, () => (canManage ? categoryItems(t, ci) : []), t.category.name)}
           >
             <bdi className="sg-catname">{t.category.name}</bdi>
+            {t.category.restricted && <Lock />}
             {canManage && (
               <>
                 <button
@@ -400,8 +446,8 @@ export function ChannelTree(props: {
             return (
               <div
                 key={ch.id}
-                className={`sg-ch${voice ? " sg-voice" : ""}${ch.id === selected ? " sel" : ""}${mine ? " in" : ""}${dropClass("channel", ch.id)}`}
-                {...dragProps({ kind: "channel", id: ch.id })}
+                className={`sg-ch${voice ? " sg-voice" : ""}${ch.id === selected ? " sel" : ""}${mine ? " in" : ""}${dropClass("channel", ch.id)}${memberOver === ch.id ? " drop-into" : ""}`}
+                {...rowDragProps(ch)}
                 onContextMenu={(e) => onContext(e, () => rowItems(ci, ch, j), ch.name)}
               >
                 <button
@@ -410,15 +456,33 @@ export function ChannelTree(props: {
                   aria-current={voice ? mine : ch.id === selected}
                   onClick={() => (voice ? props.onVoice(ch.id) : props.onSelect(ch.id))}
                 >
-                  <span className="sg-kind">{kindLabel(ch.kind)}</span>
+                  <ChannelIcon kind={ch.kind} />
                   {voice && ch.e2e && <span className="sg-kind sg-e2e">E2E</span>}
                   <bdi className="sg-chname">{ch.name}</bdi>
+                  {ch.restricted && <Lock />}
+                  {!voice && props.unread.has(ch.id) && (
+                    <span className="sg-kind sg-new" aria-label="Ungelesene Nachrichten">
+                      NEU
+                    </span>
+                  )}
                   {occ.length > 0 && (
                     <span className="sg-count" aria-label={`${occ.length} im Kanal`}>
                       {occ.length}
                     </span>
                   )}
                 </button>
+                {voice && (
+                  <button
+                    type="button"
+                    className={`sg-ibtn sg-chatbtn${ch.id === selected ? " on" : ""}`}
+                    title="Chat dieses Funkkanals"
+                    aria-label={`Chat von ${ch.name}${props.unread.has(ch.id) ? ", ungelesene Nachrichten" : ""}`}
+                    aria-pressed={ch.id === selected}
+                    onClick={() => props.onSelect(ch.id)}
+                  >
+                    Chat{props.unread.has(ch.id) ? " ●" : ""}
+                  </button>
+                )}
                 {more && (
                   <button
                     type="button"
@@ -468,6 +532,18 @@ export function ChannelTree(props: {
                         <li
                           key={userId}
                           className={`sg-occ${speaking ? " spk" : ""}`}
+                          draggable={mayMove(userId)}
+                          title={mayMove(userId) ? "Ziehen, um in einen anderen Funkkanal zu verschieben" : undefined}
+                          onDragStart={(e) => {
+                            // Not the channel row around it.
+                            e.stopPropagation();
+                            if (!mayMove(userId)) return;
+                            draggedMember.current = userId;
+                            e.dataTransfer.effectAllowed = "move";
+                            e.dataTransfer.setData("text/plain", "");
+                            setErr(null);
+                          }}
+                          onDragEnd={endDrag}
                           onContextMenu={(e) => {
                             // A line nothing applies to falls through to the row menu.
                             if (!vol) return;
@@ -497,7 +573,7 @@ export function ChannelTree(props: {
                           )}
                           {blocked && <span className="sg-occtag">Flüstern blockiert</span>}
                           {occupantTags(state, keyMissing, unlisted).map((tag) => (
-                            <span key={tag} className={`sg-occtag${tag === "Schlüssel fehlt" || tag === UNLISTED_TAG ? " bad" : ""}`}>
+                            <span key={tag} className={`sg-occtag${tag === "Schlüssel fehlt" || tag === UNLISTED_TAG || tag === SERVER_MUTED_TAG ? " bad" : ""}`}>
                               {tag}
                             </span>
                           ))}

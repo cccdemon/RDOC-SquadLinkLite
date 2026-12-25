@@ -1,12 +1,13 @@
 // Body of one server tab, after the approved mockup: status line, the channel
 // tree on the left (250 px), the right pane, the encryption footer.
 //
-// A click on a voice channel enters it (the shell runs that flow); text and
-// forum do not exist yet, so selecting one shows what it is and the member
-// list. While the server is not online the right pane is replaced by the
-// connection notice; the tree keeps the last known structure.
+// A click on a voice channel enters it (the shell runs that flow). A text
+// channel, or "Chat" on a voice channel, opens its history in the right
+// pane; forum does not exist yet. While the server is not online the right
+// pane is replaced by the connection notice; the tree keeps the last known
+// structure.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   buildTree,
   encFooterText,
@@ -14,7 +15,6 @@ import {
   kindLabel,
   permsOf,
   PERM,
-  type ChannelKind,
   type ClientMsg,
   type Funk,
   type ServerMsg,
@@ -22,16 +22,23 @@ import {
   type VaultStatus,
   type Confirmed,
 } from "../lib/singularity";
+import { lastReadKey, loadLastRead, markRead, unreadChannels, type TextAction, type TextState } from "../lib/sgtext";
 import { ChannelTree } from "./ChannelTree";
+import { TextView } from "./TextView";
 import { ConnNotice, UnsavedNotice } from "./ConnNotice";
 import { MemberList } from "./MemberList";
 import { ExportDialog, ServerMenu } from "./ServerMenu";
-import { ErrorLine, type Call, asCode } from "./common";
+import { ChannelIcon, ErrorLine, type Call, asCode } from "./common";
 
-const COMING: Record<Exclude<ChannelKind, "voice">, string> = {
-  text: "Text folgt in einem späteren Ausbauschritt.",
-  forum: "Forum folgt in einem späteren Ausbauschritt.",
-};
+const COMING = "Forum folgt in einem späteren Ausbauschritt.";
+
+export function readLastRead(serverId: string): Record<string, number> {
+  try {
+    return loadLastRead(localStorage.getItem(lastReadKey(serverId)));
+  } catch {
+    return {};
+  }
+}
 
 /** `wss://host:port/ws` -> `host:port` for the status line. */
 function hostOf(url: string): string {
@@ -50,6 +57,11 @@ export function ServerView({
   confirmed,
   onConfirm,
   onSettings,
+  texts,
+  textDispatch,
+  open,
+  onOpened,
+  onShown,
 }: {
   view: View;
   vault: VaultStatus | null;
@@ -67,8 +79,23 @@ export function ServerView({
   /** The fingerprints I confirmed on this server. */
   confirmed: Confirmed;
   onConfirm(userId: string, fingerprint: string | null): void;
+  /** The loaded text history of this server, by channel. */
+  texts: TextState;
+  textDispatch(a: TextAction): void;
+  /** A channel to open now (the Funk bar's "Chat"); taken once. */
+  open: string | null;
+  onOpened(): void;
+  /** Tells which channel the right pane shows; null = the member list. */
+  onShown(channelId: string | null): void;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
+  const onOpenedRef = useRef(onOpened);
+  onOpenedRef.current = onOpened;
+  useEffect(() => {
+    if (open === null) return;
+    setSelected(open);
+    onOpenedRef.current();
+  }, [open]);
   const [exporting, setExporting] = useState(false);
   const [menuErr, setMenuErr] = useState<string | null>(null);
 
@@ -91,6 +118,34 @@ export function ServerView({
 
   // A selection whose channel was deleted falls back to the member list.
   const channel = snap?.channels.find((c) => c.id === selected) ?? null;
+  const shownId = channel?.id ?? null;
+  const onShownRef = useRef(onShown);
+  onShownRef.current = onShown;
+  useEffect(() => onShownRef.current(shownId), [shownId]);
+
+  // "Read up to" per channel, on this device. The open channel counts as
+  // read as far as it is loaded.
+  const [read, setRead] = useState<Record<string, number>>(() => readLastRead(view.server_id));
+  useEffect(() => setRead(readLastRead(view.server_id)), [view.server_id]);
+  const channelIds = snap?.channels.map((c) => c.id);
+  const onRead = (channelId: string, seq: number) => {
+    setRead((cur) => {
+      const next = markRead(cur, channelId, seq, channelIds);
+      if (next !== cur) {
+        try {
+          localStorage.setItem(lastReadKey(view.server_id), JSON.stringify(next));
+        } catch {
+          /* ignore */
+        }
+      }
+      return next;
+    });
+  };
+  const unread = useMemo(() => {
+    const u = unreadChannels(snap?.text_heads ?? [], read);
+    if (selected !== null) u.delete(selected);
+    return u;
+  }, [snap?.text_heads, read, selected]);
   const category = channel ? snap?.categories.find((c) => c.id === channel.category_id) : undefined;
 
   let right: JSX.Element;
@@ -102,19 +157,39 @@ export function ServerView({
     right = (
       <>
         <div className="sg-ttl">
-          <b>
+          <b className="sg-ttlname">
+            <ChannelIcon kind={channel.kind} />
             <bdi>{channel.name}</bdi>
           </b>
           <span className="sg-mono sg-dim">
-            {kindLabel(channel.kind)} · <bdi>{category?.name ?? ""}</bdi>
+            {channel.kind === "voice" ? "Chat des Funkkanals" : kindLabel(channel.kind)} · <bdi>{category?.name ?? ""}</bdi>
           </span>
         </div>
-        {channel.kind !== "voice" && <div className="sg-notice">{COMING[channel.kind]}</div>}
-        <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} confirmed={confirmed} onConfirm={onConfirm} />
+        {channel.kind === "forum" ? (
+          <>
+            <div className="sg-notice">{COMING}</div>
+            <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} confirmed={confirmed} onConfirm={onConfirm} request={online ? request : undefined} />
+          </>
+        ) : (
+          <TextView
+            key={channel.id}
+            serverId={view.server_id}
+            channel={channel}
+            snapshot={snap}
+            me={view.user_id}
+            perms={perms}
+            online={online}
+            call={call}
+            state={texts[channel.id]}
+            dispatch={textDispatch}
+            onRead={(seq) => onRead(channel.id, seq)}
+            onOpenChannel={(id) => setSelected(id)}
+          />
+        )}
       </>
     );
   } else {
-    right = <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} confirmed={confirmed} onConfirm={onConfirm} />;
+    right = <MemberList snapshot={snap} me={view.user_id} onBlock={onBlock} confirmed={confirmed} onConfirm={onConfirm} request={online ? request : undefined} />;
   }
 
   return (
@@ -158,6 +233,7 @@ export function ServerView({
           canManage={online && (perms & PERM.MANAGE_CHANNELS) !== 0}
           perms={online ? perms : 0}
           selected={channel?.id ?? null}
+          unread={unread}
           onSelect={(id) => {
             setMenuErr(null);
             setSelected((s) => (s === id ? null : id));

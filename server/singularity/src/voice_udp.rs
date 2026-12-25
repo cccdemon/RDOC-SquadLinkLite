@@ -303,18 +303,123 @@ impl Media {
     }
 }
 
+/// Running totals of what the router handed over since it started. No
+/// content, no keys, nothing about who talks to whom: counts only.
+#[derive(Default)]
+struct Counters {
+    ticks: AtomicU64,
+    /// Voice frames packed into datagrams, and into WebSocket bodies.
+    udp_frames: AtomicU64,
+    ws_frames: AtomicU64,
+    ws_bodies: AtomicU64,
+    /// Voice datagrams: taken by the OS, their bytes, dropped for a full
+    /// send buffer, dropped for another error.
+    datagrams: AtomicU64,
+    bytes: AtomicU64,
+    full: AtomicU64,
+    failed: AtomicU64,
+    /// Send system calls for voice datagrams, and batch calls that took
+    /// only a part.
+    calls: AtomicU64,
+    partial: AtomicU64,
+    /// Direct replies (cookie, `Ready`, `Pong`): sent, and dropped.
+    replies: AtomicU64,
+    replies_dropped: AtomicU64,
+}
+
+/// A copy of the router's counters at one moment (totals since start).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceStats {
+    pub ticks: u64,
+    pub udp_frames: u64,
+    pub ws_frames: u64,
+    pub ws_bodies: u64,
+    pub datagrams: u64,
+    pub bytes: u64,
+    pub full: u64,
+    pub failed: u64,
+    pub calls: u64,
+    pub partial: u64,
+    pub replies: u64,
+    pub replies_dropped: u64,
+}
+
+impl VoiceStats {
+    /// What happened since `earlier`.
+    pub fn since(&self, earlier: &VoiceStats) -> VoiceStats {
+        VoiceStats {
+            ticks: self.ticks - earlier.ticks,
+            udp_frames: self.udp_frames - earlier.udp_frames,
+            ws_frames: self.ws_frames - earlier.ws_frames,
+            ws_bodies: self.ws_bodies - earlier.ws_bodies,
+            datagrams: self.datagrams - earlier.datagrams,
+            bytes: self.bytes - earlier.bytes,
+            full: self.full - earlier.full,
+            failed: self.failed - earlier.failed,
+            calls: self.calls - earlier.calls,
+            partial: self.partial - earlier.partial,
+            replies: self.replies - earlier.replies,
+            replies_dropped: self.replies_dropped - earlier.replies_dropped,
+        }
+    }
+
+    /// One log line for an interval of `secs` seconds.
+    pub fn line(&self, secs: u64) -> String {
+        format!(
+            "voice stats {secs}s: ticks={} udp_frames={} datagrams={} bytes={} send_calls={} partial={} dropped_full={} dropped_error={} ws_frames={} ws_bodies={} replies={} replies_dropped={}",
+            self.ticks, self.udp_frames, self.datagrams, self.bytes, self.calls, self.partial, self.full, self.failed, self.ws_frames, self.ws_bodies, self.replies, self.replies_dropped
+        )
+    }
+}
+
 /// The media plane: the hub's state plus the UDP socket.
 #[derive(Clone)]
 pub struct VoiceRouter {
     hub: VoiceHub,
     socket: Arc<UdpSocket>,
-    /// Datagrams dropped because the socket's send buffer was full.
-    dropped: Arc<AtomicU64>,
+    counters: Arc<Counters>,
+    /// Voice datagrams per send call (1: one by one).
+    batch: usize,
+    stats_secs: u64,
 }
 
 impl VoiceRouter {
     pub fn new(hub: VoiceHub, socket: Arc<UdpSocket>) -> Self {
-        VoiceRouter { hub, socket, dropped: Arc::default() }
+        VoiceRouter { hub, socket, counters: Arc::default(), batch: 1, stats_secs: 0 }
+    }
+
+    /// `batch` voice datagrams per send call (more than one needs Linux and
+    /// is one by one elsewhere), and a line of counters in the log every
+    /// `stats_secs` seconds (0: none).
+    pub fn with_send(mut self, batch: usize, stats_secs: u64) -> Self {
+        self.batch = if cfg!(target_os = "linux") { batch.clamp(1, crate::voice_send::MAX_BATCH) } else { 1 };
+        self.stats_secs = stats_secs;
+        self
+    }
+
+    /// Voice datagrams per send call as in force on this platform.
+    pub fn send_batch(&self) -> usize {
+        self.batch
+    }
+
+    /// The counters right now (totals since start).
+    pub fn stats(&self) -> VoiceStats {
+        let c = &self.counters;
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        VoiceStats {
+            ticks: get(&c.ticks),
+            udp_frames: get(&c.udp_frames),
+            ws_frames: get(&c.ws_frames),
+            ws_bodies: get(&c.ws_bodies),
+            datagrams: get(&c.datagrams),
+            bytes: get(&c.bytes),
+            full: get(&c.full),
+            failed: get(&c.failed),
+            calls: get(&c.calls),
+            partial: get(&c.partial),
+            replies: get(&c.replies),
+            replies_dropped: get(&c.replies_dropped),
+        }
     }
 
     /// One received datagram (already bounded to `MAX_DATAGRAM_BYTES`).
@@ -329,24 +434,20 @@ impl VoiceRouter {
         }
     }
 
-    /// The one place the server writes a UDP datagram (replies and voice).
-    /// Never waits: with the send buffer full the datagram is dropped and
-    /// counted, so neither the tick nor the receive loop can stall on it.
-    /// Voice is useless late, and every control reply (cookie, `Ready`,
-    /// `Pong`) answers a message the client repeats until it is answered.
-    /// False if it was dropped for a full buffer.
-    fn send_to(&self, d: &[u8], to: SocketAddr) -> bool {
+    /// Writes one direct reply (cookie, `Ready`, `Pong`), on its own and
+    /// at once, whatever the voice tick is doing. Never waits: with the
+    /// send buffer full it is dropped and counted; every reply answers a
+    /// message the client repeats until it is answered.
+    fn send_to(&self, d: &[u8], to: SocketAddr) {
         #[cfg(feature = "test-hooks")]
         if self.hub.hooks().udp_paused() {
-            return true;
+            return;
         }
-        match self.socket.try_send_to(d, to) {
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-            _ => true,
-        }
+        let counter = match self.socket.try_send_to(d, to) {
+            Ok(_) => &self.counters.replies,
+            Err(_) => &self.counters.replies_dropped,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// One bundling round: every frame queued since the last one goes to
@@ -361,29 +462,55 @@ impl VoiceRouter {
                 let room_frames =
                     room.frames.iter().filter(|(s, _)| *s != l.index).map(|(s, body)| (*s, TARGET_CHANNEL, &body[FRAME_HEAD..]));
                 let whispers = l.whispers.iter().filter_map(|&i| tick.whispers.get(i as usize)).map(|w| (w.index, w.slot, &w.body[FRAME_HEAD..]));
-                for body in pack_bundles(room_frames.chain(whispers), MAX_BODY) {
+                let mut frames = 0u64;
+                let counted = room_frames.chain(whispers).inspect(|_| frames += 1);
+                let mut bodies = 0u64;
+                for body in pack_bundles(counted, MAX_BODY) {
+                    bodies += 1;
                     match &l.dest {
                         Dest::Udp(addr) => out.push((*addr, l.out.seal(&body))),
                         Dest::Ws(q, serial) => q.push(*serial, body),
                     }
                 }
+                let c = &self.counters;
+                match &l.dest {
+                    Dest::Udp(_) => c.udp_frames.fetch_add(frames, Ordering::Relaxed),
+                    Dest::Ws(..) => {
+                        c.ws_bodies.fetch_add(bodies, Ordering::Relaxed);
+                        c.ws_frames.fetch_add(frames, Ordering::Relaxed)
+                    }
+                };
             }
         }
+        self.counters.ticks.fetch_add(1, Ordering::Relaxed);
         self.flush(out);
     }
 
-    /// The one place outbound voice datagrams are written (batching goes
-    /// here, should it ever be needed).
+    /// The one place outbound voice datagrams are written: everything a
+    /// tick produced, in order, at once. Nothing is kept for the next tick;
+    /// what the OS does not take now is dropped and counted (see
+    /// `voice_send::send_batched` for the rules). Leaves `out` empty.
     fn flush(&self, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
-        let mut dropped = 0u64;
-        for (addr, d) in out.drain(..) {
-            if !self.send_to(&d, addr) {
-                dropped += 1;
-            }
+        #[cfg(feature = "test-hooks")]
+        if self.hub.hooks().udp_paused() {
+            out.clear();
+            return;
         }
-        if dropped > 0 {
-            let total = self.dropped.load(Ordering::Relaxed);
-            tracing::debug!("voice udp send buffer full: dropped {dropped} datagrams this tick, {total} in all");
+        let one = &mut |d: &(SocketAddr, Vec<u8>)| self.socket.try_send_to(&d.1, d.0).map(|_| ());
+        #[cfg(target_os = "linux")]
+        let sent = crate::voice_send::send_batched(out, self.batch, &mut |b| crate::voice_send::sendmmsg(&self.socket, b), one);
+        #[cfg(not(target_os = "linux"))]
+        let sent = crate::voice_send::send_batched(out, 1, &mut |_| Err(std::io::ErrorKind::Unsupported.into()), one);
+        out.clear();
+        let c = &self.counters;
+        c.datagrams.fetch_add(sent.accepted, Ordering::Relaxed);
+        c.bytes.fetch_add(sent.bytes, Ordering::Relaxed);
+        c.calls.fetch_add(sent.calls, Ordering::Relaxed);
+        c.partial.fetch_add(sent.partial, Ordering::Relaxed);
+        c.failed.fetch_add(sent.failed, Ordering::Relaxed);
+        let total = c.full.fetch_add(sent.full, Ordering::Relaxed) + sent.full;
+        if sent.full > 0 {
+            tracing::debug!("voice udp send buffer full: dropped {} datagrams this tick, {total} in all", sent.full);
         }
     }
 }
@@ -497,11 +624,21 @@ pub async fn tick_loop(router: VoiceRouter, stop: watch::Receiver<bool>) {
     tokio::pin!(stopped);
     let mut every = tokio::time::interval(TICK);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The counters' line, if asked for; otherwise this branch never fires.
+    let secs = router.stats_secs;
+    let mut report = tokio::time::interval(Duration::from_secs(secs.max(1)));
+    report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last = router.stats();
     let mut out = Vec::new();
     loop {
         tokio::select! {
             _ = &mut stopped => break,
             _ = every.tick() => router.tick(&mut out).await,
+            _ = report.tick(), if secs > 0 => {
+                let now = router.stats();
+                tracing::info!("{}", now.since(&last).line(secs));
+                last = now;
+            }
         }
     }
 }
@@ -528,7 +665,7 @@ mod tests {
     use super::*;
     use crate::test_util::*;
     use crate::voice::Perms;
-    use crate::ws::tests::{joined, next_voice, settle, target_set, voice_join, world};
+    use crate::ws::tests::{ask, is_ok, joined, next_voice, settle, target_set, voice_join, world};
     use crate::Running;
 
     const SPEAK: Perms = Perms { speak: true, whisper_channel: false, commander: false };
@@ -797,7 +934,7 @@ mod tests {
     async fn tick_packs_room_frames_then_whispers() {
         let hub = VoiceHub::new(10, 9000);
         let router = VoiceRouter::new(hub.clone(), Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
-        let chan = |id: &str| Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e: false };
+        let chan = |id: &str| Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e: false, restricted: false };
         let queues: Vec<Arc<VoiceQueue>> = (0..3).map(|_| Arc::new(VoiceQueue::default())).collect();
         let mut index = Vec::new();
         for (i, (user, ch)) in [("a", "h1"), ("b", "h1"), ("c", "h2")].into_iter().enumerate() {
@@ -829,6 +966,52 @@ mod tests {
         router.tick(&mut Vec::new()).await;
         assert_eq!(entries(&queues[1]).iter().map(|e| (e.0, e.1)).collect::<Vec<_>>(), vec![(index[2], 9)]);
         assert!(entries(&queues[0]).is_empty() && entries(&queues[2]).is_empty());
+    }
+
+    /// The example of the batching work order: A and B talk in the channel,
+    /// C whispers to D alone on list 2, D is silent. Seven frame deliveries
+    /// in four bundles; only D gets the whisper; nobody hears itself.
+    #[tokio::test]
+    async fn four_in_a_channel_two_talk_one_whispers() {
+        let hub = VoiceHub::new(10, 9000);
+        let router = VoiceRouter::new(hub.clone(), Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap())).with_send(32, 0);
+        let chan = Channel { id: "h".into(), category_id: "c".into(), kind: ChannelKind::Voice, name: "h".into(), position: 0, e2e: false, restricted: false };
+        let queues: Vec<Arc<VoiceQueue>> = (0..4).map(|_| Arc::new(VoiceQueue::default())).collect();
+        let mut index = Vec::new();
+        for (i, user) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            index.push(hub.join(user, &chan, SPEAK, [i as u8 + 1; 8], "k".into(), "s".into(), queues[i].clone()).unwrap().session.index);
+        }
+        let bundles = |q: &VoiceQueue| -> Vec<Vec<(u16, u8, Vec<u8>)>> {
+            q.take(WS_QUEUE_BODIES)
+                .iter()
+                .map(|b| {
+                    let Some(Body::Bundle(raw)) = parse_body(b) else { panic!("not a bundle") };
+                    bundle_entries(raw).map(|(s, slot, i)| (s, slot, inner_bytes(&i))).collect()
+                })
+                .collect()
+        };
+        let (fa, fb, fc) = (frame_body(false, 1, &payload(1)), frame_body(false, 2, &payload(2)), frame_body(true, 3, &payload(3)));
+        assert!(hub.ws_frame("a", &queues[0], fa.clone(), Instant::now()));
+        assert!(hub.ws_frame("b", &queues[1], fb.clone(), Instant::now()));
+        hub.inject_whisper(&["d"], index[2], 2, fc.clone());
+        let before = router.stats();
+        router.tick(&mut Vec::new()).await;
+        let (a, b, c) = (fa[FRAME_HEAD..].to_vec(), fb[FRAME_HEAD..].to_vec(), fc[FRAME_HEAD..].to_vec());
+        let (ea, eb) = ((index[0], TARGET_CHANNEL, a), (index[1], TARGET_CHANNEL, b));
+        assert_eq!(bundles(&queues[0]), vec![vec![eb.clone()]], "A hears B");
+        assert_eq!(bundles(&queues[1]), vec![vec![ea.clone()]], "B hears A");
+        assert_eq!(bundles(&queues[2]), vec![vec![ea.clone(), eb.clone()]], "C hears both, and not its own whisper");
+        assert_eq!(bundles(&queues[3]), vec![vec![ea, eb, (index[2], 2, c)]], "D hears both and, alone, the whisper on slot 2");
+        let s = router.stats().since(&before);
+        assert_eq!((s.ticks, s.ws_frames, s.ws_bodies), (1, 7, 4), "seven deliveries in four bundles");
+        assert_eq!((s.udp_frames, s.datagrams, s.calls), (0, 0, 0), "nobody is on UDP here");
+        // An empty tick delivers nothing and makes no send call.
+        let before = router.stats();
+        router.tick(&mut Vec::new()).await;
+        let s = router.stats().since(&before);
+        assert_eq!(s, VoiceStats { ticks: 1, ..VoiceStats::default() });
+        assert!(queues.iter().all(|q| q.take(WS_QUEUE_BODIES).is_empty()));
+        assert!(s.line(10).starts_with("voice stats 10s: ticks=1 udp_frames=0 "));
     }
 
     #[tokio::test]
@@ -1006,6 +1189,59 @@ mod tests {
         }
         let got = b.recv_frames(300).await.len();
         assert!((50..=70).contains(&got), "{got} frames got through");
+    }
+
+    #[tokio::test]
+    async fn a_muted_member_reaches_nobody_over_udp_or_the_fallback() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (v1, v2) = (w.v1.id.clone(), w.v2.id.clone());
+        let (a_id, c_id) = (w.m[0].1.clone(), w.m[2].1.clone());
+        let mute = |on: bool| ClientMsg::VoiceServerMute { user_id: a_id.clone(), on };
+        // A and B share a channel; C sits elsewhere and is A's whisper target.
+        let sa = session(&mut w.m[0].0, &v1).await;
+        let sb = session(&mut w.m[1].0, &v1).await;
+        let sc = session(&mut w.m[2].0, &v2).await;
+        assert!(matches!(target_set(&mut w.m[0].0, 3, &[], &[&c_id]).await, ServerMsg::VoiceTarget { .. }));
+        let (mut a, mut b, mut c) = (VoiceClient::for_run(&run, &sa).await, VoiceClient::for_run(&run, &sb).await, VoiceClient::for_run(&run, &sc).await);
+        a.probe_until_ready().await;
+        b.probe_until_ready().await;
+        c.probe_until_ready().await;
+        // Before the mute both paths carry A's voice.
+        a.send_frame(1, &payload(1)).await;
+        a.send_to_slot(3, true, 2, &payload(2)).await;
+        assert_eq!(b.recv_frames(300).await.len(), 1);
+        assert_eq!(c.recv_entries(300).await.len(), 1);
+
+        assert!(is_ok(&ask(&mut w.o, mute(true)).await));
+        // Over UDP: channel talk and the whisper are dropped by the server.
+        for n in 3..8 {
+            a.send_frame(n, &payload(n)).await;
+            a.send_to_slot(3, true, 100 + n, &payload(n)).await;
+        }
+        assert!(b.recv_frames(300).await.is_empty(), "a muted member's channel talk reaches nobody");
+        assert!(c.recv_entries(300).await.is_empty(), "nor does its whisper");
+        // Over the WebSocket fallback: the same.
+        w.m[0].0.send_binary(frame_body(false, 20, &payload(20))).await;
+        w.m[0].0.send_binary(slot_body(3, true, 21, &payload(21))).await;
+        assert!(b.recv_frames(300).await.is_empty());
+        assert!(c.recv_entries(300).await.is_empty());
+        // The muted member still hears the others.
+        let inner = b.send_frame(1, &payload(9)).await;
+        assert_eq!(a.recv_frames(300).await, vec![(sb.index, inner)]);
+
+        // A new voice session does not shed the mute.
+        let sa = session(&mut w.m[0].0, &v1).await;
+        let mut a = VoiceClient::for_run(&run, &sa).await;
+        a.probe_until_ready().await;
+        a.send_frame(1, &payload(1)).await;
+        w.m[0].0.send_binary(frame_body(false, 2, &payload(2))).await;
+        assert!(b.recv_frames(300).await.is_empty(), "still muted after leaving and entering voice");
+
+        // Unmuted, it is heard again at once.
+        assert!(is_ok(&ask(&mut w.o, mute(false)).await));
+        let inner = a.send_frame(3, &payload(3)).await;
+        assert_eq!(b.recv_frames(300).await, vec![(sa.index, inner)]);
     }
 
     #[tokio::test]
@@ -1322,7 +1558,7 @@ mod tests {
     }
 
     fn chan(id: &str, e2e: bool) -> Channel {
-        Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e }
+        Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e, restricted: false }
     }
 
     #[tokio::test]
@@ -1533,6 +1769,30 @@ mod tests {
             a.send_to_slot(5, true, 3, &payload(3)).await;
             assert!(b.recv_entries(150).await.is_empty());
             assert!(hooks.take_frames().is_empty());
+        }
+
+        #[tokio::test]
+        async fn frames_of_a_muted_member_are_never_routed() {
+            let (run, _d) = spawn(None).await;
+            let hooks = run.voice_hooks();
+            let mut w = world(&run, &["A", "B"]).await;
+            let v1 = w.v1.id.clone();
+            let a_id = w.m[0].1.clone();
+            let sa = session(&mut w.m[0].0, &v1).await;
+            session(&mut w.m[1].0, &v1).await;
+            let mut a = VoiceClient::for_run(&run, &sa).await;
+            a.probe_until_ready().await;
+            assert!(is_ok(&ask(&mut w.o, ClientMsg::VoiceServerMute { user_id: a_id.clone(), on: true }).await));
+            for n in 0..3 {
+                a.send_frame(n, &payload(n)).await;
+            }
+            w.m[0].0.send_binary(frame_body(false, 9, &payload(9))).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(hooks.take_frames().is_empty(), "the server routed nothing of the muted member");
+            assert!(is_ok(&ask(&mut w.o, ClientMsg::VoiceServerMute { user_id: a_id, on: false }).await));
+            a.send_frame(10, &payload(10)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(hooks.take_frames().len(), 1);
         }
 
         #[tokio::test]

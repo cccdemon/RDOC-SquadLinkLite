@@ -216,6 +216,9 @@ pub async fn run(
     }
     if plan.whisper {
         driver.set_view(&snapshot.voice, &snapshot.channels);
+        // The load tool confirms nobody: an empty set, handed in so that
+        // whisper keys are released at all.
+        driver.set_distrusted(&[]);
     }
     let mut schedule: Option<Schedule> = None;
     let mut frames: Option<tokio::time::Interval> = None;

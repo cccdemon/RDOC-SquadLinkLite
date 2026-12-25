@@ -28,23 +28,26 @@ use ipnet::IpNet;
 use rand::RngCore;
 use singularity_protocol::voice::{is_list_slot, kem_sig_payload, parse_body, parse_sid, Body, KEM_CT_LEN, TARGET_CHANNEL, TARGET_COMMAND, WRAPPED_KEY_LEN};
 use singularity_protocol::{
-    is_terminal, login_payload, perm, register_payload, Category, Channel, ChannelKind, ClientFrame, ClientMsg, Id, Member, ServerMsg,
-    VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_INVALID, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
+    is_terminal, login_payload, perm, register_payload, Access, AccessTarget, ChannelKind, ClientFrame, ClientMsg, Id, Member, ServerMsg,
+    VoiceKeyOut, VoiceStateInfo, MAX_ACCESS_USERS, MAX_ROLES, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_BANNED, ERR_INVALID, ERR_KICKED, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
     ERR_COMMANDER_TAKEN, ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER, KEM_PUB_LEN, MAX_LIST_CHANNELS,
     MAX_LIST_USERS, NONCE_LEN, SIGN_PUB_LEN,
     SINGULARITY_PROTOCOL_VERSION,
 };
+use singularity_protocol::{page_limit, Message as TextMessage};
 use tokio::sync::{mpsc, watch};
 
-use crate::codes::password_matches;
 use crate::db::Db;
 use crate::hub::{outbox, ConnId, Hub, Inbox, Outbox};
 use crate::store::{self, ServerMeta, StoreError};
 use crate::throttle::{Throttle, CONN_MAX_FAILURES};
-use crate::voice::{CommanderError, LeaveOutcome, Perms, Renewal, TargetNews, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
+use crate::view::{self, Visibility};
+use crate::voice::{
+    CommanderError, LeaveOutcome, Perms, Renewal, TargetNews, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_MOVED, ENDED_NO_ACCESS, ENDED_RESET, ENDED_SUPERSEDED,
+};
 use crate::voice_targets::ListSpec;
 use crate::voice_udp::{VoiceQueue, WS_SEND_BATCH};
-use crate::{unix_now, Limits};
+use crate::{unix_now, unix_now_ms, Limits};
 
 /// Set as BOTH max_message_size and max_frame_size on the upgrade, so an
 /// oversized frame is refused from its header and never buffered.
@@ -133,6 +136,34 @@ impl TargetBucket {
     }
 }
 
+/// Text messages and edits per connection: a burst of `TEXT_BURST`, then
+/// one per `TEXT_EVERY`.
+pub const TEXT_BURST: f64 = 5.0;
+pub const TEXT_EVERY: Duration = Duration::from_secs(1);
+
+pub(crate) struct TextBucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl TextBucket {
+    pub(crate) fn new(now: Instant) -> Self {
+        TextBucket { tokens: TEXT_BURST, at: now }
+    }
+
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed / TEXT_EVERY.as_secs_f64()).min(TEXT_BURST);
+        self.at = self.at.max(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 // ------------------------------------------------------------------ gate
 
 #[derive(Default)]
@@ -207,15 +238,26 @@ pub(crate) struct AppState {
     pub voice: VoiceHub,
     pub throttle: Throttle,
     pub gate: Gate,
-    pub password: Option<String>,
+    /// The server password in force: read on every challenge and
+    /// registration, replaced by `SetServerPassword`.
+    pub password: std::sync::RwLock<Option<crate::codes::Password>>,
     /// Peers (besides loopback) whose `X-Forwarded-For` is believed.
     pub trusted_proxies: Vec<IpNet>,
     /// Held across "write to the DB, then broadcast" of every mutating
     /// command, so events reach everyone in the order they were committed.
     pub mutate: tokio::sync::Mutex<()>,
+    /// Who sees which category and channel, as the members were last told.
+    /// Never read directly: [`view`] brings it up to date first.
+    pub view: Mutex<Arc<Visibility>>,
     pub limits: Limits,
     /// Every authenticated connection's [`command_burst`], from the config.
     pub command_burst: f64,
+    /// Attached files: storage, limits and the HTTP tickets.
+    pub files: Arc<crate::files::Files>,
+    /// The operator's key for the GIF search, handed to members.
+    pub gif_key: Option<String>,
+    /// Messages whose links wait for a preview; `None` with `LINK_PREVIEW=0`.
+    pub previews: Option<mpsc::UnboundedSender<PreviewJob>>,
     /// Flips to true on shutdown; every socket task watches it.
     pub shutdown: watch::Receiver<bool>,
     /// Dropped with the state; `Running::shutdown` waits for that.
@@ -262,9 +304,15 @@ impl Hooks {
     }
 }
 
-/// Every route: `GET /ws` (upgrade), `GET /healthz`.
+/// Every route: `GET /ws` (upgrade), `GET /healthz`, and the two file
+/// paths, which do nothing without a one-time ticket from the WebSocket.
 pub(crate) fn router(state: Arc<AppState>) -> Router {
-    Router::new().route("/ws", get(ws_handler)).route("/healthz", get(|| async { "ok" })).with_state(state)
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/files/up/:token", axum::routing::put(crate::files::upload))
+        .route("/files/dl/:token", get(crate::files::download))
+        .with_state(state)
 }
 
 /// Real client IP. X-Forwarded-For is trusted only when the socket peer is
@@ -284,6 +332,55 @@ pub(crate) fn client_ip(headers: &HeaderMap, peer: SocketAddr, trusted: &[IpNet]
         }
     }
     peer_ip.to_string()
+}
+
+/// How a ban names the address `ip`: an IPv4 address as it is, an IPv6
+/// address as its /64 (one household or one host holds a whole /64, so a
+/// single address would be left behind in a moment). `None` if `ip` is no
+/// address.
+pub(crate) fn address_key(ip: &str) -> Option<String> {
+    match ip.parse::<std::net::IpAddr>().ok()?.to_canonical() {
+        std::net::IpAddr::V4(a) => Some(a.to_string()),
+        std::net::IpAddr::V6(a) => {
+            let s = a.segments();
+            Some(format!("{}/64", std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0)))
+        }
+    }
+}
+
+/// What an address ban of a member connected from `ip` stores, or `None`
+/// when that address must never be banned: loopback and the operator's
+/// proxies (`trusted`). Everyone behind the proxy would share such a ban.
+/// For IPv6 the whole /64 must be free of them.
+pub(crate) fn ban_address(ip: &str, trusted: &[IpNet]) -> Option<String> {
+    let addr = ip.parse::<std::net::IpAddr>().ok()?.to_canonical();
+    if addr.is_loopback() || addr.is_unspecified() || trusted.iter().any(|n| n.contains(&addr)) {
+        return None;
+    }
+    let key = address_key(ip)?;
+    if addr.is_ipv6() {
+        let net: IpNet = key.parse().ok()?;
+        let loopback = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        if net.contains(&loopback) || trusted.iter().any(|n| net.contains(n) || n.contains(&net)) {
+            return None;
+        }
+    }
+    Some(key)
+}
+
+/// `Some(code)` when a connection from `ip` must not register or log in:
+/// `banned` when a ban blocks the address, `invalid` when that could not
+/// be read (refused rather than let through).
+async fn address_refused(st: &AppState, ip: &str) -> Option<&'static str> {
+    let key = address_key(ip)?;
+    match st.db.call(move |c| Ok(store::address_banned(c, &key)?)).await {
+        Ok(false) => None,
+        Ok(true) => Some(ERR_BANNED),
+        Err(e) => {
+            tracing::warn!("reading address bans: {e:#}");
+            Some(ERR_INVALID)
+        }
+    }
 }
 
 async fn ws_handler(
@@ -447,7 +544,7 @@ async fn handshake(conn: &mut Conn, st: &AppState, ip: &str) -> Option<Joined> {
         server_pub: B64.encode(&meta.server_pub),
         server_name: meta.server_name.clone(),
         has_owner,
-        password_required: st.password.is_some(),
+        password_required: st.password.read().unwrap().is_some(),
     };
     if !conn.send(&challenge).await {
         return None;
@@ -463,6 +560,10 @@ async fn handshake(conn: &mut Conn, st: &AppState, ip: &str) -> Option<Joined> {
         let req = Some(frame.req);
         match frame.msg {
             ClientMsg::Login { user_id, sig } => {
+                if let Some(code) = address_refused(st, ip).await {
+                    conn.refuse(req, code, "this address is banned from this server").await;
+                    return None;
+                }
                 return match login(st, &meta, &nonce, user_id, &sig).await {
                     Ok(user_id) => Some(Joined::LoggedIn(user_id)),
                     Err(code) => {
@@ -474,6 +575,10 @@ async fn handshake(conn: &mut Conn, st: &AppState, ip: &str) -> Option<Joined> {
             ClientMsg::Register { invite, password, name, sign_pub, kem_pub, sig } => {
                 if st.throttle.blocked(ip, Instant::now()) {
                     conn.refuse(req, ERR_TOO_MANY_ATTEMPTS, "too many failed attempts").await;
+                    return None;
+                }
+                if let Some(code) = address_refused(st, ip).await {
+                    conn.refuse(req, code, "this address is banned from this server").await;
                     return None;
                 }
                 let attempt = Registration { invite, password, name, sign_pub, kem_pub, sig };
@@ -576,8 +681,9 @@ async fn register(st: &AppState, meta: &ServerMeta, nonce: &[u8], r: Registratio
             return Err(Refusal::Fatal(ERR_INVALID));
         }
     }
-    if let Some(expected) = &st.password {
-        if !r.password.as_deref().is_some_and(|given| password_matches(expected, given)) {
+    let expected = st.password.read().unwrap().clone();
+    if let Some(expected) = expected {
+        if !r.password.as_deref().is_some_and(|given| expected.matches(given)) {
             return Err(Refusal::Retry(ERR_BAD_PASSWORD));
         }
     }
@@ -624,6 +730,8 @@ pub(crate) struct Session {
     pub commands: CommandBucket,
     /// The `VoiceTargetSet` rate limit.
     pub target_sets: TargetBucket,
+    /// The rate limit for writing and editing text.
+    pub texts: TextBucket,
 }
 
 impl Session {
@@ -681,6 +789,8 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     Hooks::pass(&st.hooks.before_attach).await;
     let (tx, mut rx) = outbox(st.limits.conn_queue_max);
     let (conn_id, old) = st.hub.attach(&user_id, tx.clone());
+    // Known only while connected: a ban "with the address" reads it here.
+    st.hub.set_ip(&user_id, conn_id, ip);
     if let Some(old) = old {
         // Always under `mutate`: the old connection may be inside a
         // `VoiceJoin` right now. That join either finished (and is ended
@@ -690,7 +800,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
             if let Some(out) = st.voice.leave(&user_id) {
                 tracing::debug!(user = %user_id, channel = %out.channel_id, "voice end: {ENDED_SUPERSEDED}");
                 old.send(ServerMsg::VoiceEnded { reason: ENDED_SUPERSEDED.into() });
-                voice_left(st, &user_id, &out);
+                voice_left(st, &user_id, &out).await;
             }
         }
         old.send(error(None, ERR_SUPERSEDED, "signed in from another connection"));
@@ -711,6 +821,14 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     // of ours to remove. So the same DB job that builds the snapshot checks
     // again: a departure that commits after this check runs its
     // `member_left` after our `attach` and removes us itself.
+    //
+    // A member that has just registered is not in the view the events are
+    // addressed with yet: it is taken in here, before its snapshot is read,
+    // so no change of the tree after the snapshot passes it by.
+    if matches!(joined, Joined::Registered(_)) {
+        let _order = st.mutate.lock().await;
+        view(st).await;
+    }
     let hub = st.hub.clone();
     let uid = user_id.clone();
     let snap = st
@@ -725,7 +843,12 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     let welcomed = match snap {
         Ok(Some(mut snapshot)) => {
             // Read after `attach`, like the presence: a later change reaches us as an event.
-            snapshot.voice = st.voice.states();
+            // Only who stands in a channel this member sees: to it, anyone
+            // in a hidden channel is not in voice.
+            snapshot.voice = st.voice.states().into_iter().filter(|v| snapshot.channels.iter().any(|c| c.id == v.channel_id)).collect();
+            // Only a member that is logged in learns the operator's key.
+            snapshot.gif_key = st.gif_key.clone();
+            snapshot.password_set = st.password.read().unwrap().is_some();
             conn.send(&ServerMsg::Welcome { user_id: user_id.clone(), snapshot }).await
         }
         Ok(None) => {
@@ -755,6 +878,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
             voice_out: Arc::default(),
             commands: CommandBucket::new(st.command_burst, Instant::now()),
             target_sets: TargetBucket::new(Instant::now()),
+            texts: TextBucket::new(Instant::now()),
         };
         run(st, &mut s, &mut sink, &mut stream, &mut rx).await;
         end_voice_on_close(st, &user_id, conn_id).await;
@@ -942,7 +1066,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
                 Some(out) => {
                     tracing::debug!(user = %s.user_id, channel = %out.channel_id, "voice leave");
                     s.reply(ServerMsg::Ok { req });
-                    voice_left(st, &s.user_id, &out);
+                    voice_left(st, &s.user_id, &out).await;
                 }
                 None => s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
             }
@@ -953,7 +1077,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
             match st.voice.set_state(&s.user_id, muted, deafened) {
                 Some(state) => {
                     s.reply(ServerMsg::Ok { req });
-                    st.hub.broadcast(&ServerMsg::VoiceState { user_id: s.user_id.clone(), state: Some(state) });
+                    tell_voice_state(st, &*view(st).await, &s.user_id, None, Some(state));
                 }
                 None => s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
             }
@@ -982,16 +1106,237 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         ClientMsg::VoiceTargetSet { slot, channels, users } => voice_target_set(st, s, req, slot, channels, users).await,
         ClientMsg::VoiceCommander { user_id, on } => voice_commander(st, s, req, user_id, on).await,
         ClientMsg::SetWhisperBlock { user_id, on } => set_whisper_block(st, s, req, user_id, on).await,
+        ClientMsg::MsgSend { channel_id, nonce, text, reply_to, files, gif } => msg_send(st, s, req, channel_id, nonce, text, reply_to, files, gif).await,
+        ClientMsg::MsgSearch { query, channel_id } => msg_search(st, s, req, query, channel_id).await,
+        ClientMsg::FileBegin { channel_id, name, size } => file_begin(st, s, req, channel_id, name, size).await,
+        ClientMsg::FileGet { channel_id, file_id } => file_get(st, s, req, channel_id, file_id).await,
+        ClientMsg::MsgEdit { channel_id, id, text } => msg_change(st, s, req, channel_id, id, Some(text)).await,
+        ClientMsg::MsgDelete { channel_id, id } => msg_change(st, s, req, channel_id, id, None).await,
+        ClientMsg::MsgHistory { channel_id, before, limit } => msg_history(st, s, req, channel_id, before, limit).await,
+        msg @ (ClientMsg::SetServerPassword { .. }
+        | ClientMsg::CreateRole { .. }
+        | ClientMsg::UpdateRole { .. }
+        | ClientMsg::DeleteRole { .. }
+        | ClientMsg::SetMemberRoles { .. }
+        | ClientMsg::Kick { .. }
+        | ClientMsg::Ban { .. }
+        | ClientMsg::Unban { .. }
+        | ClientMsg::ListBans
+        | ClientMsg::ListAudit
+        | ClientMsg::VoiceMove { .. }
+        | ClientMsg::VoiceServerMute { .. }
+        | ClientMsg::TransferOwner { .. }) => moderate(st, s, req, msg).await,
         msg => mutate(st, s, req, msg).await,
     }
     Flow::Continue
 }
 
+/// Roles, kick, ban, mute, moving a member, handing over ownership and
+/// the moderation log. Permission
+/// and rank are checked by the store inside the transaction that makes
+/// the change, so a role taken away in the same moment cannot be used.
+///
+/// Roles and members decide who sees what: whatever the command was, the
+/// view is brought up to date before the lock is released ([`view`]).
+async fn moderate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
+    let _order = st.mutate.lock().await;
+    moderate_locked(st, s, req, msg).await;
+    view(st).await;
+}
+
+async fn moderate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
+    let me = s.user_id.clone();
+    let now = unix_now();
+    match msg {
+        ClientMsg::CreateRole { name, perms, rank } => match store_call(st, move |c| store::create_role(c, &me, &name, perms, rank, now)).await {
+            Ok(role) => {
+                s.reply(ServerMsg::Ok { req });
+                st.hub.broadcast(&ServerMsg::RoleUpserted { role });
+            }
+            Err(e) => s.fail(req, e),
+        },
+        ClientMsg::UpdateRole { id, name, perms, rank } => match store_call(st, move |c| store::update_role(c, &me, &id, &name, perms, rank, now)).await {
+            Ok(role) => {
+                s.reply(ServerMsg::Ok { req });
+                st.hub.broadcast(&ServerMsg::RoleUpserted { role });
+                refresh_all_voice_perms(st).await;
+            }
+            Err(e) => s.fail(req, e),
+        },
+        ClientMsg::DeleteRole { id } => {
+            let gone = id.clone();
+            match store_call(st, move |c| store::delete_role(c, &me, &id, now)).await {
+                Ok(()) => {
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast(&ServerMsg::RoleDeleted { id: gone });
+                    refresh_all_voice_perms(st).await;
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::SetMemberRoles { user_id, roles } => {
+            let target = user_id.clone();
+            match store_call(st, move |c| store::set_member_roles(c, &me, &user_id, &roles, now)).await {
+                Ok(m) => {
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast_member(m);
+                    refresh_voice_perms(st, &target).await;
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::SetServerPassword { password } => {
+            if password.as_deref().is_some_and(|p| !singularity_protocol::password_ok(p)) {
+                return s.reply(error(Some(req), ERR_INVALID, "not a usable password"));
+            }
+            let new = password.as_deref().map(crate::codes::Password::hashed);
+            let stored = new.clone();
+            match store_call(st, move |c| store::set_server_password(c, &me, stored.as_ref(), now)).await {
+                Ok(()) => {
+                    let set = new.is_some();
+                    *st.password.write().unwrap() = new;
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast(&ServerMsg::ServerPasswordChanged { set });
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::Kick { user_id, reason } => remove_member(st, s, req, user_id, false, None, reason).await,
+        ClientMsg::Ban { user_id, reason, ip } => {
+            // The address is the one of the member's connection at this
+            // moment. Offline there is none, and none is ever stored for
+            // a member that is not being banned.
+            let addr = if ip { st.hub.ip_of(&user_id).and_then(|a| ban_address(&a, &st.trusted_proxies)) } else { None };
+            remove_member(st, s, req, user_id, true, addr, reason).await
+        }
+        ClientMsg::VoiceServerMute { user_id, on } => {
+            let target = user_id.clone();
+            match store_call(st, move |c| store::set_server_mute(c, &me, &user_id, on, now)).await {
+                Ok(m) => {
+                    // From here on the voice plane drops the member's frames.
+                    let state = st.voice.set_server_mute(&target, on);
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast_member(m);
+                    if let Some(state) = state {
+                        tell_voice_state(st, &*view(st).await, &target, None, Some(state));
+                    }
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::TransferOwner { user_id } => {
+            let target = user_id.clone();
+            match store_call(st, move |c| store::transfer_owner(c, &me, &user_id, now)).await {
+                Ok((old, new)) => {
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast_member(new);
+                    st.hub.broadcast_member(old);
+                    refresh_voice_perms(st, &target).await;
+                    refresh_voice_perms(st, &s.user_id).await;
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::Unban { id } => match store_call(st, move |c| store::unban(c, &me, &id, now)).await {
+            Ok(()) => s.reply(ServerMsg::Ok { req }),
+            Err(e) => s.fail(req, e),
+        },
+        ClientMsg::ListBans => match store_call(st, move |c| store::bans(c, &me)).await {
+            Ok(bans) => s.reply(ServerMsg::Bans { req, bans }),
+            Err(e) => s.fail(req, e),
+        },
+        ClientMsg::ListAudit => match store_call(st, move |c| store::audit_log(c, &me)).await {
+            Ok(entries) => s.reply(ServerMsg::Audit { req, entries }),
+            Err(e) => s.fail(req, e),
+        },
+        ClientMsg::VoiceMove { user_id, channel_id } => {
+            // Someone in a channel the actor does not see is, to the actor,
+            // not in voice: the answer must not say otherwise.
+            let seen = view(st).await;
+            match st.voice.channel_of(&user_id).filter(|ch| seen.sees_channel(&me, ch)) {
+                None => return s.reply(error(Some(req), ERR_NOT_IN_VOICE, "that member is not in voice")),
+                Some(now_in) if now_in == channel_id => return s.reply(error(Some(req), ERR_INVALID, "already there")),
+                Some(_) => {}
+            }
+            let (target, into) = (user_id.clone(), channel_id.clone());
+            match store_call(st, move |c| store::voice_move(c, &me, &user_id, &channel_id, now)).await {
+                Ok(()) => {
+                    s.reply(ServerMsg::Ok { req });
+                    if let Some(out) = st.voice.leave(&target) {
+                        voice_left(st, &target, &out).await;
+                    }
+                    // The session ends first, then the client is told where to go.
+                    st.hub.send_to(&target, ServerMsg::VoiceEnded { reason: ENDED_MOVED.into() });
+                    st.hub.send_to(&target, ServerMsg::VoiceMoved { channel_id: into, by: s.user_id.clone() });
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        _ => s.reply(error(Some(req), ERR_INVALID, "not a moderation command")),
+    }
+}
+
+/// Kick or ban: like a departure for everyone else; the member's own
+/// connection gets a terminal error and closes. Caller holds `st.mutate`.
+async fn remove_member(st: &AppState, s: &Session, req: u32, target: Id, ban: bool, addr: Option<String>, reason: String) {
+    let (me, uid) = (s.user_id.clone(), target.clone());
+    match store_call(st, move |c| store::remove_member(c, &me, &uid, ban, addr.as_deref(), &reason, unix_now())).await {
+        Ok(()) => {
+            s.reply(ServerMsg::Ok { req });
+            if let Some(out) = st.voice.leave(&target) {
+                voice_left(st, &target, &out).await;
+            }
+            st.voice.forget_blocks(&target);
+            let (code, text) = if ban { (ERR_BANNED, "banned from this server") } else { (ERR_KICKED, "removed from this server") };
+            st.hub.member_removed(&target, code, text);
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// Role rights changed: every voice occupant's rights are read again.
+/// Caller holds `st.mutate`.
+async fn refresh_all_voice_perms(st: &AppState) {
+    for v in st.voice.states() {
+        refresh_voice_perms(st, &v.user_id).await;
+    }
+}
+
 /// The commands that change shared state: one at a time, DB write and
-/// broadcast together, so every client sees the events in commit order.
+/// events together, so every client sees the events in commit order.
+///
+/// Nothing here sends a category or a channel itself. The command changes
+/// the database; [`view`] then tells every member the difference between
+/// what it saw and what it sees now. That is the only way the tree leaves
+/// the server after the snapshot, so no command can tell a member about
+/// something it does not see.
 async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
     let _order = st.mutate.lock().await;
-    let events: Result<Vec<ServerMsg>, StoreError> = match msg {
+    mutate_locked(st, s, req, msg).await;
+    view(st).await;
+}
+
+/// Ids a member names are bounded before they reach the store.
+fn id_ok(id: &Id) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID_LEN
+}
+
+fn target_ok(target: &AccessTarget) -> bool {
+    match target {
+        AccessTarget::Category { id } | AccessTarget::Channel { id } => id_ok(id),
+    }
+}
+
+fn access_ok(access: &Access) -> bool {
+    match access {
+        Access::Everyone | Access::Inherit => true,
+        // Twice the limits: an id named twice counts once in the store.
+        Access::Only { roles, users } => roles.len() <= 2 * MAX_ROLES && users.len() <= 2 * MAX_ACCESS_USERS && roles.iter().all(id_ok) && users.iter().all(id_ok),
+    }
+}
+
+async fn mutate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
+    let done: Result<Vec<ServerMsg>, StoreError> = match msg {
         ClientMsg::SetServerName { name } => {
             if !s.allowed(st, req, perm::MANAGE_SERVER).await {
                 return;
@@ -1028,24 +1373,48 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             }
             return;
         }
+        // The right is checked by the store, in the transaction and before
+        // the target is looked at: without it the answer is `forbidden`
+        // for every id, existing or not.
+        ClientMsg::SetAccess { target, access } => {
+            if !target_ok(&target) || !access_ok(&access) {
+                return s.reply(error(Some(req), ERR_INVALID, "malformed access"));
+            }
+            let me = s.user_id.clone();
+            store_call(st, move |c| store::set_access(c, &me, &target, &access, unix_now())).await.map(|()| Vec::new())
+        }
+        ClientMsg::GetAccess { target } => {
+            if !target_ok(&target) {
+                return s.reply(error(Some(req), ERR_INVALID, "malformed id"));
+            }
+            let (me, asked) = (s.user_id.clone(), target.clone());
+            match store_call(st, move |c| store::get_access(c, &me, &asked)).await {
+                Ok(access) => s.reply(ServerMsg::Access { req, target, access }),
+                Err(e) => s.fail(req, e),
+            }
+            return;
+        }
         ClientMsg::DeleteChannel { id } => {
             if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
                 return;
             }
+            // Who saw the channel, read while it still exists: they hear
+            // that its occupants are out of voice.
+            let before = view(st).await;
             let gone = id.clone();
             match structure(st, ClientMsg::DeleteChannel { id }).await {
-                Ok(events) => {
+                Ok(()) => {
                     s.reply(ServerMsg::Ok { req });
                     let (users, targets) = st.voice.drop_channel(&gone);
-                    voice_ended(st, &gone, users, ENDED_CHANNEL_DELETED);
+                    voice_ended(st, &before, &gone, users, ENDED_CHANNEL_DELETED);
                     send_targets(st, targets);
-                    for e in &events {
-                        st.hub.broadcast(e);
-                    }
                 }
                 Err(e) => s.fail(req, e),
             }
             return;
+        }
+        ClientMsg::CreateChannel { ref access, .. } if !access_ok(access) => {
+            return s.reply(error(Some(req), ERR_INVALID, "malformed access"));
         }
         msg @ (ClientMsg::CreateCategory { .. }
         | ClientMsg::RenameCategory { .. }
@@ -1056,7 +1425,7 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
                 return;
             }
-            structure(st, msg).await
+            structure(st, msg).await.map(|()| Vec::new())
         }
         ClientMsg::MoveChannel { id, category_id, position } => {
             if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
@@ -1064,12 +1433,12 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             }
             let (moved, into) = (id.clone(), category_id.clone());
             match structure(st, ClientMsg::MoveChannel { id, category_id, position }).await {
-                Ok(events) => {
+                Ok(()) => {
                     s.reply(ServerMsg::Ok { req });
-                    for e in &events {
-                        st.hub.broadcast(e);
-                    }
-                    // The command circles follow the channel into its category.
+                    // The tree first (a channel that inherits may be seen
+                    // by others in its new category), then the command
+                    // circles follow the channel into its category.
+                    view(st).await;
                     send_targets(st, st.voice.channel_moved(&moved, &into));
                 }
                 Err(e) => s.fail(req, e),
@@ -1093,12 +1462,33 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::VoiceTargetSet { .. }
         | ClientMsg::VoiceCommander { .. }
         | ClientMsg::SetWhisperBlock { .. }
+        | ClientMsg::MsgSend { .. }
+        | ClientMsg::MsgEdit { .. }
+        | ClientMsg::MsgDelete { .. }
+        | ClientMsg::MsgHistory { .. }
+        | ClientMsg::MsgSearch { .. }
+        | ClientMsg::FileBegin { .. }
+        | ClientMsg::FileGet { .. }
+        | ClientMsg::SetServerPassword { .. }
+        | ClientMsg::CreateRole { .. }
+        | ClientMsg::UpdateRole { .. }
+        | ClientMsg::DeleteRole { .. }
+        | ClientMsg::SetMemberRoles { .. }
+        | ClientMsg::Kick { .. }
+        | ClientMsg::Ban { .. }
+        | ClientMsg::Unban { .. }
+        | ClientMsg::ListBans
+        | ClientMsg::ListAudit
+        | ClientMsg::VoiceMove { .. }
+        | ClientMsg::VoiceServerMute { .. }
+        | ClientMsg::TransferOwner { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     };
-    match events {
+    match done {
         Ok(events) => {
             s.reply(ServerMsg::Ok { req });
+            // Only what every member may know is left to send here.
             for e in &events {
                 st.hub.broadcast(e);
             }
@@ -1107,36 +1497,23 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
     }
 }
 
-/// The category and channel commands (permission already checked) and the
-/// events they produce, in the order they are sent.
-async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, StoreError> {
-    let cat_up = |cs: Vec<Category>| cs.into_iter().map(|category| ServerMsg::CategoryUpserted { category }).collect::<Vec<_>>();
-    let chan_up = |cs: Vec<Channel>| cs.into_iter().map(|channel| ServerMsg::ChannelUpserted { channel }).collect::<Vec<_>>();
-    Ok(match msg {
-        ClientMsg::CreateCategory { name } => cat_up(vec![store_call(st, move |c| store::create_category(c, &name)).await?]),
-        ClientMsg::RenameCategory { id, name } => cat_up(vec![store_call(st, move |c| store::rename_category(c, &id, &name)).await?]),
-        ClientMsg::MoveCategory { id, position } => cat_up(store_call(st, move |c| store::move_category(c, &id, position)).await?),
-        ClientMsg::DeleteCategory { id } => {
-            let gone = id.clone();
-            let renumbered = store_call(st, move |c| store::delete_category(c, &id)).await?;
-            let mut ev = vec![ServerMsg::CategoryDeleted { id: gone }];
-            ev.extend(cat_up(renumbered));
-            ev
+/// The category and channel commands (permission already checked): the
+/// change in the database and nothing else. What the members hear of it is
+/// [`view`]'s to say, each of them only what it sees.
+async fn structure(st: &AppState, msg: ClientMsg) -> Result<(), StoreError> {
+    match msg {
+        ClientMsg::CreateCategory { name } => store_call(st, move |c| store::create_category(c, &name)).await.map(drop),
+        ClientMsg::RenameCategory { id, name } => store_call(st, move |c| store::rename_category(c, &id, &name)).await.map(drop),
+        ClientMsg::MoveCategory { id, position } => store_call(st, move |c| store::move_category(c, &id, position)).await.map(drop),
+        ClientMsg::DeleteCategory { id } => store_call(st, move |c| store::delete_category(c, &id)).await.map(drop),
+        // The access is stored with the channel, in one transaction: the
+        // channel is never there with another one.
+        ClientMsg::CreateChannel { category_id, kind, name, access } => {
+            store_call(st, move |c| store::create_channel_with(c, &category_id, kind, &name, &access)).await.map(drop)
         }
-        ClientMsg::CreateChannel { category_id, kind, name } => {
-            chan_up(vec![store_call(st, move |c| store::create_channel(c, &category_id, kind, &name)).await?])
-        }
-        ClientMsg::RenameChannel { id, name } => chan_up(vec![store_call(st, move |c| store::rename_channel(c, &id, &name)).await?]),
-        ClientMsg::MoveChannel { id, category_id, position } => {
-            chan_up(store_call(st, move |c| store::move_channel(c, &id, &category_id, position)).await?)
-        }
-        ClientMsg::DeleteChannel { id } => {
-            let gone = id.clone();
-            let renumbered = store_call(st, move |c| store::delete_channel(c, &id)).await?;
-            let mut ev = vec![ServerMsg::ChannelDeleted { id: gone }];
-            ev.extend(chan_up(renumbered));
-            ev
-        }
+        ClientMsg::RenameChannel { id, name } => store_call(st, move |c| store::rename_channel(c, &id, &name)).await.map(drop),
+        ClientMsg::MoveChannel { id, category_id, position } => store_call(st, move |c| store::move_channel(c, &id, &category_id, position)).await.map(drop),
+        ClientMsg::DeleteChannel { id } => store_call(st, move |c| store::delete_channel(c, &id)).await.map(drop),
         ClientMsg::Hello { .. }
         | ClientMsg::Register { .. }
         | ClientMsg::Login { .. }
@@ -1146,6 +1523,8 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::CreateInvite { .. }
         | ClientMsg::ListInvites
         | ClientMsg::RevokeInvite { .. }
+        | ClientMsg::SetAccess { .. }
+        | ClientMsg::GetAccess { .. }
         | ClientMsg::VoiceJoin { .. }
         | ClientMsg::VoiceLeave
         | ClientMsg::VoiceSetState { .. }
@@ -1155,9 +1534,29 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::VoiceTargetSet { .. }
         | ClientMsg::VoiceCommander { .. }
         | ClientMsg::SetWhisperBlock { .. }
+        | ClientMsg::MsgSend { .. }
+        | ClientMsg::MsgEdit { .. }
+        | ClientMsg::MsgDelete { .. }
+        | ClientMsg::MsgHistory { .. }
+        | ClientMsg::MsgSearch { .. }
+        | ClientMsg::FileBegin { .. }
+        | ClientMsg::FileGet { .. }
+        | ClientMsg::SetServerPassword { .. }
+        | ClientMsg::CreateRole { .. }
+        | ClientMsg::UpdateRole { .. }
+        | ClientMsg::DeleteRole { .. }
+        | ClientMsg::SetMemberRoles { .. }
+        | ClientMsg::Kick { .. }
+        | ClientMsg::Ban { .. }
+        | ClientMsg::Unban { .. }
+        | ClientMsg::ListBans
+        | ClientMsg::ListAudit
+        | ClientMsg::VoiceMove { .. }
+        | ClientMsg::VoiceServerMute { .. }
+        | ClientMsg::TransferOwner { .. }
         | ClientMsg::Leave
-        | ClientMsg::Ping => return Err(StoreError::Invalid),
-    })
+        | ClientMsg::Ping => Err(StoreError::Invalid),
+    }
 }
 
 /// `ClaimOwner`: failures count toward the connection (3 strikes) and the IP.
@@ -1176,6 +1575,8 @@ async fn claim_owner(st: &AppState, s: &mut Session, req: u32, code: String) -> 
             refresh_voice_perms(st, &s.user_id).await;
             s.reply(ServerMsg::Ok { req });
             st.hub.broadcast_member(member);
+            // An owner manages channels: it sees everything from now on.
+            view(st).await;
             Flow::Continue
         }
         Err(StoreError::BadOwnerCode) => {
@@ -1210,11 +1611,12 @@ async fn leave(st: &AppState, s: &mut Session, req: u32) -> Flow {
         Ok(()) => {
             s.reply(ServerMsg::Ok { req });
             if let Some(out) = st.voice.leave(&s.user_id) {
-                voice_left(st, &s.user_id, &out);
+                voice_left(st, &s.user_id, &out).await;
             }
             // The store dropped the leaver's blocks and those against it.
             st.voice.forget_blocks(&s.user_id);
             st.hub.member_left(&s.user_id, s.conn_id);
+            view(st).await;
             Flow::Close
         }
         Err(e) => {
@@ -1233,13 +1635,123 @@ async fn leave(st: &AppState, s: &mut Session, req: u32) -> Flow {
 // previous one). `VoiceKeys` and `VoiceKeyRequest` only relay and take no
 // global lock.
 
+// ------------------------------------------------------------ visibility
+//
+// Who sees what is answered by `Visibility` and by nothing else. `view`
+// hands out the one that is in force; `resync` tells the members when it
+// changed; `tell_voice_state` is the only sender of `VoiceState`.
+
+/// The visibility in force. Caller holds `st.mutate`.
+///
+/// Read from the database every time, so it cannot be stale. If it is not
+/// what the members were last told (a command of this very moment changed
+/// an access, a role, a member or the tree), they are told the difference
+/// first ([`resync`]). So whoever asks for the view may address events
+/// with it: every recipient knows the channel by then.
+///
+/// If the database cannot be read, the empty view comes back: nobody sees
+/// anything, so nothing is sent rather than sent too far.
+async fn view(st: &AppState) -> Arc<Visibility> {
+    let fresh = match store_call(st, |c| store::visibility(c)).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("reading who sees what: {e}");
+            return Arc::default();
+        }
+    };
+    let old = st.view.lock().unwrap().clone();
+    if *old == fresh {
+        return old;
+    }
+    let new = Arc::new(fresh);
+    *st.view.lock().unwrap() = new.clone();
+    resync(st, &old, &new);
+    new
+}
+
+/// The members saw `old` and see `new` from now on. Caller holds `st.mutate`.
+///
+/// 1. Nobody stays in a voice channel it no longer sees: its session ends
+///    with `no-access`.
+/// 2. The whisper lists and command circles drop channels their sender no
+///    longer sees.
+/// 3. Every connected member gets the difference of its own tree
+///    ([`view::shift`]): what is hidden now as a deletion, what is shown
+///    now as an upsert, and for a channel that appeared who is in voice
+///    there. This is the ONLY place `CategoryUpserted`, `CategoryDeleted`,
+///    `ChannelUpserted` and `ChannelDeleted` are sent from.
+fn resync(st: &AppState, old: &Visibility, new: &Arc<Visibility>) {
+    for state in st.voice.states() {
+        if new.sees_channel(&state.user_id, &state.channel_id) {
+            continue;
+        }
+        let Some(out) = st.voice.leave(&state.user_id) else { continue };
+        tracing::debug!(user = %state.user_id, channel = %out.channel_id, "voice end: {ENDED_NO_ACCESS}");
+        st.hub.send_to(&state.user_id, ServerMsg::VoiceEnded { reason: ENDED_NO_ACCESS.into() });
+        for u in &out.remaining {
+            st.hub.send_to(u, ServerMsg::VoicePeerLeft { user_id: state.user_id.clone() });
+        }
+        // Who saw the member there and still sees the channel. Who lost
+        // sight of the channel hears of its "deletion" below; who gained
+        // it never heard of this member being in it.
+        let after = new.viewers_of_channel(&out.channel_id);
+        let mut told: Vec<Id> = old.viewers_of_channel(&out.channel_id).into_iter().filter(|u| after.contains(u)).collect();
+        told.push(state.user_id.clone());
+        st.hub.send_to_many(&told, &ServerMsg::VoiceState { user_id: state.user_id.clone(), state: None });
+        send_targets(st, out.targets);
+    }
+    send_targets(st, st.voice.set_view(new.clone()));
+    let in_voice = st.voice.states();
+    for user in st.hub.attached() {
+        // Someone the old view did not know has no "before": it registered
+        // a moment ago and reads its snapshot after this (see `session`).
+        if !old.knows(&user) || !new.knows(&user) {
+            continue;
+        }
+        let shift = view::shift(old, new, &user);
+        for msg in shift.msgs {
+            st.hub.send_to(&user, msg);
+        }
+        for state in in_voice.iter().filter(|v| shift.appeared.contains(&v.channel_id)) {
+            st.hub.send_to(&user, ServerMsg::VoiceState { user_id: state.user_id.clone(), state: Some(state.clone()) });
+        }
+    }
+}
+
+/// The ONLY sender of `VoiceState` besides [`resync`]. `state`: where the
+/// member is now, told to who sees that channel. `left`: the channel it
+/// was in before; who saw it there and does not see where it is now is
+/// told `None`. So to a member that does not see a channel, whoever is in
+/// it is not in voice, and nothing is ever said about a member to someone
+/// who did not see it in voice before. Caller holds `st.mutate`.
+///
+/// The member itself always hears of its own state (it may be on its way
+/// out of the server and in no view any more).
+fn tell_voice_state(st: &AppState, view: &Visibility, user_id: &str, left: Option<&str>, state: Option<VoiceStateInfo>) {
+    let me = user_id.to_string();
+    let mut now = state.as_ref().map(|s| view.viewers_of_channel(&s.channel_id)).unwrap_or_default();
+    if state.is_some() {
+        if !now.contains(&me) {
+            now.push(me.clone());
+        }
+        st.hub.send_to_many(&now, &ServerMsg::VoiceState { user_id: me.clone(), state });
+    }
+    if let Some(left) = left {
+        let mut gone: Vec<Id> = view.viewers_of_channel(left).into_iter().filter(|u| !now.contains(u)).collect();
+        if !now.contains(&me) && !gone.contains(&me) {
+            gone.push(me.clone());
+        }
+        st.hub.send_to_many(&gone, &ServerMsg::VoiceState { user_id: me, state: None });
+    }
+}
+
 /// Tells the others that `user_id` left voice: `VoicePeerLeft` to the
-/// channel, `VoiceState{None}` to everyone. Caller holds `st.mutate`.
-fn voice_left(st: &AppState, user_id: &str, out: &LeaveOutcome) {
+/// channel, `VoiceState{None}` to who saw it there. Caller holds `st.mutate`.
+async fn voice_left(st: &AppState, user_id: &str, out: &LeaveOutcome) {
     for u in &out.remaining {
         st.hub.send_to(u, ServerMsg::VoicePeerLeft { user_id: user_id.to_string() });
     }
-    st.hub.broadcast(&ServerMsg::VoiceState { user_id: user_id.to_string(), state: None });
+    tell_voice_state(st, &*view(st).await, user_id, Some(&out.channel_id), None);
     for (to, msg) in &out.targets.msgs {
         st.hub.send_to(to, msg.clone());
     }
@@ -1257,17 +1769,18 @@ fn send_targets(st: &AppState, news: TargetNews) {
 
 /// The server took `users` out of voice together (their room is gone, so
 /// there is nobody left to send `VoicePeerLeft` to): `VoiceEnded` to each,
-/// `VoiceState{None}` to everyone. Caller holds `st.mutate`.
-fn voice_ended(st: &AppState, channel_id: &str, users: Vec<String>, reason: &str) {
+/// `VoiceState{None}` to who saw them there. `seen`: the view in which
+/// the channel still exists. Caller holds `st.mutate`.
+fn voice_ended(st: &AppState, seen: &Visibility, channel_id: &str, users: Vec<String>, reason: &str) {
     for user_id in users {
         tracing::debug!(user = %user_id, channel = %channel_id, "voice end: {reason}");
         st.hub.send_to(&user_id, ServerMsg::VoiceEnded { reason: reason.into() });
-        st.hub.broadcast(&ServerMsg::VoiceState { user_id, state: None });
+        tell_voice_state(st, seen, &user_id, Some(channel_id), None);
     }
 }
 
 /// Sends what a secret renewal produced. Caller holds `st.mutate`.
-fn send_renewal(st: &AppState, channel_id: &str, renewal: Renewal) {
+async fn send_renewal(st: &AppState, channel_id: &str, renewal: Renewal) {
     match renewal {
         Renewal::Secret { secret, occupants } => {
             for u in &occupants {
@@ -1275,7 +1788,7 @@ fn send_renewal(st: &AppState, channel_id: &str, renewal: Renewal) {
             }
         }
         Renewal::Reset { removed, targets } => {
-            voice_ended(st, channel_id, removed, ENDED_RESET);
+            voice_ended(st, &*view(st).await, channel_id, removed, ENDED_RESET);
             send_targets(st, targets);
         }
     }
@@ -1293,7 +1806,7 @@ async fn end_voice_on_close(st: &AppState, user_id: &str, conn_id: ConnId) {
     if st.hub.is_current(user_id, conn_id) {
         if let Some(out) = st.voice.leave(user_id) {
             tracing::debug!(user = %user_id, channel = %out.channel_id, "voice end: connection closed");
-            voice_left(st, user_id, &out);
+            voice_left(st, user_id, &out).await;
         }
     }
 }
@@ -1312,7 +1825,7 @@ async fn refresh_voice_perms(st: &AppState, user_id: &str) {
         let out = st.voice.set_perms(user_id, Perms::from_bits(perms));
         if out.lost_commander {
             if let Some(state) = st.voice.state(user_id) {
-                st.hub.broadcast(&ServerMsg::VoiceState { user_id: user_id.to_string(), state: Some(state) });
+                tell_voice_state(st, &*view(st).await, user_id, None, Some(state));
             }
         }
         send_targets(st, out.targets);
@@ -1330,7 +1843,9 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
     let got = store_call(st, move |c| {
         let perms = store::perms_of(c, &uid)?;
         let sign_pub = store::user_for_login(c, &uid)?.sign_pub;
-        Ok((perms, sign_pub, store::channel(c, &channel_id)))
+        // A channel the member does not see is `not-found`, like one that
+        // does not exist.
+        Ok((perms, sign_pub, store::seen_channel(c, &uid, &channel_id)))
     })
     .await;
     let (perms, sign_pub, channel) = match got {
@@ -1360,6 +1875,7 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
         Ok(out) => out,
         Err(code) => return s.reply(error(Some(req), code, code)),
     };
+    let mut left_channel = None;
     if let Some(left) = out.left {
         tracing::debug!(user = %s.user_id, channel = %left.channel_id, "voice end: switched channels");
         for u in &left.remaining {
@@ -1367,6 +1883,7 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
         }
         // The old session leaves every target before the new one enters any.
         send_targets(st, left.targets);
+        left_channel = Some(left.channel_id);
     }
     tracing::debug!(user = %s.user_id, channel = %channel.id, "voice join");
     let others: Vec<String> = out.peers.iter().map(|p| p.user_id.clone()).collect();
@@ -1374,8 +1891,18 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
     // The channel list entry goes out before the peer announcement: a client
     // flags anyone its voice core knows but the list does not show, and the
     // other order made that flag flash on every ordinary join.
-    let state = VoiceStateInfo { user_id: s.user_id.clone(), channel_id: channel.id, muted: false, deafened: false, commander: false };
-    st.hub.broadcast(&ServerMsg::VoiceState { user_id: s.user_id.clone(), state: Some(state) });
+    // Read from the hub: a moderator's mute comes back with the member.
+    let state = st.voice.state(&s.user_id).unwrap_or(VoiceStateInfo {
+        user_id: s.user_id.clone(),
+        channel_id: channel.id,
+        muted: false,
+        deafened: false,
+        commander: false,
+        server_muted: false,
+    });
+    // Who saw the member in its old channel and does not see the new one
+    // hears that it left voice.
+    tell_voice_state(st, &*view(st).await, &s.user_id, left_channel.as_deref(), Some(state));
     for u in &others {
         st.hub.send_to(u, ServerMsg::VoicePeerJoined { peer: out.me.clone() });
     }
@@ -1415,6 +1942,11 @@ async fn voice_commander(st: &AppState, s: &Session, req: u32, user_id: Id, on: 
     if user_id != s.user_id && !s.allowed(st, req, perm::MANAGE_COMMANDERS).await {
         return;
     }
+    let seen = view(st).await;
+    // Someone in a channel the actor does not see is not in voice to it.
+    if user_id != s.user_id && !st.voice.channel_of(&user_id).is_some_and(|ch| seen.sees_channel(&s.user_id, &ch)) {
+        return s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice"));
+    }
     let change = match st.voice.set_commander(&s.user_id, &user_id, on) {
         Ok(change) => change,
         Err(CommanderError::NotInVoice) => return s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
@@ -1425,7 +1957,7 @@ async fn voice_commander(st: &AppState, s: &Session, req: u32, user_id: Id, on: 
     // Who lost it first: nobody ever sees two commanders in one channel.
     for u in change.lost.iter().chain(change.gained.iter()) {
         if let Some(state) = st.voice.state(u) {
-            st.hub.broadcast(&ServerMsg::VoiceState { user_id: u.clone(), state: Some(state) });
+            tell_voice_state(st, &seen, u, None, Some(state));
         }
     }
     send_targets(st, change.targets);
@@ -1452,6 +1984,234 @@ pub const MAX_VOICE_KEYS: usize = 24;
 const SIG_LEN: usize = 64;
 
 /// Standard base64 of exactly `len` bytes (length checked before decoding).
+/// A message whose links the server looks up.
+pub(crate) struct PreviewJob {
+    pub channel_id: Id,
+    pub message_id: Id,
+    /// `extract_links` of the text the job was made for.
+    pub urls: Vec<String>,
+}
+
+/// Queues the links of `m` for a preview, if the server makes previews and
+/// the text has any.
+fn queue_previews(st: &AppState, m: &TextMessage) {
+    let (Some(tx), Some(text)) = (&st.previews, &m.text) else { return };
+    let urls = singularity_protocol::extract_links(text);
+    if !urls.is_empty() {
+        let _ = tx.send(PreviewJob { channel_id: m.channel_id.clone(), message_id: m.id.clone(), urls });
+    }
+}
+
+/// Takes the queued jobs until shutdown; each runs on its own, so a slow
+/// page delays nobody else.
+pub(crate) async fn preview_loop(st: Arc<AppState>, mut rx: mpsc::UnboundedReceiver<PreviewJob>, fetcher: Arc<crate::preview::Fetcher>) {
+    let mut stop = st.shutdown.clone();
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            job = rx.recv() => match job {
+                Some(job) => {
+                    tokio::spawn(run_preview(st.clone(), fetcher.clone(), job));
+                }
+                None => break,
+            },
+        }
+    }
+}
+
+/// Fetches the previews of one message, stores them and tells everyone
+/// that may read the channel. The message went out long before: this only
+/// ever adds to it.
+async fn run_preview(st: Arc<AppState>, fetcher: Arc<crate::preview::Fetcher>, job: PreviewJob) {
+    let mut found = Vec::new();
+    for url in &job.urls {
+        let Some(f) = fetcher.preview(url).await else { continue };
+        let image = match f.image {
+            None => None,
+            Some((bytes, kind)) => {
+                let id = store::new_id();
+                let used = st.db.call(|c| Ok(store::files_total(c)?)).await.unwrap_or(u64::MAX);
+                let fits = used.saturating_add(bytes.len() as u64) <= st.files.max_total;
+                if fits && st.files.write(&id, &bytes).await.is_ok() {
+                    Some((id, bytes.len() as u64, kind.to_string()))
+                } else {
+                    None
+                }
+            }
+        };
+        found.push(store::NewPreview { url: url.clone(), site: f.site, title: f.title, description: f.description, image });
+    }
+    if found.is_empty() {
+        return;
+    }
+    let _order = st.mutate.lock().await;
+    let PreviewJob { channel_id, message_id, urls } = job;
+    let stored = store_call(&st, move |c| {
+        let m = store::set_previews(c, &channel_id, &message_id, &urls, found, unix_now())?;
+        let readers = store::text_readers(c, &m.channel_id)?;
+        Ok((m, readers))
+    })
+    .await;
+    match stored {
+        Ok((message, readers)) => {
+            st.hub.send_to_many(&readers, &ServerMsg::MsgChanged { message });
+        }
+        // Edited or deleted meanwhile: the pictures written above have no row.
+        Err(_) => st.files.sweep_now.notify_one(),
+    }
+}
+
+/// `MsgSearch`: the messages I may read that contain the query. Counts
+/// against the text rate (a search reads a lot).
+async fn msg_search(st: &AppState, s: &mut Session, req: u32, query: String, channel_id: Option<Id>) {
+    if !s.texts.take(Instant::now()) {
+        return s.reply(error(Some(req), ERR_LIMIT, "too many searches, slow down"));
+    }
+    if query.len() > 1024 || channel_id.as_ref().is_some_and(|c| c.is_empty() || c.len() > MAX_ID_LEN) {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed search"));
+    }
+    let user = s.user_id.clone();
+    let found = store_call(st, move |c| store::search(c, &user, &query, channel_id.as_deref(), singularity_protocol::MAX_SEARCH_RESULTS, store::SEARCH_SCAN)).await;
+    match found {
+        Ok((messages, more)) => s.reply(ServerMsg::MsgFound { req, messages, more }),
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// A text message into a text channel or a voice channel's chat. The
+/// sender gets `MsgSent`, every other member that may read the channel
+/// `MsgPosted`. Under `mutate`, so everyone sees messages in the order of
+/// their sequence numbers.
+#[allow(clippy::too_many_arguments)]
+async fn msg_send(
+    st: &AppState,
+    s: &mut Session,
+    req: u32,
+    channel_id: Id,
+    nonce: String,
+    text: String,
+    reply_to: Option<Id>,
+    files: Vec<Id>,
+    gif: Option<singularity_protocol::GifRef>,
+) {
+    // A GIF reference only on a server that offers the search, and only a valid one.
+    if gif.as_ref().is_some_and(|g| st.gif_key.is_none() || !singularity_protocol::gif_ok(g)) {
+        return s.reply(error(Some(req), ERR_INVALID, "no such GIF"));
+    }
+    if !s.texts.take(Instant::now()) {
+        return s.reply(error(Some(req), ERR_LIMIT, "too many messages, slow down"));
+    }
+    let id_ok = |id: &Id| !id.is_empty() && id.len() <= MAX_ID_LEN;
+    if !id_ok(&channel_id) || reply_to.as_ref().is_some_and(|r| !id_ok(r)) || files.len() > singularity_protocol::MAX_MESSAGE_FILES || !files.iter().all(id_ok) {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed id"));
+    }
+    let _order = st.mutate.lock().await;
+    let author = s.user_id.clone();
+    let stored = store_call(st, move |c| {
+        let (m, new) = store::post_message_with(c, &author, &channel_id, &nonce, &text, reply_to.as_deref(), &files, gif.as_ref(), unix_now_ms())?;
+        // A repeated nonce answers the sender only: the others have it.
+        let readers = if new { store::text_readers(c, &m.channel_id)? } else { Vec::new() };
+        Ok((m, readers))
+    })
+    .await;
+    match stored {
+        Ok((message, readers)) => {
+            s.reply(ServerMsg::MsgSent { req, message: message.clone() });
+            let others: Vec<Id> = readers.iter().filter(|u| **u != s.user_id).cloned().collect();
+            st.hub.send_to_many(&others, &ServerMsg::MsgPosted { message: message.clone() });
+            // A repeated nonce has no readers: its previews exist or are on their way.
+            if !readers.is_empty() {
+                queue_previews(st, &message);
+            }
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// `MsgEdit` (`text: Some`) and `MsgDelete` (`None`): answered with `Ok`,
+/// and announced as `MsgChanged` to everyone that may read the channel,
+/// the actor included.
+async fn msg_change(st: &AppState, s: &mut Session, req: u32, channel_id: Id, id: Id, text: Option<String>) {
+    if text.is_some() && !s.texts.take(Instant::now()) {
+        return s.reply(error(Some(req), ERR_LIMIT, "too many messages, slow down"));
+    }
+    let id_ok = |id: &Id| !id.is_empty() && id.len() <= MAX_ID_LEN;
+    if !id_ok(&channel_id) || !id_ok(&id) {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed id"));
+    }
+    let _order = st.mutate.lock().await;
+    let user = s.user_id.clone();
+    let changed = store_call(st, move |c| {
+        let m = match text {
+            Some(text) => store::edit_message(c, &user, &channel_id, &id, &text, unix_now_ms())?,
+            None => store::delete_message(c, &user, &channel_id, &id, unix_now_ms())?,
+        };
+        let readers = store::text_readers(c, &m.channel_id)?;
+        Ok((m, readers))
+    })
+    .await;
+    match changed {
+        Ok((message, readers)) => {
+            s.reply(ServerMsg::Ok { req });
+            st.hub.send_to_many(&readers, &ServerMsg::MsgChanged { message: message.clone() });
+            // A deleted message's files, and an edited one's preview
+            // pictures, leave the disk now, not in a minute.
+            st.files.sweep_now.notify_one();
+            queue_previews(st, &message);
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// `FileBegin`: announces an upload and answers with the ticket for it.
+/// Counts against the text rate, so tickets cannot be minted in bulk.
+async fn file_begin(st: &AppState, s: &mut Session, req: u32, channel_id: Id, name: String, size: u64) {
+    if !s.texts.take(Instant::now()) {
+        return s.reply(error(Some(req), ERR_LIMIT, "too many uploads, slow down"));
+    }
+    if channel_id.is_empty() || channel_id.len() > MAX_ID_LEN || name.len() > 1024 {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed upload"));
+    }
+    let (user, max_file, max_total) = (s.user_id.clone(), st.files.max_file, st.files.max_total);
+    match store_call(st, move |c| store::file_begin(c, &user, &channel_id, &name, size, max_file, max_total, unix_now())).await {
+        Ok(file_id) => {
+            let token = st.files.mint(crate::files::Ticket::Up { file_id: file_id.clone(), size }, Instant::now());
+            s.reply(ServerMsg::FileTicket { req, file_id, token });
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// `FileGet`: a ticket to read one file of a message, for a member that
+/// may read the channel.
+async fn file_get(st: &AppState, s: &Session, req: u32, channel_id: Id, file_id: Id) {
+    let id_ok = |id: &Id| !id.is_empty() && id.len() <= MAX_ID_LEN;
+    if !id_ok(&channel_id) || !id_ok(&file_id) {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed id"));
+    }
+    let (user, fid) = (s.user_id.clone(), file_id.clone());
+    match store_call(st, move |c| store::file_for_download(c, &user, &channel_id, &fid)).await {
+        Ok(()) => {
+            let token = st.files.mint(crate::files::Ticket::Down { file_id: file_id.clone() }, Instant::now());
+            s.reply(ServerMsg::FileTicket { req, file_id, token });
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// One page of a channel's history, newest first in time, ascending in the
+/// answer.
+async fn msg_history(st: &AppState, s: &Session, req: u32, channel_id: Id, before: Option<u64>, limit: u32) {
+    if channel_id.is_empty() || channel_id.len() > MAX_ID_LEN {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed channel id"));
+    }
+    let (user, ch) = (s.user_id.clone(), channel_id.clone());
+    match store_call(st, move |c| store::history(c, &user, &ch, before, page_limit(limit))).await {
+        Ok((messages, more)) => s.reply(ServerMsg::MsgPage { req, channel_id, messages, more }),
+        Err(e) => s.fail(req, e),
+    }
+}
+
 fn plausible_b64(s: &str, len: usize) -> bool {
     s.len() == len.div_ceil(3) * 4 && B64.decode(s).is_ok_and(|v| v.len() == len)
 }
@@ -1496,16 +2256,19 @@ fn voice_keys(st: &AppState, s: &Session, req: u32, keys: Vec<VoiceKeyOut>) {
 
 /// Permission already checked; under `mutate`. Switching to the mode the
 /// channel already has is a no-op (`Ok`, no events).
+///
+/// The right to switch the mode does not come with the right to manage
+/// channels, so its holder may not see the channel: `not-found` then.
 async fn set_voice_encryption(st: &AppState, s: &Session, req: u32, channel_id: String, on: bool) {
-    let id = channel_id.clone();
+    let (id, me) = (channel_id.clone(), s.user_id.clone());
     let switched = store_call(st, move |c| {
-        let was = store::channel(c, &id)?.e2e;
+        let was = store::seen_channel(c, &me, &id)?.e2e;
         Ok((was, store::set_channel_e2e(c, &id, on)?))
     })
     .await;
-    let channel = match switched {
+    match switched {
         Ok((was, _)) if was == on => return s.reply(ServerMsg::Ok { req }),
-        Ok((_, channel)) => channel,
+        Ok((_, _)) => {}
         Err(e) => return s.fail(req, e),
     };
     s.reply(ServerMsg::Ok { req });
@@ -1518,9 +2281,10 @@ async fn set_voice_encryption(st: &AppState, s: &Session, req: u32, channel_id: 
     for u in &occupants {
         st.hub.send_to(u, changed.clone());
     }
-    st.hub.broadcast(&ServerMsg::ChannelUpserted { channel });
+    // The channel with its new mode, to who sees it.
+    view(st).await;
     if let Some(renewal) = renewal {
-        send_renewal(st, &channel_id, renewal);
+        send_renewal(st, &channel_id, renewal).await;
     }
 }
 
@@ -1535,7 +2299,7 @@ pub(crate) async fn rotate_secrets(st: &AppState) {
     }
     let _order = st.mutate.lock().await;
     for (channel_id, renewal) in st.voice.rotate_due(Instant::now()) {
-        send_renewal(st, &channel_id, renewal);
+        send_renewal(st, &channel_id, renewal).await;
     }
 }
 
@@ -1565,7 +2329,7 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        client_ip, command_burst, Gate, GateGuard, CLOSE_LINGER, COMMANDS_PER_SEC, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS,
+        address_key, ban_address, client_ip, command_burst, Gate, GateGuard, CLOSE_LINGER, COMMANDS_PER_SEC, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_BYTES, MAX_UNAUTH_CONNS,
         MAX_UNAUTH_CONNS_PER_IP,
     };
     use crate::test_util::*;
@@ -2213,7 +2977,7 @@ pub(crate) mod tests {
     }
 
     async fn make_channel(o: &mut TestClient, m: &mut TestClient, cat: &str, kind: ChannelKind, name: &str) -> Channel {
-        let req = o.send(ClientMsg::CreateChannel { category_id: cat.into(), kind, name: name.into() }).await;
+        let req = o.send(ClientMsg::CreateChannel { category_id: cat.into(), kind, name: name.into(), access: Access::Inherit }).await;
         ok(o, req).await;
         let ch = match (o.next().await, m.next().await) {
             (ServerMsg::ChannelUpserted { channel: a }, ServerMsg::ChannelUpserted { channel: b }) => {
@@ -2369,7 +3133,7 @@ pub(crate) mod tests {
             ClientMsg::RenameCategory { id: cat.id.clone(), name: "X".into() },
             ClientMsg::MoveCategory { id: cat.id.clone(), position: 0 },
             ClientMsg::DeleteCategory { id: cat.id.clone() },
-            ClientMsg::CreateChannel { category_id: cat.id.clone(), kind: ChannelKind::Text, name: "X".into() },
+            ClientMsg::CreateChannel { category_id: cat.id.clone(), kind: ChannelKind::Text, name: "X".into(), access: Access::Inherit },
             ClientMsg::RenameChannel { id: ch.id.clone(), name: "X".into() },
             ClientMsg::MoveChannel { id: ch.id.clone(), category_id: cat.id.clone(), position: 0 },
             ClientMsg::DeleteChannel { id: ch.id.clone() },
@@ -2534,7 +3298,7 @@ pub(crate) mod tests {
             ClientMsg::CreateCategory { name: long.clone() },
             ClientMsg::CreateCategory { name: "tab\there".into() },
             ClientMsg::RenameCategory { id: cat.id.clone(), name: bidi.into() },
-            ClientMsg::CreateChannel { category_id: cat.id.clone(), kind: ChannelKind::Voice, name: long },
+            ClientMsg::CreateChannel { category_id: cat.id.clone(), kind: ChannelKind::Voice, name: long, access: Access::Inherit },
             ClientMsg::RenameChannel { id: ch.id.clone(), name: bidi.into() },
             ClientMsg::RenameChannel { id: ch.id.clone(), name: "".into() },
         ];
@@ -2956,7 +3720,7 @@ pub(crate) mod tests {
     fn state(user: &str, ch: &str) -> ServerMsg {
         ServerMsg::VoiceState {
             user_id: user.into(),
-            state: Some(VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false, commander: false }),
+            state: Some(VoiceStateInfo { user_id: user.into(), channel_id: ch.into(), muted: false, deafened: false, commander: false, server_muted: false }),
         }
     }
 
@@ -2991,6 +3755,504 @@ pub(crate) mod tests {
             settle(c).await;
         }
         World { o, oid, m, v1, v2, text }
+    }
+
+    // ---------------------------------------------------------- moderation
+    /// A newcomer with a fresh invite and `pw`: whether the challenge asked
+    /// for a password, and the answer to the registration.
+    async fn join_with(run: &Running, pw: Option<&str>) -> (bool, ServerMsg) {
+        let code = invite(run).await;
+        let (mut n, ch) = hello(run).await;
+        (ch.password_required, n.register(&ch, &code, pw, "N").await)
+    }
+
+    #[tokio::test]
+    async fn the_server_password_is_set_and_removed_from_the_app() {
+        // The start configuration asks for "start"; the app replaces it.
+        let (run, _d) = spawn(Some("start")).await;
+        let code = invite(&run).await;
+        let (mut o, ch) = hello(&run).await;
+        assert!(ch.password_required);
+        let oid = match o.register(&ch, &code, Some("start"), "Owner").await {
+            ServerMsg::Welcome { user_id, snapshot } => {
+                assert!(snapshot.password_set);
+                user_id
+            }
+            other => panic!("{other:?}"),
+        };
+        let code = invite(&run).await;
+        let (mut m, ch) = hello(&run).await;
+        assert!(matches!(m.register(&ch, &code, Some("start"), "Member").await, ServerMsg::Welcome { .. }));
+        let set = |p: Option<&str>| ClientMsg::SetServerPassword { password: p.map(String::from) };
+        // Not without the right, and not an unusable one.
+        assert_eq!(code_of(&ask(&mut m, set(Some("neues Passwort"))).await), ERR_FORBIDDEN);
+        let owner_code = run.new_owner_code().await.unwrap();
+        assert!(is_ok(&ask(&mut o, ClientMsg::ClaimOwner { code: owner_code }).await));
+        assert_eq!(code_of(&ask(&mut o, set(Some("abc"))).await), ERR_INVALID);
+        assert_eq!(code_of(&ask(&mut o, set(Some(" mit Rand "))).await), ERR_INVALID);
+        assert!(is_ok(&ask(&mut o, set(Some("neues Passwort"))).await));
+        loop {
+            if let ServerMsg::ServerPasswordChanged { set } = m.next().await {
+                assert!(set);
+                break;
+            }
+        }
+        // The old one no longer opens the door, the new one does.
+        let (required, r) = join_with(&run, Some("start")).await;
+        assert!(required);
+        assert_eq!(code_of(&r), ERR_BAD_PASSWORD);
+        assert!(matches!(join_with(&run, Some("neues Passwort")).await.1, ServerMsg::Welcome { .. }));
+        // Removed: nobody is asked any more, although the configuration names one.
+        assert!(is_ok(&ask(&mut o, set(None)).await));
+        let (required, r) = join_with(&run, None).await;
+        assert!(!required);
+        match r {
+            ServerMsg::Welcome { snapshot, .. } => assert!(!snapshot.password_set),
+            other => panic!("{other:?}"),
+        }
+        // The log has both, without the password.
+        match ask(&mut o, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => {
+                let pw: Vec<_> = entries.iter().filter(|e| e.action == "server-password").map(|e| e.target.as_str()).collect();
+                assert_eq!(pw, vec!["entfernt", "gesetzt"]);
+                assert!(entries.iter().all(|e| !e.detail.contains("Passwort") && !e.target.contains("Passwort")));
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = oid;
+    }
+
+
+    #[tokio::test]
+    async fn kick_removes_a_lower_member_and_only_that() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        // A plain member kicks nobody, and nobody kicks the owner or itself.
+        let r = ask(&mut a, ClientMsg::Kick { user_id: b_id.clone(), reason: String::new() }).await;
+        assert_eq!(code(&r), ERR_FORBIDDEN);
+        let r = ask(&mut w.o, ClientMsg::Kick { user_id: w.oid.clone(), reason: String::new() }).await;
+        assert_eq!(code(&r), ERR_FORBIDDEN);
+        // A moderator kicks a member, but not another moderator and not the owner.
+        for id in [&a_id, &b_id] {
+            assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: id.clone(), roles: vec![ROLE_MODERATOR.into()] }).await));
+        }
+        let r = ask(&mut a, ClientMsg::Kick { user_id: b_id.clone(), reason: String::new() }).await;
+        assert_eq!(code(&r), ERR_FORBIDDEN, "equal rank");
+        let r = ask(&mut a, ClientMsg::Kick { user_id: w.oid.clone(), reason: String::new() }).await;
+        assert_eq!(code(&r), ERR_FORBIDDEN);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![] }).await));
+        joined(voice_join(&mut b, &w.v1.id).await);
+        settle(&mut w.o).await;
+        settle(&mut b).await;
+        assert!(is_ok(&ask(&mut a, ClientMsg::Kick { user_id: b_id.clone(), reason: "Spam".into() }).await));
+        // The kicked member: one terminal error, then the socket closes.
+        assert_eq!(next_voice(&mut b).await, gone(&b_id));
+        let m = next_voice(&mut b).await;
+        assert_eq!(code(&m), ERR_KICKED, "{m:?}");
+        b.expect_closed().await;
+        // Everyone else: out of voice, then gone.
+        assert_eq!(next_voice(&mut w.o).await, gone(&b_id));
+        assert_eq!(next_voice(&mut w.o).await, ServerMsg::MemberLeft { user_id: b_id.clone() });
+        let sign = b.sign.clone();
+        let (_, reply) = login(&run, &sign, &b_id).await;
+        assert_eq!(code(&reply), ERR_LEFT);
+        // A kick is not a ban: the same key registers again with an invite.
+        let inv = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        n.sign = sign;
+        n.kem_pub = b.kem_pub.clone();
+        assert!(matches!(n.register(&ch, &inv, None, "B").await, ServerMsg::Welcome { .. }));
+        // The log names it.
+        match ask(&mut w.o, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => {
+                assert_eq!((entries[0].action.as_str(), entries[0].target.as_str(), entries[0].detail.as_str(), entries[0].actor_name.as_str()), ("kick", "B", "Spam", "Member"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(code(&ask(&mut n, ClientMsg::ListAudit).await), ERR_FORBIDDEN);
+    }
+
+    /// Registers with a fresh invite and the given keys.
+    async fn register_key(run: &Running, sign: &SigningKey, kem: &[u8], name: &str) -> ServerMsg {
+        let inv = invite(run).await;
+        let (mut n, ch) = hello(run).await;
+        n.sign = sign.clone();
+        n.kem_pub = kem.to_vec();
+        n.register(&ch, &inv, None, name).await
+    }
+
+    #[tokio::test]
+    async fn a_ban_locks_the_key_out_until_it_is_lifted() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, _) = w.m.pop().unwrap();
+        assert_eq!(code(&ask(&mut a, ClientMsg::ListBans).await), ERR_FORBIDDEN);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: b_id.clone(), reason: "x".into(), ip: false }).await));
+        let m = next_voice(&mut b).await;
+        assert_eq!(code(&m), ERR_BANNED);
+        b.expect_closed().await;
+        let (sign, kem) = (b.sign.clone(), b.kem_pub.clone());
+        assert_eq!(code(&register_key(&run, &sign, &kem, "B2").await), ERR_BANNED);
+        let id = match ask(&mut w.o, ClientMsg::ListBans).await {
+            ServerMsg::Bans { bans, .. } => {
+                assert_eq!(bans.len(), 1);
+                assert_eq!((bans[0].name.as_str(), bans[0].reason.as_str(), bans[0].by_name.as_str()), ("B", "x", "Owner"));
+                assert!(!bans[0].fingerprint.is_empty());
+                bans[0].id.clone()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Unban { id: id.clone() }).await));
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::Unban { id }).await), ERR_NOT_FOUND);
+        assert!(matches!(register_key(&run, &sign, &kem, "B2").await, ServerMsg::Welcome { .. }));
+    }
+
+    #[test]
+    fn a_ban_names_an_ipv4_address_or_the_64_of_an_ipv6_address() {
+        assert_eq!(address_key("203.0.113.7").as_deref(), Some("203.0.113.7"));
+        assert_eq!(address_key("::ffff:203.0.113.7").as_deref(), Some("203.0.113.7"), "a mapped address is the IPv4 one");
+        assert_eq!(address_key("2001:db8:1:2:aaaa:bbbb:cccc:dddd").as_deref(), Some("2001:db8:1:2::/64"));
+        assert_eq!(address_key("2001:db8:1:2::1"), address_key("2001:db8:1:2:ffff:ffff:ffff:ffff"), "one /64, one ban");
+        assert_ne!(address_key("2001:db8:1:2::1"), address_key("2001:db8:1:3::1"));
+        assert_eq!(address_key("not-an-ip"), None);
+    }
+
+    #[test]
+    fn loopback_and_the_proxies_are_never_banned() {
+        let trusted = nets(&["172.18.0.0/16", "10.0.0.5", "fd00:1:2:3::5", "2001:db8:aaaa::/48"]);
+        assert_eq!(ban_address("203.0.113.7", &trusted).as_deref(), Some("203.0.113.7"));
+        assert_eq!(ban_address("2001:db8:1:2::9", &trusted).as_deref(), Some("2001:db8:1:2::/64"));
+        for never in ["127.0.0.1", "127.8.8.8", "::1", "::ffff:127.0.0.1", "0.0.0.0", "172.18.4.4", "10.0.0.5", "::ffff:10.0.0.5", "not-an-ip"] {
+            assert_eq!(ban_address(never, &trusted), None, "{never}");
+        }
+        // IPv6: the whole /64 would be banned, so a proxy anywhere in it
+        // (or a proxy network around it) protects it. So does ::1.
+        assert_eq!(ban_address("fd00:1:2:3::77", &trusted), None, "the /64 holds a proxy");
+        assert_eq!(ban_address("2001:db8:aaaa:5::1", &trusted), None, "inside a proxy network");
+        assert_eq!(ban_address("::2", &trusted), None, "the /64 of loopback");
+        assert_eq!(ban_address("10.0.0.6", &trusted).as_deref(), Some("10.0.0.6"), "the neighbour of a single proxy address");
+    }
+
+    /// Registers from `ip` with a fresh invite; the client after `Welcome` and its id.
+    async fn member_from(run: &Running, ip: &str, name: &str) -> (TestClient, String) {
+        let inv = invite(run).await;
+        let (mut c, ch) = hello_from(run, ip).await;
+        match c.register(&ch, &inv, None, name).await {
+            ServerMsg::Welcome { user_id, .. } => (c, user_id),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Logs in from `ip`; returns the reply.
+    async fn login_from(run: &Running, ip: &str, sign: &SigningKey, user_id: &str) -> ServerMsg {
+        let (mut c, ch) = hello_from(run, ip).await;
+        let sig = sign.sign(&login_payload(&ch.nonce, &ch.server_id, user_id));
+        c.send(ClientMsg::Login { user_id: user_id.into(), sig: B64.encode(sig.to_bytes()) }).await;
+        c.next().await
+    }
+
+    async fn ban_list(o: &mut TestClient) -> Vec<Ban> {
+        match ask(o, ClientMsg::ListBans).await {
+            ServerMsg::Bans { bans, .. } => bans,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ban_with_the_address_locks_the_address_out_until_it_is_lifted() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (mut b, b_id) = member_from(&run, "203.0.113.7", "B").await;
+        // C is a member in good standing that happens to sit behind the same address.
+        let (c, c_id) = member_from(&run, "203.0.113.7", "C").await;
+        let c_sign = c.sign.clone();
+        drop(c);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: b_id.clone(), reason: "Spam".into(), ip: true }).await));
+        assert_eq!(code(&next_voice(&mut b).await), ERR_BANNED);
+        b.expect_closed().await;
+        let bans = ban_list(&mut w.o).await;
+        assert_eq!(bans.len(), 1);
+        assert_eq!((bans[0].name.as_str(), bans[0].address.as_deref()), ("B", Some("203.0.113.7")));
+        // A new key from that address does not get in, with a good invite ...
+        let inv = invite(&run).await;
+        let (mut n, ch) = hello_from(&run, "203.0.113.7").await;
+        assert_eq!(code(&n.register(&ch, &inv, None, "Neu").await), ERR_BANNED);
+        n.expect_closed().await;
+        // ... and nobody logs in from it. The invite was not used up.
+        assert_eq!(code(&login_from(&run, "203.0.113.7", &c_sign, &c_id).await), ERR_BANNED);
+        // The banned key stays out from anywhere; everyone else gets in from elsewhere.
+        assert_eq!(code(&register_key(&run, &b.sign, &b.kem_pub, "B2").await), ERR_BANNED);
+        assert!(matches!(login_from(&run, "203.0.113.8", &c_sign, &c_id).await, ServerMsg::Welcome { .. }));
+        let (mut n, ch) = hello_from(&run, "198.51.100.1").await;
+        assert!(matches!(n.register(&ch, &inv, None, "Neu").await, ServerMsg::Welcome { .. }));
+        // The log says that the address went with it.
+        match ask(&mut w.o, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => assert_eq!((entries[0].action.as_str(), entries[0].target.as_str(), entries[0].detail.as_str()), ("ban-address", "B", "Spam")),
+            other => panic!("{other:?}"),
+        }
+        // Lifting the ban lifts both.
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Unban { id: bans[0].id.clone() }).await));
+        assert!(matches!(login_from(&run, "203.0.113.7", &c_sign, &c_id).await, ServerMsg::Welcome { .. }));
+        let (mut b2, ch) = hello_from(&run, "203.0.113.7").await;
+        b2.sign = b.sign.clone();
+        b2.kem_pub = b.kem_pub.clone();
+        let inv = invite(&run).await;
+        assert!(matches!(b2.register(&ch, &inv, None, "B2").await, ServerMsg::Welcome { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_ban_covers_the_64() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (_b, b_id) = member_from(&run, "2001:db8:1:2::aaaa", "B").await;
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: b_id, reason: String::new(), ip: true }).await));
+        assert_eq!(ban_list(&mut w.o).await[0].address.as_deref(), Some("2001:db8:1:2::/64"));
+        let inv = invite(&run).await;
+        let (mut n, ch) = hello_from(&run, "2001:db8:1:2:1:2:3:4").await;
+        assert_eq!(code(&n.register(&ch, &inv, None, "Neu").await), ERR_BANNED);
+        let (mut n, ch) = hello_from(&run, "2001:db8:1:3::aaaa").await;
+        assert!(matches!(n.register(&ch, &inv, None, "Neu").await, ServerMsg::Welcome { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_address_ban_spares_loopback_the_proxy_and_the_absent() {
+        let (run, _d) = spawn_cfg(|c| c.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()]).await;
+        let mut w = world(&run, &["A"]).await;
+        // A is connected from loopback (the test socket): the key is banned, no address.
+        let (_a, a_id) = w.m.pop().unwrap();
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: a_id, reason: String::new(), ip: true }).await));
+        // P shows the address of a listed proxy.
+        let (_p, p_id) = member_from(&run, "10.1.2.3", "P").await;
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: p_id, reason: String::new(), ip: true }).await));
+        // Q is not connected: there is no address to ban, and none was kept.
+        let (q, q_id) = member_from(&run, "203.0.113.50", "Q").await;
+        drop(q);
+        settle(&mut w.o).await;
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: q_id, reason: String::new(), ip: true }).await));
+        // Without the flag the address of a connected member is not touched.
+        let (_r, r_id) = member_from(&run, "203.0.113.51", "R").await;
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::Ban { user_id: r_id, reason: String::new(), ip: false }).await));
+        let bans = ban_list(&mut w.o).await;
+        assert_eq!(bans.len(), 4);
+        assert!(bans.iter().all(|b| b.address.is_none()), "{bans:?}");
+        // Everyone else still gets in from all of these addresses.
+        for ip in ["127.0.0.1", "10.1.2.3", "203.0.113.50", "203.0.113.51"] {
+            let inv = invite(&run).await;
+            let (mut n, ch) = hello_from(&run, ip).await;
+            assert!(matches!(n.register(&ch, &inv, None, "Neu").await, ServerMsg::Welcome { .. }), "{ip}");
+        }
+    }
+
+    fn member_of(m: ServerMsg) -> Member {
+        match m {
+            ServerMsg::MemberUpserted { member } => member,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mute_needs_the_right_and_the_rank_and_everyone_sees_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(config(&dir, None)).await.unwrap();
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let v1 = w.v1.id.clone();
+        let mute = |id: &str, on: bool| ClientMsg::VoiceServerMute { user_id: id.to_string(), on };
+        // A plain member mutes nobody; nobody mutes itself or someone of its own rank or above.
+        assert_eq!(code(&ask(&mut a, mute(&b_id, true)).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut w.o, mute(&w.oid, true)).await), ERR_FORBIDDEN);
+        for id in [&a_id, &b_id] {
+            assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: id.clone(), roles: vec![ROLE_MODERATOR.into()] }).await));
+        }
+        assert_eq!(code(&ask(&mut a, mute(&b_id, true)).await), ERR_FORBIDDEN, "equal rank");
+        assert_eq!(code(&ask(&mut a, mute(&w.oid, true)).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, mute("nobody", true)).await), ERR_NOT_FOUND);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![] }).await));
+        settle(&mut w.o).await;
+        settle(&mut b).await;
+        // B is not in voice: the member list says it, the muted member included.
+        assert!(is_ok(&ask(&mut a, mute(&b_id, true)).await));
+        let m = member_of(b.next().await);
+        assert!(m.user_id == b_id && m.server_muted);
+        assert!(member_of(w.o.next().await).server_muted);
+        // Entering voice, the channel list carries it from the first entry on.
+        joined(voice_join(&mut b, &v1).await);
+        let muted_state = |on: bool| ServerMsg::VoiceState {
+            user_id: b_id.clone(),
+            state: Some(VoiceStateInfo { user_id: b_id.clone(), channel_id: v1.clone(), muted: false, deafened: false, commander: false, server_muted: on }),
+        };
+        assert_eq!(next_voice(&mut w.o).await, muted_state(true));
+        // The member's own state changes nothing about it.
+        assert!(is_ok(&ask(&mut b, ClientMsg::VoiceSetState { muted: false, deafened: false }).await));
+        assert_eq!(next_voice(&mut w.o).await, muted_state(true));
+        // Twice is fine and logged once.
+        assert!(is_ok(&ask(&mut a, mute(&b_id, true)).await));
+        settle(&mut w.o).await;
+        let (osign, bsign) = (w.o.sign.clone(), b.sign.clone());
+        let oid = w.oid.clone();
+        run.shutdown().await;
+        drop((w, a, b));
+
+        // It outlives a restart, in the snapshot and in voice.
+        let run = start(config(&dir, None)).await.unwrap();
+        let (mut o, reply) = login(&run, &osign, &oid).await;
+        match reply {
+            ServerMsg::Welcome { snapshot, .. } => {
+                let muted: Vec<&str> = snapshot.members.iter().filter(|m| m.server_muted).map(|m| m.user_id.as_str()).collect();
+                assert_eq!(muted, vec![b_id.as_str()]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let (mut b, reply) = login(&run, &bsign, &b_id).await;
+        assert!(matches!(reply, ServerMsg::Welcome { .. }));
+        match ask(&mut o, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => {
+                let mutes: Vec<_> = entries.iter().filter(|e| e.action.starts_with("voice-")).map(|e| (e.action.as_str(), e.target.as_str(), e.actor_name.as_str())).collect();
+                assert_eq!(mutes, vec![("voice-mute", "B", "Member")]);
+            }
+            other => panic!("{other:?}"),
+        }
+        joined(voice_join(&mut b, &v1).await);
+        match next_voice(&mut o).await {
+            ServerMsg::VoiceState { state: Some(st), .. } => assert!(st.user_id == b_id && st.server_muted),
+            other => panic!("{other:?}"),
+        }
+        // Only an unmute ends it; everyone hears that too.
+        assert!(is_ok(&ask(&mut o, mute(&b_id, false)).await));
+        match next_voice(&mut o).await {
+            ServerMsg::VoiceState { state: Some(st), .. } => assert!(st.user_id == b_id && !st.server_muted),
+            other => panic!("{other:?}"),
+        }
+        match ask(&mut o, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => assert_eq!((entries[0].action.as_str(), entries[0].target.as_str()), ("voice-unmute", "B")),
+            other => panic!("{other:?}"),
+        }
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ownership_is_handed_over_once_and_not_taken_back() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let give = |id: &str| ClientMsg::TransferOwner { user_id: id.to_string() };
+        // Only an owner hands it over: not a member, not an admin.
+        assert_eq!(code(&ask(&mut a, give(&b_id)).await), ERR_FORBIDDEN);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: a_id.clone(), roles: vec![ROLE_ADMIN.into()] }).await));
+        assert_eq!(code(&ask(&mut a, give(&b_id)).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, give(&a_id)).await), ERR_FORBIDDEN);
+        // Not to itself, not to a stranger.
+        assert_eq!(code(&ask(&mut w.o, give(&w.oid)).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.o, give("nobody")).await), ERR_NOT_FOUND);
+        settle(&mut b).await;
+        assert!(is_ok(&ask(&mut w.o, give(&b_id)).await));
+        // Everyone learns both changes: B is the owner, the old owner an admin.
+        let new = member_of(a.next().await);
+        let old = member_of(a.next().await);
+        assert!(new.user_id == b_id && new.roles.contains(&ROLE_OWNER.to_string()));
+        assert!(old.user_id == w.oid && !old.roles.contains(&ROLE_OWNER.to_string()) && old.roles.contains(&ROLE_ADMIN.to_string()));
+        // The old owner cannot undo it, nor act on the new one.
+        assert_eq!(code(&ask(&mut w.o, give(&w.oid)).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::Kick { user_id: b_id.clone(), reason: String::new() }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![] }).await), ERR_FORBIDDEN);
+        // The new owner has the full rights, also over the old one, and may hand it on.
+        assert!(is_ok(&ask(&mut b, ClientMsg::SetMemberRoles { user_id: w.oid.clone(), roles: vec![] }).await));
+        match ask(&mut b, ClientMsg::ListAudit).await {
+            ServerMsg::Audit { entries, .. } => {
+                let e = entries.iter().find(|e| e.action == "owner-transfer").expect("logged");
+                assert_eq!((e.actor_name.as_str(), e.target.as_str()), ("Owner", "B"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(is_ok(&ask(&mut b, give(&a_id)).await));
+        // There was one owner all along: the last one still cannot leave.
+        assert_eq!(code(&ask(&mut a, ClientMsg::Leave).await), ERR_LAST_OWNER);
+    }
+
+    #[tokio::test]
+    async fn roles_obey_the_rank() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        // The owner makes A an admin; everyone hears it.
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: a_id.clone(), roles: vec![ROLE_ADMIN.into()] }).await));
+        match b.next().await {
+            ServerMsg::MemberUpserted { member } => assert!(member.user_id == a_id && member.roles.contains(&ROLE_ADMIN.to_string())),
+            other => panic!("{other:?}"),
+        }
+        // An admin creates roles below itself, not at or above its rank.
+        assert_eq!(code(&ask(&mut a, ClientMsg::CreateRole { name: "Zu hoch".into(), perms: 0, rank: RANK_ADMIN }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, ClientMsg::CreateRole { name: "  ".into(), perms: 0, rank: 1 }).await), ERR_INVALID);
+        assert!(is_ok(&ask(&mut a, ClientMsg::CreateRole { name: "Raidlead".into(), perms: perm::MOVE_MEMBERS, rank: 300 }).await));
+        let role = loop {
+            if let ServerMsg::RoleUpserted { role } = b.next().await {
+                break role;
+            }
+        };
+        assert_eq!((role.name.as_str(), role.perms, role.rank, role.builtin), ("Raidlead", perm::MOVE_MEMBERS, 300, false));
+        // It hands out roles below itself, never its own or the owner's.
+        assert!(is_ok(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![role.id.clone()] }).await));
+        assert_eq!(code(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![ROLE_ADMIN.into()] }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec![ROLE_OWNER.into()] }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: w.oid.clone(), roles: vec![] }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: a_id.clone(), roles: vec![] }).await), ERR_FORBIDDEN, "not on itself");
+        assert_eq!(code(&ask(&mut a, ClientMsg::SetMemberRoles { user_id: b_id.clone(), roles: vec!["nope".into()] }).await), ERR_NOT_FOUND);
+        // The owner role and the built-in ranks are fixed; built-ins cannot be deleted.
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::UpdateRole { id: ROLE_OWNER.into(), name: "X".into(), perms: 0, rank: 1 }).await), ERR_FORBIDDEN);
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::UpdateRole { id: ROLE_MODERATOR.into(), name: "Mod".into(), perms: perm::MODERATOR_DEFAULT, rank: 1 }).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.o, ClientMsg::DeleteRole { id: ROLE_MODERATOR.into() }).await), ERR_INVALID);
+        // B, holding only the new role, manages no roles.
+        assert_eq!(code(&ask(&mut b, ClientMsg::DeleteRole { id: role.id.clone() }).await), ERR_FORBIDDEN);
+        // Deleting the role takes it from its holders.
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::DeleteRole { id: role.id.clone() }).await));
+        let inv = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        match n.register(&ch, &inv, None, "N").await {
+            ServerMsg::Welcome { snapshot, .. } => {
+                assert!(snapshot.roles.iter().all(|r| r.id != role.id));
+                assert_eq!(snapshot.roles.len(), 4);
+                assert!(snapshot.members.iter().find(|m| m.user_id == b_id).unwrap().roles.iter().all(|r| r != &role.id));
+                assert_eq!(snapshot.rank_of(&a_id), RANK_ADMIN);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_moderator_moves_a_member_into_another_voice_channel() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let (v1, v2, text) = (w.v1.id.clone(), w.v2.id.clone(), w.text.id.clone());
+        let mv = |user_id: &str, channel_id: &str| ClientMsg::VoiceMove { user_id: user_id.into(), channel_id: channel_id.into() };
+        assert_eq!(code(&ask(&mut w.o, mv(&b_id, &v2)).await), ERR_NOT_IN_VOICE);
+        joined(voice_join(&mut b, &v1).await);
+        for c in [&mut w.o, &mut a, &mut b] {
+            settle(c).await;
+        }
+        assert_eq!(code(&ask(&mut a, mv(&b_id, &v2)).await), ERR_FORBIDDEN, "a member moves nobody");
+        assert_eq!(code(&ask(&mut w.o, mv(&b_id, &v1)).await), ERR_INVALID, "already there");
+        assert_eq!(code(&ask(&mut w.o, mv(&b_id, &text)).await), ERR_INVALID, "not a voice channel");
+        assert_eq!(code(&ask(&mut w.o, mv(&b_id, "nope")).await), ERR_NOT_FOUND);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: a_id.clone(), roles: vec![ROLE_MODERATOR.into()] }).await));
+        for c in [&mut w.o, &mut a, &mut b] {
+            settle(c).await;
+        }
+        assert!(is_ok(&ask(&mut a, mv(&b_id, &v2)).await));
+        assert_eq!(next_voice(&mut b).await, gone(&b_id));
+        assert_eq!(next_voice(&mut b).await, ServerMsg::VoiceEnded { reason: "moved".into() });
+        assert_eq!(next_voice(&mut b).await, ServerMsg::VoiceMoved { channel_id: v2.clone(), by: a_id.clone() });
+        // The member's client follows: an ordinary join.
+        joined(voice_join(&mut b, &v2).await);
+        assert_eq!(next_voice(&mut w.o).await, gone(&b_id));
+        assert_eq!(next_voice(&mut w.o).await, state(&b_id, &v2));
     }
 
     /// A newcomer's `Welcome` snapshot voice list, sorted by user.
@@ -3556,7 +4818,7 @@ pub(crate) mod tests {
         assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
         let want = ServerMsg::VoiceState {
             user_id: a_id.clone(),
-            state: Some(VoiceStateInfo { user_id: a_id, channel_id: ch, muted: true, deafened: true, commander: false }),
+            state: Some(VoiceStateInfo { user_id: a_id, channel_id: ch, muted: true, deafened: true, commander: false, server_muted: false }),
         };
         assert_eq!(w.m[0].0.next().await, want);
         assert_eq!(w.m[1].0.next().await, want);
@@ -3657,17 +4919,21 @@ pub(crate) mod tests {
         until(c, is_target_msg).await
     }
 
-    /// Sends a command and returns its `Ok` or `Error`.
-    async fn ask(c: &mut TestClient, msg: ClientMsg) -> ServerMsg {
+    /// Sends a command and returns its answer (`Ok`, `Error`, a list).
+    pub(crate) async fn ask(c: &mut TestClient, msg: ClientMsg) -> ServerMsg {
         let req = c.send(msg).await;
-        until(c, |m| matches!(m, ServerMsg::Ok { req: r } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await
+        until(c, |m| match m {
+            ServerMsg::Ok { req: r } | ServerMsg::Bans { req: r, .. } | ServerMsg::Audit { req: r, .. } | ServerMsg::Error { req: Some(r), .. } => *r == req,
+            _ => false,
+        })
+        .await
     }
 
     async fn commander(c: &mut TestClient, user: &str, on: bool) -> ServerMsg {
         ask(c, ClientMsg::VoiceCommander { user_id: user.into(), on }).await
     }
 
-    fn is_ok(m: &ServerMsg) -> bool {
+    pub(crate) fn is_ok(m: &ServerMsg) -> bool {
         matches!(m, ServerMsg::Ok { .. })
     }
 
@@ -4021,5 +5287,1091 @@ pub(crate) mod tests {
         assert_eq!(code(&ask(&mut w.m[1].0, ClientMsg::VoiceKeyRequest { from: a.clone(), slot: 10 }).await), ERR_INVALID);
         assert_eq!(code(&ask(&mut w.m[3].0, ClientMsg::VoiceKeyRequest { from: a.clone(), slot: 1 }).await), ERR_NOT_IN_VOICE);
         assert!(none_of(&mut w.m[0].0, asked).await);
+    }
+
+    // --- text ---
+
+    use super::{TextBucket, TextMessage};
+    use std::time::Instant;
+
+    fn nonce(n: u32) -> String {
+        format!("{n:032x}")
+    }
+
+    /// Sends a text and returns the stored message from `MsgSent`.
+    async fn say(c: &mut TestClient, channel: &str, n: u32, text: &str) -> TextMessage {
+        let req = c.send(ClientMsg::MsgSend { channel_id: channel.into(), nonce: nonce(n), text: text.into(), reply_to: None, files: vec![], gif: None }).await;
+        match until(c, |m| matches!(m, ServerMsg::MsgSent { req: r, .. } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await {
+            ServerMsg::MsgSent { message, .. } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn page(c: &mut TestClient, channel: &str, before: Option<u64>, limit: u32) -> (Vec<TextMessage>, bool) {
+        let req = c.send(ClientMsg::MsgHistory { channel_id: channel.into(), before, limit }).await;
+        match until(c, |m| matches!(m, ServerMsg::MsgPage { req: r, .. } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await {
+            ServerMsg::MsgPage { messages, more, channel_id, .. } => {
+                assert_eq!(channel_id, channel);
+                (messages, more)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn posted(m: ServerMsg) -> TextMessage {
+        match m {
+            ServerMsg::MsgPosted { message } => message,
+            other => panic!("expected MsgPosted, got {other:?}"),
+        }
+    }
+
+    fn changed(m: ServerMsg) -> TextMessage {
+        match m {
+            ServerMsg::MsgChanged { message } => message,
+            other => panic!("expected MsgChanged, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_reaches_every_reader_once_and_stays() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let a_id = w.m[0].1.clone();
+        let sent = say(&mut w.m[0].0, &log, 1, "  Lage ruhig  ").await;
+        assert_eq!((sent.seq, sent.text.as_deref(), sent.author.as_str(), sent.channel_id.as_str()), (1, Some("Lage ruhig"), a_id.as_str(), log.as_str()));
+        assert_eq!(sent.origin, run.server_id);
+        // The others get it as an event, the sender only as its answer.
+        assert_eq!(posted(w.m[1].0.next().await), sent);
+        assert_eq!(posted(w.o.next().await), sent);
+        assert!(w.m[0].0.quiet(150).await, "the sender is not told twice");
+        // The same nonce again (a retry): the stored message, and no second event.
+        assert_eq!(say(&mut w.m[0].0, &log, 1, "anders").await, sent);
+        assert!(w.m[1].0.quiet(150).await);
+        let second = say(&mut w.m[1].0, &log, 1, "verstanden").await;
+        assert_eq!(second.seq, 2);
+        assert_eq!(posted(w.m[0].0.next().await), second);
+        assert_eq!(posted(w.o.next().await), second);
+        assert_eq!(page(&mut w.o, &log, None, 50).await, (vec![sent.clone(), second.clone()], false));
+        assert_eq!(page(&mut w.o, &log, Some(2), 50).await, (vec![sent], false));
+        // A newcomer's snapshot names the head of the channel.
+        let code = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        match n.register(&ch, &code, None, "Neu").await {
+            ServerMsg::Welcome { snapshot, .. } => assert_eq!(snapshot.text_heads, vec![singularity_protocol::TextHead { channel_id: log, last_seq: 2 }]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_reaches_everyone_with_what_it_answers() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let a_id = w.m[0].1.clone();
+        let first = say(&mut w.m[0].0, &log, 1, "Wer übernimmt die Wache?").await;
+        posted(w.m[1].0.next().await);
+        posted(w.o.next().await);
+        let send = |reply: &str, n: u32| ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(n), text: "ich".into(), reply_to: Some(reply.into()), files: vec![], gif: None };
+        let req = w.m[1].0.send(send(&first.id, 1)).await;
+        let answer = match w.m[1].0.next().await {
+            ServerMsg::MsgSent { req: r, message } if r == req => message,
+            other => panic!("{other:?}"),
+        };
+        let reply = answer.reply.clone().expect("the answer names what it answers");
+        assert_eq!((reply.id.as_str(), reply.seq, reply.author.as_str(), reply.excerpt.as_deref()), (first.id.as_str(), 1, a_id.as_str(), Some("Wer übernimmt die Wache?")));
+        assert_eq!(posted(w.m[0].0.next().await), answer);
+        assert_eq!(posted(w.o.next().await), answer);
+        assert_eq!(page(&mut w.o, &log, None, 50).await.0, vec![first.clone(), answer]);
+        // Nothing can be answered that is not a message of this channel.
+        assert_eq!(code(&ask(&mut w.m[1].0, send("nope", 2)).await), ERR_NOT_FOUND);
+        assert_eq!(code(&ask(&mut w.m[1].0, send("", 3)).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[1].0, send(&"x".repeat(200), 4)).await), ERR_INVALID);
+    }
+
+    #[tokio::test]
+    async fn the_chat_of_a_voice_channel_needs_no_voice_session() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let funk = w.v1.id.clone();
+        let sent = say(&mut w.m[0].0, &funk, 1, "wer kommt in den Funk?").await;
+        assert_eq!(posted(w.m[1].0.next().await), sent);
+        assert_eq!(page(&mut w.m[1].0, &funk, None, 10).await.0, vec![sent]);
+        // The text channel is another history.
+        assert!(page(&mut w.m[1].0, &w.text.id, None, 10).await.0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn edits_and_deletions_are_announced_to_everyone() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let m = say(&mut w.m[0].0, &log, 1, "Tipfehler").await;
+        w.m[1].0.next().await;
+        w.o.next().await;
+        // Only the author edits.
+        assert_eq!(code(&ask(&mut w.m[1].0, ClientMsg::MsgEdit { channel_id: log.clone(), id: m.id.clone(), text: "x".into() }).await), ERR_FORBIDDEN);
+        let req = w.m[0].0.send(ClientMsg::MsgEdit { channel_id: log.clone(), id: m.id.clone(), text: "Tippfehler".into() }).await;
+        // The actor gets its `Ok` and the event, in that order.
+        assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
+        let e = changed(w.m[0].0.next().await);
+        assert_eq!((e.text.as_deref(), e.seq, e.edited_at.is_some()), (Some("Tippfehler"), 1, true));
+        assert_eq!(changed(w.m[1].0.next().await), e);
+        assert_eq!(changed(w.o.next().await), e);
+        // Another member cannot delete it; the owner (MANAGE_MESSAGES) can.
+        assert_eq!(code(&ask(&mut w.m[1].0, ClientMsg::MsgDelete { channel_id: log.clone(), id: m.id.clone() }).await), ERR_FORBIDDEN);
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::MsgDelete { channel_id: log.clone(), id: m.id.clone() }).await));
+        let d = changed(w.m[0].0.next().await);
+        assert_eq!((d.text, d.seq), (None, 1));
+        changed(w.m[1].0.next().await);
+        // Gone from every later page, and it cannot be deleted or edited again.
+        assert_eq!(page(&mut w.m[1].0, &log, None, 50).await.0.iter().map(|m| m.text.clone()).collect::<Vec<_>>(), vec![None]);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgDelete { channel_id: log.clone(), id: m.id.clone() }).await), ERR_NOT_FOUND);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgEdit { channel_id: log, id: m.id, text: "zurück".into() }).await), ERR_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_moderator_does_not_delete_the_owners_message() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let a_id = w.m[0].1.clone();
+        assert!(is_ok(&ask(&mut w.o, ClientMsg::SetMemberRoles { user_id: a_id, roles: vec![ROLE_MODERATOR.into()] }).await));
+        let top = say(&mut w.o, &log, 1, "vom Besitzer").await;
+        let low = say(&mut w.m[1].0, &log, 2, "vom Mitglied").await;
+        let del = |id: &str| ClientMsg::MsgDelete { channel_id: log.clone(), id: id.into() };
+        assert_eq!(code(&ask(&mut w.m[0].0, del(&top.id)).await), ERR_FORBIDDEN);
+        assert!(is_ok(&ask(&mut w.m[0].0, del(&low.id)).await));
+        let (msgs, _) = page(&mut w.m[1].0, &log, None, 10).await;
+        assert_eq!(msgs.iter().map(|m| m.text.as_deref()).collect::<Vec<_>>(), vec![Some("vom Besitzer"), None]);
+    }
+
+    #[tokio::test]
+    async fn bad_text_commands_are_refused() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let log = w.text.id.clone();
+        let send = |channel: &str, n: &str, text: &str| ClientMsg::MsgSend { channel_id: channel.into(), nonce: n.into(), text: text.into(), reply_to: None, files: vec![], gif: None };
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(1), "   ")).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(1), &"x".repeat(4001))).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&log, "kurz", "x")).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[0].0, send("nope", &nonce(1), "x")).await), ERR_NOT_FOUND);
+        assert_eq!(code(&ask(&mut w.m[0].0, send("", &nonce(1), "x")).await), ERR_INVALID);
+        // The burst is used up now: the limit answers, and the socket stays.
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&log, &nonce(2), "x")).await), ERR_LIMIT);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgEdit { channel_id: log.clone(), id: "m".into(), text: "x".into() }).await), ERR_LIMIT);
+        // Reading and deleting are not limited by it.
+        assert!(page(&mut w.m[0].0, &log, None, 0).await.0.is_empty());
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgDelete { channel_id: log.clone(), id: "nope".into() }).await), ERR_NOT_FOUND);
+        let req = w.m[0].0.send(ClientMsg::MsgHistory { channel_id: "nope".into(), before: None, limit: 5 }).await;
+        assert_eq!(code(&until(&mut w.m[0].0, |m| matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await), ERR_NOT_FOUND);
+        // A forum channel takes no messages yet.
+        let cat = w.text.category_id.clone();
+        let req = w.o.send(ClientMsg::CreateChannel { category_id: cat, kind: ChannelKind::Forum, name: "Forum".into(), access: Access::Inherit }).await;
+        ok(&mut w.o, req).await;
+        let forum = match until(&mut w.o, |m| matches!(m, ServerMsg::ChannelUpserted { .. })).await {
+            ServerMsg::ChannelUpserted { channel } => channel.id,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(code(&ask(&mut w.o, send(&forum, &nonce(9), "x")).await), ERR_INVALID);
+    }
+
+    #[tokio::test]
+    async fn without_the_right_nobody_writes_and_nobody_without_sight_is_told() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        run.db().call(|c| Ok(c.execute("UPDATE roles SET perms = ?1 WHERE id = 'member'", [(perm::SEE_CHANNEL | perm::JOIN) as i64])?)).await.unwrap();
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: "x".into(), reply_to: None, files: vec![], gif: None }).await), ERR_FORBIDDEN);
+        // The owner writes; members that may see the channel read it.
+        let m = say(&mut w.o, &log, 1, "nur lesen").await;
+        assert_eq!(posted(w.m[0].0.next().await), m);
+        assert_eq!(page(&mut w.m[1].0, &log, None, 5).await.0, vec![m]);
+        // Without sight: no event and no history.
+        run.db().call(|c| Ok(c.execute("UPDATE roles SET perms = 0 WHERE id = 'member'", [])?)).await.unwrap();
+        say(&mut w.o, &log, 2, "unter uns").await;
+        assert!(w.m[0].0.quiet(200).await);
+        let req = w.m[0].0.send(ClientMsg::MsgHistory { channel_id: log, before: None, limit: 5 }).await;
+        assert_eq!(code(&until(&mut w.m[0].0, |m| matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await), ERR_FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_history_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(config(&dir, None)).await.unwrap();
+        let (mut o, oid, mut m, _mid) = owner_and_member(&run).await;
+        let cat = make_category(&mut o, &mut m, "Einsatz").await;
+        let log = make_channel(&mut o, &mut m, &cat.id, ChannelKind::Text, "Log").await;
+        let first = say(&mut o, &log.id, 1, "vor dem Neustart").await;
+        let osign = o.sign.clone();
+        run.shutdown().await;
+        drop((o, m));
+        let run2 = start(config(&dir, None)).await.unwrap();
+        let (mut o, reply) = login(&run2, &osign, &oid).await;
+        match reply {
+            ServerMsg::Welcome { snapshot, .. } => assert_eq!(snapshot.text_heads.iter().map(|h| h.last_seq).collect::<Vec<_>>(), vec![1]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(page(&mut o, &log.id, None, 50).await, (vec![first], false));
+        // The sequence goes on where it was.
+        assert_eq!(say(&mut o, &log.id, 2, "danach").await.seq, 2);
+        run2.shutdown().await;
+    }
+
+    // --- files ---
+
+    /// One HTTP/1.1 request to the test server over a fresh connection:
+    /// (status, response headers in lower case, body).
+    async fn http(run: &Running, method: &str, path: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", run.addr.port())).await.unwrap();
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
+        s.write_all(head.as_bytes()).await.unwrap();
+        s.write_all(body).await.unwrap();
+        let mut raw = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut raw)).await.expect("no HTTP answer");
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("no header end");
+        let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
+        let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, head, raw[split + 4..].to_vec())
+    }
+
+    /// Announces a file and returns (file id, upload token).
+    async fn begin(c: &mut TestClient, channel: &str, name: &str, size: u64) -> (String, String) {
+        let req = c.send(ClientMsg::FileBegin { channel_id: channel.into(), name: name.into(), size }).await;
+        match until(c, |m| matches!(m, ServerMsg::FileTicket { req: r, .. } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await {
+            ServerMsg::FileTicket { file_id, token, .. } => (file_id, token),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn ticket(c: &mut TestClient, channel: &str, file: &str) -> ServerMsg {
+        let req = c.send(ClientMsg::FileGet { channel_id: channel.into(), file_id: file.into() }).await;
+        until(c, |m| matches!(m, ServerMsg::FileTicket { req: r, .. } if *r == req) || matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR and some more bytes that are not a real picture";
+
+    #[tokio::test]
+    async fn a_file_travels_from_one_member_to_another_and_goes_with_its_message() {
+        let (run, d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let (file, up) = begin(&mut w.m[0].0, &log, "C:\\Bilder\\Lage.png", PNG.len() as u64).await;
+        // Nothing can be fetched or attached before the bytes are there.
+        assert_eq!(code(&ticket(&mut w.m[1].0, &log, &file).await), ERR_NOT_FOUND);
+        let (status, _, _) = http(&run, "PUT", &format!("/files/up/{up}"), PNG).await;
+        assert_eq!(status, 204);
+        // The ticket worked once.
+        assert_eq!(http(&run, "PUT", &format!("/files/up/{up}"), PNG).await.0, 404);
+        let req = w.m[0].0.send(ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(1), text: String::new(), reply_to: None, files: vec![file.clone()], gif: None }).await;
+        let sent = match w.m[0].0.next().await {
+            ServerMsg::MsgSent { req: r, message } if r == req => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(sent.text.as_deref(), Some(""));
+        assert_eq!(sent.files.len(), 1);
+        let f = &sent.files[0];
+        assert_eq!((f.id.as_str(), f.name.as_str(), f.size, f.image.as_deref()), (file.as_str(), "Lage.png", PNG.len() as u64, Some("image/png")));
+        assert_eq!(posted(w.m[1].0.next().await), sent);
+        // B fetches it: the same bytes, as an attachment of an opaque type.
+        let token = match ticket(&mut w.m[1].0, &log, &file).await {
+            ServerMsg::FileTicket { token, file_id, .. } => {
+                assert_eq!(file_id, file);
+                token
+            }
+            other => panic!("{other:?}"),
+        };
+        let (status, head, body) = http(&run, "GET", &format!("/files/dl/{token}"), b"").await;
+        assert_eq!((status, body.as_slice()), (200, PNG));
+        assert!(head.contains("content-type: application/octet-stream") && head.contains("content-disposition: attachment") && head.contains("x-content-type-options: nosniff"), "{head}");
+        assert_eq!(http(&run, "GET", &format!("/files/dl/{token}"), b"").await.0, 404, "once");
+        // An upload token is no download token and the other way round.
+        let (_, up2) = begin(&mut w.m[0].0, &log, "x", 3).await;
+        assert_eq!(http(&run, "GET", &format!("/files/dl/{up2}"), b"").await.0, 404);
+        // On disk the content is sealed.
+        let on_disk = std::fs::read(d.path().join("files").join(&file)).unwrap();
+        assert!(!on_disk.windows(4).any(|x| x == b"IHDR"));
+        // The message is deleted: no ticket any more, and the bytes leave the disk.
+        assert!(is_ok(&ask(&mut w.m[0].0, ClientMsg::MsgDelete { channel_id: log.clone(), id: sent.id.clone() }).await));
+        assert_eq!(code(&ticket(&mut w.m[1].0, &log, &file).await), ERR_NOT_FOUND);
+        let t0 = std::time::Instant::now();
+        while d.path().join("files").join(&file).exists() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the deleted file is still on disk");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_are_bounded_and_need_a_ticket() {
+        let (run, d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let log = w.text.id.clone();
+        assert_eq!(http(&run, "PUT", "/files/up/nope", b"x").await.0, 404);
+        assert_eq!(http(&run, "GET", "/files/dl/nope", b"").await.0, 404);
+        assert_eq!(http(&run, "GET", &format!("/files/dl/{}", "0".repeat(64)), b"").await.0, 404);
+        // Too few and too many bytes: nothing is stored, and the ticket is used up.
+        let (short, up) = begin(&mut w.m[0].0, &log, "kurz", 10).await;
+        assert_eq!(http(&run, "PUT", &format!("/files/up/{up}"), b"abc").await.0, 400);
+        let (long, up) = begin(&mut w.m[0].0, &log, "lang", 3).await;
+        assert_eq!(http(&run, "PUT", &format!("/files/up/{up}"), b"abcdefgh").await.0, 413);
+        for id in [&short, &long] {
+            assert!(!d.path().join("files").join(id).exists());
+            let send = ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(7), text: "x".into(), reply_to: None, files: vec![(*id).clone()], gif: None };
+            assert_eq!(code(&ask(&mut w.m[0].0, send).await), ERR_NOT_FOUND);
+        }
+        // What the announcement refuses.
+        let begin_code = |name: &str, size: u64| ClientMsg::FileBegin { channel_id: log.clone(), name: name.into(), size };
+        // (The burst of five announcements per second is used up by now.)
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(code(&ask(&mut w.m[0].0, begin_code("x", 0)).await), ERR_INVALID);
+        assert_eq!(code(&ask(&mut w.m[0].0, begin_code("x", (25 << 20) + 1)).await), ERR_LIMIT);
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::FileBegin { channel_id: "nope".into(), name: "x".into(), size: 1 }).await), ERR_NOT_FOUND);
+        assert_eq!(code(&ask(&mut w.m[0].0, ClientMsg::FileGet { channel_id: log.clone(), file_id: "nope".into() }).await), ERR_NOT_FOUND);
+        // A text file that claims to be a picture is no image.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (fake, up) = begin(&mut w.m[0].0, &log, "bild.png", 5).await;
+        assert_eq!(http(&run, "PUT", &format!("/files/up/{up}"), b"<svg>").await.0, 204);
+        let req = w.m[0].0.send(ClientMsg::MsgSend { channel_id: log.clone(), nonce: nonce(8), text: "x".into(), reply_to: None, files: vec![fake], gif: None }).await;
+        match until(&mut w.m[0].0, |m| matches!(m, ServerMsg::MsgSent { req: r, .. } if *r == req)).await {
+            ServerMsg::MsgSent { message, .. } => assert_eq!(message.files[0].image, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_server_adds_a_preview_to_a_message_with_a_link() {
+        use crate::preview::tests::{html, serve};
+        let page = serve(|path| match path {
+            "/seite" => html(r#"<meta property="og:title" content="Der &lt;Titel&gt;"><meta property="og:description" content="Worum es geht"><meta property="og:image" content="/bild.png">"#),
+            "/bild.png" => (200, vec![("Content-Type", "image/png".into())], PNG.to_vec()),
+            _ => (404, vec![], Vec::new()),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = start(crate::config::Config { link_preview: true, ..config(&dir, None) }).await.unwrap();
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let link = format!("{page}/seite");
+        // The message is out at once, without a preview.
+        let sent = say(&mut w.m[0].0, &log, 1, &format!("schaut mal: {link}")).await;
+        assert!(sent.previews.is_empty());
+        assert!(posted(w.m[1].0.next().await).previews.is_empty());
+        // Then everyone, the sender included, gets the same message with it.
+        let with = changed(until(&mut w.m[1].0, |m| matches!(m, ServerMsg::MsgChanged { .. })).await);
+        assert_eq!(changed(until(&mut w.m[0].0, |m| matches!(m, ServerMsg::MsgChanged { .. })).await), with);
+        assert_eq!((with.id.as_str(), with.seq, with.text.as_deref(), with.edited_at), (sent.id.as_str(), 1, sent.text.as_deref(), None));
+        assert_eq!(with.previews.len(), 1);
+        let p = &with.previews[0];
+        assert_eq!((p.url.as_str(), p.title.as_deref(), p.description.as_deref(), p.site.as_deref()), (link.as_str(), Some("Der <Titel>"), Some("Worum es geht"), None));
+        // Its picture is a file of the channel: B fetches it with a ticket.
+        let image = p.image.clone().expect("the page names a picture");
+        let token = match ticket(&mut w.m[1].0, &log, &image).await {
+            ServerMsg::FileTicket { token, .. } => token,
+            other => panic!("{other:?}"),
+        };
+        let (status, _, body) = http(&run, "GET", &format!("/files/dl/{token}"), b"").await;
+        assert_eq!((status, body.as_slice()), (200, PNG));
+        // A link that leads nowhere changes nothing; the history has the preview.
+        say(&mut w.m[0].0, &log, 2, &format!("{page}/nichts")).await;
+        posted(w.m[1].0.next().await);
+        assert!(w.m[1].0.quiet(700).await, "no change is announced for a link without a preview");
+        assert_eq!(page_of(&mut w.m[1].0, &log).await[0].previews, with.previews);
+        // The text is edited to another link: the old preview goes with the edit.
+        let req = w.m[0].0.send(ClientMsg::MsgEdit { channel_id: log.clone(), id: sent.id.clone(), text: "doch nicht".into() }).await;
+        assert_eq!(w.m[0].0.next().await, ServerMsg::Ok { req });
+        let edited = changed(until(&mut w.m[1].0, |m| matches!(m, ServerMsg::MsgChanged { .. })).await);
+        assert!(edited.previews.is_empty() && edited.text.as_deref() == Some("doch nicht"));
+        assert_eq!(code(&ticket(&mut w.m[1].0, &log, &image).await), ERR_NOT_FOUND);
+        run.shutdown().await;
+    }
+
+    async fn page_of(c: &mut TestClient, channel: &str) -> Vec<TextMessage> {
+        page(c, channel, None, 50).await.0
+    }
+
+    #[tokio::test]
+    async fn a_gif_is_a_reference_that_only_a_server_with_a_key_takes() {
+        let gif = singularity_protocol::GifRef { provider: "klipy".into(), id: "42".into(), title: "Hallo".into(), url: "https://static.klipy.com/ii/ab/x.webp".into(), width: 320, height: 240 };
+        let send = |log: &str, n: u32, g: &singularity_protocol::GifRef| ClientMsg::MsgSend { channel_id: log.into(), nonce: nonce(n), text: String::new(), reply_to: None, files: vec![], gif: Some(g.clone()) };
+        // Without a key the server offers no GIF search and takes no GIF.
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&w.text.id, 1, &gif)).await), ERR_INVALID);
+        // With one: members learn the key at login, and a GIF reaches the others as it was sent.
+        let dir = tempfile::tempdir().unwrap();
+        let key = "0123456789abcdefKEY0".to_string();
+        let run = start(crate::config::Config { gif_key: Some(key.clone()), ..config(&dir, None) }).await.unwrap();
+        let mut w = world(&run, &["A", "B"]).await;
+        let log = w.text.id.clone();
+        let code_ = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        match n.register(&ch, &code_, None, "Neu").await {
+            ServerMsg::Welcome { snapshot, .. } => assert_eq!(snapshot.gif_key, Some(key)),
+            other => panic!("{other:?}"),
+        }
+        let req = w.m[0].0.send(send(&log, 1, &gif)).await;
+        let sent = match until(&mut w.m[0].0, |m| matches!(m, ServerMsg::MsgSent { req: r, .. } if *r == req)).await {
+            ServerMsg::MsgSent { message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((sent.text.as_deref(), sent.gif.as_ref()), (Some(""), Some(&gif)));
+        assert_eq!(posted(until(&mut w.m[1].0, |m| matches!(m, ServerMsg::MsgPosted { .. })).await), sent);
+        // A reference that points elsewhere is refused, whatever it claims to be.
+        let evil = singularity_protocol::GifRef { url: "https://evil.example/x.gif".into(), ..gif.clone() };
+        assert_eq!(code(&ask(&mut w.m[0].0, send(&log, 2, &evil)).await), ERR_INVALID);
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn search_over_the_wire() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (log, funk) = (w.text.id.clone(), w.v1.id.clone());
+        say(&mut w.m[0].0, &log, 1, "Wache Nord meldet Ruhe").await;
+        say(&mut w.m[0].0, &funk, 2, "die WACHE Süd auch").await;
+        let find = |query: &str, channel: Option<&str>| ClientMsg::MsgSearch { query: query.into(), channel_id: channel.map(String::from) };
+        let found = |m: ServerMsg| match m {
+            ServerMsg::MsgFound { messages, more, .. } => (messages.into_iter().map(|m| m.text.unwrap()).collect::<Vec<_>>(), more),
+            other => panic!("{other:?}"),
+        };
+        let is_found = |m: &ServerMsg| matches!(m, ServerMsg::MsgFound { .. } | ServerMsg::Error { .. });
+        w.m[1].0.send(find("wache", None)).await;
+        assert_eq!(found(until(&mut w.m[1].0, is_found).await), (vec!["die WACHE Süd auch".to_string(), "Wache Nord meldet Ruhe".to_string()], false));
+        w.m[1].0.send(find("wache", Some(&log))).await;
+        assert_eq!(found(until(&mut w.m[1].0, is_found).await).0, ["Wache Nord meldet Ruhe"]);
+        w.m[1].0.send(find("x", None)).await;
+        assert_eq!(code(&until(&mut w.m[1].0, is_found).await), ERR_INVALID);
+        w.m[1].0.send(find("wache", Some("nope"))).await;
+        assert_eq!(code(&until(&mut w.m[1].0, is_found).await), ERR_NOT_FOUND);
+    }
+
+    #[test]
+    fn the_text_bucket_refills_one_per_second() {
+        let t0 = Instant::now();
+        let mut b = TextBucket::new(t0);
+        assert!((0..5).all(|_| b.take(t0)));
+        assert!(!b.take(t0));
+        assert!(!b.take(t0 + Duration::from_millis(900)));
+        assert!(b.take(t0 + Duration::from_millis(1000)));
+        assert!(!b.take(t0 + Duration::from_millis(1100)));
+        // Never more than the burst, however long the pause.
+        let later = t0 + Duration::from_secs(3600);
+        assert!((0..5).all(|_| b.take(later)));
+        assert!(!b.take(later));
+    }
+
+    // ---------------------------------------------------------- visibility
+
+    /// Everything that arrives until the socket has been quiet for 200 ms.
+    async fn heard(c: &mut TestClient) -> Vec<ServerMsg> {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        let mut out = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(200), c.ws.next()).await {
+                Err(_) => return out,
+                Ok(Some(Ok(WsMsg::Text(t)))) => out.push(serde_json::from_str(&t).unwrap()),
+                Ok(Some(Ok(_))) => continue,
+                Ok(_) => panic!("socket closed"),
+            }
+        }
+    }
+
+    /// Sends `msg` and returns the answer to it, of whatever kind.
+    async fn answer(c: &mut TestClient, msg: ClientMsg) -> ServerMsg {
+        let req = c.send(msg).await;
+        until(c, |m| serde_json::to_value(m).unwrap().get("req").and_then(|r| r.as_u64()) == Some(u64::from(req))).await
+    }
+
+    fn only_users(users: &[&str]) -> Access {
+        Access::Only { roles: vec![], users: users.iter().map(|u| u.to_string()).collect() }
+    }
+
+    fn only_roles(roles: &[&str]) -> Access {
+        Access::Only { roles: roles.iter().map(|r| r.to_string()).collect(), users: vec![] }
+    }
+
+    fn of_channel(id: &str) -> AccessTarget {
+        AccessTarget::Channel { id: id.into() }
+    }
+
+    fn of_category(id: &str) -> AccessTarget {
+        AccessTarget::Category { id: id.into() }
+    }
+
+    async fn set_access(o: &mut TestClient, target: AccessTarget, access: Access) {
+        let r = answer(o, ClientMsg::SetAccess { target, access }).await;
+        assert!(is_ok(&r), "{r:?}");
+    }
+
+    /// The owner creates a channel with `access` and reads it back.
+    async fn channel_with(o: &mut TestClient, category: &str, kind: ChannelKind, name: &str, access: Access) -> Channel {
+        let r = answer(o, ClientMsg::CreateChannel { category_id: category.into(), kind, name: name.into(), access }).await;
+        assert!(is_ok(&r), "{r:?}");
+        match until(o, |m| matches!(m, ServerMsg::ChannelUpserted { channel } if channel.name == name)).await {
+            ServerMsg::ChannelUpserted { channel } => channel,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn category_named(o: &mut TestClient, name: &str) -> Category {
+        assert!(is_ok(&answer(o, ClientMsg::CreateCategory { name: name.into() }).await));
+        match until(o, |m| matches!(m, ServerMsg::CategoryUpserted { category } if category.name == name)).await {
+            ServerMsg::CategoryUpserted { category } => category,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn role_named(o: &mut TestClient, name: &str, perms: u64) -> String {
+        assert!(is_ok(&answer(o, ClientMsg::CreateRole { name: name.into(), perms, rank: 100 }).await));
+        match until(o, |m| matches!(m, ServerMsg::RoleUpserted { role } if role.name == name)).await {
+            ServerMsg::RoleUpserted { role } => role.id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn give_roles(o: &mut TestClient, user: &str, roles: &[&str]) {
+        let r = answer(o, ClientMsg::SetMemberRoles { user_id: user.into(), roles: roles.iter().map(|r| r.to_string()).collect() }).await;
+        assert!(is_ok(&r), "{r:?}");
+    }
+
+    /// What a member is told about the tree, in short: "+ch Name", "-ch id",
+    /// "+cat Name", "-cat id", "voice user channel|-", "ended reason".
+    fn tree(msgs: &[ServerMsg]) -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMsg::ChannelUpserted { channel } => Some(format!("+ch {}", channel.name)),
+                ServerMsg::ChannelDeleted { id } => Some(format!("-ch {id}")),
+                ServerMsg::CategoryUpserted { category } => Some(format!("+cat {}", category.name)),
+                ServerMsg::CategoryDeleted { id } => Some(format!("-cat {id}")),
+                ServerMsg::VoiceState { user_id, state } => Some(format!("voice {user_id} {}", state.as_ref().map_or("-", |s| s.channel_id.as_str()))),
+                ServerMsg::VoiceEnded { reason } => Some(format!("ended {reason}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Nothing in `msgs` is about a channel, a category or someone in voice,
+    /// and none of `secrets` (ids, names, texts) stands anywhere in them.
+    fn assert_knows_nothing(msgs: &[ServerMsg], secrets: &[&str]) {
+        for m in msgs {
+            assert!(crate::hub::for_everyone(m), "not for someone without access: {m:?}");
+            let text = serde_json::to_string(m).unwrap();
+            for secret in secrets {
+                assert!(!text.contains(secret), "{secret} leaked in {text}");
+            }
+        }
+    }
+
+    /// The snapshot `sign` gets at a fresh login.
+    async fn snapshot_of(run: &Running, sign: &SigningKey, user_id: &str) -> (TestClient, Snapshot) {
+        match login(run, sign, user_id).await {
+            (c, ServerMsg::Welcome { snapshot, .. }) => (c, snapshot),
+            (_, other) => panic!("{other:?}"),
+        }
+    }
+
+    fn names(s: &Snapshot) -> Vec<String> {
+        let mut v: Vec<String> = s.categories.iter().map(|k| k.name.clone()).chain(s.channels.iter().map(|c| c.name.clone())).collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn a_member_without_access_hears_nothing_of_a_hidden_channel() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, _b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let cat = w.text.category_id.clone();
+        // Created with their access: they were never open, not for a moment.
+        let stab = channel_with(&mut w.o, &cat, ChannelKind::Text, "Stabsraum", only_users(&[&a_id])).await;
+        let lage = channel_with(&mut w.o, &cat, ChannelKind::Voice, "Lagezentrum", only_users(&[&a_id])).await;
+        assert!(stab.restricted && lage.restricted && !w.text.restricted);
+        assert_eq!(tree(&heard(&mut a).await), ["+ch Stabsraum", "+ch Lagezentrum"]);
+        // Written in, edited, deleted.
+        let m = say(&mut a, &stab.id, 1, "streng geheim").await;
+        assert!(is_ok(&answer(&mut a, ClientMsg::MsgEdit { channel_id: stab.id.clone(), id: m.id.clone(), text: "noch geheimer".into() }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::MsgDelete { channel_id: stab.id.clone(), id: m.id.clone() }).await));
+        // Spoken in: joined, muted, commander, muted by a moderator, mode switched, left.
+        joined(voice_join(&mut a, &lage.id).await);
+        assert!(is_ok(&answer(&mut a, ClientMsg::VoiceSetState { muted: true, deafened: true }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::VoiceCommander { user_id: a_id.clone(), on: true }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::VoiceServerMute { user_id: a_id.clone(), on: true }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::VoiceServerMute { user_id: a_id.clone(), on: false }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::SetVoiceEncryption { channel_id: lage.id.clone(), on: true }).await));
+        assert!(is_ok(&answer(&mut a, ClientMsg::VoiceLeave).await));
+        joined(voice_join(&mut a, &lage.id).await);
+        // Renamed, moved to the top, moved again, deleted (with someone in it).
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::RenameChannel { id: stab.id.clone(), name: "Stabsraum 2".into() }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::MoveChannel { id: stab.id.clone(), category_id: cat.clone(), position: 0 }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::MoveChannel { id: lage.id.clone(), category_id: cat.clone(), position: 1 }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::DeleteChannel { id: lage.id.clone() }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::DeleteChannel { id: stab.id.clone() }).await));
+        // The one with access heard all of it ...
+        let a_heard = tree(&heard(&mut a).await);
+        assert!(a_heard.contains(&"+ch Stabsraum 2".to_string()) && a_heard.contains(&format!("-ch {}", stab.id)) && a_heard.contains(&"ended channel-deleted".to_string()), "{a_heard:?}");
+        // ... the one without: only that a moderator muted A, which is a
+        // matter of the member list. Not a channel, not a position, not a
+        // voice state, not a word.
+        let b_heard = heard(&mut b).await;
+        assert_knows_nothing(&b_heard, &[&stab.id, &lage.id, "Stabsraum", "Lagezentrum", "geheim"]);
+        assert_eq!(b_heard.len(), 2, "{b_heard:?}");
+        assert!(b_heard.iter().all(|m| matches!(m, ServerMsg::MemberUpserted { member } if member.user_id == a_id)));
+    }
+
+    #[tokio::test]
+    async fn every_command_on_a_hidden_channel_answers_like_on_none() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (mut c, c_id) = w.m.pop().unwrap();
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let cat = w.text.category_id.clone();
+        let stab = channel_with(&mut w.o, &cat, ChannelKind::Text, "Stabsraum", only_users(&[&a_id])).await;
+        let lage = channel_with(&mut w.o, &cat, ChannelKind::Voice, "Lagezentrum", only_users(&[&a_id])).await;
+        let m = say(&mut a, &stab.id, 1, "streng geheim").await;
+        joined(voice_join(&mut a, &lage.id).await);
+        settle(&mut a).await;
+        let unknown = "5f0c2a1e-0000-4000-8000-000000000000";
+        // Text and files: B asks for the hidden channel, C for one that
+        // does not exist (two connections, for the text rate).
+        for (who, id) in [(&mut b, stab.id.as_str()), (&mut c, unknown)] {
+            let channel_id = id.to_string();
+            for msg in [
+                ClientMsg::MsgSend { channel_id: channel_id.clone(), nonce: nonce(7), text: "x".into(), reply_to: None, files: vec![], gif: None },
+                ClientMsg::MsgEdit { channel_id: channel_id.clone(), id: m.id.clone(), text: "x".into() },
+                ClientMsg::MsgDelete { channel_id: channel_id.clone(), id: m.id.clone() },
+                ClientMsg::MsgHistory { channel_id: channel_id.clone(), before: None, limit: 10 },
+                ClientMsg::MsgSearch { query: "geheim".into(), channel_id: Some(channel_id.clone()) },
+                ClientMsg::FileBegin { channel_id: channel_id.clone(), name: "x.txt".into(), size: 1 },
+                ClientMsg::FileGet { channel_id: channel_id.clone(), file_id: m.id.clone() },
+            ] {
+                let shown = format!("{msg:?}");
+                assert_eq!(code(&answer(who, msg).await), ERR_NOT_FOUND, "{shown}");
+            }
+        }
+        // Voice.
+        for id in [lage.id.as_str(), unknown] {
+            assert_eq!(code(&voice_join(&mut b, id).await), ERR_NOT_FOUND);
+        }
+        // The search over everything finds nothing of it.
+        match answer(&mut c, ClientMsg::MsgSearch { query: "geheim".into(), channel_id: None }).await {
+            ServerMsg::MsgFound { messages, more, .. } => assert!(messages.is_empty() && !more),
+            other => panic!("{other:?}"),
+        }
+        // Without the right to manage channels, every structure command is
+        // refused the same way, whether the target exists or not.
+        for id in [stab.id.as_str(), unknown] {
+            let id = id.to_string();
+            for msg in [
+                ClientMsg::RenameChannel { id: id.clone(), name: "x".into() },
+                ClientMsg::MoveChannel { id: id.clone(), category_id: cat.clone(), position: 0 },
+                ClientMsg::DeleteChannel { id: id.clone() },
+                ClientMsg::SetAccess { target: of_channel(&id), access: Access::Everyone },
+                ClientMsg::GetAccess { target: of_channel(&id) },
+                ClientMsg::GetAccess { target: of_category(&id) },
+                ClientMsg::RenameCategory { id: id.clone(), name: "x".into() },
+                ClientMsg::DeleteCategory { id: id.clone() },
+            ] {
+                let shown = format!("{msg:?}");
+                assert_eq!(code(&answer(&mut b, msg).await), ERR_FORBIDDEN, "{shown}");
+            }
+        }
+        // Rights that do not come with managing channels: B may switch the
+        // voice mode, move members, appoint commanders and whisper into
+        // channels, and still learns nothing.
+        let helper = role_named(&mut w.o, "Helfer", perm::MEMBER_DEFAULT | perm::MANAGE_VOICE_ENCRYPTION | perm::MOVE_MEMBERS | perm::MANAGE_COMMANDERS | perm::WHISPER_CHANNEL).await;
+        give_roles(&mut w.o, &b_id, &[&helper]).await;
+        for id in [lage.id.as_str(), unknown] {
+            assert_eq!(code(&answer(&mut b, ClientMsg::SetVoiceEncryption { channel_id: id.into(), on: true }).await), ERR_NOT_FOUND);
+        }
+        joined(voice_join(&mut c, &w.v1.id).await);
+        for id in [lage.id.as_str(), unknown] {
+            assert_eq!(code(&answer(&mut b, ClientMsg::VoiceMove { user_id: c_id.clone(), channel_id: id.into() }).await), ERR_NOT_FOUND);
+        }
+        // A stands in the hidden channel: to B it is not in voice at all.
+        assert_eq!(code(&answer(&mut b, ClientMsg::VoiceMove { user_id: a_id.clone(), channel_id: w.v2.id.clone() }).await), ERR_NOT_IN_VOICE);
+        assert_eq!(code(&answer(&mut b, ClientMsg::VoiceCommander { user_id: a_id.clone(), on: true }).await), ERR_NOT_IN_VOICE);
+        // The owner sees the channel, but C does not: it is not moved there.
+        assert_eq!(code(&answer(&mut w.o, ClientMsg::VoiceMove { user_id: c_id.clone(), channel_id: lage.id.clone() }).await), ERR_FORBIDDEN);
+        // A whisper list that names the hidden channel reaches nobody in it.
+        joined(voice_join(&mut b, &w.v2.id).await);
+        settle(&mut a).await;
+        match answer(&mut b, ClientMsg::VoiceTargetSet { slot: 1, channels: vec![lage.id.clone(), unknown.into()], users: vec![] }).await {
+            ServerMsg::VoiceTarget { members, dropped, .. } => assert!(members.is_empty() && dropped.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        assert!(none_of(&mut a, is_target_msg).await, "the hidden channel's occupant hears of no whisper source");
+        // Nothing of all this told B anything, and a fresh login shows it nothing.
+        assert_knows_nothing(&heard(&mut b).await.into_iter().filter(|m| !matches!(m, ServerMsg::VoiceState { state: Some(s), .. } if s.channel_id == w.v1.id || s.channel_id == w.v2.id) && !is_target_msg(m)).collect::<Vec<_>>(), &[&stab.id, &lage.id, "Stabsraum", "Lagezentrum", "geheim"]);
+        let sign = b.sign.clone();
+        drop(b);
+        let (_b, snap) = snapshot_of(&run, &sign, &b_id).await;
+        assert_eq!(names(&snap), ["Brücke", "Einsatz", "Hangar", "Log"]);
+        assert!(snap.voice.iter().all(|v| v.user_id != a_id), "A is not in voice for B");
+        assert!(snap.text_heads.iter().all(|h| h.channel_id != stab.id));
+        let text = serde_json::to_string(&snap).unwrap();
+        assert!(!text.contains(&stab.id) && !text.contains(&lage.id));
+        // The owner's snapshot has it all.
+        let sign = w.o.sign.clone();
+        let (_o, snap) = snapshot_of(&run, &sign, &w.oid).await;
+        assert_eq!(names(&snap), ["Brücke", "Einsatz", "Hangar", "Lagezentrum", "Log", "Stabsraum"]);
+        assert!(snap.voice.iter().any(|v| v.user_id == a_id && v.channel_id == lage.id));
+        assert!(snap.text_heads.iter().any(|h| h.channel_id == stab.id));
+    }
+
+    #[tokio::test]
+    async fn giving_and_taking_access_shows_and_hides_at_once() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let (v1, v2, log, cat) = (w.v1.id.clone(), w.v2.id.clone(), w.text.id.clone(), w.text.category_id.clone());
+        joined(voice_join(&mut a, &v1).await);
+        joined(voice_join(&mut b, &v1).await);
+        say(&mut a, &log, 1, "hallo").await;
+        for c in [&mut a, &mut b, &mut w.o] {
+            settle(c).await;
+        }
+        // B loses the channel it stands in: out of voice, then the channel is gone.
+        set_access(&mut w.o, of_channel(&v1), only_users(&[&a_id])).await;
+        // (The channels below it move up for B, as after a deletion.)
+        assert_eq!(tree(&heard(&mut b).await), ["ended no-access".to_string(), format!("voice {b_id} -"), format!("-ch {v1}"), "+ch Hangar".into(), "+ch Log".into()]);
+        let a_heard = heard(&mut a).await;
+        assert!(a_heard.contains(&ServerMsg::VoicePeerLeft { user_id: b_id.clone() }), "{a_heard:?}");
+        assert_eq!(tree(&a_heard), [format!("voice {b_id} -"), "+ch Brücke".to_string()], "B left, and the channel carries a lock now");
+        assert!(a_heard.iter().any(|m| matches!(m, ServerMsg::ChannelUpserted { channel } if channel.restricted)));
+        assert_eq!(code(&voice_join(&mut b, &v1).await), ERR_NOT_FOUND);
+        // Access back: the channel appears, with who is in voice there.
+        set_access(&mut w.o, of_channel(&v1), only_users(&[&a_id, &b_id])).await;
+        assert_eq!(tree(&heard(&mut b).await), ["+ch Brücke".to_string(), "+ch Hangar".into(), "+ch Log".into(), format!("voice {a_id} {v1}")]);
+        assert!(heard(&mut a).await.is_empty(), "nothing changed for A");
+        joined(voice_join(&mut b, &v1).await);
+        // Open again: the lock comes off for those who see it.
+        set_access(&mut w.o, of_channel(&v1), Access::Inherit).await;
+        for c in [&mut a, &mut b] {
+            let got = heard(c).await;
+            assert!(got.iter().any(|m| matches!(m, ServerMsg::ChannelUpserted { channel } if channel.id == v1 && !channel.restricted)), "{got:?}");
+        }
+        // A role decides: the whole category for holders of "Stabsraum" only.
+        let stab = role_named(&mut w.o, "Stabsraum", perm::MEMBER_DEFAULT).await;
+        give_roles(&mut w.o, &a_id, &[&stab]).await;
+        for c in [&mut a, &mut b, &mut w.o] {
+            settle(c).await;
+        }
+        set_access(&mut w.o, of_category(&cat), only_roles(&[&stab])).await;
+        let mut gone = vec![format!("-ch {v1}"), format!("-ch {v2}"), format!("-ch {log}")];
+        gone.sort();
+        let b_heard = tree(&heard(&mut b).await);
+        assert_eq!(b_heard[..2], ["ended no-access".to_string(), format!("voice {b_id} -")]);
+        let mut hidden = b_heard[2..5].to_vec();
+        hidden.sort();
+        assert_eq!(hidden, gone);
+        assert_eq!(b_heard[5..], [format!("-cat {cat}")], "the channels go first, then their category");
+        // History, search and voice of what is hidden now: not found.
+        assert_eq!(code(&answer(&mut b, ClientMsg::MsgHistory { channel_id: log.clone(), before: None, limit: 10 }).await), ERR_NOT_FOUND);
+        assert_eq!(code(&answer(&mut b, ClientMsg::MsgSearch { query: "hallo".into(), channel_id: Some(log.clone()) }).await), ERR_NOT_FOUND);
+        // The role is given: everything appears; taken: everything goes.
+        give_roles(&mut w.o, &b_id, &[&stab]).await;
+        assert_eq!(tree(&heard(&mut b).await), ["+cat Einsatz".to_string(), "+ch Brücke".into(), "+ch Hangar".into(), "+ch Log".into(), format!("voice {a_id} {v1}")]);
+        assert_eq!(page(&mut b, &log, None, 10).await.0.len(), 1);
+        give_roles(&mut w.o, &b_id, &[]).await;
+        assert_eq!(tree(&heard(&mut b).await).len(), 4);
+        // The role is deleted: nobody but who manages channels sees the category.
+        give_roles(&mut w.o, &b_id, &[&stab]).await;
+        settle(&mut b).await;
+        settle(&mut a).await;
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::DeleteRole { id: stab.clone() }).await));
+        for c in [&mut a, &mut b] {
+            let got = tree(&heard(c).await);
+            assert!(got.contains(&format!("-cat {cat}")) && got.contains(&format!("-ch {log}")), "{got:?}");
+        }
+        assert!(a_heard_ended(&mut w.o, &a_id).await, "A stood in the channel and is out of voice for the owner too");
+        // What exists stays visible to who manages channels.
+        let sign = w.o.sign.clone();
+        let (_o, snap) = snapshot_of(&run, &sign, &w.oid).await;
+        assert_eq!(names(&snap), ["Brücke", "Einsatz", "Hangar", "Log"]);
+        assert!(snap.categories[0].restricted && snap.channels.iter().all(|c| c.restricted));
+    }
+
+    /// Whether `c` was told that `user` left voice (reads until quiet).
+    async fn a_heard_ended(c: &mut TestClient, user: &str) -> bool {
+        heard(c).await.contains(&gone(user))
+    }
+
+    #[tokio::test]
+    async fn warcrafter_and_citizen_see_their_game_and_both_see_both() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["W", "C", "B"]).await;
+        let (mut both, both_id) = w.m.pop().unwrap();
+        let (mut cit, cit_id) = w.m.pop().unwrap();
+        let (mut war, war_id) = w.m.pop().unwrap();
+        let warcrafter = role_named(&mut w.o, "Warcrafter", perm::MEMBER_DEFAULT).await;
+        let citizen = role_named(&mut w.o, "Citizen", perm::MEMBER_DEFAULT).await;
+        give_roles(&mut w.o, &war_id, &[&warcrafter]).await;
+        give_roles(&mut w.o, &cit_id, &[&citizen]).await;
+        give_roles(&mut w.o, &both_id, &[&warcrafter, &citizen]).await;
+        let wow = category_named(&mut w.o, "World of Warcraft").await;
+        let sc = category_named(&mut w.o, "Star Citizen").await;
+        set_access(&mut w.o, of_category(&wow.id), only_roles(&[&warcrafter])).await;
+        set_access(&mut w.o, of_category(&sc.id), only_roles(&[&citizen])).await;
+        for c in [&mut war, &mut cit, &mut both] {
+            settle(c).await;
+        }
+        // Channels made afterwards follow their category.
+        let raid = channel_with(&mut w.o, &wow.id, ChannelKind::Text, "Raid", Access::Inherit).await;
+        let hangar = channel_with(&mut w.o, &sc.id, ChannelKind::Voice, "Hangar 2", Access::Inherit).await;
+        assert!(raid.restricted && hangar.restricted);
+        assert_eq!(tree(&heard(&mut war).await), ["+ch Raid"]);
+        assert_eq!(tree(&heard(&mut cit).await), ["+ch Hangar 2"]);
+        assert_eq!(tree(&heard(&mut both).await), ["+ch Raid", "+ch Hangar 2"]);
+        // A message in the raid reaches the warcrafters, a voice state in the hangar the citizens.
+        say(&mut war, &raid.id, 1, "Pull in 5").await;
+        joined(voice_join(&mut cit, &hangar.id).await);
+        assert_eq!(posted(until(&mut both, |m| matches!(m, ServerMsg::MsgPosted { .. })).await).text.as_deref(), Some("Pull in 5"));
+        assert_eq!(tree(&heard(&mut both).await), [format!("voice {cit_id} {}", hangar.id)]);
+        assert!(heard(&mut cit).await.iter().all(|m| !matches!(m, ServerMsg::MsgPosted { .. })));
+        assert!(heard(&mut war).await.is_empty());
+        assert_eq!(code(&answer(&mut cit, ClientMsg::MsgHistory { channel_id: raid.id.clone(), before: None, limit: 5 }).await), ERR_NOT_FOUND);
+        assert_eq!(code(&voice_join(&mut war, &hangar.id).await), ERR_NOT_FOUND);
+        // And what each of them gets at login.
+        let base = ["Brücke", "Einsatz", "Hangar", "Log"];
+        let want = |extra: &[&str]| {
+            let mut v: Vec<String> = base.iter().chain(extra).map(|s| s.to_string()).collect();
+            v.sort();
+            v
+        };
+        for (c, id, extra) in [
+            (&war, &war_id, &["World of Warcraft", "Raid"][..]),
+            (&cit, &cit_id, &["Star Citizen", "Hangar 2"][..]),
+            (&both, &both_id, &["World of Warcraft", "Raid", "Star Citizen", "Hangar 2"][..]),
+        ] {
+            let (_c, snap) = snapshot_of(&run, &c.sign.clone(), id).await;
+            assert_eq!(names(&snap), want(extra));
+            // Everyone sees everyone and every role, whatever they see of the channels.
+            assert_eq!((snap.members.len(), snap.roles.len()), (4, 6));
+            // No holes where hidden things stand.
+            let mut positions: Vec<u32> = snap.categories.iter().map(|k| k.position).collect();
+            positions.sort();
+            assert_eq!(positions, (0..snap.categories.len() as u32).collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    async fn who_manages_channels_sees_everything() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (mut c, c_id) = w.m.pop().unwrap();
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let cat = w.text.category_id.clone();
+        let stab = channel_with(&mut w.o, &cat, ChannelKind::Text, "Stabsraum", only_users(&[])).await;
+        assert!(heard(&mut a).await.is_empty() && heard(&mut b).await.is_empty());
+        // The lists are for managers only.
+        match answer(&mut w.o, ClientMsg::GetAccess { target: of_channel(&stab.id) }).await {
+            ServerMsg::Access { target, access, .. } => assert_eq!((target, access), (of_channel(&stab.id), only_users(&[]))),
+            other => panic!("{other:?}"),
+        }
+        // A role with the right, given: the channel appears. The right taken from the role: it goes.
+        let manager = role_named(&mut w.o, "Verwalter", perm::MEMBER_DEFAULT | perm::MANAGE_CHANNELS).await;
+        give_roles(&mut w.o, &b_id, &[&manager]).await;
+        assert_eq!(tree(&heard(&mut b).await), ["+ch Stabsraum"]);
+        assert!(matches!(answer(&mut b, ClientMsg::GetAccess { target: of_channel(&stab.id) }).await, ServerMsg::Access { .. }));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::UpdateRole { id: manager.clone(), name: "Verwalter".into(), perms: perm::MEMBER_DEFAULT, rank: 100 }).await));
+        assert_eq!(tree(&heard(&mut b).await), [format!("-ch {}", stab.id)]);
+        assert_eq!(code(&answer(&mut b, ClientMsg::GetAccess { target: of_channel(&stab.id) }).await), ERR_FORBIDDEN);
+        // An admin sees it too.
+        give_roles(&mut w.o, &c_id, &[ROLE_ADMIN]).await;
+        assert_eq!(tree(&heard(&mut c).await), ["+ch Stabsraum"]);
+        // The owner hands over: the new owner sees everything, the old one stays admin.
+        assert!(heard(&mut a).await.iter().all(crate::hub::for_everyone));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::TransferOwner { user_id: a_id.clone() }).await));
+        assert_eq!(tree(&heard(&mut a).await), ["+ch Stabsraum"]);
+        assert!(tree(&heard(&mut w.o).await).is_empty());
+        // Nobody else learned anything on the way.
+        assert_knows_nothing(&heard(&mut b).await, &[&stab.id, "Stabsraum"]);
+    }
+
+    #[tokio::test]
+    async fn claiming_the_server_shows_everything() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (mut a, _a_id) = w.m.pop().unwrap();
+        let stab = channel_with(&mut w.o, &w.text.category_id.clone(), ChannelKind::Text, "Stabsraum", only_users(&[])).await;
+        assert!(heard(&mut a).await.is_empty());
+        let code = run.new_owner_code().await.unwrap();
+        assert!(is_ok(&answer(&mut a, ClientMsg::ClaimOwner { code }).await));
+        let got = heard(&mut a).await;
+        assert!(got.contains(&ServerMsg::ChannelUpserted { channel: stab }), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn going_into_a_hidden_voice_channel_looks_like_leaving_voice() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let lage = channel_with(&mut w.o, &w.text.category_id.clone(), ChannelKind::Voice, "Lagezentrum", only_users(&[&a_id])).await;
+        settle(&mut a).await;
+        joined(voice_join(&mut a, &w.v1.id).await);
+        assert_eq!(tree(&heard(&mut b).await), [format!("voice {a_id} {}", w.v1.id)]);
+        settle(&mut w.o).await;
+        // From the visible channel into the hidden one.
+        joined(voice_join(&mut a, &lage.id).await);
+        assert_eq!(heard(&mut b).await, [gone(&a_id)]);
+        assert_eq!(tree(&heard(&mut w.o).await), [format!("voice {a_id} {}", lage.id)], "who sees both sees the switch");
+        // Everything in there stays in there.
+        assert!(is_ok(&answer(&mut a, ClientMsg::VoiceSetState { muted: true, deafened: false }).await));
+        assert!(heard(&mut b).await.is_empty());
+        // A newcomer's snapshot agrees: nobody is in voice.
+        let (mut n, _n_id) = member(&run, "N").await;
+        let sign = b.sign.clone();
+        drop(b);
+        let (mut b, snap) = snapshot_of(&run, &sign, &b_id).await;
+        assert!(snap.voice.is_empty());
+        settle(&mut n).await;
+        // Back into the visible channel: there it is again; and out.
+        joined(voice_join(&mut a, &w.v1.id).await);
+        for c in [&mut b, &mut n] {
+            let got = tree(&heard(c).await);
+            assert_eq!(got, [format!("voice {a_id} {}", w.v1.id)]);
+        }
+        joined(voice_join(&mut a, &lage.id).await);
+        assert!(is_ok(&answer(&mut a, ClientMsg::VoiceLeave).await));
+        for c in [&mut b, &mut n] {
+            assert_eq!(heard(c).await, [gone(&a_id)], "told once, when it went out of sight; not again when it left");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_channel_moved_into_a_hidden_category_is_hidden_with_it() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let stab = category_named(&mut w.o, "Stabsraum").await;
+        set_access(&mut w.o, of_category(&stab.id), only_users(&[&a_id])).await;
+        // Both saw the category appear; then A saw its lock, and B saw it go.
+        assert_eq!(tree(&heard(&mut a).await), ["+cat Stabsraum", "+cat Stabsraum"]);
+        assert_eq!(tree(&heard(&mut b).await), ["+cat Stabsraum".to_string(), format!("-cat {}", stab.id)]);
+        joined(voice_join(&mut b, &w.v2.id).await);
+        settle(&mut a).await;
+        settle(&mut b).await;
+        // The voice channel B stands in follows its new category.
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::MoveChannel { id: w.v2.id.clone(), category_id: stab.id.clone(), position: 0 }).await));
+        assert_eq!(tree(&heard(&mut b).await), ["ended no-access".to_string(), format!("voice {b_id} -"), format!("-ch {}", w.v2.id), "+ch Log".to_string()]);
+        let got = tree(&heard(&mut a).await);
+        assert!(got.contains(&format!("voice {b_id} -")) && got.contains(&"+ch Hangar".to_string()), "{got:?}");
+        // With an access of its own it stays visible there, and the category with it.
+        set_access(&mut w.o, of_channel(&w.v2.id), Access::Everyone).await;
+        assert_eq!(tree(&heard(&mut b).await), ["+cat Stabsraum", "+ch Hangar"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_member_is_told_of_later_changes_like_everyone() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let stab = channel_with(&mut w.o, &w.text.category_id.clone(), ChannelKind::Text, "Stabsraum", only_users(&[])).await;
+        // Registers after the channel was hidden: not in its snapshot.
+        let code = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        let (n_id, snap) = match n.register(&ch, &code, None, "Neu").await {
+            ServerMsg::Welcome { user_id, snapshot } => (user_id, snapshot),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(names(&snap), ["Brücke", "Einsatz", "Hangar", "Log"]);
+        // The very next change of the tree reaches it: an open channel is hidden ...
+        set_access(&mut w.o, of_channel(&w.text.id), only_users(&[])).await;
+        assert_eq!(tree(&heard(&mut n).await), [format!("-ch {}", w.text.id)]);
+        // ... and a hidden one is opened for it by name.
+        set_access(&mut w.o, of_channel(&stab.id), only_users(&[&n_id])).await;
+        assert_eq!(tree(&heard(&mut n).await), ["+ch Stabsraum"]);
+        // It leaves: its entry leaves the list.
+        assert!(is_ok(&answer(&mut n, ClientMsg::Leave).await));
+        match answer(&mut w.o, ClientMsg::GetAccess { target: of_channel(&stab.id) }).await {
+            ServerMsg::Access { access, .. } => assert_eq!(access, only_users(&[])),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn commanders_form_a_circle_only_where_they_see_each_other() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let lage = channel_with(&mut w.o, &w.text.category_id.clone(), ChannelKind::Voice, "Lagezentrum", only_users(&[&a_id])).await;
+        joined(voice_join(&mut a, &lage.id).await);
+        joined(voice_join(&mut b, &w.v1.id).await);
+        joined(voice_join(&mut w.o, &w.v2.id).await);
+        for c in [&mut a, &mut b, &mut w.o] {
+            settle(c).await;
+        }
+        // The owner (sees everything) and B (does not see A's channel) and A, all commanders of one category.
+        for id in [&a_id, &b_id, &w.oid] {
+            let r = answer(&mut w.o, ClientMsg::VoiceCommander { user_id: id.clone(), on: true }).await;
+            assert!(is_ok(&r), "{r:?}");
+        }
+        let circle = |msgs: &[ServerMsg]| {
+            let mut v: Vec<String> = Vec::new();
+            for m in msgs {
+                match m {
+                    ServerMsg::VoiceTarget { slot: 9, members, .. } => v.extend(members.iter().map(|m| m.user_id.clone())),
+                    ServerMsg::VoiceTargetPeer { slot: 9, member, on: true } => v.push(member.user_id.clone()),
+                    _ => {}
+                }
+            }
+            v.sort();
+            v.dedup();
+            v
+        };
+        let (a_heard, b_heard) = (heard(&mut a).await, heard(&mut b).await);
+        assert_eq!(circle(&a_heard), vec![w.oid.clone()], "A reaches the owner, not B");
+        assert_eq!(circle(&b_heard), vec![w.oid.clone()], "B reaches the owner, not A");
+        let text = serde_json::to_string(&b_heard).unwrap();
+        assert!(!text.contains(&lage.id) && !text.contains(&a_id), "B learned nothing of A or its channel: {text}");
+        // B is let in: the circle closes.
+        set_access(&mut w.o, of_channel(&lage.id), only_users(&[&a_id, &b_id])).await;
+        assert_eq!(circle(&heard(&mut b).await), vec![a_id.clone()]);
+        assert_eq!(circle(&heard(&mut a).await), vec![b_id.clone()]);
+    }
+
+    /// Every way a category, a channel or a voice state leaves the server
+    /// goes through `resync` and `tell_voice_state`. Whoever adds another
+    /// sender has to come past this test (and past the hub, which refuses
+    /// to broadcast them).
+    #[test]
+    fn the_tree_and_voice_states_leave_through_one_door() {
+        let source = include_str!("ws.rs");
+        let code = &source[..source.find("#[cfg(test)]\npub(crate) mod tests").expect("the test module")];
+        // Lines of code that build one of these messages (comments aside).
+        let senders = |needle: &str| -> Vec<&str> { code.lines().map(str::trim).filter(|l| !l.starts_with("//") && l.contains(needle)).collect() };
+        for kind in ["CategoryUpserted", "CategoryDeleted", "ChannelUpserted", "ChannelDeleted"] {
+            assert!(senders(&format!("ServerMsg::{kind}")).is_empty(), "{kind} is built outside view::shift: {:?}", senders(&format!("ServerMsg::{kind}")));
+        }
+        let fn_body = |name: &str| -> &str {
+            let start = code.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name}"));
+            let end = code[start..].find("\n}\n").expect("end of fn") + start;
+            &code[start..end]
+        };
+        let allowed: usize = ["resync", "tell_voice_state"].iter().map(|f| fn_body(f).matches("ServerMsg::VoiceState {").count()).sum();
+        assert_eq!(senders("ServerMsg::VoiceState {").len(), allowed, "a VoiceState is sent outside resync and tell_voice_state");
+        assert_eq!(allowed, 4);
+        // `view::shift` results are sent in `resync` only.
+        assert_eq!(code.matches("view::shift(").count(), 1);
+        assert!(fn_body("resync").contains("view::shift("));
+        // Text events go to `store::text_readers`, three times: posted, changed, previews.
+        assert_eq!(code.matches("store::text_readers(").count(), 3);
+        assert_eq!(senders("ServerMsg::MsgPosted {").len() + senders("ServerMsg::MsgChanged {").len(), 3);
+        // What is still broadcast is for everyone (the hub checks each one again).
+        for line in senders(".broadcast(") {
+            assert!(
+                ["broadcast(&ServerMsg::RoleUpserted", "broadcast(&ServerMsg::RoleDeleted", "broadcast(&ServerMsg::ServerPasswordChanged", "broadcast(e)"].iter().any(|ok| line.contains(ok)),
+                "unexpected broadcast: {line}"
+            );
+        }
     }
 }

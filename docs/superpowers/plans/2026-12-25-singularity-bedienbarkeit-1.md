@@ -1,0 +1,53 @@
+# Singularity: usability, the chosen items (B11) — implementation plan
+
+Source: `docs/superpowers/specs/2026-12-25-bedienbarkeit-review.md` (German; the findings are named J1-4, J2-3 … there, read the named section before building its task). Register entry B11 in `2026-12-25-anforderungen.md`: the user chose seven groups on 2026-12-25 and added the member column.
+
+## Global constraints
+
+- Branch `feat/singularity-fluestern`. **UI only** in this plan: no protocol, no schema, no server change. The member column of a channel needs protocol 13 and is planned there, not here.
+- Not chosen, so not built: the invite link with the server mode switched off (J1-1), the talk key in the Funk bar (J1-8), a "⋯" button on members ("Rechtsklick Kontextmenü ist da vollkommen ausreichend!").
+- Fixed wordings stay as they are: "Flüstern kann der Server nicht mithören. Er sieht, wer wem flüstert." and "Text und Dateien kann der Betreiber dieses Servers lesen." Funk as a whole is never called end-to-end encrypted.
+- What may be sent is still decided in the voice core; this plan changes what the UI says and shows, never what it permits.
+- Pure logic in `src/lib/*.ts` with vitest; UI strings German; commit per task. After each task look at the result once in a throwaway harness (canned data, `pnpm vite`, headless Chrome), as done for the chat plan, and say in the task's note what was and was not seen.
+
+## Task 1: nothing typed is lost (J2-3, J5-1)
+
+- [ ] Draft, mention picks, the reply target and picked files are kept **per channel** while the server view lives (a store above `TextView`, keyed by server and channel), so a channel change and a reconnect bring them back. Files held by the shell under a handle stay held; they are forgotten when the draft is sent or discarded, and when the server tab closes.
+- [ ] A message that failed stays in its channel's list across a channel change, with "Erneut senden" and "Verwerfen" as today.
+- [ ] While offline the field stays editable (sending stays off) instead of being disabled with its text greyed.
+- [ ] Pure part (`sgtext.ts`): the per-channel draft record and its reducer, tested.
+
+## Task 2: the server password is asked only when needed (J1-4)
+
+- [ ] The join dialog asks the server first (`Challenge.password_required` is already there) and shows the password field only then; with a wrong password the field stays and says so.
+
+## Task 3: unread is easier to see (J2-5)
+
+- [ ] A dot on the server tab when any channel of that server has unread messages (pure: `hasUnread` over the heads and the read marks, tested).
+- [ ] In the history a divider "Neu seit deinem letzten Besuch" above the first message newer than the read mark the channel was opened with; it goes when the channel is left.
+
+## Task 4: whispering explained (J3-1, J3-2, J3-3, J3-9)
+
+- [ ] One sentence in the whisper editor: the own channel does not hear a whisper.
+- [ ] One vocabulary (decide it from Q2 of the review and write it at the top of `src/lib/singularity.ts` as a comment table: "Flüsterliste", "Gruppenliste", "Raumliste", "Commander", "Führungskreis") and use it everywhere.
+- [ ] The hold buttons name who will hear ("Flüstert an: Kira, Mo, +3"); pure helper with tests, names only for display, targets stay ids and pinned fingerprints.
+
+## Task 5: stale and uneven texts (J4-1, Q2 and the list in `docs/projekt/Stand.md` section 8)
+
+- [ ] Remove or correct every UI sentence that describes a past state ("Text gibt es noch nicht", "bis die Rollen kommen", the owner-code hint). A grep list of the sentences goes into this task's note.
+
+## Task 6: small corrections (J4-7, J4-4, J3-11, J3-7, Q1)
+
+- [ ] "Forum" in "Kanal anlegen" is greyed with "kommt mit Teil 5" until the forum exists.
+- [ ] The status line shows the member's highest role (`topRole`), not "Mitglied" for everyone.
+- [ ] A mark STANDARD on a voice channel that is not in E2E mode, beside the existing E2E mark, with a tooltip that says what the server can do there.
+- [ ] "Liste löschen" in the whisper editor asks before it deletes.
+- [ ] Tooltips where the review found bare buttons (list in Q1).
+
+## Task 7: a moderator's mute is shown honestly (J5-8)
+
+- [ ] While `server_muted` is set for me, the talk control is locked and says "Von der Moderation stummgeschaltet" instead of showing SENDET; the same for the whisper buttons. Pure: the transmit state in `src/lib/transmit.ts` gets the case, tested.
+
+## Task 8: docs, checks, build
+
+- [ ] `CHANGELOG.md`, register, `docs/projekt/Stand.md`; `pnpm build`, `pnpm test`; src-tauri tests if a command changed; app build in `test-build/`.

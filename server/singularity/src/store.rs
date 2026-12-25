@@ -7,12 +7,14 @@ use std::fmt;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use singularity_protocol::{
-    clean_name, Category, Channel, ChannelKind, Invite, Member, Role, Snapshot, ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_INVALID,
-    ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND, KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, ROLE_MEMBER, ROLE_OWNER,
-    SIGN_PUB_LEN,
+    clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, valid_text_nonce,
+    clean_reason, may_shape_role, member_fingerprint, rank_of, Access, AccessTarget, AuditEntry, Ban, MAX_ACCESS_USERS, FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
+    ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
+    KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_AUDIT_ENTRIES, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, MAX_ROLES, ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN, ERR_BANNED,
 };
 
 use crate::codes::{hash_code, new_invite_code, password_matches};
+use crate::view::{Seer, Visibility};
 
 pub const INVITE_MAX_LIFETIME_SECS: u64 = 365 * 24 * 3600;
 /// Most members one member may block from whispering directly.
@@ -31,6 +33,10 @@ pub enum StoreError {
     Left,
     BadInvite,
     BadOwnerCode,
+    /// The actor exists but may not do this to that object (another
+    /// member's message).
+    Forbidden,
+    Banned,
     Db(rusqlite::Error),
 }
 
@@ -47,6 +53,8 @@ impl StoreError {
             StoreError::Left => ERR_LEFT,
             StoreError::BadInvite => ERR_BAD_INVITE,
             StoreError::BadOwnerCode => ERR_BAD_OWNER_CODE,
+            StoreError::Forbidden => ERR_FORBIDDEN,
+            StoreError::Banned => ERR_BANNED,
             StoreError::Db(_) => ERR_INVALID,
         }
     }
@@ -110,7 +118,7 @@ fn name_of(raw: &str) -> R<String> {
     clean_name(raw).ok_or(StoreError::Invalid)
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
@@ -144,58 +152,51 @@ pub fn set_server_name(c: &mut Connection, name: &str) -> R<String> {
 
 // ---------------------------------------------------------------- members
 
-const MEMBER_COLS: &str = "id, name, sign_pub, kem_pub";
+const MEMBER_COLS: &str = "id, name, sign_pub, kem_pub, server_muted";
 
-fn member_from(c: &Connection, id: String, name: String, sign: Vec<u8>, kem: Vec<u8>) -> R<Member> {
+/// (id, name, sign_pub, kem_pub, server_muted)
+type MemberRow = (String, String, Vec<u8>, Vec<u8>, bool);
+
+fn member_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+}
+
+fn member_from(c: &Connection, (id, name, sign, kem, server_muted): MemberRow) -> R<Member> {
     let mut s = c.prepare("SELECT role_id FROM user_roles WHERE user_id = ?1 ORDER BY role_id")?;
     let roles = s.query_map(params![id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-    Ok(Member { user_id: id, name, sign_pub: B64.encode(sign), kem_pub: B64.encode(kem), online: false, roles })
+    Ok(Member { user_id: id, name, sign_pub: B64.encode(sign), kem_pub: B64.encode(kem), online: false, roles, server_muted })
 }
 
 pub fn member(c: &Connection, user_id: &str) -> R<Member> {
-    let row = c
-        .query_row(&format!("SELECT {MEMBER_COLS} FROM users WHERE id = ?1"), params![user_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
-        .optional()?;
-    let (id, name, sign, kem) = row.ok_or(StoreError::NotFound)?;
-    member_from(c, id, name, sign, kem)
+    let row = c.query_row(&format!("SELECT {MEMBER_COLS} FROM users WHERE id = ?1"), params![user_id], member_row).optional()?;
+    member_from(c, row.ok_or(StoreError::NotFound)?)
 }
 
+/// What `me` gets at login: only the categories and channels it sees
+/// ([`Visibility::visible`]), and the heads of those channels only.
 pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Snapshot> {
     let meta = server_meta(c)?;
-    let categories = list_categories(c)?;
-    let channels = {
-        let mut s = c.prepare(
-            "SELECT id, COALESCE(category_id, ''), kind, name, position, e2e FROM channels ORDER BY category_id, position",
-        )?;
-        let rows = s.query_map([], channel_row)?.collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter().collect::<R<Vec<_>>>()?
-    };
+    let (categories, channels) = visibility(c)?.visible(me);
     let roles = {
-        let mut s = c.prepare("SELECT id, name, perms, builtin FROM roles ORDER BY id")?;
-        let rows = s
-            .query_map([], |r| {
-                Ok(Role { id: r.get(0)?, name: r.get(1)?, perms: r.get::<_, i64>(2)? as u64, builtin: r.get::<_, i64>(3)? != 0 })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
+        roles(c)?
     };
     let raw = {
         let mut s = c.prepare(&format!("SELECT {MEMBER_COLS} FROM users WHERE left_at IS NULL ORDER BY created_at, id"))?;
-        let rows = s
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<Result<Vec<(String, String, Vec<u8>, Vec<u8>)>, _>>()?;
+        let rows = s.query_map([], member_row)?.collect::<Result<Vec<MemberRow>, _>>()?;
         rows
     };
     let mut members = Vec::with_capacity(raw.len());
-    for (id, name, sign, kem) in raw {
-        let mut m = member_from(c, id, name, sign, kem)?;
+    for row in raw {
+        let mut m = member_from(c, row)?;
         m.online = online(&m.user_id);
         members.push(m);
     }
     let whisper_blocks = whisper_blocks_of(c, me)?;
-    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks })
+    // Heads only for someone who may read the channels, and only of those it sees.
+    let mut text_heads = if perms_of(c, me).is_ok_and(|p| p & perm::SEE_CHANNEL != 0) { text_heads(c)? } else { Vec::new() };
+    text_heads.retain(|h| channels.iter().any(|ch| ch.id == h.channel_id));
+    // `gif_key` is the caller's to fill in: it comes from the configuration.
+    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, gif_key: None, password_set: false })
 }
 
 /// (id, expires_at, max_uses, uses, revoked)
@@ -232,6 +233,9 @@ pub fn register_user(c: &mut Connection, invite_code: &str, name: &str, sign_pub
         return Err(StoreError::Invalid);
     }
     let tx = begin(c)?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM bans WHERE sign_pub = ?1)", params![sign_pub], |r| r.get::<_, bool>(0))? {
+        return Err(StoreError::Banned);
+    }
     let invite_id = usable_invite(&tx, invite_code, now)?;
     tx.execute("UPDATE invites SET uses = uses + 1 WHERE id = ?1", params![invite_id])?;
     let id = new_id();
@@ -296,6 +300,7 @@ pub fn leave(c: &mut Connection, user_id: &str, now: i64) -> R<()> {
     tx.execute("DELETE FROM user_roles WHERE user_id = ?1", params![user_id])?;
     // Leaving is a soft delete, so no cascade removes these.
     tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![user_id])?;
+    tx.execute("DELETE FROM access_users WHERE user_id = ?1", params![user_id])?;
     tx.commit()?;
     Ok(())
 }
@@ -307,6 +312,345 @@ pub fn perms_of(c: &Connection, user_id: &str) -> R<u64> {
     let mut s = c.prepare("SELECT r.perms FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?1")?;
     let perms = s.query_map(params![user_id], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
     Ok(perms.into_iter().fold(0u64, |acc, p| acc | p as u64))
+}
+
+// -------------------------------------------------------- server password
+
+const SERVER_PASSWORD_KEY: &str = "server_password";
+
+/// What was set from the app: `None` if nothing ever was (the start
+/// configuration decides), `Some(None)` if the password was removed
+/// there, `Some(Some(..))` the stored hash.
+pub fn stored_password(c: &Connection) -> R<Option<Option<crate::codes::Password>>> {
+    match meta_get(c, SERVER_PASSWORD_KEY)? {
+        None => Ok(None),
+        Some(s) if s.is_empty() => Ok(Some(None)),
+        Some(s) => crate::codes::Password::from_stored(&s).map(|p| Some(Some(p))).ok_or_else(|| bad_value("server_password is not a stored password")),
+    }
+}
+
+/// Sets (`MANAGE_SERVER`) or removes the server password; from then on
+/// the start configuration's value no longer counts.
+pub fn set_server_password(c: &mut Connection, actor_id: &str, password: Option<&crate::codes::Password>, at: i64) -> R<()> {
+    let tx = begin(c)?;
+    actor(&tx, actor_id, perm::MANAGE_SERVER)?;
+    let value = match password {
+        None => String::new(),
+        Some(p) => p.to_stored().ok_or(StoreError::Invalid)?,
+    };
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![SERVER_PASSWORD_KEY, value],
+    )?;
+    audit(&tx, actor_id, "server-password", if password.is_some() { "gesetzt" } else { "entfernt" }, "", at)?;
+    tx.commit()?;
+    Ok(())
+}
+
+// ------------------------------------------------------------- moderation
+
+fn roles(c: &Connection) -> R<Vec<Role>> {
+    let mut s = c.prepare("SELECT id, name, perms, builtin, rank FROM roles ORDER BY rank DESC, name, id")?;
+    let rows = s
+        .query_map([], |r| {
+            Ok(Role {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                perms: r.get::<_, i64>(2)? as u64,
+                builtin: r.get::<_, i64>(3)? != 0,
+                rank: r.get::<_, i64>(4)? as u32,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn role(c: &Connection, id: &str) -> R<Role> {
+    roles(c)?.into_iter().find(|r| r.id == id).ok_or(StoreError::NotFound)
+}
+
+fn role_ids_of(c: &Connection, user_id: &str) -> R<Vec<String>> {
+    let mut s = c.prepare("SELECT role_id FROM user_roles WHERE user_id = ?1")?;
+    let ids = s.query_map(params![user_id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// The highest rank of a live member's roles.
+pub fn rank_of_user(c: &Connection, user_id: &str) -> R<u32> {
+    require_live(c, user_id)?;
+    Ok(rank_of(&roles(c)?, &role_ids_of(c, user_id)?))
+}
+
+/// The actor's rank and perms, if it holds `needed`; `Forbidden` otherwise.
+fn actor(c: &Connection, user_id: &str, needed: u64) -> R<(u32, u64)> {
+    let have = perms_of(c, user_id)?;
+    if have & needed != needed {
+        return Err(StoreError::Forbidden);
+    }
+    Ok((rank_of_user(c, user_id)?, have))
+}
+
+/// `Forbidden` unless `actor_id` holds `needed` and stands above the live
+/// member `target_id`. Nobody acts on itself this way.
+fn above(c: &Connection, actor_id: &str, target_id: &str, needed: u64) -> R<u32> {
+    let (rank, _) = actor(c, actor_id, needed)?;
+    if actor_id == target_id || rank <= rank_of_user(c, target_id)? {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(rank)
+}
+
+fn user_name(c: &Connection, user_id: &str) -> R<String> {
+    Ok(c.query_row("SELECT name FROM users WHERE id = ?1", params![user_id], |r| r.get(0)).optional()?.unwrap_or_default())
+}
+
+/// One line for the moderation log; the names are those of this moment.
+fn audit(c: &Connection, actor_id: &str, action: &str, target: &str, detail: &str, at: i64) -> R<()> {
+    c.execute(
+        "INSERT INTO audit (at, actor_name, action, target, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![at, user_name(c, actor_id)?, action, target, detail],
+    )?;
+    Ok(())
+}
+
+/// The newest entries of the moderation log, newest first (`VIEW_AUDIT`).
+pub fn audit_log(c: &Connection, actor_id: &str) -> R<Vec<AuditEntry>> {
+    actor(c, actor_id, perm::VIEW_AUDIT)?;
+    let mut s = c.prepare("SELECT n, at, actor_name, action, target, detail FROM audit ORDER BY n DESC LIMIT ?1")?;
+    let rows = s
+        .query_map(params![MAX_AUDIT_ENTRIES as i64], |r| {
+            Ok(AuditEntry {
+                id: r.get::<_, i64>(0)? as u64,
+                at: r.get(1)?,
+                actor_name: r.get(2)?,
+                action: r.get(3)?,
+                target: r.get(4)?,
+                detail: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// A new role below the actor, with nothing the actor does not hold.
+pub fn create_role(c: &mut Connection, actor_id: &str, name: &str, perms: u64, rank: u32, at: i64) -> R<Role> {
+    let name = name_of(name)?;
+    let tx = begin(c)?;
+    let (my_rank, my_perms) = actor(&tx, actor_id, perm::MANAGE_ROLES)?;
+    if !may_shape_role(my_rank, my_perms, rank, perms) {
+        return Err(StoreError::Forbidden);
+    }
+    if roles(&tx)?.len() >= MAX_ROLES {
+        return Err(StoreError::Limit);
+    }
+    let id = new_id();
+    tx.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES (?1, ?2, ?3, 0, ?4)", params![id, name, perms as i64, rank as i64])?;
+    audit(&tx, actor_id, "role-create", &name, "", at)?;
+    let r = role(&tx, &id)?;
+    tx.commit()?;
+    Ok(r)
+}
+
+/// Changes a role that is below the actor into one that is below the
+/// actor. The owner role never changes; a built-in role keeps its rank.
+pub fn update_role(c: &mut Connection, actor_id: &str, id: &str, name: &str, perms: u64, rank: u32, at: i64) -> R<Role> {
+    let name = name_of(name)?;
+    let tx = begin(c)?;
+    let (my_rank, my_perms) = actor(&tx, actor_id, perm::MANAGE_ROLES)?;
+    let old = role(&tx, id)?;
+    if old.id == ROLE_OWNER || old.rank >= my_rank || !may_shape_role(my_rank, my_perms, rank, perms) {
+        return Err(StoreError::Forbidden);
+    }
+    // Rights the actor does not hold stay as they are: it can neither give nor take them.
+    if (old.perms ^ perms) & !my_perms != 0 {
+        return Err(StoreError::Forbidden);
+    }
+    if old.builtin && rank != old.rank {
+        return Err(StoreError::Invalid);
+    }
+    tx.execute("UPDATE roles SET name = ?2, perms = ?3, rank = ?4 WHERE id = ?1", params![id, name, perms as i64, rank as i64])?;
+    audit(&tx, actor_id, "role-update", &name, "", at)?;
+    let r = role(&tx, id)?;
+    tx.commit()?;
+    Ok(r)
+}
+
+/// Deletes a role below the actor; its holders lose it. Built-in roles stay.
+pub fn delete_role(c: &mut Connection, actor_id: &str, id: &str, at: i64) -> R<()> {
+    let tx = begin(c)?;
+    let (my_rank, _) = actor(&tx, actor_id, perm::MANAGE_ROLES)?;
+    let old = role(&tx, id)?;
+    if old.builtin {
+        return Err(StoreError::Invalid);
+    }
+    if old.rank >= my_rank {
+        return Err(StoreError::Forbidden);
+    }
+    tx.execute("DELETE FROM roles WHERE id = ?1", params![id])?;
+    audit(&tx, actor_id, "role-delete", &old.name, "", at)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Sets the roles `target_id` holds beside "member". The actor stands
+/// above the member and above every role it gives or takes; the owner role
+/// is neither given nor taken here.
+pub fn set_member_roles(c: &mut Connection, actor_id: &str, target_id: &str, wanted: &[String], at: i64) -> R<Member> {
+    let tx = begin(c)?;
+    let my_rank = above(&tx, actor_id, target_id, perm::MANAGE_ROLES)?;
+    let all = roles(&tx)?;
+    let have = role_ids_of(&tx, target_id)?;
+    let mut want: Vec<&String> = wanted.iter().filter(|r| r.as_str() != ROLE_MEMBER).collect();
+    want.sort();
+    want.dedup();
+    if want.len() > MAX_ROLES {
+        return Err(StoreError::Limit);
+    }
+    for id in &want {
+        if !all.iter().any(|r| &&r.id == id) {
+            return Err(StoreError::NotFound);
+        }
+    }
+    let rank = |id: &str| all.iter().find(|r| r.id == id).map_or(0, |r| r.rank);
+    let added: Vec<&String> = want.iter().copied().filter(|id| !have.contains(id)).collect();
+    let removed: Vec<&String> = have.iter().filter(|id| id.as_str() != ROLE_MEMBER && !want.contains(id)).collect();
+    if added.iter().chain(removed.iter()).any(|id| id.as_str() == ROLE_OWNER || rank(id) >= my_rank) {
+        return Err(StoreError::Forbidden);
+    }
+    for id in &removed {
+        tx.execute("DELETE FROM user_roles WHERE user_id = ?1 AND role_id = ?2", params![target_id, id])?;
+    }
+    for id in &added {
+        tx.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![target_id, id])?;
+    }
+    let name_of_role = |id: &String| all.iter().find(|r| &r.id == id).map_or(String::new(), |r| r.name.clone());
+    let detail = added.iter().map(|id| format!("+{}", name_of_role(id))).chain(removed.iter().map(|id| format!("-{}", name_of_role(id)))).collect::<Vec<_>>().join(" ");
+    if !detail.is_empty() {
+        audit(&tx, actor_id, "member-roles", &user_name(&tx, target_id)?, &detail, at)?;
+    }
+    let m = member(&tx, target_id)?;
+    tx.commit()?;
+    Ok(m)
+}
+
+/// Removes the member `target_id`, which stands below the actor: a kick
+/// (`ban` false, `KICK_MEMBERS`), or a ban of its key as well
+/// (`BAN_MEMBERS`). Like a departure otherwise: its messages stay.
+/// `addr`: the address a ban blocks as well (the caller made it with
+/// `ban_address`, so it is never loopback or a proxy); ignored for a kick.
+pub fn remove_member(c: &mut Connection, actor_id: &str, target_id: &str, ban: bool, addr: Option<&str>, reason: &str, at: i64) -> R<()> {
+    let reason = clean_reason(reason).ok_or(StoreError::Invalid)?;
+    let tx = begin(c)?;
+    above(&tx, actor_id, target_id, if ban { perm::BAN_MEMBERS } else { perm::KICK_MEMBERS })?;
+    let name = user_name(&tx, target_id)?;
+    if ban {
+        tx.execute(
+            "INSERT OR IGNORE INTO bans (id, sign_pub, kem_pub, name, by_name, at, reason, addr) \
+             SELECT ?1, sign_pub, kem_pub, name, ?2, ?3, ?4, ?6 FROM users WHERE id = ?5",
+            params![new_id(), user_name(&tx, actor_id)?, at, reason, target_id, addr],
+        )?;
+    }
+    let with_addr = ban && addr.is_some();
+    tx.execute("UPDATE users SET left_at = ?2 WHERE id = ?1", params![target_id, at])?;
+    tx.execute("DELETE FROM user_roles WHERE user_id = ?1", params![target_id])?;
+    tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![target_id])?;
+    // Who comes back with an invite is a new member: it is on no list.
+    tx.execute("DELETE FROM access_users WHERE user_id = ?1", params![target_id])?;
+    audit(&tx, actor_id, if with_addr { "ban-address" } else if ban { "ban" } else { "kick" }, &name, &reason, at)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Whether a ban blocks `addr` (an address as `ban_address` writes it).
+pub fn address_banned(c: &Connection, addr: &str) -> R<bool> {
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM bans WHERE addr = ?1)", params![addr], |r| r.get(0))?)
+}
+
+/// Mutes the member `target_id`, which stands below the actor, or lifts
+/// that (`MUTE_MEMBERS`). The log line is written only for a change.
+pub fn set_server_mute(c: &mut Connection, actor_id: &str, target_id: &str, on: bool, at: i64) -> R<Member> {
+    let tx = begin(c)?;
+    above(&tx, actor_id, target_id, perm::MUTE_MEMBERS)?;
+    let changed = tx.execute("UPDATE users SET server_muted = ?2 WHERE id = ?1 AND server_muted != ?2", params![target_id, on])?;
+    if changed > 0 {
+        audit(&tx, actor_id, if on { "voice-mute" } else { "voice-unmute" }, &user_name(&tx, target_id)?, "", at)?;
+    }
+    let m = member(&tx, target_id)?;
+    tx.commit()?;
+    Ok(m)
+}
+
+/// The members a moderator has muted, for the voice plane at start.
+pub fn server_muted(c: &Connection) -> R<Vec<String>> {
+    let mut s = c.prepare("SELECT id FROM users WHERE server_muted != 0 AND left_at IS NULL")?;
+    let ids = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Hands the owner role from `actor_id` to the live member `target_id`:
+/// the target becomes an owner, the actor an admin instead. Only an owner
+/// may, and not to itself or to someone who is an owner already. Returns
+/// (the old owner, the new owner).
+pub fn transfer_owner(c: &mut Connection, actor_id: &str, target_id: &str, at: i64) -> R<(Member, Member)> {
+    let tx = begin(c)?;
+    require_live(&tx, actor_id)?;
+    if !role_ids_of(&tx, actor_id)?.iter().any(|r| r == ROLE_OWNER) {
+        return Err(StoreError::Forbidden);
+    }
+    require_live(&tx, target_id)?;
+    if actor_id == target_id || role_ids_of(&tx, target_id)?.iter().any(|r| r == ROLE_OWNER) {
+        return Err(StoreError::Invalid);
+    }
+    tx.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![target_id, ROLE_OWNER])?;
+    tx.execute("DELETE FROM user_roles WHERE user_id = ?1 AND role_id = ?2", params![actor_id, ROLE_OWNER])?;
+    tx.execute("INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![actor_id, ROLE_ADMIN])?;
+    audit(&tx, actor_id, "owner-transfer", &user_name(&tx, target_id)?, "", at)?;
+    let pair = (member(&tx, actor_id)?, member(&tx, target_id)?);
+    tx.commit()?;
+    Ok(pair)
+}
+
+pub fn bans(c: &Connection, actor_id: &str) -> R<Vec<Ban>> {
+    actor(c, actor_id, perm::BAN_MEMBERS)?;
+    let mut s = c.prepare("SELECT id, sign_pub, kem_pub, name, by_name, at, reason, addr FROM bans ORDER BY at DESC, id")?;
+    let rows = s
+        .query_map([], |r| {
+            let (sign, kem): (Vec<u8>, Vec<u8>) = (r.get(1)?, r.get(2)?);
+            Ok(Ban { id: r.get(0)?, fingerprint: member_fingerprint(&sign, &kem), name: r.get(3)?, by_name: r.get(4)?, at: r.get(5)?, reason: r.get(6)?, address: r.get(7)? })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn unban(c: &mut Connection, actor_id: &str, id: &str, at: i64) -> R<()> {
+    let tx = begin(c)?;
+    actor(&tx, actor_id, perm::BAN_MEMBERS)?;
+    let name: Option<String> = tx.query_row("SELECT name FROM bans WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+    let name = name.ok_or(StoreError::NotFound)?;
+    tx.execute("DELETE FROM bans WHERE id = ?1", params![id])?;
+    audit(&tx, actor_id, "unban", &name, "", at)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Checks that `actor_id` may move `target_id` into the voice channel
+/// `channel_id` (`MOVE_MEMBERS`, a higher rank, the member may join there)
+/// and writes the log line. A channel the actor does not see is
+/// `NotFound`; one the moved member does not see is `Forbidden`, like one
+/// it may not join.
+pub fn voice_move(c: &mut Connection, actor_id: &str, target_id: &str, channel_id: &str, at: i64) -> R<()> {
+    let tx = begin(c)?;
+    above(&tx, actor_id, target_id, perm::MOVE_MEMBERS)?;
+    let ch = seen_channel(&tx, actor_id, channel_id)?;
+    if ch.kind != ChannelKind::Voice {
+        return Err(StoreError::Invalid);
+    }
+    if perms_of(&tx, target_id)? & perm::JOIN == 0 || !sees_channel(&tx, target_id, channel_id)? {
+        return Err(StoreError::Forbidden);
+    }
+    audit(&tx, actor_id, "voice-move", &user_name(&tx, target_id)?, &ch.name, at)?;
+    tx.commit()?;
+    Ok(())
 }
 
 // --------------------------------------------------------- whisper blocks
@@ -455,14 +799,10 @@ pub fn revoke_invite(c: &mut Connection, id: &str) -> R<()> {
 
 // ------------------------------------------------------------- structure
 
-fn list_categories(c: &Connection) -> R<Vec<Category>> {
-    let mut s = c.prepare("SELECT id, name, position FROM categories ORDER BY position, id")?;
-    let rows = s.query_map([], category_row)?.collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
+const CATEGORY_COLS: &str = "id, name, position, access";
 
 fn category_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Category> {
-    Ok(Category { id: r.get(0)?, name: r.get(1)?, position: r.get::<_, i64>(2)? as u32 })
+    Ok(Category { id: r.get(0)?, name: r.get(1)?, position: r.get::<_, i64>(2)? as u32, restricted: r.get::<_, String>(3)? == ACCESS_ONLY })
 }
 
 fn kind_str(k: ChannelKind) -> &'static str {
@@ -482,25 +822,240 @@ fn channel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<R<Channel>> {
         "forum" => ChannelKind::Forum,
         _ => return Ok(Err(bad_value("unknown channel kind"))),
     };
-    Ok(Ok(Channel { id: r.get(0)?, category_id: r.get(1)?, kind, name: r.get(3)?, position: r.get::<_, i64>(4)? as u32, e2e: r.get::<_, i64>(5)? != 0 }))
+    // The lock mark: the access in force (the channel's own, else its
+    // category's) is not "everyone". Nothing to inherit from is closed.
+    let (own, of_category): (String, Option<String>) = (r.get(6)?, r.get(7)?);
+    let restricted = match own.as_str() {
+        ACCESS_EVERYONE => false,
+        ACCESS_INHERIT => of_category.as_deref() != Some(ACCESS_EVERYONE),
+        _ => true,
+    };
+    Ok(Ok(Channel { id: r.get(0)?, category_id: r.get(1)?, kind, name: r.get(3)?, position: r.get::<_, i64>(4)? as u32, e2e: r.get::<_, i64>(5)? != 0, restricted }))
 }
 
-const CHANNEL_COLS: &str = "id, COALESCE(category_id, ''), kind, name, position, e2e";
+/// Columns 6 and 7 are the channel's own access and its category's.
+const CHANNEL_FROM: &str = "SELECT ch.id, COALESCE(ch.category_id, ''), ch.kind, ch.name, ch.position, ch.e2e, ch.access, k.access \
+     FROM channels ch LEFT JOIN categories k ON k.id = ch.category_id";
 
 fn get_category(c: &Connection, id: &str) -> R<Category> {
-    c.query_row("SELECT id, name, position FROM categories WHERE id = ?1", params![id], category_row)
+    c.query_row(&format!("SELECT {CATEGORY_COLS} FROM categories WHERE id = ?1"), params![id], category_row)
         .optional()?
         .ok_or(StoreError::NotFound)
 }
 
 fn get_channel(c: &Connection, id: &str) -> R<Channel> {
-    c.query_row(&format!("SELECT {CHANNEL_COLS} FROM channels WHERE id = ?1"), params![id], channel_row)
+    c.query_row(&format!("{CHANNEL_FROM} WHERE ch.id = ?1"), params![id], channel_row)
         .optional()?
         .ok_or(StoreError::NotFound)?
 }
 
+/// The channel, whoever asks. Nothing a member named may be answered from
+/// this: use [`seen_channel`] there.
 pub fn channel(c: &Connection, id: &str) -> R<Channel> {
     get_channel(c, id)
+}
+
+// ------------------------------------------------------------- visibility
+
+const ACCESS_EVERYONE: &str = "everyone";
+const ACCESS_INHERIT: &str = "inherit";
+const ACCESS_ONLY: &str = "only";
+const KIND_CATEGORY: &str = "category";
+const KIND_CHANNEL: &str = "channel";
+
+/// (target kind, target id) -> the ids listed for it, sorted.
+type AccessLists = std::collections::HashMap<(String, String), Vec<String>>;
+
+fn access_lists(c: &Connection, table: &str, column: &str) -> R<AccessLists> {
+    let mut s = c.prepare(&format!("SELECT target_kind, target_id, {column} FROM {table} ORDER BY {column}"))?;
+    let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let mut out = AccessLists::new();
+    for (kind, id, listed) in rows {
+        out.entry((kind, id)).or_default().push(listed);
+    }
+    Ok(out)
+}
+
+fn access_from(state: &str, kind: &str, id: &str, roles: &AccessLists, users: &AccessLists) -> R<Access> {
+    let key = (kind.to_string(), id.to_string());
+    match state {
+        ACCESS_EVERYONE => Ok(Access::Everyone),
+        ACCESS_INHERIT if kind == KIND_CHANNEL => Ok(Access::Inherit),
+        ACCESS_ONLY => Ok(Access::Only { roles: roles.get(&key).cloned().unwrap_or_default(), users: users.get(&key).cloned().unwrap_or_default() }),
+        _ => Err(bad_value("unknown access")),
+    }
+}
+
+/// `only`: just this member (enough to answer for it, and cheap);
+/// `None`: every live member.
+fn load_view(c: &Connection, only: Option<&str>) -> R<Visibility> {
+    let mut members: std::collections::HashMap<String, Seer> = std::collections::HashMap::new();
+    {
+        let mut s = c.prepare(
+            "SELECT u.id, ur.role_id, r.perms FROM users u LEFT JOIN user_roles ur ON ur.user_id = u.id LEFT JOIN roles r ON r.id = ur.role_id \
+             WHERE u.left_at IS NULL AND (?1 IS NULL OR u.id = ?1)",
+        )?;
+        let rows = s
+            .query_map(params![only], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, role, perms) in rows {
+            let seer = members.entry(id).or_default();
+            seer.roles.extend(role);
+            seer.manage |= perms.is_some_and(|p| p as u64 & perm::MANAGE_CHANNELS != 0);
+        }
+    }
+    let roles = access_lists(c, "access_roles", "role_id")?;
+    let users = access_lists(c, "access_users", "user_id")?;
+    let categories = {
+        let mut s = c.prepare(&format!("SELECT {CATEGORY_COLS} FROM categories"))?;
+        let rows = s.query_map([], |r| Ok((category_row(r)?, r.get::<_, String>(3)?)))?.collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (k, state) in rows {
+            let access = access_from(&state, KIND_CATEGORY, &k.id, &roles, &users)?;
+            out.push((k, access));
+        }
+        out
+    };
+    let channels = {
+        let mut s = c.prepare(CHANNEL_FROM)?;
+        let rows = s.query_map([], |r| Ok((channel_row(r)?, r.get::<_, String>(6)?)))?.collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (ch, state) in rows {
+            let ch = ch?;
+            let access = access_from(&state, KIND_CHANNEL, &ch.id, &roles, &users)?;
+            out.push((ch, access));
+        }
+        out
+    };
+    Ok(Visibility::new(members, categories, channels))
+}
+
+/// Who sees what, for every live member, read in one go. Every decision
+/// about visibility is taken on this ([`Visibility`]).
+pub fn visibility(c: &Connection) -> R<Visibility> {
+    load_view(c, None)
+}
+
+/// Whether the live member `user` sees `channel_id` right now. False for
+/// an unknown channel and for someone who is no live member.
+pub fn sees_channel(c: &Connection, user: &str, channel_id: &str) -> R<bool> {
+    Ok(load_view(c, Some(user))?.sees_channel(user, channel_id))
+}
+
+/// The channel if `user` sees it; `NotFound` otherwise, exactly as for a
+/// channel that does not exist. Every command a member aims at a channel
+/// starts here.
+pub fn seen_channel(c: &Connection, user: &str, channel_id: &str) -> R<Channel> {
+    let ch = get_channel(c, channel_id)?;
+    if !sees_channel(c, user, channel_id)? {
+        return Err(StoreError::NotFound);
+    }
+    Ok(ch)
+}
+
+fn target_parts(target: &AccessTarget) -> (&'static str, &str) {
+    match target {
+        AccessTarget::Category { id } => (KIND_CATEGORY, id),
+        AccessTarget::Channel { id } => (KIND_CHANNEL, id),
+    }
+}
+
+/// The name of the target, or `NotFound`.
+fn target_name(c: &Connection, target: &AccessTarget) -> R<String> {
+    Ok(match target {
+        AccessTarget::Category { id } => get_category(c, id)?.name,
+        AccessTarget::Channel { id } => get_channel(c, id)?.name,
+    })
+}
+
+/// Who sees `target`, as it is stored: the lists sorted. `NotFound` for an
+/// unknown target. Not for members: see [`get_access`].
+pub fn access_of(c: &Connection, target: &AccessTarget) -> R<Access> {
+    target_name(c, target)?;
+    let (kind, id) = target_parts(target);
+    let table = if kind == KIND_CATEGORY { "categories" } else { "channels" };
+    let state: String = c.query_row(&format!("SELECT access FROM {table} WHERE id = ?1"), params![id], |r| r.get(0))?;
+    let list = |table: &str, column: &str| -> R<AccessLists> {
+        let mut s = c.prepare(&format!("SELECT {column} FROM {table} WHERE target_kind = ?1 AND target_id = ?2 ORDER BY {column}"))?;
+        let ids = s.query_map(params![kind, id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(AccessLists::from([((kind.to_string(), id.to_string()), ids)]))
+    };
+    access_from(&state, kind, id, &list("access_roles", "role_id")?, &list("access_users", "user_id")?)
+}
+
+/// `access_of` for a member: the lists are told only to who manages
+/// channels (`Forbidden` otherwise, whether the target exists or not).
+pub fn get_access(c: &Connection, actor_id: &str, target: &AccessTarget) -> R<Access> {
+    actor(c, actor_id, perm::MANAGE_CHANNELS)?;
+    access_of(c, target)
+}
+
+/// Stores `access` for an existing target. `Invalid`: `Inherit` on a
+/// category. `Limit`: more than `MAX_ROLES` roles or `MAX_ACCESS_USERS`
+/// members. `NotFound`: a role that does not exist, or someone who is no
+/// live member. An id named twice counts once.
+fn write_access(tx: &Transaction<'_>, target: &AccessTarget, access: &Access) -> R<()> {
+    let (kind, id) = target_parts(target);
+    let none: &[String] = &[];
+    let (state, roles, users) = match access {
+        Access::Everyone => (ACCESS_EVERYONE, none, none),
+        Access::Inherit if kind == KIND_CHANNEL => (ACCESS_INHERIT, none, none),
+        Access::Inherit => return Err(StoreError::Invalid),
+        Access::Only { roles, users } => (ACCESS_ONLY, roles.as_slice(), users.as_slice()),
+    };
+    let unique = |ids: &[String]| -> Vec<String> {
+        let mut v = ids.to_vec();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let (roles, users) = (unique(roles), unique(users));
+    if roles.len() > MAX_ROLES || users.len() > MAX_ACCESS_USERS {
+        return Err(StoreError::Limit);
+    }
+    for r in &roles {
+        role(tx, r)?;
+    }
+    for u in &users {
+        match require_live(tx, u) {
+            Ok(()) => {}
+            Err(StoreError::Left) => return Err(StoreError::NotFound),
+            Err(e) => return Err(e),
+        }
+    }
+    let table = if kind == KIND_CATEGORY { "categories" } else { "channels" };
+    if tx.execute(&format!("UPDATE {table} SET access = ?2 WHERE id = ?1"), params![id, state])? == 0 {
+        return Err(StoreError::NotFound);
+    }
+    tx.execute("DELETE FROM access_roles WHERE target_kind = ?1 AND target_id = ?2", params![kind, id])?;
+    tx.execute("DELETE FROM access_users WHERE target_kind = ?1 AND target_id = ?2", params![kind, id])?;
+    for r in &roles {
+        tx.execute("INSERT INTO access_roles (target_kind, target_id, role_id) VALUES (?1, ?2, ?3)", params![kind, id, r])?;
+    }
+    for u in &users {
+        tx.execute("INSERT INTO access_users (target_kind, target_id, user_id) VALUES (?1, ?2, ?3)", params![kind, id, u])?;
+    }
+    Ok(())
+}
+
+/// Sets who sees a category or a channel (`MANAGE_CHANNELS`, checked in
+/// the transaction and before the target is looked at, so the answer to
+/// someone without the right says nothing about the target). The log line
+/// counts the listed roles and members and names none of them: the log is
+/// read by members that may not read the lists.
+pub fn set_access(c: &mut Connection, actor_id: &str, target: &AccessTarget, access: &Access, at: i64) -> R<()> {
+    let tx = begin(c)?;
+    actor(&tx, actor_id, perm::MANAGE_CHANNELS)?;
+    let name = target_name(&tx, target)?;
+    write_access(&tx, target, access)?;
+    let detail = match access_of(&tx, target)? {
+        Access::Everyone => "alle".to_string(),
+        Access::Inherit => "wie die Kategorie".to_string(),
+        Access::Only { roles, users } => format!("nur (Rollen: {}, Mitglieder: {})", roles.len(), users.len()),
+    };
+    audit(&tx, actor_id, "access", &name, &detail, at)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Switch a voice channel's end-to-end mode. Text and forum channels carry no voice.
@@ -558,7 +1113,7 @@ pub fn create_category(c: &mut Connection, name: &str) -> R<Category> {
     let id = new_id();
     tx.execute("INSERT INTO categories (id, name, position) VALUES (?1, ?2, ?3)", params![id, name, n])?;
     tx.commit()?;
-    Ok(Category { id, name, position: n as u32 })
+    Ok(Category { id, name, position: n as u32, restricted: false })
 }
 
 pub fn rename_category(c: &mut Connection, id: &str, name: &str) -> R<Category> {
@@ -599,7 +1154,15 @@ pub fn delete_category(c: &mut Connection, id: &str) -> R<Vec<Category>> {
     Ok(out)
 }
 
+/// A channel that is seen like its category.
 pub fn create_channel(c: &mut Connection, category_id: &str, kind: ChannelKind, name: &str) -> R<Channel> {
+    create_channel_with(c, category_id, kind, name, &Access::Inherit)
+}
+
+/// A new channel with its access, stored in one transaction: it never
+/// exists with another access than the one asked for. The lists are
+/// checked as in [`set_access`].
+pub fn create_channel_with(c: &mut Connection, category_id: &str, kind: ChannelKind, name: &str, access: &Access) -> R<Channel> {
     let name = name_of(name)?;
     let tx = begin(c)?;
     get_category(&tx, category_id)?;
@@ -613,8 +1176,10 @@ pub fn create_channel(c: &mut Connection, category_id: &str, kind: ChannelKind, 
         "INSERT INTO channels (id, category_id, kind, name, position) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![id, category_id, kind_str(kind), name, pos],
     )?;
+    write_access(&tx, &AccessTarget::Channel { id: id.clone() }, access)?;
+    let out = get_channel(&tx, &id)?;
     tx.commit()?;
-    Ok(Channel { id, category_id: category_id.to_string(), kind, name, position: pos as u32, e2e: false })
+    Ok(out)
 }
 
 pub fn rename_channel(c: &mut Connection, id: &str, name: &str) -> R<Channel> {
@@ -666,6 +1231,529 @@ pub fn delete_channel(c: &mut Connection, id: &str) -> R<Vec<Channel>> {
     Ok(out)
 }
 
+// --------------------------------------------------------------- messages
+
+/// A message with the message it answers joined in (same origin, same
+/// channel): columns 8.. are the answered one's id, seq, author and text.
+const MESSAGE_FROM: &str = "SELECT m.origin, m.id, m.channel_id, m.seq, m.author, m.at, m.edited_at, m.text, p.id, p.seq, p.author, p.text, m.gif \
+     FROM messages m LEFT JOIN messages p ON p.origin = m.origin AND p.id = m.reply_id AND p.channel_id = m.channel_id";
+
+fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+    let reply = match r.get::<_, Option<String>>(8)? {
+        None => None,
+        Some(id) => Some(ReplyInfo {
+            id,
+            seq: r.get::<_, i64>(9)? as u64,
+            author: r.get(10)?,
+            // A deleted message has no text, so nothing of it is quoted.
+            excerpt: r.get::<_, Option<String>>(11)?.map(|t| excerpt_of(&t)),
+        }),
+    };
+    Ok(Message {
+        origin: r.get(0)?,
+        id: r.get(1)?,
+        channel_id: r.get(2)?,
+        seq: r.get::<_, i64>(3)? as u64,
+        author: r.get(4)?,
+        at: r.get(5)?,
+        edited_at: r.get(6)?,
+        text: r.get(7)?,
+        reply,
+        // Filled in by `with_files`.
+        files: Vec::new(),
+        previews: Vec::new(),
+        // What does not read as a valid reference is not passed on.
+        gif: r.get::<_, Option<String>>(12)?.and_then(|j| serde_json::from_str::<GifRef>(&j).ok()).filter(gif_ok),
+    })
+}
+
+/// The files of a message, in the order they were attached.
+fn files_of(c: &Connection, origin: &str, id: &str) -> R<Vec<FileInfo>> {
+    let mut s = c.prepare("SELECT id, name, size, image FROM files WHERE message_origin = ?1 AND message_id = ?2 AND state = 'attached' ORDER BY position")?;
+    let rows = s
+        .query_map(params![origin, id], |r| Ok(FileInfo { id: r.get(0)?, name: r.get(1)?, size: r.get::<_, i64>(2)? as u64, image: r.get(3)? }))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn previews_of(c: &Connection, origin: &str, id: &str) -> R<Vec<LinkPreview>> {
+    let mut s = c.prepare("SELECT url, site, title, description, image_file FROM previews WHERE message_origin = ?1 AND message_id = ?2 ORDER BY position")?;
+    let rows = s
+        .query_map(params![origin, id], |r| Ok(LinkPreview { url: r.get(0)?, site: r.get(1)?, title: r.get(2)?, description: r.get(3)?, image: r.get(4)? }))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Adds what hangs on a message: its files and its link previews.
+fn with_files(c: &Connection, mut m: Message) -> R<Message> {
+    m.files = files_of(c, &m.origin, &m.id)?;
+    m.previews = previews_of(c, &m.origin, &m.id)?;
+    Ok(m)
+}
+
+/// Removes the link previews of a message and their pictures' rows (the
+/// bytes go with the next sweep).
+fn drop_previews(tx: &Transaction<'_>, origin: &str, id: &str) -> R<()> {
+    tx.execute("DELETE FROM previews WHERE message_origin = ?1 AND message_id = ?2", params![origin, id])?;
+    tx.execute("DELETE FROM files WHERE message_origin = ?1 AND message_id = ?2 AND state = 'preview'", params![origin, id])?;
+    Ok(())
+}
+
+/// The channel if messages can live in it: a text channel, or a voice
+/// channel (its chat). `Invalid` for a forum channel.
+fn text_channel(c: &Connection, channel_id: &str) -> R<Channel> {
+    let ch = get_channel(c, channel_id)?;
+    if ch.kind == ChannelKind::Forum {
+        return Err(StoreError::Invalid);
+    }
+    Ok(ch)
+}
+
+/// The rights `user` needs to write into (`write`) or read `channel`: a
+/// voice channel's chat belongs to who may enter it.
+pub fn text_rights(channel: &Channel, write: bool) -> u64 {
+    let enter = if channel.kind == ChannelKind::Voice { perm::JOIN } else { 0 };
+    perm::SEE_CHANNEL | enter | if write { perm::WRITE } else { 0 }
+}
+
+/// Checks that `user` is a live member that sees `channel_id` and holds
+/// the rights for it, and returns the channel. `NotFound` for a channel it
+/// does not see, as for one that does not exist; `Forbidden` without the
+/// rights.
+pub fn may_text(c: &Connection, user: &str, channel_id: &str, write: bool) -> R<Channel> {
+    let have = perms_of(c, user)?;
+    seen_channel(c, user, channel_id)?;
+    let ch = text_channel(c, channel_id)?;
+    let need = text_rights(&ch, write);
+    if have & need != need {
+        return Err(StoreError::Forbidden);
+    }
+    Ok(ch)
+}
+
+/// Stores a new message of `author` at the end of `channel_id`; `at` is
+/// unix milliseconds. True if it is new: the same `nonce` of the same
+/// author again returns the message stored the first time (also when that
+/// one was edited since), and `Invalid` if it names another channel.
+/// `reply_to`: the id of a message of the same channel that this one
+/// answers; `NotFound` if there is none or it was deleted.
+/// `files`: ids of files the author uploaded into this channel, stored
+/// completely and attached to nothing yet (`NotFound` otherwise; `Invalid`
+/// for more than `MAX_MESSAGE_FILES` or a file named twice). With files
+/// the text may be empty.
+#[allow(clippy::too_many_arguments)]
+pub fn post_message(
+    c: &mut Connection,
+    author: &str,
+    channel_id: &str,
+    nonce: &str,
+    text: &str,
+    reply_to: Option<&str>,
+    files: &[String],
+    at: i64,
+) -> R<(Message, bool)> {
+    post_message_with(c, author, channel_id, nonce, text, reply_to, files, None, at)
+}
+
+/// `post_message` with a GIF reference (`Invalid` unless `gif_ok`); with
+/// one the text may be empty, as with files.
+#[allow(clippy::too_many_arguments)]
+pub fn post_message_with(
+    c: &mut Connection,
+    author: &str,
+    channel_id: &str,
+    nonce: &str,
+    text: &str,
+    reply_to: Option<&str>,
+    files: &[String],
+    gif: Option<&GifRef>,
+    at: i64,
+) -> R<(Message, bool)> {
+    if gif.is_some_and(|g| !gif_ok(g)) {
+        return Err(StoreError::Invalid);
+    }
+    let bare = files.is_empty() && gif.is_none();
+    let text = if bare { clean_text(text) } else { clean_text_with_files(text) }.ok_or(StoreError::Invalid)?;
+    if files.len() > MAX_MESSAGE_FILES || files.iter().enumerate().any(|(i, f)| files[..i].contains(f)) {
+        return Err(StoreError::Invalid);
+    }
+    if !valid_text_nonce(nonce) {
+        return Err(StoreError::Invalid);
+    }
+    let tx = begin(c)?;
+    may_text(&tx, author, channel_id, true)?;
+    let before = tx.query_row(&format!("{MESSAGE_FROM} WHERE m.author = ?1 AND m.nonce = ?2"), params![author, nonce], message_row).optional()?;
+    if let Some(m) = before {
+        return if m.channel_id == channel_id { Ok((with_files(&tx, m)?, false)) } else { Err(StoreError::Invalid) };
+    }
+    if !files.is_empty() && perms_of(&tx, author)? & perm::ATTACH == 0 {
+        return Err(StoreError::Forbidden);
+    }
+    let origin = meta_get(&tx, "server_id")?.ok_or_else(|| bad_value("no server id"))?;
+    let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE channel_id = ?1", params![channel_id], |r| r.get(0))?;
+    let reply = match reply_to {
+        None => None,
+        Some(parent) => {
+            let p = get_message(&tx, channel_id, parent)?;
+            let Some(parent_text) = &p.text else { return Err(StoreError::NotFound) };
+            Some(ReplyInfo { id: p.id, seq: p.seq, author: p.author, excerpt: Some(excerpt_of(parent_text)) })
+        }
+    };
+    let id = new_id();
+    tx.execute(
+        "INSERT INTO messages (origin, id, channel_id, seq, author, at, text, nonce, reply_id, gif) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![origin, id, channel_id, seq, author, at, text, nonce, reply.as_ref().map(|r| r.id.as_str()), gif.map(|g| serde_json::to_string(g).unwrap_or_default())],
+    )?;
+    for (position, file) in files.iter().enumerate() {
+        let taken = tx.execute(
+            "UPDATE files SET state = 'attached', message_origin = ?1, message_id = ?2, position = ?3 \
+             WHERE id = ?4 AND state = 'ready' AND uploader = ?5 AND channel_id = ?6",
+            params![origin, id, position as i64, file, author, channel_id],
+        )?;
+        if taken != 1 {
+            // Dropping the transaction takes the message back with it.
+            return Err(StoreError::NotFound);
+        }
+    }
+    let attached = files_of(&tx, &origin, &id)?;
+    tx.commit()?;
+    Ok((
+        Message { origin, id, channel_id: channel_id.to_string(), seq: seq as u64, author: author.to_string(), at, edited_at: None, text: Some(text), reply, files: attached, previews: Vec::new(), gif: gif.cloned() },
+        true,
+    ))
+}
+
+fn get_message(c: &Connection, channel_id: &str, id: &str) -> R<Message> {
+    let m = c
+        .query_row(&format!("{MESSAGE_FROM} WHERE m.channel_id = ?1 AND m.id = ?2"), params![channel_id, id], message_row)
+        .optional()?
+        .ok_or(StoreError::NotFound)?;
+    with_files(c, m)
+}
+
+/// Replaces the text of `user`'s own message. `NotFound` for an unknown or
+/// deleted message, `Forbidden` for another member's.
+pub fn edit_message(c: &mut Connection, user: &str, channel_id: &str, id: &str, text: &str, at: i64) -> R<Message> {
+    let tx = begin(c)?;
+    may_text(&tx, user, channel_id, true)?;
+    let mut m = get_message(&tx, channel_id, id)?;
+    // A message that carries files or a GIF may lose all its text.
+    let text = if m.files.is_empty() && m.gif.is_none() { clean_text(text) } else { clean_text_with_files(text) }.ok_or(StoreError::Invalid)?;
+    if m.text.is_none() {
+        return Err(StoreError::NotFound);
+    }
+    if m.author != user {
+        return Err(StoreError::Forbidden);
+    }
+    tx.execute("UPDATE messages SET text = ?1, edited_at = ?2 WHERE origin = ?3 AND id = ?4", params![text, at, m.origin, m.id])?;
+    tx.execute(
+        "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, 'edit', ?3, ?4, ?5)",
+        params![m.origin, m.id, at, user, text],
+    )?;
+    // The links may have changed: the old previews go, new ones are fetched.
+    drop_previews(&tx, &m.origin, &m.id)?;
+    m.previews.clear();
+    tx.commit()?;
+    m.text = Some(text);
+    m.edited_at = Some(at);
+    Ok(m)
+}
+
+/// Deletes a message: `user`'s own, or anyone's with `MANAGE_MESSAGES`.
+/// The text is erased, here and in the stored edits; the entry stays so
+/// the sequence has no hole. `NotFound` if it is unknown or already deleted.
+pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str, at: i64) -> R<Message> {
+    let tx = begin(c)?;
+    let have = perms_of(&tx, user)?;
+    seen_channel(&tx, user, channel_id)?;
+    let ch = text_channel(&tx, channel_id)?;
+    let read = text_rights(&ch, false);
+    if have & read != read {
+        return Err(StoreError::Forbidden);
+    }
+    let mut m = get_message(&tx, channel_id, id)?;
+    if m.text.is_none() {
+        return Err(StoreError::NotFound);
+    }
+    if m.author != user {
+        // Someone else's message: the right, and a rank above the author's.
+        // An author that is no longer a member stands at rank 0.
+        if have & perm::MANAGE_MESSAGES == 0 {
+            return Err(StoreError::Forbidden);
+        }
+        let theirs = match rank_of_user(&tx, &m.author) {
+            Ok(r) => r,
+            Err(StoreError::Left | StoreError::NotFound) => 0,
+            Err(e) => return Err(e),
+        };
+        if rank_of_user(&tx, user)? <= theirs {
+            return Err(StoreError::Forbidden);
+        }
+    }
+    tx.execute("UPDATE messages SET text = NULL, gif = NULL, edited_at = ?1 WHERE origin = ?2 AND id = ?3", params![at, m.origin, m.id])?;
+    tx.execute("UPDATE message_events SET text = NULL WHERE origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
+    // Its files go with it: the rows here, the bytes with the next sweep.
+    tx.execute("DELETE FROM files WHERE message_origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
+    tx.execute("DELETE FROM previews WHERE message_origin = ?1 AND message_id = ?2", params![m.origin, m.id])?;
+    m.files.clear();
+    m.previews.clear();
+    m.gif = None;
+    tx.execute(
+        "INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES (?1, ?2, 'delete', ?3, ?4, NULL)",
+        params![m.origin, m.id, at, user],
+    )?;
+    if m.author != user {
+        let author: Option<String> = tx.query_row("SELECT name FROM users WHERE id = ?1", params![m.author], |r| r.get(0)).optional()?;
+        audit(&tx, user, "message-delete", &author.unwrap_or_default(), &ch.name, at)?;
+    }
+    tx.commit()?;
+    m.text = None;
+    m.edited_at = Some(at);
+    Ok(m)
+}
+
+/// The newest `limit` messages of `channel_id` below sequence `before`
+/// (`None`: the newest of all), ascending, cut so that the page stays below
+/// `MAX_PAGE_BYTES`; and whether older ones exist. `user` must be allowed
+/// to read the channel.
+pub fn history(c: &Connection, user: &str, channel_id: &str, before: Option<u64>, limit: usize) -> R<(Vec<Message>, bool)> {
+    may_text(c, user, channel_id, false)?;
+    let before = before.map_or(i64::MAX, |b| b.min(i64::MAX as u64) as i64);
+    let mut s = c.prepare(&format!("{MESSAGE_FROM} WHERE m.channel_id = ?1 AND m.seq < ?2 ORDER BY m.seq DESC LIMIT ?3"))?;
+    let newest_first = s.query_map(params![channel_id, before, limit as i64], message_row)?.collect::<Result<Vec<_>, _>>()?;
+    let newest_first = newest_first.into_iter().map(|m| with_files(c, m)).collect::<R<Vec<_>>>()?;
+    let mut page = cut_page(newest_first, MAX_PAGE_BYTES);
+    page.reverse();
+    let more = match page.first() {
+        Some(first) => first.seq > 1,
+        None => false,
+    };
+    Ok((page, more))
+}
+
+/// Keeps messages from the front while their serialized size stays within
+/// `max_bytes`; always at least one, so a page can never be empty for size.
+fn cut_page(messages: Vec<Message>, max_bytes: usize) -> Vec<Message> {
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    for m in messages {
+        // Field names and punctuation: a generous fixed share per message.
+        let json_len = |t: &String| serde_json::to_string(t).map_or(t.len() * 6, |s| s.len());
+        used += 300 + m.text.as_ref().map_or(0, json_len) + m.reply.as_ref().and_then(|r| r.excerpt.as_ref()).map_or(0, json_len);
+        used += m.files.iter().map(|f| 120 + json_len(&f.name)).sum::<usize>();
+        if used > max_bytes && !out.is_empty() {
+            break;
+        }
+        out.push(m);
+    }
+    out
+}
+
+// ------------------------------------------------------------------ files
+
+/// Unattached files one member may have announced at a time.
+pub const MAX_OPEN_UPLOADS: i64 = 20;
+
+/// Announces an upload of `user` into `channel_id` and returns the new
+/// file's id. Needs the right to write there and `ATTACH`. `Invalid` for a
+/// name that cleans to nothing or a size of 0; `Limit` for a file above
+/// `max_file`, when all files together would exceed `max_total`, or with
+/// too many unfinished uploads.
+#[allow(clippy::too_many_arguments)]
+pub fn file_begin(c: &mut Connection, user: &str, channel_id: &str, name: &str, size: u64, max_file: u64, max_total: u64, now: i64) -> R<String> {
+    let name = clean_file_name(name).ok_or(StoreError::Invalid)?;
+    if size == 0 {
+        return Err(StoreError::Invalid);
+    }
+    if size > max_file {
+        return Err(StoreError::Limit);
+    }
+    let tx = begin(c)?;
+    may_text(&tx, user, channel_id, true)?;
+    if perms_of(&tx, user)? & perm::ATTACH == 0 {
+        return Err(StoreError::Forbidden);
+    }
+    let open: i64 = tx.query_row("SELECT count(*) FROM files WHERE uploader = ?1 AND state IN ('pending', 'ready')", params![user], |r| r.get(0))?;
+    let stored: i64 = tx.query_row("SELECT COALESCE(SUM(size), 0) FROM files", [], |r| r.get(0))?;
+    if open >= MAX_OPEN_UPLOADS || (stored as u64).saturating_add(size) > max_total {
+        return Err(StoreError::Limit);
+    }
+    let id = new_id();
+    tx.execute(
+        "INSERT INTO files (id, channel_id, uploader, name, size, created_at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending')",
+        params![id, channel_id, user, name, size as i64, now],
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// The bytes of an announced file are on disk: it can be attached now.
+/// `NotFound` unless it is still waiting for them.
+pub fn file_stored(c: &mut Connection, id: &str, image: Option<&str>) -> R<()> {
+    let n = c.execute("UPDATE files SET state = 'ready', image = ?2 WHERE id = ?1 AND state = 'pending'", params![id, image])?;
+    if n == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::NotFound)
+    }
+}
+
+/// Checks that `user` may read `file_id` as a file of a message of
+/// `channel_id`.
+pub fn file_for_download(c: &Connection, user: &str, channel_id: &str, file_id: &str) -> R<()> {
+    may_text(c, user, channel_id, false)?;
+    let found: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM files WHERE id = ?1 AND channel_id = ?2 AND state IN ('attached', 'preview'))",
+        params![file_id, channel_id],
+        |r| r.get(0),
+    )?;
+    if found {
+        Ok(())
+    } else {
+        Err(StoreError::NotFound)
+    }
+}
+
+/// Removes the rows of files that were announced before `older_than`
+/// (unix seconds) and never attached, and returns the ids of every file
+/// that still has a row: what may stay on disk.
+pub fn sweep_files(c: &mut Connection, older_than: i64) -> R<std::collections::HashSet<String>> {
+    let tx = begin(c)?;
+    tx.execute("DELETE FROM files WHERE state IN ('pending', 'ready') AND created_at < ?1", params![older_than])?;
+    let keep = {
+        let mut s = tx.prepare("SELECT id FROM files")?;
+        let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<std::collections::HashSet<_>, _>>()?;
+        rows
+    };
+    tx.commit()?;
+    Ok(keep)
+}
+
+// --------------------------------------------------------------- previews
+
+/// One preview as the fetcher found it, ready to store: the picture's
+/// bytes are written to disk by the caller under `image_file`.
+pub struct NewPreview {
+    pub url: String,
+    pub site: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// (file id, size, type) of the picture.
+    pub image: Option<(String, u64, String)>,
+}
+
+/// Stores the previews of a message and returns it as it reads now.
+/// `NotFound` (nothing stored) if the message is gone, deleted, or its
+/// text no longer links to exactly `urls`: it was edited while the server
+/// was fetching, and a newer fetch is on its way.
+pub fn set_previews(c: &mut Connection, channel_id: &str, id: &str, urls: &[String], previews: Vec<NewPreview>, now: i64) -> R<Message> {
+    let tx = begin(c)?;
+    let m = get_message(&tx, channel_id, id)?;
+    match &m.text {
+        Some(text) if extract_links(text) == urls => {}
+        _ => return Err(StoreError::NotFound),
+    }
+    drop_previews(&tx, &m.origin, &m.id)?;
+    for (position, p) in previews.into_iter().enumerate() {
+        let image_file = match &p.image {
+            None => None,
+            Some((file_id, size, kind)) => {
+                tx.execute(
+                    "INSERT INTO files (id, channel_id, uploader, name, size, image, created_at, state, message_origin, message_id, position) \
+                     VALUES (?1, ?2, '', 'vorschau', ?3, ?4, ?5, 'preview', ?6, ?7, ?8)",
+                    params![file_id, channel_id, *size as i64, kind, now, m.origin, m.id, position as i64],
+                )?;
+                Some(file_id.clone())
+            }
+        };
+        tx.execute(
+            "INSERT INTO previews (message_origin, message_id, position, url, site, title, description, image_file) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![m.origin, m.id, position as i64, p.url, p.site, p.title, p.description, image_file],
+        )?;
+    }
+    let out = get_message(&tx, channel_id, id)?;
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Bytes of all stored files, for the storage limit.
+pub fn files_total(c: &Connection) -> R<u64> {
+    Ok(c.query_row("SELECT COALESCE(SUM(size), 0) FROM files", [], |r| r.get::<_, i64>(0))? as u64)
+}
+
+// ----------------------------------------------------------------- search
+
+/// Messages the newest of which are looked at per search; older ones are
+/// not searched (the answer says so with `more`).
+pub const SEARCH_SCAN: usize = 20_000;
+
+/// The messages `user` may read whose text contains `query` (letters
+/// compared without case), newest first, at most `limit`; in `channel` or
+/// in every channel. The flag says whether there may be more: further
+/// matches, or messages older than the newest `scan` that were not looked
+/// at. `Invalid` for a query `clean_query` refuses.
+pub fn search(c: &Connection, user: &str, query: &str, channel: Option<&str>, limit: usize, scan: usize) -> R<(Vec<Message>, bool)> {
+    let needle = clean_query(query).ok_or(StoreError::Invalid)?.to_lowercase();
+    let have = perms_of(c, user)?;
+    let readable: Vec<String> = match channel {
+        Some(id) => vec![may_text(c, user, id, false)?.id],
+        None => {
+            // Only what the member sees is searched at all.
+            let (_, seen) = load_view(c, Some(user))?.visible(user);
+            seen.into_iter().filter(|ch| ch.kind != ChannelKind::Forum && have & text_rights(ch, false) == text_rights(ch, false)).map(|ch| ch.id).collect()
+        }
+    };
+    let mut s = c.prepare(&format!("{MESSAGE_FROM} WHERE m.text IS NOT NULL ORDER BY m.at DESC, m.seq DESC LIMIT ?1"))?;
+    let mut rows = s.query(params![scan as i64])?;
+    let (mut found, mut looked, mut more) = (Vec::new(), 0usize, false);
+    while let Some(r) = rows.next()? {
+        looked += 1;
+        let m = message_row(r)?;
+        if !readable.contains(&m.channel_id) || !m.text.as_ref().is_some_and(|t| t.to_lowercase().contains(&needle)) {
+            continue;
+        }
+        if found.len() == limit {
+            more = true;
+            break;
+        }
+        found.push(m);
+    }
+    let found = found.into_iter().map(|m| with_files(c, m)).collect::<R<Vec<_>>>()?;
+    Ok((found, more || looked == scan))
+}
+
+/// The newest sequence number of every channel that has messages.
+pub fn text_heads(c: &Connection) -> R<Vec<TextHead>> {
+    let mut s = c.prepare("SELECT channel_id, MAX(seq) FROM messages GROUP BY channel_id ORDER BY channel_id")?;
+    let rows = s.query_map([], |r| Ok(TextHead { channel_id: r.get(0)?, last_seq: r.get::<_, i64>(1)? as u64 }))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Who gets the events of the messages of `channel_id`: the live members
+/// that see the channel and hold the rights to read it.
+pub fn text_readers(c: &Connection, channel_id: &str) -> R<Vec<String>> {
+    let channel = get_channel(c, channel_id)?;
+    let viewers = visibility(c)?.viewers_of_channel(channel_id);
+    Ok(members_with(c, text_rights(&channel, false))?.into_iter().filter(|u| viewers.contains(u)).collect())
+}
+
+/// The live members that hold all of `rights`. On its own it says nothing
+/// about who sees a channel: see [`text_readers`].
+pub fn members_with(c: &Connection, rights: u64) -> R<Vec<String>> {
+    let mut s = c.prepare(
+        "SELECT u.id, r.perms FROM users u JOIN user_roles ur ON ur.user_id = u.id JOIN roles r ON r.id = ur.role_id WHERE u.left_at IS NULL ORDER BY u.id",
+    )?;
+    let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?.collect::<Result<Vec<_>, _>>()?;
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for (id, perms) in rows {
+        match out.last_mut() {
+            Some((last, have)) if *last == id => *have |= perms,
+            _ => out.push((id, perms)),
+        }
+    }
+    Ok(out.into_iter().filter(|(_, have)| have & rights == rights).map(|(id, _)| id).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,6 +1785,23 @@ mod tests {
         let mut v: Vec<_> = cats.iter().map(|c| (c.name.clone(), c.position)).collect();
         v.sort_by_key(|x| x.1);
         v
+    }
+
+    #[test]
+    fn a_password_set_from_the_app_is_kept_as_a_hash() {
+        let (_d, mut c) = db();
+        let o = user(&mut c, "O");
+        assert!(stored_password(&c).unwrap().is_none(), "nothing set: the configuration decides");
+        let p = crate::codes::Password::hashed("Raid 2026!");
+        assert!(matches!(set_server_password(&mut c, &o.user_id, Some(&p), 1), Err(StoreError::Forbidden)));
+        c.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, 'owner')", params![o.user_id]).unwrap();
+        set_server_password(&mut c, &o.user_id, Some(&p), 1).unwrap();
+        let raw: String = c.query_row("SELECT value FROM meta WHERE key = 'server_password'", [], |r| r.get(0)).unwrap();
+        assert!(!raw.contains("Raid"));
+        assert!(stored_password(&c).unwrap().unwrap().unwrap().matches("Raid 2026!"));
+        set_server_password(&mut c, &o.user_id, None, 2).unwrap();
+        assert_eq!(stored_password(&c).unwrap(), Some(None), "removed is remembered, not forgotten");
+        assert!(matches!(set_server_password(&mut c, &o.user_id, Some(&crate::codes::Password::Plain("x".into())), 3), Err(StoreError::Invalid)));
     }
 
     #[test]
@@ -792,7 +1897,7 @@ mod tests {
         let (inv, code) = create_invite(&mut c, None, None, None, 0).unwrap();
         let m = register_user(&mut c, &code, "Ada", &sp(), &kp(), 5).unwrap();
         assert_eq!(m.roles, vec!["member"]);
-        assert_eq!(perms_of(&c, &m.user_id).unwrap(), 7);
+        assert_eq!(perms_of(&c, &m.user_id).unwrap(), perm::MEMBER_DEFAULT);
         let l = list_invites(&c).unwrap();
         assert_eq!(l.iter().find(|i| i.id == inv.id).unwrap().uses, 1);
     }
@@ -963,6 +2068,7 @@ mod tests {
     #[test]
     fn positions_stay_dense() {
         let (_d, mut c) = db();
+        let me = user(&mut c, "X").user_id;
         let a = create_category(&mut c, "A").unwrap();
         let b = create_category(&mut c, "B").unwrap();
         let cc = create_category(&mut c, "C").unwrap();
@@ -972,12 +2078,12 @@ mod tests {
         assert_eq!(positions(&ch), vec![("C".into(), 0), ("A".into(), 1), ("B".into(), 2)]);
         let ch = move_category(&mut c, &a.id, 99).unwrap();
         assert_eq!(positions(&ch).last().unwrap(), &("A".to_string(), 2));
-        let snap = snapshot(&c, "x", &|_| false).unwrap();
+        let snap = snapshot(&c, &me, &|_| false).unwrap();
         assert_eq!(positions(&snap.categories), vec![("C".into(), 0), ("B".into(), 1), ("A".into(), 2)]);
 
         let rest = delete_category(&mut c, &b.id).unwrap();
         assert_eq!(positions(&rest), vec![("A".into(), 1)]);
-        let snap = snapshot(&c, "x", &|_| false).unwrap();
+        let snap = snapshot(&c, &me, &|_| false).unwrap();
         assert_eq!(snap.categories.iter().map(|c| c.position).collect::<Vec<_>>(), vec![0, 1]);
 
         // channels across categories
@@ -990,7 +2096,7 @@ mod tests {
         assert_eq!((by("one").category_id.as_str(), by("one").position), (a.id.as_str(), 0));
         assert_eq!(by("two").position, 0);
         assert_eq!(by("three").position, 1);
-        let snap = snapshot(&c, "x", &|_| false).unwrap();
+        let snap = snapshot(&c, &me, &|_| false).unwrap();
         for cat in [&a.id, &cc.id] {
             let mut p: Vec<_> = snap.channels.iter().filter(|x| &x.category_id == cat).map(|x| x.position).collect();
             p.sort();
@@ -1042,7 +2148,7 @@ mod tests {
         assert_eq!(s.me, a.user_id);
         assert!(s.members.iter().find(|m| m.user_id == a.user_id).unwrap().online);
         assert!(!s.members.iter().find(|m| m.user_id == b.user_id).unwrap().online);
-        assert_eq!(s.roles.len(), 2);
+        assert_eq!(s.roles.len(), 4);
         assert_eq!(s.server_id, server_meta(&c).unwrap().server_id);
     }
 
@@ -1114,5 +2220,782 @@ mod tests {
         assert_eq!(seen, 77);
         assert_eq!(set_user_name(&mut c, &a.user_id, " Bob ").unwrap().name, "Bob");
         assert!(matches!(set_user_name(&mut c, "nope", "x"), Err(StoreError::NotFound)));
+    }
+
+    // --- messages ---
+
+    fn nonce(n: u32) -> String {
+        format!("{n:032x}")
+    }
+
+    /// A text channel "Log" and a voice channel "Funk" in one category.
+    fn text_world(c: &mut Connection) -> (Member, Member, Channel, Channel) {
+        let (a, b) = (user(c, "A"), user(c, "B"));
+        let cat = create_category(c, "K").unwrap();
+        let log = create_channel(c, &cat.id, ChannelKind::Text, "Log").unwrap();
+        let funk = create_channel(c, &cat.id, ChannelKind::Voice, "Funk").unwrap();
+        (a, b, log, funk)
+    }
+
+    fn set_member_perms(c: &Connection, perms: u64) {
+        c.execute("UPDATE roles SET perms = ?1 WHERE id = 'member'", params![perms as i64]).unwrap();
+    }
+
+    #[test]
+    fn messages_get_a_sequence_per_channel_without_gaps() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let origin = server_meta(&c).unwrap().server_id;
+        for n in 1..=5u32 {
+            let who = if n % 2 == 0 { &a } else { &b };
+            let (m, new) = post_message(&mut c, &who.user_id, &log.id, &nonce(n), &format!(" Nr {n} "), None, &[], 1000 + n as i64).unwrap();
+            assert!(new);
+            assert_eq!((m.seq, m.text.as_deref(), m.at, m.edited_at), (n as u64, Some(format!("Nr {n}").as_str()), 1000 + n as i64, None));
+            assert_eq!((m.origin.as_str(), m.channel_id.as_str(), m.author.as_str()), (origin.as_str(), log.id.as_str(), who.user_id.as_str()));
+        }
+        // The chat of a voice channel counts on its own.
+        let (m, _) = post_message(&mut c, &a.user_id, &funk.id, &nonce(100), "im Funk", None, &[], 1).unwrap();
+        assert_eq!(m.seq, 1);
+        assert_eq!(text_heads(&c).unwrap().iter().map(|h| h.last_seq).sum::<u64>(), 6);
+        let ids: std::collections::HashSet<String> = history(&c, &a.user_id, &log.id, None, 50).unwrap().0.into_iter().map(|m| m.id).collect();
+        assert_eq!(ids.len(), 5, "every message has its own id");
+    }
+
+    #[test]
+    fn a_repeated_nonce_returns_the_first_message() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let (first, new) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "eins", None, &[], 1).unwrap();
+        assert!(new);
+        let (again, new) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "anderer Text", None, &[], 2).unwrap();
+        assert!(!new);
+        assert_eq!(again, first);
+        assert_eq!(count(&c, "messages"), 1);
+        // Another author may use the same nonce; the same author not in another channel.
+        assert!(post_message(&mut c, &b.user_id, &log.id, &nonce(1), "zwei", None, &[], 3).unwrap().1);
+        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(1), "x", None, &[], 4), Err(StoreError::Invalid)));
+    }
+
+    #[test]
+    fn bad_messages_are_refused() {
+        let (_d, mut c) = db();
+        let (a, _b, log, _funk) = text_world(&mut c);
+        let cat = create_category(&mut c, "F").unwrap();
+        let forum = create_channel(&mut c, &cat.id, ChannelKind::Forum, "Forum").unwrap();
+        for text in ["", "   ", &"x".repeat(4001), "a\u{0}b"] {
+            assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), text, None, &[], 1), Err(StoreError::Invalid)), "{text:?}");
+        }
+        for bad in ["", "abc", &"G".repeat(32)] {
+            assert!(matches!(post_message(&mut c, &a.user_id, &log.id, bad, "x", None, &[], 1), Err(StoreError::Invalid)), "{bad:?}");
+        }
+        assert!(matches!(post_message(&mut c, &a.user_id, &forum.id, &nonce(1), "x", None, &[], 1), Err(StoreError::Invalid)));
+        assert!(matches!(post_message(&mut c, &a.user_id, "nope", &nonce(1), "x", None, &[], 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, "ghost", &log.id, &nonce(1), "x", None, &[], 1), Err(StoreError::NotFound)));
+        leave(&mut c, &a.user_id, 5).unwrap();
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], 1), Err(StoreError::Left)));
+        assert_eq!(count(&c, "messages"), 0);
+    }
+
+    #[test]
+    fn rights_decide_who_writes_and_reads() {
+        let (_d, mut c) = db();
+        let (a, _b, log, funk) = text_world(&mut c);
+        use singularity_protocol::perm::*;
+        // Without WRITE: reading yes, writing no.
+        set_member_perms(&c, SEE_CHANNEL | JOIN);
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], 1), Err(StoreError::Forbidden)));
+        assert!(history(&c, &a.user_id, &log.id, None, 50).is_ok());
+        // The chat of a voice channel belongs to who may enter it.
+        set_member_perms(&c, SEE_CHANNEL | WRITE);
+        assert!(post_message(&mut c, &a.user_id, &log.id, &nonce(2), "x", None, &[], 1).is_ok());
+        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(3), "x", None, &[], 1), Err(StoreError::Forbidden)));
+        assert!(matches!(history(&c, &a.user_id, &funk.id, None, 50), Err(StoreError::Forbidden)));
+        // Without SEE_CHANNEL nothing, and no heads in the snapshot.
+        set_member_perms(&c, WRITE | JOIN);
+        assert!(matches!(history(&c, &a.user_id, &log.id, None, 50), Err(StoreError::Forbidden)));
+        assert!(snapshot(&c, &a.user_id, &|_| false).unwrap().text_heads.is_empty());
+        set_member_perms(&c, MEMBER_DEFAULT);
+        assert_eq!(snapshot(&c, &a.user_id, &|_| false).unwrap().text_heads, vec![TextHead { channel_id: log.id.clone(), last_seq: 1 }]);
+        assert_eq!(members_with(&c, text_rights(&log, false)).unwrap().len(), 2);
+        set_member_perms(&c, 0);
+        assert!(members_with(&c, text_rights(&log, false)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_the_author_edits_and_a_deletion_erases_the_text() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "geheim eins", None, &[], 10).unwrap();
+        assert!(matches!(edit_message(&mut c, &b.user_id, &log.id, &m.id, "x", 11), Err(StoreError::Forbidden)));
+        assert!(matches!(edit_message(&mut c, &a.user_id, &log.id, "nope", "x", 11), Err(StoreError::NotFound)));
+        assert!(matches!(edit_message(&mut c, &a.user_id, &log.id, &m.id, "  ", 11), Err(StoreError::Invalid)));
+        let e = edit_message(&mut c, &a.user_id, &log.id, &m.id, " geheim zwei ", 12).unwrap();
+        assert_eq!((e.text.as_deref(), e.edited_at, e.seq, e.at), (Some("geheim zwei"), Some(12), 1, 10));
+        // Another member cannot delete it, the author can; then it is gone for good.
+        assert!(matches!(delete_message(&mut c, &b.user_id, &log.id, &m.id, 13), Err(StoreError::Forbidden)));
+        let d = delete_message(&mut c, &a.user_id, &log.id, &m.id, 14).unwrap();
+        assert_eq!((d.text, d.edited_at, d.seq), (None, Some(14), 1));
+        assert!(matches!(delete_message(&mut c, &a.user_id, &log.id, &m.id, 15), Err(StoreError::NotFound)));
+        assert!(matches!(edit_message(&mut c, &a.user_id, &log.id, &m.id, "wieder da", 16), Err(StoreError::NotFound)));
+        // No copy of either text is left anywhere in the database.
+        let leftovers: i64 = c
+            .query_row("SELECT (SELECT count(*) FROM messages WHERE text IS NOT NULL) + (SELECT count(*) FROM message_events WHERE text IS NOT NULL)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(leftovers, 0);
+        let kinds: Vec<String> = c.prepare("SELECT kind FROM message_events ORDER BY n").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(kinds, ["edit", "delete"]);
+        // The entry stays: the next message is number 2, and the page shows the hole.
+        assert_eq!(post_message(&mut c, &b.user_id, &log.id, &nonce(2), "weiter", None, &[], 20).unwrap().0.seq, 2);
+        let (page, more) = history(&c, &b.user_id, &log.id, None, 50).unwrap();
+        assert_eq!(page.iter().map(|m| (m.seq, m.text.is_some())).collect::<Vec<_>>(), vec![(1, false), (2, true)]);
+        assert!(!more);
+    }
+
+    #[test]
+    fn a_member_with_manage_messages_deletes_others() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        claim_owner_for_test(&mut c, &b.user_id);
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "weg damit", None, &[], 1).unwrap();
+        assert!(matches!(edit_message(&mut c, &b.user_id, &log.id, &m.id, "x", 2), Err(StoreError::Forbidden)), "editing stays the author's");
+        assert_eq!(delete_message(&mut c, &b.user_id, &log.id, &m.id, 3).unwrap().text, None);
+    }
+
+    #[test]
+    fn deleting_anothers_message_needs_a_higher_rank() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let (owner, admin, mod1, mod2) = (user(&mut c, "O"), user(&mut c, "Ad"), user(&mut c, "M1"), user(&mut c, "M2"));
+        claim_owner_for_test(&mut c, &owner.user_id);
+        give(&c, &admin.user_id, "admin");
+        give(&c, &mod1.user_id, "moderator");
+        give(&c, &mod2.user_id, "moderator");
+        let mut n = 0;
+        let mut post = |c: &mut Connection, who: &str| {
+            n += 1;
+            post_message(c, who, &log.id, &nonce(n), "x", None, &[], n as i64).unwrap().0
+        };
+        // A moderator: not the owner's, not an admin's, not its equal's.
+        for author in [&owner.user_id, &admin.user_id, &mod2.user_id] {
+            let m = post(&mut c, author);
+            assert!(matches!(delete_message(&mut c, &mod1.user_id, &log.id, &m.id, 50), Err(StoreError::Forbidden)));
+            assert!(history(&c, &a.user_id, &log.id, None, 50).unwrap().0.iter().any(|x| x.id == m.id && x.text.is_some()));
+        }
+        // A member's, and its own.
+        let m = post(&mut c, &a.user_id);
+        assert_eq!(delete_message(&mut c, &mod1.user_id, &log.id, &m.id, 51).unwrap().text, None);
+        let m = post(&mut c, &mod1.user_id);
+        assert_eq!(delete_message(&mut c, &mod1.user_id, &log.id, &m.id, 52).unwrap().text, None);
+        // An admin a moderator's, the owner an admin's.
+        let m = post(&mut c, &mod2.user_id);
+        assert_eq!(delete_message(&mut c, &admin.user_id, &log.id, &m.id, 53).unwrap().text, None);
+        let m = post(&mut c, &admin.user_id);
+        assert_eq!(delete_message(&mut c, &owner.user_id, &log.id, &m.id, 54).unwrap().text, None);
+        // Who left stands at rank 0, whatever it was before.
+        let m = post(&mut c, &b.user_id);
+        leave(&mut c, &b.user_id, 55).unwrap();
+        assert_eq!(delete_message(&mut c, &mod1.user_id, &log.id, &m.id, 56).unwrap().text, None);
+    }
+
+    fn claim_owner_for_test(c: &mut Connection, user_id: &str) {
+        c.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, 'owner')", params![user_id]).unwrap();
+    }
+
+    #[test]
+    fn history_pages_backwards_and_reports_more() {
+        let (_d, mut c) = db();
+        let (a, _b, log, _funk) = text_world(&mut c);
+        for n in 1..=120u32 {
+            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &format!("m{n}"), None, &[], n as i64).unwrap();
+        }
+        let seqs = |p: &[Message]| p.iter().map(|m| m.seq).collect::<Vec<_>>();
+        let (p1, more) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
+        assert_eq!((seqs(&p1), more), ((71..=120).collect::<Vec<u64>>(), true));
+        let (p2, more) = history(&c, &a.user_id, &log.id, Some(71), 50).unwrap();
+        assert_eq!((seqs(&p2), more), ((21..=70).collect::<Vec<u64>>(), true));
+        let (p3, more) = history(&c, &a.user_id, &log.id, Some(21), 50).unwrap();
+        assert_eq!((seqs(&p3), more), ((1..=20).collect::<Vec<u64>>(), false));
+        assert_eq!(history(&c, &a.user_id, &log.id, Some(1), 50).unwrap(), (vec![], false));
+        assert_eq!(seqs(&history(&c, &a.user_id, &log.id, Some(u64::MAX), 3).unwrap().0), vec![118, 119, 120]);
+        assert!(matches!(history(&c, &a.user_id, "nope", None, 50), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn a_page_of_long_messages_is_cut_by_size_and_never_empty() {
+        let (_d, mut c) = db();
+        let (a, _b, log, _funk) = text_world(&mut c);
+        // 4000 backslashes: two bytes each as JSON.
+        let long = "\\".repeat(4000);
+        for n in 1..=20u32 {
+            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &long, None, &[], n as i64).unwrap();
+        }
+        let (page, more) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
+        assert!(more);
+        assert!(!page.is_empty() && page.len() < 20, "{} messages", page.len());
+        assert_eq!(page.last().unwrap().seq, 20, "the newest are kept");
+        let size = serde_json::to_string(&page).unwrap().len();
+        assert!(size <= MAX_PAGE_BYTES + 1024, "{size} bytes");
+        // One message larger than the budget still comes alone.
+        assert_eq!(cut_page(page.clone(), 10).len(), 1);
+        assert!(cut_page(Vec::new(), 10).is_empty());
+    }
+
+    #[test]
+    fn a_reply_names_the_message_it_answers_and_follows_its_changes() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let (first, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "Wer übernimmt\n die Wache?", None, &[], 1).unwrap();
+        assert_eq!(first.reply, None);
+        let (answer, new) = post_message(&mut c, &b.user_id, &log.id, &nonce(2), "ich", Some(&first.id), &[], 2).unwrap();
+        assert!(new);
+        let want = ReplyInfo { id: first.id.clone(), seq: 1, author: a.user_id.clone(), excerpt: Some("Wer übernimmt die Wache?".into()) };
+        assert_eq!(answer.reply, Some(want.clone()));
+        // A reply to a reply is a reply like any other.
+        let (third, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(3), "danke", Some(&answer.id), &[], 3).unwrap();
+        assert_eq!(third.reply.as_ref().map(|r| (r.seq, r.excerpt.as_deref())), Some((2, Some("ich"))));
+        // The history carries the same, and a repeated nonce returns it too.
+        let (page, _) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
+        assert_eq!(page.iter().map(|m| m.reply.as_ref().map(|r| r.seq)).collect::<Vec<_>>(), vec![None, Some(1), Some(2)]);
+        assert_eq!(post_message(&mut c, &b.user_id, &log.id, &nonce(2), "ich", Some(&first.id), &[], 9).unwrap().0, answer);
+        // The answered message is edited: every later read quotes the new text.
+        edit_message(&mut c, &a.user_id, &log.id, &first.id, "Wer übernimmt den Nordturm?", 4).unwrap();
+        let (page, _) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
+        assert_eq!(page[1].reply.as_ref().unwrap().excerpt.as_deref(), Some("Wer übernimmt den Nordturm?"));
+        // It is deleted: the reply stays, and quotes nothing of it any more.
+        delete_message(&mut c, &a.user_id, &log.id, &first.id, 5).unwrap();
+        let (page, _) = history(&c, &a.user_id, &log.id, None, 50).unwrap();
+        assert_eq!(page[1].reply, Some(ReplyInfo { excerpt: None, ..want }));
+        assert_eq!(page[1].text.as_deref(), Some("ich"));
+        // What cannot be answered: a deleted message, an unknown one, one of another channel.
+        assert!(matches!(post_message(&mut c, &b.user_id, &log.id, &nonce(4), "x", Some(&first.id), &[], 6), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &b.user_id, &log.id, &nonce(5), "x", Some("nope"), &[], 6), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &b.user_id, &funk.id, &nonce(6), "x", Some(&answer.id), &[], 6), Err(StoreError::NotFound)));
+        // A long text is quoted as one short line.
+        let (long, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(7), &"wort ".repeat(100), None, &[], 7).unwrap();
+        let (r, _) = post_message(&mut c, &b.user_id, &log.id, &nonce(8), "ok", Some(&long.id), &[], 8).unwrap();
+        let ex = r.reply.unwrap().excerpt.unwrap();
+        assert!(ex.chars().count() == singularity_protocol::MAX_EXCERPT_CHARS && ex.ends_with('…'));
+    }
+
+    const MB: u64 = 1024 * 1024;
+
+    /// Announces a file and marks it stored, as an upload does.
+    fn ready_file(c: &mut Connection, user: &str, channel: &str, name: &str, size: u64, image: Option<&str>) -> String {
+        let id = file_begin(c, user, channel, name, size, 25 * MB, 100 * MB, 100).unwrap();
+        file_stored(c, &id, image).unwrap();
+        id
+    }
+
+    #[test]
+    fn files_are_announced_stored_attached_and_read() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let pic = ready_file(&mut c, &a.user_id, &log.id, "/tmp/../Bild.png", 2048, Some("image/png"));
+        let doc = ready_file(&mut c, &a.user_id, &log.id, "Bericht.pdf", 9000, None);
+        // A file alone is a message; the text may be empty then.
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "  ", None, &[pic.clone(), doc.clone()], 1).unwrap();
+        assert_eq!(m.text.as_deref(), Some(""));
+        assert_eq!(
+            m.files,
+            vec![
+                FileInfo { id: pic.clone(), name: "Bild.png".into(), size: 2048, image: Some("image/png".into()) },
+                FileInfo { id: doc.clone(), name: "Bericht.pdf".into(), size: 9000, image: None },
+            ]
+        );
+        // The history carries them, in the order they were named; a repeated nonce too.
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].files, m.files);
+        assert_eq!(post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], 9).unwrap().0, m);
+        // Whoever may read the channel may fetch them, as files of that channel only.
+        assert!(file_for_download(&c, &b.user_id, &log.id, &pic).is_ok());
+        assert!(matches!(file_for_download(&c, &b.user_id, &funk.id, &pic), Err(StoreError::NotFound)));
+        assert!(matches!(file_for_download(&c, &b.user_id, &log.id, "nope"), Err(StoreError::NotFound)));
+        set_member_perms(&c, 0);
+        assert!(matches!(file_for_download(&c, &b.user_id, &log.id, &pic), Err(StoreError::Forbidden)));
+        set_member_perms(&c, perm::MEMBER_DEFAULT);
+        // Without files the text may not be empty; with them it may be edited away.
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(2), " ", None, &[], 2), Err(StoreError::Invalid)));
+        assert_eq!(edit_message(&mut c, &a.user_id, &log.id, &m.id, "", 3).unwrap().text.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_file_is_attached_once_by_its_uploader_in_its_channel() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let f = ready_file(&mut c, &a.user_id, &log.id, "a.txt", 10, None);
+        let pending = file_begin(&mut c, &a.user_id, &log.id, "b.txt", 10, MB, 10 * MB, 100).unwrap();
+        // Another member's file, a file of another channel, one whose bytes never came, an unknown one.
+        assert!(matches!(post_message(&mut c, &b.user_id, &log.id, &nonce(1), "x", None, std::slice::from_ref(&f), 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &funk.id, &nonce(2), "x", None, std::slice::from_ref(&f), 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(3), "x", None, std::slice::from_ref(&pending), 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(4), "x", None, &["nope".into()], 1), Err(StoreError::NotFound)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(5), "x", None, &[f.clone(), f.clone()], 1), Err(StoreError::Invalid)));
+        assert_eq!(count(&c, "messages"), 0, "a refused attachment leaves no message behind");
+        // Once, and then it belongs to that message.
+        assert_eq!(post_message(&mut c, &a.user_id, &log.id, &nonce(6), "x", None, std::slice::from_ref(&f), 1).unwrap().0.files.len(), 1);
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(7), "y", None, std::slice::from_ref(&f), 2), Err(StoreError::NotFound)));
+        // More than ten files on one message are refused.
+        let many: Vec<String> = (0..11).map(|i| ready_file(&mut c, &a.user_id, &log.id, &format!("f{i}"), 1, None)).collect();
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(8), "x", None, &many, 3), Err(StoreError::Invalid)));
+        assert_eq!(post_message(&mut c, &a.user_id, &log.id, &nonce(9), "x", None, &many[..10], 3).unwrap().0.files.len(), 10);
+        // Without ATTACH: no announcement and no attachment.
+        set_member_perms(&c, perm::SEE_CHANNEL | perm::WRITE);
+        assert!(matches!(file_begin(&mut c, &a.user_id, &log.id, "c.txt", 1, MB, 10 * MB, 100), Err(StoreError::Forbidden)));
+        assert!(matches!(post_message(&mut c, &a.user_id, &log.id, &nonce(10), "x", None, &many[10..], 4), Err(StoreError::Forbidden)));
+    }
+
+    #[test]
+    fn upload_limits_are_enforced_when_the_file_is_announced() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let begin = |c: &mut Connection, who: &Member, name: &str, size: u64| file_begin(c, &who.user_id, &log.id, name, size, 10 * MB, 25 * MB, 100);
+        assert!(matches!(begin(&mut c, &a, "x", 0), Err(StoreError::Invalid)));
+        assert!(matches!(begin(&mut c, &a, "///", 5), Err(StoreError::Invalid)));
+        assert!(matches!(begin(&mut c, &a, "x", 10 * MB + 1), Err(StoreError::Limit)));
+        // 10 + 10 fit into 25, a third 10 does not, whoever asks; 5 still do.
+        begin(&mut c, &a, "eins", 10 * MB).unwrap();
+        begin(&mut c, &b, "zwei", 10 * MB).unwrap();
+        assert!(matches!(begin(&mut c, &b, "drei", 10 * MB), Err(StoreError::Limit)));
+        begin(&mut c, &b, "klein", 5 * MB).unwrap();
+        assert!(matches!(begin(&mut c, &a, "noch eins", 1), Err(StoreError::Limit)));
+        // A file is stored once; a second "stored" for it is refused.
+        let (_d2, mut c2) = db();
+        let (a2, _b2, log2, _f2) = text_world(&mut c2);
+        let id = file_begin(&mut c2, &a2.user_id, &log2.id, "x", 1, MB, MB, 100).unwrap();
+        file_stored(&mut c2, &id, None).unwrap();
+        assert!(matches!(file_stored(&mut c2, &id, None), Err(StoreError::NotFound)));
+        assert!(matches!(file_stored(&mut c2, "nope", None), Err(StoreError::NotFound)));
+        // At most MAX_OPEN_UPLOADS unfinished ones per member.
+        for i in 1..MAX_OPEN_UPLOADS {
+            file_begin(&mut c2, &a2.user_id, &log2.id, &format!("f{i}"), 1, MB, 100 * MB, 100).unwrap();
+        }
+        assert!(matches!(file_begin(&mut c2, &a2.user_id, &log2.id, "zu viel", 1, MB, 100 * MB, 100), Err(StoreError::Limit)));
+    }
+
+    #[test]
+    fn files_go_with_their_message_their_channel_and_when_nobody_attaches_them() {
+        let (_d, mut c) = db();
+        let (a, _b, log, funk) = text_world(&mut c);
+        let kept = ready_file(&mut c, &a.user_id, &log.id, "bleibt", 1, None);
+        let gone = ready_file(&mut c, &a.user_id, &log.id, "geht", 1, None);
+        let in_funk = ready_file(&mut c, &a.user_id, &funk.id, "im Funk", 1, None);
+        let never = ready_file(&mut c, &a.user_id, &log.id, "nie angehängt", 1, None);
+        post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, std::slice::from_ref(&kept), 1).unwrap();
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(2), "y", None, std::slice::from_ref(&gone), 2).unwrap();
+        post_message(&mut c, &a.user_id, &funk.id, &nonce(3), "z", None, std::slice::from_ref(&in_funk), 3).unwrap();
+        let ids = |c: &mut Connection, older_than: i64| {
+            let mut v: Vec<String> = sweep_files(c, older_than).unwrap().into_iter().collect();
+            v.sort();
+            v
+        };
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        // Nothing is old enough yet (they were announced at second 100).
+        assert_eq!(ids(&mut c, 100), sorted(vec![kept.clone(), gone.clone(), in_funk.clone(), never.clone()]));
+        // The message is deleted: its file's row is gone at once, and it is no longer served.
+        let d = delete_message(&mut c, &a.user_id, &log.id, &m.id, 4).unwrap();
+        assert!(d.files.is_empty());
+        assert!(matches!(file_for_download(&c, &a.user_id, &log.id, &gone), Err(StoreError::NotFound)));
+        assert_eq!(ids(&mut c, 100), sorted(vec![kept.clone(), in_funk.clone(), never.clone()]));
+        // The channel is deleted: its files' rows go with it.
+        delete_channel(&mut c, &funk.id).unwrap();
+        assert_eq!(ids(&mut c, 100), sorted(vec![kept.clone(), never.clone()]));
+        // Later: what was never attached goes; what a message carries stays for good.
+        assert_eq!(ids(&mut c, 101), vec![kept.clone()]);
+        assert_eq!(ids(&mut c, i64::MAX), vec![kept]);
+    }
+
+    #[test]
+    fn a_gif_message_carries_a_checked_reference_and_loses_it_when_deleted() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let gif = GifRef { provider: "klipy".into(), id: "42".into(), title: "Hallo".into(), url: "https://static.klipy.com/ii/ab/cd/x.webp".into(), width: 320, height: 240 };
+        // A GIF alone is a message.
+        let (m, _) = post_message_with(&mut c, &a.user_id, &log.id, &nonce(1), "", None, &[], Some(&gif), 1).unwrap();
+        assert_eq!((m.text.as_deref(), m.gif.as_ref()), (Some(""), Some(&gif)));
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].gif.as_ref(), Some(&gif));
+        assert_eq!(post_message_with(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], None, 9).unwrap().0, m, "a repeated nonce");
+        // A reference that does not point at the provider is refused.
+        for bad in ["https://evil.example/x.gif", "http://static.klipy.com/x.gif", "https://static.klipy.com/x.gif?u=1", "javascript:alert(1)"] {
+            let g = GifRef { url: bad.into(), ..gif.clone() };
+            assert!(matches!(post_message_with(&mut c, &a.user_id, &log.id, &nonce(2), "", None, &[], Some(&g), 2), Err(StoreError::Invalid)), "{bad}");
+        }
+        // One that is stored damaged (or by an older rule) is not passed on.
+        c.execute("UPDATE messages SET gif = ?1 WHERE id = ?2", params![r#"{"provider":"klipy","id":"1","title":"","url":"https://evil.example/x.gif","width":1,"height":1}"#, m.id]).unwrap();
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].gif, None);
+        c.execute("UPDATE messages SET gif = 'kein json' WHERE id = ?1", params![m.id]).unwrap();
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].gif, None);
+        // Deleted: the reference is gone from the database.
+        let (m2, _) = post_message_with(&mut c, &a.user_id, &log.id, &nonce(3), "mit Text", None, &[], Some(&gif), 3).unwrap();
+        assert_eq!(delete_message(&mut c, &a.user_id, &log.id, &m2.id, 4).unwrap().gif, None);
+        let left: i64 = c.query_row("SELECT count(*) FROM messages WHERE id = ?1 AND gif IS NOT NULL", params![m2.id], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn search_finds_text_the_member_may_read() {
+        let (_d, mut c) = db();
+        let (a, b, log, funk) = text_world(&mut c);
+        let say = |c: &mut Connection, ch: &str, n: u32, text: &str| post_message(c, &a.user_id, ch, &nonce(n), text, None, &[], n as i64).unwrap().0;
+        say(&mut c, &log.id, 1, "Die Wache am Nordturm ist ruhig");
+        say(&mut c, &funk.id, 2, "ÄRGER an der wache Süd");
+        let gone = say(&mut c, &log.id, 3, "Wache gelöscht");
+        say(&mut c, &log.id, 4, "nichts dergleichen");
+        delete_message(&mut c, &a.user_id, &log.id, &gone.id, 9).unwrap();
+        let texts = |r: R<(Vec<Message>, bool)>| r.unwrap().0.into_iter().map(|m| m.text.unwrap()).collect::<Vec<_>>();
+        // Case does not matter, also for umlauts; newest first; deleted text is not found.
+        assert_eq!(texts(search(&c, &b.user_id, "wache", None, 50, 1000)), ["ÄRGER an der wache Süd", "Die Wache am Nordturm ist ruhig"]);
+        assert_eq!(texts(search(&c, &b.user_id, " ärger ", None, 50, 1000)), ["ÄRGER an der wache Süd"]);
+        assert_eq!(texts(search(&c, &b.user_id, "wache", Some(&log.id), 50, 1000)), ["Die Wache am Nordturm ist ruhig"]);
+        assert!(texts(search(&c, &b.user_id, "gelöscht", None, 50, 1000)).is_empty());
+        // A wildcard character is a character.
+        assert!(texts(search(&c, &b.user_id, "%%", None, 50, 1000)).is_empty());
+        // Queries that are refused; a channel that does not exist.
+        assert!(matches!(search(&c, &b.user_id, "w", None, 50, 1000), Err(StoreError::Invalid)));
+        assert!(matches!(search(&c, &b.user_id, "wache", Some("nope"), 50, 1000), Err(StoreError::NotFound)));
+        // Rights: without JOIN the voice channel's chat is not searched, without sight nothing is.
+        set_member_perms(&c, perm::SEE_CHANNEL);
+        assert_eq!(texts(search(&c, &b.user_id, "wache", None, 50, 1000)), ["Die Wache am Nordturm ist ruhig"]);
+        assert!(matches!(search(&c, &b.user_id, "wache", Some(&funk.id), 50, 1000), Err(StoreError::Forbidden)));
+        set_member_perms(&c, 0);
+        assert!(texts(search(&c, &b.user_id, "wache", None, 50, 1000)).is_empty());
+    }
+
+    #[test]
+    fn search_says_when_there_is_more() {
+        let (_d, mut c) = db();
+        let (a, _b, log, _funk) = text_world(&mut c);
+        for n in 1..=30u32 {
+            post_message(&mut c, &a.user_id, &log.id, &nonce(n), &format!("treffer {n}"), None, &[], n as i64).unwrap();
+        }
+        let (found, more) = search(&c, &a.user_id, "treffer", None, 10, 1000).unwrap();
+        assert_eq!((found.len(), more), (10, true));
+        assert_eq!(found[0].text.as_deref(), Some("treffer 30"));
+        let (found, more) = search(&c, &a.user_id, "treffer", None, 50, 1000).unwrap();
+        assert_eq!((found.len(), more), (30, false));
+        // Only the newest messages are looked at; the answer says that older ones were not.
+        let (found, more) = search(&c, &a.user_id, "treffer 1", None, 50, 5).unwrap();
+        assert_eq!((found.len(), more), (0, true));
+    }
+
+    #[test]
+    fn previews_are_stored_with_the_message_and_go_with_its_links() {
+        let (_d, mut c) = db();
+        let (a, b, log, _funk) = text_world(&mut c);
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "siehe https://a.example/x und https://b.example", None, &[], 1).unwrap();
+        assert!(m.previews.is_empty());
+        let urls = vec!["https://a.example/x".to_string(), "https://b.example".to_string()];
+        let new = |url: &str, image: Option<&str>| NewPreview {
+            url: url.into(),
+            site: Some("Seite".into()),
+            title: Some("Titel".into()),
+            description: None,
+            image: image.map(|id| (id.to_string(), 900, "image/png".to_string())),
+        };
+        let stored = set_previews(&mut c, &log.id, &m.id, &urls, vec![new(&urls[0], Some("bild-1")), new(&urls[1], None)], 50).unwrap();
+        assert_eq!(stored.previews.len(), 2);
+        assert_eq!(stored.previews[0], LinkPreview { url: urls[0].clone(), site: Some("Seite".into()), title: Some("Titel".into()), description: None, image: Some("bild-1".into()) });
+        assert_eq!(stored.previews[1].image, None);
+        assert!(stored.files.is_empty(), "a preview's picture is no attachment");
+        // The history carries them; the picture is fetched like a file of the channel and counts for storage.
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].previews, stored.previews);
+        assert!(file_for_download(&c, &b.user_id, &log.id, "bild-1").is_ok());
+        assert_eq!(files_total(&c).unwrap(), 900);
+        // It is not swept as an unattached upload.
+        assert!(sweep_files(&mut c, i64::MAX).unwrap().contains("bild-1"));
+        // A fetch for an older text is refused and changes nothing.
+        assert!(matches!(set_previews(&mut c, &log.id, &m.id, &urls[..1], vec![new(&urls[0], Some("bild-2"))], 51), Err(StoreError::NotFound)));
+        assert!(matches!(set_previews(&mut c, &log.id, "nope", &urls, vec![], 51), Err(StoreError::NotFound)));
+        assert_eq!(history(&c, &b.user_id, &log.id, None, 50).unwrap().0[0].previews.len(), 2);
+        // The text is edited: its previews and their picture are gone at once.
+        let edited = edit_message(&mut c, &a.user_id, &log.id, &m.id, "jetzt nur https://b.example", 2).unwrap();
+        assert!(edited.previews.is_empty());
+        assert!(matches!(file_for_download(&c, &b.user_id, &log.id, "bild-1"), Err(StoreError::NotFound)));
+        assert!(!sweep_files(&mut c, 0).unwrap().contains("bild-1"));
+        // New previews for the new text; then the message is deleted and everything goes.
+        let again = set_previews(&mut c, &log.id, &m.id, &urls[1..], vec![new(&urls[1], Some("bild-3"))], 52).unwrap();
+        assert_eq!(again.previews.len(), 1);
+        let d = delete_message(&mut c, &a.user_id, &log.id, &m.id, 3).unwrap();
+        assert!(d.previews.is_empty());
+        assert_eq!((count(&c, "previews"), count(&c, "files")), (0, 0));
+        assert!(matches!(set_previews(&mut c, &log.id, &m.id, &urls[1..], vec![], 53), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn deleting_a_channel_deletes_its_messages() {
+        let (_d, mut c) = db();
+        let (a, _b, log, funk) = text_world(&mut c);
+        let (m, _) = post_message(&mut c, &a.user_id, &log.id, &nonce(1), "x", None, &[], 1).unwrap();
+        edit_message(&mut c, &a.user_id, &log.id, &m.id, "y", 2).unwrap();
+        post_message(&mut c, &a.user_id, &funk.id, &nonce(2), "z", None, &[], 3).unwrap();
+        delete_channel(&mut c, &log.id).unwrap();
+        assert_eq!((count(&c, "messages"), count(&c, "message_events")), (1, 0));
+        assert_eq!(text_heads(&c).unwrap(), vec![TextHead { channel_id: funk.id, last_seq: 1 }]);
+    }
+
+    // --- visibility ---
+
+    fn only(roles: &[&str], users: &[&str]) -> Access {
+        Access::Only { roles: roles.iter().map(|s| s.to_string()).collect(), users: users.iter().map(|s| s.to_string()).collect() }
+    }
+    fn ch(id: &str) -> AccessTarget {
+        AccessTarget::Channel { id: id.to_string() }
+    }
+    fn cat(id: &str) -> AccessTarget {
+        AccessTarget::Category { id: id.to_string() }
+    }
+    fn new_role(c: &Connection, id: &str, perms: u64) {
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES (?1, ?1, ?2, 0, 10)", params![id, perms as i64]).unwrap();
+    }
+    fn give(c: &Connection, user: &str, role: &str) {
+        c.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![user, role]).unwrap();
+    }
+
+    /// An owner, two members, the text channel "Log" and the voice channel "Funk".
+    fn access_world(c: &mut Connection) -> (String, String, String, Channel, Channel) {
+        let (a, b, log, funk) = text_world(c);
+        let o = user(c, "O").user_id;
+        claim_owner_for_test(c, &o);
+        (o, a.user_id, b.user_id, log, funk)
+    }
+
+    #[test]
+    fn access_is_stored_read_and_checked() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, _funk) = access_world(&mut c);
+        let k = log.category_id.clone();
+        new_role(&c, "r1", 0);
+        // What exists is open: a category for everyone, a channel like its category.
+        assert_eq!(access_of(&c, &cat(&k)).unwrap(), Access::Everyone);
+        assert_eq!(access_of(&c, &ch(&log.id)).unwrap(), Access::Inherit);
+        // Only who manages channels sets and reads it; the answer says nothing about the target.
+        assert!(matches!(set_access(&mut c, &a, &ch(&log.id), &Access::Everyone, 1), Err(StoreError::Forbidden)));
+        assert!(matches!(set_access(&mut c, &a, &ch("nope"), &Access::Everyone, 1), Err(StoreError::Forbidden)));
+        assert!(matches!(get_access(&c, &a, &ch(&log.id)), Err(StoreError::Forbidden)));
+        assert!(matches!(get_access(&c, &a, &ch("nope")), Err(StoreError::Forbidden)));
+        // Stored sorted, each id once.
+        set_access(&mut c, &o, &ch(&log.id), &only(&["r1", "member", "r1"], &[&b, &a, &b]), 5).unwrap();
+        let mut users = vec![a.clone(), b.clone()];
+        users.sort();
+        assert_eq!(get_access(&c, &o, &ch(&log.id)).unwrap(), Access::Only { roles: vec!["member".into(), "r1".into()], users });
+        assert!(channel(&c, &log.id).unwrap().restricted);
+        // Replaced whole, not merged.
+        set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&a]), 6).unwrap();
+        assert_eq!(access_of(&c, &ch(&log.id)).unwrap(), only(&[], &[&a]));
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (0, 1));
+        set_access(&mut c, &o, &cat(&k), &only(&["r1"], &[]), 7).unwrap();
+        assert_eq!(access_of(&c, &cat(&k)).unwrap(), only(&["r1"], &[]));
+        set_access(&mut c, &o, &ch(&log.id), &Access::Inherit, 8).unwrap();
+        assert_eq!((access_of(&c, &ch(&log.id)).unwrap(), count(&c, "access_users")), (Access::Inherit, 0));
+        assert!(channel(&c, &log.id).unwrap().restricted, "it follows its restricted category");
+        set_access(&mut c, &o, &ch(&log.id), &Access::Everyone, 9).unwrap();
+        assert!(!channel(&c, &log.id).unwrap().restricted, "its own access counts");
+        // Refusals change nothing.
+        assert!(matches!(set_access(&mut c, &o, &cat(&k), &Access::Inherit, 9), Err(StoreError::Invalid)));
+        assert!(matches!(set_access(&mut c, &o, &cat("nope"), &Access::Everyone, 9), Err(StoreError::NotFound)));
+        assert!(matches!(set_access(&mut c, &o, &ch("nope"), &Access::Everyone, 9), Err(StoreError::NotFound)));
+        assert!(matches!(set_access(&mut c, &o, &ch(&log.id), &only(&["nope"], &[]), 9), Err(StoreError::NotFound)));
+        assert!(matches!(set_access(&mut c, &o, &ch(&log.id), &only(&[], &["nobody"]), 9), Err(StoreError::NotFound)));
+        let many: Vec<String> = (0..=MAX_ACCESS_USERS).map(|i| format!("u{i}")).collect();
+        assert!(matches!(set_access(&mut c, &o, &ch(&log.id), &Access::Only { roles: vec![], users: many }, 9), Err(StoreError::Limit)));
+        let many: Vec<String> = (0..=MAX_ROLES).map(|i| format!("r{i}")).collect();
+        assert!(matches!(set_access(&mut c, &o, &ch(&log.id), &Access::Only { roles: many, users: vec![] }, 9), Err(StoreError::Limit)));
+        assert_eq!(access_of(&c, &ch(&log.id)).unwrap(), Access::Everyone);
+        assert_eq!(access_of(&c, &cat(&k)).unwrap(), only(&["r1"], &[]));
+        assert!(matches!(access_of(&c, &ch("nope")), Err(StoreError::NotFound)));
+        // The log counts and names nobody.
+        let lines: Vec<(String, String, String)> = audit_log(&c, &o).unwrap().into_iter().filter(|e| e.action == "access").map(|e| (e.action, e.target, e.detail)).collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[4], ("access".into(), "Log".into(), "nur (Rollen: 2, Mitglieder: 2)".into()));
+        assert_eq!(lines[2].1, "K");
+        assert_eq!((lines[1].2.as_str(), lines[0].2.as_str()), ("wie die Kategorie", "alle"));
+    }
+
+    #[test]
+    fn someone_who_left_cannot_be_listed_and_leaves_every_list() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        let x = user(&mut c, "X").user_id;
+        claim_owner_for_test(&mut c, &x);
+        set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&a, &b]), 1).unwrap();
+        set_access(&mut c, &o, &cat(&log.category_id), &only(&[], &[&a, &b]), 1).unwrap();
+        set_access(&mut c, &o, &ch(&funk.id), &only(&[], &[&b]), 1).unwrap();
+        leave(&mut c, &a, 2).unwrap();
+        assert_eq!(access_of(&c, &ch(&log.id)).unwrap(), only(&[], &[&b]));
+        assert_eq!(access_of(&c, &cat(&log.category_id)).unwrap(), only(&[], &[&b]));
+        remove_member(&mut c, &o, &b, false, None, "", 3).unwrap();
+        assert_eq!(count(&c, "access_users"), 0);
+        // The channel stays restricted: nobody is listed, only managers see it.
+        assert_eq!(access_of(&c, &ch(&funk.id)).unwrap(), only(&[], &[]));
+        assert!(matches!(set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&a]), 4), Err(StoreError::NotFound)));
+        // A deleted role leaves its lists too.
+        new_role(&c, "r1", 0);
+        set_access(&mut c, &o, &ch(&log.id), &only(&["r1"], &[]), 5).unwrap();
+        c.execute("UPDATE roles SET rank = 1 WHERE id = 'r1'", []).unwrap();
+        delete_role(&mut c, &o, "r1", 6).unwrap();
+        assert_eq!(access_of(&c, &ch(&log.id)).unwrap(), only(&[], &[]));
+        // And the lists go with the channel and the category.
+        set_access(&mut c, &o, &ch(&log.id), &only(&["member"], &[&x]), 7).unwrap();
+        delete_channel(&mut c, &log.id).unwrap();
+        delete_channel(&mut c, &funk.id).unwrap();
+        set_access(&mut c, &o, &cat(&log.category_id), &only(&["member"], &[&x]), 8).unwrap();
+        delete_category(&mut c, &log.category_id).unwrap();
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (0, 0));
+    }
+
+    #[test]
+    fn a_channel_is_created_with_its_access_or_not_at_all() {
+        let (_d, mut c) = db();
+        let (_o, a, _b, log, _funk) = access_world(&mut c);
+        let k = log.category_id.clone();
+        let made = create_channel_with(&mut c, &k, ChannelKind::Text, "Geheim", &only(&["member"], &[&a])).unwrap();
+        assert!(made.restricted);
+        assert_eq!(access_of(&c, &ch(&made.id)).unwrap(), only(&["member"], &[&a]));
+        assert!(!create_channel_with(&mut c, &k, ChannelKind::Text, "Offen", &Access::Everyone).unwrap().restricted);
+        assert!(!create_channel(&mut c, &k, ChannelKind::Text, "Wie K").unwrap().restricted);
+        let before = count(&c, "channels");
+        assert!(matches!(create_channel_with(&mut c, &k, ChannelKind::Text, "X", &only(&["nope"], &[])), Err(StoreError::NotFound)));
+        assert!(matches!(create_channel_with(&mut c, &k, ChannelKind::Text, "X", &only(&[], &["nobody"])), Err(StoreError::NotFound)));
+        assert_eq!(count(&c, "channels"), before, "a refused access leaves no channel behind");
+    }
+
+    #[test]
+    fn the_snapshot_holds_only_what_the_member_sees() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        let k2 = create_category(&mut c, "Privat").unwrap();
+        let secret = create_channel(&mut c, &k2.id, ChannelKind::Text, "Geheim").unwrap();
+        post_message(&mut c, &o, &secret.id, &nonce(1), "x", None, &[], 1).unwrap();
+        post_message(&mut c, &o, &log.id, &nonce(2), "x", None, &[], 1).unwrap();
+        set_access(&mut c, &o, &cat(&k2.id), &only(&[], &[&a]), 1).unwrap();
+        set_access(&mut c, &o, &ch(&funk.id), &only(&[], &[&b]), 1).unwrap();
+        let ids = |s: &Snapshot| {
+            let mut v: Vec<String> = s.categories.iter().map(|k| k.name.clone()).chain(s.channels.iter().map(|c| c.name.clone())).collect();
+            v.sort();
+            v
+        };
+        let heads = |s: &Snapshot| s.text_heads.iter().map(|h| h.channel_id.clone()).collect::<Vec<_>>();
+        let sa = snapshot(&c, &a, &|_| false).unwrap();
+        assert_eq!(ids(&sa), ["Geheim", "K", "Log", "Privat"]);
+        assert!(sa.channels.iter().find(|c| c.name == "Geheim").unwrap().restricted);
+        assert!(sa.categories.iter().find(|c| c.name == "Privat").unwrap().restricted);
+        assert!(!sa.channels.iter().find(|c| c.name == "Log").unwrap().restricted);
+        let mut want = vec![log.id.clone(), secret.id.clone()];
+        want.sort();
+        assert_eq!(heads(&sa), want);
+        let sb = snapshot(&c, &b, &|_| false).unwrap();
+        assert_eq!(ids(&sb), ["Funk", "K", "Log"]);
+        assert_eq!(heads(&sb), vec![log.id.clone()], "no head of a channel it does not see");
+        assert!(sb.channels.iter().find(|c| c.name == "Funk").unwrap().restricted);
+        // Who manages channels sees everything; the members are the same for all.
+        let so = snapshot(&c, &o, &|_| false).unwrap();
+        assert_eq!(ids(&so), ["Funk", "Geheim", "K", "Log", "Privat"]);
+        assert_eq!((sa.members.len(), sb.members.len(), so.members.len()), (3, 3, 3));
+        assert_eq!(sa.roles, so.roles);
+        // A category is shown for the one channel in it that is seen.
+        set_access(&mut c, &o, &ch(&secret.id), &Access::Everyone, 2).unwrap();
+        assert_eq!(ids(&snapshot(&c, &b, &|_| false).unwrap()), ["Funk", "Geheim", "K", "Log", "Privat"]);
+        // Someone who is no member sees nothing.
+        let none = snapshot(&c, "nobody", &|_| false).unwrap();
+        assert!(none.categories.is_empty() && none.channels.is_empty() && none.text_heads.is_empty());
+    }
+
+    #[test]
+    fn the_whole_view_and_the_view_of_one_member_agree() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        new_role(&c, "r1", 0);
+        new_role(&c, "mgr", perm::MANAGE_CHANNELS);
+        let m = user(&mut c, "M").user_id;
+        give(&c, &m, "mgr");
+        give(&c, &a, "r1");
+        let k2 = create_category(&mut c, "P").unwrap();
+        let x = create_channel_with(&mut c, &k2.id, ChannelKind::Text, "x", &Access::Inherit).unwrap();
+        let y = create_channel_with(&mut c, &k2.id, ChannelKind::Voice, "y", &Access::Everyone).unwrap();
+        set_access(&mut c, &o, &cat(&k2.id), &only(&["r1"], &[]), 1).unwrap();
+        set_access(&mut c, &o, &ch(&funk.id), &only(&[], &[&b]), 1).unwrap();
+        let gone = user(&mut c, "G").user_id;
+        leave(&mut c, &gone, 2).unwrap();
+        let all = visibility(&c).unwrap();
+        for u in [&o, &a, &b, &m, &gone, &"nobody".to_string()] {
+            for id in [&log.id, &funk.id, &x.id, &y.id, &"nope".to_string()] {
+                assert_eq!(sees_channel(&c, u, id).unwrap(), all.sees_channel(u, id), "{u} {id}");
+                assert_eq!(seen_channel(&c, u, id).is_ok(), all.sees_channel(u, id));
+            }
+        }
+        assert!(all.sees_channel(&a, &x.id) && !all.sees_channel(&b, &x.id) && all.sees_channel(&b, &y.id));
+        assert!(all.sees_channel(&m, &funk.id), "a manager sees everything");
+        assert!(!all.knows(&gone) && !all.sees_channel(&gone, &log.id), "who left sees nothing");
+        assert!(matches!(seen_channel(&c, &a, &funk.id), Err(StoreError::NotFound)));
+        assert!(matches!(seen_channel(&c, &a, "nope"), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn text_of_a_channel_one_does_not_see_is_not_found() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        const MB: u64 = 1024 * 1024;
+        let pic = ready_file(&mut c, &a, &log.id, "Bild.png", 2048, Some("image/png"));
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "geheime Wache", None, std::slice::from_ref(&pic), 1).unwrap();
+        post_message(&mut c, &a, &funk.id, &nonce(2), "offene Wache", None, &[], 2).unwrap();
+        assert_eq!(text_readers(&c, &log.id).unwrap().len(), 3);
+        // From now on only B (and the owner, who manages channels) sees "Log".
+        set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&b]), 3).unwrap();
+        let mut readers = vec![b.clone(), o.clone()];
+        readers.sort();
+        assert_eq!(text_readers(&c, &log.id).unwrap(), readers);
+        // Every way in answers as for a channel that does not exist ...
+        let unknown = "00000000-0000-4000-8000-000000000000";
+        for id in [log.id.as_str(), unknown] {
+            assert!(matches!(may_text(&c, &a, id, false), Err(StoreError::NotFound)));
+            assert!(matches!(history(&c, &a, id, None, 50), Err(StoreError::NotFound)));
+            assert!(matches!(post_message(&mut c, &a, id, &nonce(9), "x", None, &[], 4), Err(StoreError::NotFound)));
+            assert!(matches!(edit_message(&mut c, &a, id, &m.id, "y", 4), Err(StoreError::NotFound)));
+            assert!(matches!(delete_message(&mut c, &a, id, &m.id, 4), Err(StoreError::NotFound)));
+            assert!(matches!(search(&c, &a, "wache", Some(id), 50, 1000), Err(StoreError::NotFound)));
+            assert!(matches!(file_begin(&mut c, &a, id, "x.txt", 1, MB, MB, 4), Err(StoreError::NotFound)));
+            assert!(matches!(file_for_download(&c, &a, id, &pic), Err(StoreError::NotFound)));
+        }
+        // ... the author's own message included, and a repeated nonce too.
+        assert!(matches!(post_message(&mut c, &a, &log.id, &nonce(1), "geheime Wache", None, &[], 4), Err(StoreError::NotFound)));
+        // The search over everything leaves the channel out.
+        let texts = |r: R<(Vec<Message>, bool)>| r.unwrap().0.into_iter().map(|m| m.text.unwrap()).collect::<Vec<_>>();
+        assert_eq!(texts(search(&c, &a, "wache", None, 50, 1000)), ["offene Wache"]);
+        assert_eq!(texts(search(&c, &b, "wache", None, 50, 1000)), ["offene Wache", "geheime Wache"]);
+        // Nothing was changed by the refused commands.
+        assert_eq!(history(&c, &b, &log.id, None, 50).unwrap().0[0].text.as_deref(), Some("geheime Wache"));
+        assert!(file_for_download(&c, &b, &log.id, &pic).is_ok());
+        // A manager moderates in any channel.
+        assert!(delete_message(&mut c, &o, &log.id, &m.id, 5).is_ok());
+        // Access back: everything as before.
+        set_access(&mut c, &o, &ch(&log.id), &Access::Inherit, 6).unwrap();
+        assert!(history(&c, &a, &log.id, None, 50).is_ok());
+        assert_eq!(text_readers(&c, &log.id).unwrap().len(), 3);
+        // Rights still count beside visibility.
+        set_member_perms(&c, 0);
+        assert!(matches!(history(&c, &a, &log.id, None, 50), Err(StoreError::Forbidden)));
+        assert_eq!(text_readers(&c, &log.id).unwrap(), vec![o.clone()]);
+    }
+
+    #[test]
+    fn a_member_is_moved_only_where_both_see() {
+        let (_d, mut c) = db();
+        let (o, a, b, _log, funk) = access_world(&mut c);
+        // A moderator that does not manage channels.
+        let m = user(&mut c, "M").user_id;
+        give(&c, &m, "moderator");
+        let k = funk.category_id.clone();
+        let hidden = create_channel_with(&mut c, &k, ChannelKind::Voice, "Stab", &only(&[], &[&b])).unwrap();
+        // The moderator does not see it: as if it did not exist.
+        assert!(matches!(voice_move(&mut c, &m, &a, &hidden.id, 1), Err(StoreError::NotFound)));
+        assert!(matches!(voice_move(&mut c, &m, &a, "nope", 1), Err(StoreError::NotFound)));
+        // The owner sees it, the moved member does not.
+        assert!(matches!(voice_move(&mut c, &o, &a, &hidden.id, 1), Err(StoreError::Forbidden)));
+        voice_move(&mut c, &o, &b, &hidden.id, 1).unwrap();
+        voice_move(&mut c, &m, &a, &funk.id, 1).unwrap();
+        let before = audit_log(&c, &o).unwrap().len();
+        assert!(matches!(voice_move(&mut c, &o, &a, &hidden.id, 2), Err(StoreError::Forbidden)));
+        assert_eq!(audit_log(&c, &o).unwrap().len(), before, "a refused move is not logged");
     }
 }

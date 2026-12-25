@@ -230,9 +230,9 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 
 - [x] **Step 1: Write failing tests:** `indices_are_unique_across_rooms`, `a_released_index_is_quarantined`, `index_space_exhausted_refuses_the_join` (seed `next` near `u16::MAX` through a `#[cfg(test)]` setter), `a_switch_gets_a_new_index`, and in `voice_udp.rs` `tick_packs_room_frames_then_whispers` (inject a `TickWhisper` through a `#[cfg(test)]` helper).
 - [x] **Step 2:** Implement; adapt the existing tests that assume index 0, 1, 2 per room (compare against `JoinOutcome.session.index` instead of literals).
-- [ ] **Step 3:** `cargo test -p subraum-singularity --features test-hooks` green, and the local load test in `apps/singularity-client` (sg-load) still passes. Commit `refactor(singularity): server-wide speaker indices, listener-centred tick`.
+- [x] **Step 3:** `cargo test -p subraum-singularity --features test-hooks` green, and the local load test in `apps/singularity-client` (sg-load) still passes. Commit `refactor(singularity): server-wide speaker indices, listener-centred tick`.
 
-> Server part done 2026-12-22: 216 + 4 server tests green, clippy clean with and without `test-hooks`. **Still open from Step 3:** the sg-load run against the rebuilt tick — the client crate does not compile until Task 10, so it is checked there (and measured in Task 16).
+> Server part done 2026-12-22: 216 + 4 server tests green, clippy clean with and without `test-hooks`. **Still open from Step 3:** the sg-load run against the rebuilt tick — the client crate does not compile until Task 10, so it is checked there (and measured in Task 16). Closed 2026-12-23: the sg-load runs of `e2e/singularity.sh` passed against this tick.
 
 ### Task 5: Server — commander status
 
@@ -585,9 +585,9 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 
 ### Task 16: Deployment to LXC 115, load measurement, manual check (controller, not a subagent)
 
-- [ ] **Step 1:** Announce the rollout to the user: from this point the part-2 client no longer connects (protocol 3). Wait for the go-ahead.
-- [ ] **Step 2:** Deploy `subraum-singularity` to LXC 115 as in part 2 (`deploy/singularity/`); the database migrates to schema 3 in place — take a copy of the data volume first.
-- [ ] **Step 3: Measure** and record the numbers in `deploy/singularity/README.md`:
+- [x] **Step 1:** Announce the rollout to the user: from this point the part-2 client no longer connects (protocol 3). Wait for the go-ahead.
+- [x] **Step 2:** Deploy `subraum-singularity` to LXC 115 as in part 2 (`deploy/singularity/`); the database migrates to schema 3 in place — take a copy of the data volume first.
+- [x] **Step 3: Measure** and record the numbers in `deploy/singularity/README.md`:
   - Part-2 run unchanged: 100 in one channel, all sending, 300 s, standard and E2E, same thresholds; server CPU not noticeably above ~60 % of one core.
   - Whisper run: 5 channels × 50, one sender announces to all 249 others for 300 s (`--whisper announce`), delivery ≥ 99.5 %, p99 < 40 ms, no frame at a non-recipient (add `--outsiders 2`).
 - [ ] **Step 4: Manual checklist** (three people, two channels, at least one on Windows):
@@ -608,5 +608,9 @@ A refactoring with no behaviour change for part-2 traffic. It lands before any w
 - **Not checked: UDP.** Both probes ran on the WebSocket fallback (`udp: false`). The host forwards UDP 8443 to LXC 115 (DNAT rule present), so this is probably the probes' path (containers behind Docker Desktop on a phone hotspot), but nobody has seen UDP work against this deployment with part 3 yet.
 - **UDP 8443 does not reach the host (found 2026-12-23).** Datagrams from the notebook to the public address arrive on the Proxmox host's `eth0` for UDP 51820 and 8890, but not for 8443 (tcpdump on the host, same sender, same second). The DNAT rule and the container's port are in place, so something in front of the host drops it (the hoster's firewall). Until that port is opened there, every client of this server uses the WebSocket fallback.
 - **2026-12-23, afternoon:** the data volume was emptied at the user's request (the owner identity was unusable); the old state is `/root/backups/singularity-data-20261223-133724.tgz` on LXC 115. New server id `ee4f2d30…`. The user then went through channel talk, both whisper modes and the command circle in the Mac app against headless echo members (`sg-smoke voice --echo true`).
-- Not done: the load measurement of this task and the manual checklist. The server's own `VoiceTargetSet` etc. are live; clients of part 2 are refused there from now on.
+- **2026-12-23, evening:** `singularity.raumdock.org` got an A record of its own in the Cloudflare zone (through the API, from inside LXC 103 with Caddy's token, at the user's request). Before that the name fell under the wildcard `*.raumdock.org`, whose AAAA points at an address this host cannot serve. The wildcard itself is untouched.
+- **Rehearsal of Step 3 on the notebook (30 s each, Docker Desktop, not a measurement):** the whisper run in its full size works (252 participants, 249 recipients, `target_ok`, 0 stray frames, delivery 100 %, p99 19.7 ms). The 100-senders run fails there on the host, not on the server (send rate 97.9 %, p99 61.8 ms): the notebook cannot stand in for the load generator. The figures of Step 3 need a generator on server hardware, as in part 2 (a temporary LXC next to LXC 115).
+- **Step 3 measured 2026-12-23 (the user said yes to the temporary LXC):** generator in a temporary LXC 116 (6 cores, built `sg-load`/`sg-smoke` there from `git archive` of `18fed7f`, destroyed afterwards), against a throwaway server on LXC 115 (same image `fluestern-eb8711e`, own volume, port 9443, removed afterwards) so the user's server got no test members. All three runs passed, 300 s each: 100 senders standard (delivery 100 %, p99 21.1 ms, CPU median 51 %), 100 senders E2E (100 %, 14.5 ms, 51 %), announcement to 249 in 5 × 50 with 2 outsiders (100 %, p99 11.1 ms, `target_ok`, 0 stray frames, CPU 13 %). Table in `deploy/singularity/README.md`; raw files in `test-build/lastmessung-20261223/` (gitignored). Seen and not investigated: the server's memory goes from 4 MiB to 68 MiB with the first full channel and stays there when idle (no further growth over the three runs).
+- Not done: the manual checklist (Step 4).
+- **2026-12-23, the user's decision:** development goes on; the measurements of the batching work order (`Enhancements.md`: baseline, `VOICE_SEND_BATCH` 1/32/64, the scenario table) and any optimisation after them come later. `VOICE_SEND_BATCH` stays at 1 until then. Next is part 4 (text, files, chat per voice channel): design draft `docs/superpowers/specs/2026-12-23-singularity-4-text-design.md`, waiting for the user's decisions. The server's own `VoiceTargetSet` etc. are live; clients of part 2 are refused there from now on.
 

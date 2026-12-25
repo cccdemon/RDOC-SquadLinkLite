@@ -13,7 +13,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use singularity_protocol::server_id_of;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 11;
 
 const DB_FILE: &str = "singularity.db";
 /// How long a connection waits for another writer (the CLI opens a second
@@ -27,6 +27,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/0001_init.sql")),
     (2, include_str!("migrations/0002_voice.sql")),
     (3, include_str!("migrations/0003_whisper.sql")),
+    (4, include_str!("migrations/0004_text.sql")),
+    (5, include_str!("migrations/0005_reply.sql")),
+    (6, include_str!("migrations/0006_files.sql")),
+    (7, include_str!("migrations/0007_previews.sql")),
+    (8, include_str!("migrations/0008_gif.sql")),
+    (9, include_str!("migrations/0009_moderation.sql")),
+    (10, include_str!("migrations/0010_mute_ipban.sql")),
+    (11, include_str!("migrations/0011_visibility.sql")),
 ];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -244,8 +252,8 @@ mod tests {
                 Ok(rows)
             })
             .unwrap();
-        assert_eq!(roles, vec!["member", "owner"]);
-        assert_eq!(meta(&db, "schema_version"), "3");
+        assert_eq!(roles, vec!["admin", "member", "moderator", "owner"]);
+        assert_eq!(meta(&db, "schema_version"), SCHEMA_VERSION.to_string());
         assert_eq!(meta(&db, "server_name"), "subraum");
     }
 
@@ -363,20 +371,23 @@ mod tests {
         c.execute("INSERT INTO categories (id, name, position) VALUES ('c1', 'A', 0)", []).unwrap();
         c.execute("INSERT INTO channels (id, category_id, kind, name, position) VALUES ('v1', 'c1', 'voice', 'F', 0)", []).unwrap();
         migrate(&mut c).unwrap();
-        assert_eq!(role_perms(&c, "member"), 7);
-        assert_eq!(role_perms(&c, "owner"), 131071);
-        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "3");
+        // All later migrations ran as well: the rights are today's.
+        assert_eq!(role_perms(&c, "member"), singularity_protocol::perm::MEMBER_DEFAULT as i64);
+        assert_eq!(role_perms(&c, "member") & 4, 4, "speak");
+        assert_eq!(role_perms(&c, "owner"), singularity_protocol::perm::ALL as i64);
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
         let e2e: i64 = c.query_row("SELECT e2e FROM channels WHERE id = 'v1'", [], |r| r.get(0)).unwrap();
         assert_eq!(e2e, 0);
         // A second run is a no-op.
         migrate(&mut c).unwrap();
-        assert_eq!(role_perms(&c, "member"), 7);
+        assert_eq!(role_perms(&c, "member"), singularity_protocol::perm::MEMBER_DEFAULT as i64);
     }
 
     #[test]
     fn fresh_db_ends_with_the_same_perms_as_a_migrated_one() {
         let (_dir, c) = test_conn();
-        assert_eq!((role_perms(&c, "member"), role_perms(&c, "owner")), (7, 131071));
+        use singularity_protocol::perm;
+        assert_eq!((role_perms(&c, "member"), role_perms(&c, "owner")), (perm::MEMBER_DEFAULT as i64, perm::ALL as i64));
     }
 
     /// A version-2 database with data in it: migrations 1 and 2 applied.
@@ -395,12 +406,34 @@ mod tests {
     fn migration_3_grants_owner_manage_commanders() {
         let mut c = schema_2();
         migrate(&mut c).unwrap();
-        assert_eq!(role_perms(&c, "owner"), 131071);
+        assert_eq!(role_perms(&c, "owner"), singularity_protocol::perm::ALL as i64);
         assert_eq!(role_perms(&c, "owner") & singularity_protocol::perm::MANAGE_COMMANDERS as i64, 65536);
-        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "3");
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
         // A second run is a no-op.
         migrate(&mut c).unwrap();
-        assert_eq!(role_perms(&c, "owner"), 131071);
+        assert_eq!(role_perms(&c, "owner"), singularity_protocol::perm::ALL as i64);
+    }
+
+    #[test]
+    fn migration_4_adds_the_message_tables_and_the_text_rights() {
+        let mut c = schema_2();
+        migrate(&mut c).unwrap();
+        use singularity_protocol::perm;
+        assert_eq!(role_perms(&c, "member") & (perm::WRITE | perm::ATTACH) as i64, (perm::WRITE | perm::ATTACH) as i64);
+        assert_eq!(role_perms(&c, "member") & perm::MANAGE_MESSAGES as i64, 0);
+        assert_eq!(role_perms(&c, "owner") & perm::MANAGE_MESSAGES as i64, perm::MANAGE_MESSAGES as i64);
+        for table in ["messages", "message_events"] {
+            let n: i64 = c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+        // The messages of a channel go with the channel.
+        c.execute("INSERT INTO messages (origin, id, channel_id, seq, author, at, text, nonce) VALUES ('s', 'm', 'v1', 1, 'u', 0, 'x', 'n')", []).unwrap();
+        c.execute("INSERT INTO message_events (origin, message_id, kind, at, by, text) VALUES ('s', 'm', 'edit', 1, 'u', 'y')", []).unwrap();
+        c.execute("DELETE FROM channels WHERE id = 'v1'", []).unwrap();
+        for table in ["messages", "message_events"] {
+            let n: i64 = c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{table} after the channel is gone");
+        }
     }
 
     #[test]
@@ -422,10 +455,63 @@ mod tests {
     }
 
     #[test]
+    fn migration_11_adds_the_access_and_drops_the_overrides() {
+        assert_eq!(SCHEMA_VERSION, 11);
+        let mut c = schema_2();
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        c.execute("INSERT INTO channel_overrides (channel_id, role_id, allow, deny) VALUES ('v1', 'member', 1, 0)", []).unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "11");
+        let has = |name: &str| c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)", [name], |r| r.get::<_, bool>(0)).unwrap();
+        assert!(!has("channel_overrides") && !has("channel_overrides_channel") && !has("channel_overrides_category"));
+        assert!(has("access_roles") && has("access_users"));
+        // What existed before is as visible as before: to everyone.
+        let access = |table: &str, id: &str| c.query_row(&format!("SELECT access FROM {table} WHERE id = ?1"), [id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(access("categories", "c1"), "everyone");
+        assert_eq!(access("channels", "v1"), "inherit");
+        // Nothing but the known states is stored, and a category never inherits.
+        assert!(c.execute("UPDATE categories SET access = 'inherit' WHERE id = 'c1'", []).is_err());
+        assert!(c.execute("UPDATE channels SET access = 'deny' WHERE id = 'v1'", []).is_err());
+        // The lists go with the role, the member and the target.
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES ('r1', 'R', 0, 0, 1)", []).unwrap();
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen) VALUES ('u1', 'U', x'00', x'00', 0, 0)", []).unwrap();
+        let fill = |c: &Connection| {
+            for (kind, id) in [("category", "c1"), ("channel", "v1")] {
+                c.execute("INSERT OR IGNORE INTO access_roles (target_kind, target_id, role_id) VALUES (?1, ?2, 'r1')", [kind, id]).unwrap();
+                c.execute("INSERT OR IGNORE INTO access_users (target_kind, target_id, user_id) VALUES (?1, ?2, 'u1')", [kind, id]).unwrap();
+            }
+        };
+        let count = |c: &Connection, table: &str| c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        fill(&c);
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (2, 2));
+        c.execute("DELETE FROM roles WHERE id = 'r1'", []).unwrap();
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (0, 2));
+        c.execute("DELETE FROM users WHERE id = 'u1'", []).unwrap();
+        assert_eq!(count(&c, "access_users"), 0);
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES ('r1', 'R', 0, 0, 1)", []).unwrap();
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen) VALUES ('u1', 'U', x'00', x'00', 0, 0)", []).unwrap();
+        fill(&c);
+        c.execute("DELETE FROM channels WHERE id = 'v1'", []).unwrap();
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (1, 1));
+        c.execute("DELETE FROM categories WHERE id = 'c1'", []).unwrap();
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (0, 0));
+        assert!(c.execute("INSERT INTO access_roles (target_kind, target_id, role_id) VALUES ('server', 'x', 'r1')", []).is_err());
+        // A second run is a no-op.
+        migrate(&mut c).unwrap();
+    }
+
+    #[test]
     fn test_conn_is_migrated() {
         let (_dir, conn) = test_conn();
         let n: i64 = conn.query_row("SELECT count(*) FROM roles", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 2);
+        assert_eq!(n, 4);
+        // Migration 9 writes numbers: they must be the protocol's constants.
+        use singularity_protocol::{perm, RANK_ADMIN, RANK_MODERATOR, RANK_OWNER};
+        let row = |id: &str| conn.query_row("SELECT perms, rank FROM roles WHERE id = ?1", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+        assert_eq!(row("owner"), (perm::ALL as i64, RANK_OWNER as i64));
+        assert_eq!(row("admin"), (perm::ALL as i64, RANK_ADMIN as i64));
+        assert_eq!(row("moderator"), (perm::MODERATOR_DEFAULT as i64, RANK_MODERATOR as i64));
+        assert_eq!(row("member"), (perm::MEMBER_DEFAULT as i64, 0));
     }
 
     #[tokio::test]

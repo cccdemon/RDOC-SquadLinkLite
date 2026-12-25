@@ -6,6 +6,17 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
+- **Singularity-Protokoll 12 (Sichtbarkeit von Kategorien und Kanälen):
+  Server und Client gemeinsam aktualisieren.** Ein Server oder Client mit
+  einem älteren Protokoll wird beim Verbinden abgewiesen. Die Datenbank geht
+  beim ersten Start auf Schema 11, wieder nur in eine Richtung: vorher das
+  Daten-Volume sichern. Was es schon gibt, bleibt für alle sichtbar.
+- **Singularity-Protokoll 11 (Text, Antworten, Dateien, Suche, Vorschau,
+  GIFs, Moderation): Server und Client gemeinsam aktualisieren.** Mit den Textkanälen
+  und der Moderation ändert sich das Protokoll
+  erneut; ein Server oder Client mit einem älteren Protokoll wird beim
+  Verbinden abgewiesen. Die Datenbank geht beim ersten Start auf Schema 10,
+  wieder nur in eine Richtung: vorher das Daten-Volume sichern.
 - **Singularity-Protokoll 3: Server und Client gemeinsam aktualisieren.**
   Ein Singularity-Server und ein Client mit unterschiedlicher Version
   verstehen sich nicht mehr; der ältere Teil wird beim Verbinden abgewiesen.
@@ -25,6 +36,167 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Server-Modus: Formatierungsleiste, Emoji und mehr Markdown im Chat.**
+  - Über dem Eingabefeld steht eine Leiste: Fett, Kursiv, Durchgestrichen,
+    Code, Zitat, Liste, Link, Spoiler und Emoji. Sie setzt die
+    Markdown-Zeichen um die Auswahl und nimmt sie wieder weg; Strg/Cmd+B,
+    +I und +E tun dasselbe von der Tastatur. Der Text bleibt Markdown.
+  - Neu dargestellt werden durchgestrichener Text (`~~so~~`), Spoiler
+    (`||so||`, verdeckt bis zum Klick, auch in Zitaten und Suchtreffern),
+    Überschriften (`# Titel` und `## Titel`, mit Leerzeichen nach der
+    Raute) und farbiger Code, wenn der Codeblock eine Sprache nennt
+    (```` ```rust ````; 19 gängige Sprachen).
+  - Die Emoji-Auswahl hat eine Suche mit deutschen Namen, die zuletzt
+    benutzten Emoji (je Gerät) und alle Gruppen. Beim Tippen schlägt das
+    Feld nach einem Doppelpunkt und zwei Buchstaben Emoji vor (`:he`).
+    Die Liste liegt in der App, es wird nichts aus dem Netz geladen.
+    Gezeichnet werden Emoji mit der Schrift des Betriebssystems; sie
+    sehen deshalb je System verschieden aus, und ein Linux ohne
+    Farb-Emoji-Schrift zeigt Umrisse oder Kästchen.
+  - Ein älterer Client zeigt die neuen Zeichen als normalen Text.
+- **Server-Modus: Erwähnungen mit @ und #.** Nach einem `@` oder `#` am
+  Wortanfang schlägt das Eingabefeld Mitglieder oder Kanäle vor (Pfeiltasten
+  und Enter, Tab oder ein Klick wählen aus). Eine gewählte Erwähnung ist im
+  Verlauf hervorgehoben und zeigt immer den aktuellen Namen; eine
+  Kanalerwähnung öffnet den Kanal, bei einem Funkkanal dessen Chat. Eine
+  Nachricht, die dich erwähnt, ist farbig hinterlegt.
+  - Eine Erwähnung nennt die Kennung, nicht den Namen: Ein von Hand
+    getipptes „@Kira“ bleibt normaler Text. Tragen zwei Mitglieder denselben
+    Namen, zeigt die Vorschlagsliste den Anfang ihres Fingerprints.
+  - Vorgeschlagen werden nur Kanäle, die du siehst. Ein Kanal, den der Leser
+    nicht sieht, erscheint bei ihm als „#unbekannter-kanal“: Der Name kommt
+    aus der eigenen Kanalliste, nie aus der Nachricht.
+  - Noch nicht dabei: ein Zähler für ungelesene Erwähnungen, eine
+    Benachrichtigung und das Erwähnen von Rollen oder allen. Ein älterer
+    Client zeigt eine Erwähnung als Zeichenfolge in spitzen Klammern.
+- **Server-Modus: Kanalsymbole.** Textkanäle tragen eine Raute, Funkkanäle
+  einen Lautsprecher, Foren eine Themenliste; die bisherigen Wortschilder
+  FUNK, TEXT und FORUM sind nur noch Tooltip und Beschriftung für
+  Bildschirmleser.
+- **Server-Modus: Sichtbarkeit von Kategorien und Kanälen.** Eine Kategorie
+  oder ein Kanal (Text, Funk, Forum) ist entweder für alle sichtbar oder
+  nur für bestimmte Rollen und einzelne Mitglieder. So entstehen private
+  Kanäle, und so sieht zum Beispiel nur die Rolle „Warcrafter“ die
+  Kategorie World of Warcraft und nur die Rolle „Citizen“ die Kategorie
+  Star Citizen; wer beide Rollen hat, sieht beides. Es gibt nur
+  Erlaubnisse: Wer nicht genannt ist, sieht es nicht. Ein Kanal folgt
+  seiner Kategorie, solange er keine eigene Einstellung hat; hat er eine,
+  gilt nur seine. Einstellen lässt es sich im Menü einer Kategorie oder
+  eines Kanals unter „Sichtbarkeit“ (Recht „Kanäle anlegen, ändern,
+  löschen“), und beim Anlegen eines Kanals gleich mit, damit ein privater
+  Kanal keinen Moment offen ist. Was nicht jeder sieht, trägt ein Schloss.
+  - Was du nicht siehst, gibt es für dich nicht: Es fehlt im Kanalbaum, in
+    der Suche und im Verlauf, und wer in einem solchen Funkkanal steht, ist
+    für dich nicht im Funk. Das setzt der Server durch, nicht die App.
+  - Verlierst du die Freigabe, verschwindet der Kanal sofort. Stehst du
+    gerade in diesem Funkkanal, endet dein Funk mit „Du hast keinen Zugang
+    mehr zu diesem Kanal.“
+  - Wer Kanäle verwalten darf, sieht jeden Kanal. Ein privater Kanal ist
+    also privat gegenüber Mitgliedern, nicht gegenüber Besitzer und Admins.
+  - Die Mitgliederliste bleibt für alle gleich: Jeder sieht weiter alle
+    Mitglieder und ihre Rollen.
+  - Grenzen: Text und Dateien kann der Betreiber dieses Servers lesen, auch
+    in privaten Kanälen. Wer das Moderationsprotokoll lesen darf, liest dort
+    die Namen von Kanälen, die er nicht sieht. Flüstern an einzelne Personen
+    hängt nicht an Kanälen und erreicht jemanden auch in einem Funkkanal,
+    den du nicht siehst; dabei erfährst du, dass die Person im Funk ist,
+    aber nicht, in welchem Kanal.
+- **Server-Modus: Dateien ablegen und einfügen.** Dateien lassen sich jetzt
+  auf einen Text- oder Funk-Chat ziehen oder mit Strg+V / Cmd+V in das
+  Eingabefeld einfügen, zum Beispiel ein Bildschirmfoto aus der
+  Zwischenablage. Sie landen in derselben Liste wie bei „Datei anhängen“
+  (höchstens zehn pro Nachricht). Auf diesem Weg gehen Dateien bis 64 MB;
+  für größere bleibt „Datei anhängen“. Wie groß eine Datei sein darf, legt
+  weiterhin der Server fest.
+- **Server-Modus: „Chat“ in der Funk-Leiste.** Solange du in einem
+  Funkkanal bist, öffnet der Knopf „Chat“ in der Leiste unten den Chat
+  dieses Kanals, egal welcher Server oder Kanal gerade offen ist. Ein Punkt
+  am Knopf zeigt ungelesene Nachrichten.
+- **Server-Modus: Rollen und Moderation.** Rollen haben jetzt einen Rang.
+  Wer höher steht, kann Mitglieder darunter entfernen (Kick), bannen, in
+  einen anderen Funkkanal verschieben und ihnen Rollen geben oder nehmen;
+  gegen Gleichrangige und Höhere geht nichts davon, und niemand vergibt ein
+  Recht, das er selbst nicht hat. Zwei Rollen sind fertig dabei: Admin und
+  Moderator. Eigene Rollen legst du im Server-Menü unter „Rollen“ an. Die
+  Aktionen stehen im Rechtsklick-Menü eines Mitglieds; ein Mitglied in einem
+  Funkkanal lässt sich auch mit der Maus in einen anderen ziehen.
+- **Server-Modus: Bann nach Schlüssel.** Ein Bann sperrt die Identität
+  (den Schlüssel) eines Mitglieds, nicht den Namen: Ein neuer Anzeigename
+  hilft nicht, eine neue Einladung auch nicht. Die Bannliste zeigt den
+  Fingerprint und hebt einen Bann wieder auf.
+- **Server-Modus: Stummschalten durch Moderatoren.** Wer das Recht
+  „Mitglieder stummschalten“ hat und im Rang höher steht, schaltet ein
+  Mitglied im Rechtsklick-Menü stumm. Der Server verwirft dann alles, was
+  dieses Mitglied im Funk sendet, im Kanal und beim Flüstern; es hört
+  weiter zu. Das gilt, bis ein Moderator es aufhebt, auch wenn das Mitglied
+  den Funk verlässt und wiederkommt oder der Server neu startet. Alle sehen
+  die Stummschaltung in der Mitgliederliste und im Kanalbaum, das Mitglied
+  selbst liest sie in seiner Funk-Leiste. Beides steht im
+  Moderationsprotokoll.
+- **Server-Modus: Bann mit Adresse.** Beim Bannen lässt sich zusätzlich die
+  Adresse sperren, von der das Mitglied gerade verbunden ist (bei IPv6 das
+  ganze /64-Netz). Von dort kann sich dann niemand mehr anmelden oder
+  beitreten, also auch andere Mitglieder im selben Haushalt oder Netz nicht.
+  Ist das Mitglied gerade nicht verbunden, gibt es keine Adresse und es
+  wird nur der Schlüssel gesperrt. Die Bannliste zeigt die gesperrte
+  Adresse; „Aufheben“ hebt Schlüssel und Adresse zusammen auf. Der Server
+  selbst und sein Proxy lassen sich nicht sperren.
+- **Server-Modus: Besitz übertragen.** Ein Besitzer kann seine Rolle im
+  Rechtsklick-Menü eines Mitglieds an dieses abgeben. Er wird danach Admin
+  und kann das nicht selbst rückgängig machen; nur der neue Besitzer kann
+  den Besitz zurückgeben.
+- **Server-Modus: Moderationsprotokoll.** Wer wen entfernt, gebannt oder
+  verschoben hat, welche Rollen sich geändert haben und wer eine fremde
+  Nachricht gelöscht hat, steht im Server-Menü unter „Moderationsprotokoll“
+  (eigenes Recht).
+- **Server-Modus: Serverpasswort aus der App ändern.** Wer den Server
+  verwalten darf, setzt, ändert oder entfernt im Server-Menü unter
+  „Serverpasswort“ das Passwort, das Neue zusätzlich zur Einladung brauchen.
+  Mitglieder bleiben Mitglieder. Ein so gesetztes Passwort gilt ab dann
+  anstelle von `SERVER_PASSWORD` aus der Server-Konfiguration; der Server
+  speichert davon nur einen Hash.
+- **GIF-Suche sucht beim Tippen.** Kein Klick auf „Suchen“ mehr nötig.
+- **Server-Modus: Textkanäle.** In einem Kanal mit dem Schild TEXT kannst
+  du schreiben und den Verlauf lesen; er bleibt über Neustarts erhalten.
+  Eigene Nachrichten lassen sich bearbeiten und löschen, Besitzer können
+  auch fremde löschen. Text ist Markdown (fett, kursiv, Code, Zitate,
+  Listen, Links); HTML wird nie ausgeführt, sondern als Text gezeigt. Ein
+  Link öffnet sich im Browser, und wenn der sichtbare Text etwas anderes ist
+  als die Adresse, zeigt subraum die Adresse vorher an. Kanäle mit
+  Ungelesenem sind markiert. **Text kann der Betreiber des Servers lesen**;
+  das steht über jedem Verlauf.
+- **Server-Modus: Suche im Verlauf.** Über jedem Verlauf steht ein
+  Suchfeld. Es findet Nachrichten in diesem Kanal oder, mit „alle Kanäle“,
+  in allen, die du lesen darfst; Groß- und Kleinschreibung spielt keine
+  Rolle. Ein Klick springt zur Nachricht oder öffnet ihren Kanal.
+- **Server-Modus: Linkvorschau.** Steht in einer Nachricht ein Link, holt
+  der **Server** Titel, Beschreibung und ein Bild der Seite und zeigt sie
+  unter der Nachricht. Deine App ruft die fremde Seite dabei nicht auf; sie
+  sieht nur die Adresse des Servers. Der Betreiber kann das abschalten.
+- **Server-Modus: GIF-Suche über KLIPY.** Hat der Betreiber einen
+  KLIPY-Schlüssel eingetragen, öffnet „GIF“ unter dem Eingabefeld eine
+  Suche. **Suche und GIFs kommen direkt von KLIPY**, so verlangt es KLIPY:
+  KLIPY sieht dabei deine IP-Adresse und deine Suchwörter. Mit „GIFs von
+  KLIPY laden AUS“ lädt dieses Gerät ein solches GIF erst nach einem Klick.
+- **Server-Modus: Dateien, Bilder und GIFs.** „Datei anhängen“ unter dem
+  Eingabefeld hängt bis zu zehn Dateien an eine Nachricht, in Textkanälen
+  und im Chat eines Funkkanals. Bilder (PNG, JPEG, WebP) und GIFs bis 10 MB
+  erscheinen direkt im Verlauf, GIFs laufen; ein Klick vergrößert. Alles
+  andere steht als Zeile mit „Herunterladen“ da und wird nie von subraum
+  geöffnet. Ob etwas ein Bild ist, entscheidet der Inhalt der Datei, nicht
+  ihr Name. Ab Werk sind 25 MB je Datei erlaubt. **Auch Dateien kann der
+  Betreiber des Servers lesen.** Wird die Nachricht gelöscht, löscht der
+  Server ihre Dateien.
+- **Server-Modus: Auf eine Nachricht antworten.** „Antworten“ an einer
+  Nachricht hängt deine nächste Nachricht an sie: Über der Antwort steht,
+  wem und worauf du antwortest, und ein Klick springt dorthin. Wird die
+  beantwortete Nachricht bearbeitet oder gelöscht, zeigen das auch die
+  Antworten.
+- **Server-Modus: Chat am Funkkanal.** Jeder Funkkanal hat einen eigenen
+  Textverlauf („Chat“ an der Kanalzeile). Lesen und schreiben kann, wer den
+  Kanal betreten darf, auch ohne gerade drin zu sein. In einem
+  Ende-zu-Ende-verschlüsselten Funkkanal ist nur der Funk so geschützt, der
+  Chat nicht; auch das steht dort.
 - **Server-Modus: Flüstern.** Im Funk lassen sich bis zu acht Flüsterlisten
   anlegen, jede mit Kanälen und Personen. Solange der Halte-Knopf (oder unter
   Windows die Taste) der Liste gedrückt ist, hören dich genau ihre Empfänger,
@@ -50,7 +222,9 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   Funk-Leiste. Ist er an, sendest du in einen Kanal im Standard-Modus erst
   nach ausdrücklicher Bestätigung; wechselt ein Kanal in den Standard-Modus,
   stoppt eine gehaltene oder eingerastete Sprechtaste sofort. Flüstern ist
-  davon nicht betroffen.
+  davon nicht betroffen. Die Bestätigung gilt für die laufende Verbindung
+  zum Kanal und den aktuellen Modus: Nach einem Verbindungsabbruch, einem
+  Kanalwechsel oder einem erneuten Wechsel des Modus fragt subraum wieder.
 - **Server-Modus: Fingerabdruck bestätigen.** Rechtsklick auf ein Mitglied →
   „Fingerabdruck bestätigen“ merkt sich den verglichenen Fingerabdruck auf
   diesem Gerät. Zeigt der Server später andere Schlüssel für dieses Mitglied,
@@ -135,6 +309,17 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 - **Server-Verbindung trotz totem IPv6-Eintrag.** Hat ein Server eine IPv6-Adresse im DNS, die nicht erreichbar ist, probiert die App nach 2 Sekunden die nächste Adresse, statt nach 10 Sekunden mit „no answer“ aufzugeben.
 
 ### Geändert
+- **Server-Modus: Fremde Nachrichten löscht nur, wer im Rang höher steht.**
+  Bisher reichte das Recht „Nachrichten anderer löschen“, sodass ein
+  Moderator die Nachricht eines Besitzers löschen konnte. Jetzt gilt die
+  Rangregel der übrigen Moderation: Das Recht und ein höherer Rang als der
+  Verfasser. Eigene Nachrichten löscht weiterhin jeder selbst. Die Regel
+  prüft der Server; ein Server-Update genügt, das Protokoll bleibt 12.
+- **Webseite: Entwicklungsstand und Zielbild.** Die Startseite zeigt jetzt,
+  was veröffentlicht ist, was im Test läuft und was geplant ist, und
+  beschreibt das Zielbild: das Mesh für die spontane Session, daneben
+  Singularity als dauerhafter Server zum Selbsthosten. Dort steht auch, was
+  der Betreiber eines Servers sehen kann und was nicht.
 - **Hinweis zum verschlüsselten Modus im Server-Funk genauer.** Statt „Der
   Server kann diesen Kanal nicht mehr mithören“ heißt es jetzt: „E2E für die
   angezeigten Teilnehmer. Der Server verwaltet die Teilnehmerliste und sieht
@@ -151,6 +336,17 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   ist, statt gleichzeitig ein zweites Mal Mikrofon und Lautsprecher zu öffnen.
 
 ### Sicherheit
+- **Server-Modus: „Nur E2E senden“ sperrt im Funk selbst.** Die Sperre sitzt
+  jetzt dort, wo gesendet wird, nicht mehr nur in der Oberfläche. Auch wenn
+  die Oberfläche hängt oder eine Taste gehalten wird, verlässt in einem
+  Standard-Kanal ohne deine Bestätigung kein Sprachpaket das Gerät.
+- **Server-Modus: Flüsterlisten und Fingerabdrücke werden gemeinsam
+  übergeben und im Funk geprüft.** Listen und die erwarteten Fingerabdrücke
+  gehen in einem Schritt an den Funk; der vergleicht sie selbst mit der
+  Mitgliederliste, auch nach jedem Wiederverbinden. Solange nichts Gültiges
+  übergeben ist, gibt der Funk an niemanden Flüster-Schlüssel heraus, und
+  die Flüstertasten bleiben aus. Schlägt die Übergabe fehl, steht das in der
+  Funk-Leiste.
 - **Signalisierungsserver hinter einem Proxy:** Mit `TRUSTED_PROXIES` bekommt
   jeder Nutzer wieder sein eigenes Limit für Erstellen und Beitreten. Vorher
   teilten sich hinter einem Docker-Port alle ein gemeinsames.

@@ -4,11 +4,15 @@
 pub mod codes;
 pub mod config;
 pub mod db;
+pub mod files;
 pub mod hub;
+pub mod preview;
 pub mod store;
 pub mod throttle;
 pub mod tls;
+pub mod view;
 pub mod voice;
+pub mod voice_send;
 pub mod voice_targets;
 pub mod voice_udp;
 pub mod ws;
@@ -45,6 +49,10 @@ impl Default for Limits {
 
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+pub fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 /// A server serving in the background until [`Running::shutdown`].
@@ -220,29 +228,62 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     let voice = VoiceHub::new(cfg.voice_channel_max, public_port);
     // Blocks apply from the first whisper list on; nobody is in voice yet.
     voice.load_blocks(db.call(|c| Ok(store::all_whisper_blocks(c)?)).await?);
+    // A moderator's mute outlives a restart.
+    voice.load_server_mutes(db.call(|c| Ok(store::server_muted(c)?)).await?);
+    // Who sees which channel, from the first moment on: the voice plane
+    // and every event are addressed with it (`ws::view`).
+    let seen = Arc::new(db.call(|c| Ok(store::visibility(c)?)).await?);
+    let _ = voice.set_view(seen.clone());
     #[cfg(feature = "test-hooks")]
     let voice_hooks = voice.hooks().clone();
     #[cfg(test)]
     let hooks = Arc::new(ws::Hooks::default());
+    let (preview_tx, preview_rx) = mpsc::unbounded_channel();
     let state = Arc::new(AppState {
         db: db.clone(),
         hub: hub.clone(),
         voice: voice.clone(),
         throttle: Throttle::new(IP_MAX_FAILURES, IP_WINDOW),
         gate: gate.clone(),
-        password: cfg.server_password.clone(),
+        // A password set from the app (or removed there) outlives the
+        // start configuration; until then `SERVER_PASSWORD` decides.
+        password: std::sync::RwLock::new(match db.call(|c| Ok(store::stored_password(c)?)).await? {
+            Some(from_app) => from_app,
+            None => cfg.server_password.clone().map(codes::Password::Plain),
+        }),
         trusted_proxies: cfg.trusted_proxies.clone(),
         mutate: tokio::sync::Mutex::new(()),
+        view: std::sync::Mutex::new(seen),
         limits,
         command_burst: ws::command_burst(cfg.voice_channel_max),
+        files: Arc::new(files::Files::new(&cfg.data_dir, cfg.data_key.clone(), cfg.file_max_bytes, cfg.files_max_bytes).context("creating the files directory")?),
+        previews: cfg.link_preview.then_some(preview_tx),
+        gif_key: cfg.gif_key.clone(),
         shutdown: stop_rx,
         _alive: alive_tx,
         #[cfg(test)]
         hooks: hooks.clone(),
     });
     spawn_rotation(state.clone());
+    // Ends with the shutdown signal; holds the state only that long.
+    tokio::spawn(files::sweep_loop(state.clone()));
+    if cfg.link_preview {
+        // The unit tests of this crate fetch from local test pages; the
+        // running server only ever fetches public addresses.
+        #[cfg(test)]
+        let fetcher = preview::Fetcher::lenient();
+        #[cfg(not(test))]
+        let fetcher = preview::Fetcher::new();
+        tokio::spawn(ws::preview_loop(state.clone(), preview_rx, Arc::new(fetcher)));
+    }
     let (fatal, voice_fatal) = watch::channel(None);
-    let voice_tasks = voice_udp::spawn_tasks(VoiceRouter::new(voice.clone(), Arc::new(udp)), stop_rx_voice, fatal);
+    let router = VoiceRouter::new(voice.clone(), Arc::new(udp)).with_send(cfg.voice_send_batch, cfg.voice_stats_secs);
+    if router.send_batch() != cfg.voice_send_batch {
+        tracing::warn!("VOICE_SEND_BATCH={} needs Linux: datagrams are sent one by one", cfg.voice_send_batch);
+    } else if cfg.voice_send_batch > 1 {
+        tracing::info!("voice udp: up to {} datagrams per send call", cfg.voice_send_batch);
+    }
+    let voice_tasks = voice_udp::spawn_tasks(router, stop_rx_voice, fatal);
     let app = ws::router(state).into_make_service_with_connect_info::<SocketAddr>();
     let handle = axum_server::Handle::new();
     let server = match rustls {
@@ -325,6 +366,12 @@ pub(crate) mod test_util {
             voice_port: 0,
             voice_public_port: 0,
             voice_channel_max: 100,
+            voice_send_batch: std::env::var("SG_TEST_SEND_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+            voice_stats_secs: 0,
+            file_max_bytes: 25 << 20,
+            files_max_bytes: 10 << 30,
+            link_preview: false,
+            gif_key: None,
             tls: TlsMode::Plain,
             server_password: password.map(String::from),
             data_key: Some("0123456789abcdef".into()),
@@ -387,6 +434,21 @@ pub(crate) mod test_util {
         let mut kem_pub = vec![0u8; KEM_PUB_LEN];
         rand::rngs::OsRng.fill_bytes(&mut kem_pub);
         TestClient { ws, sign: new_key(), kem_pub, req: 0 }
+    }
+
+    /// Like [`hello`], from a client the server takes to be at `ip`: the
+    /// test socket comes from loopback, whose `X-Forwarded-For` is believed.
+    pub async fn hello_from(run: &Running, ip: &str) -> (TestClient, Ch) {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = run.local_url().into_client_request().unwrap();
+        request.headers_mut().insert("x-forwarded-for", ip.parse().unwrap());
+        let (ws, _) = connect_async(request).await.unwrap();
+        let mut kem_pub = vec![0u8; KEM_PUB_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut kem_pub);
+        let mut c = TestClient { ws, sign: new_key(), kem_pub, req: 0 };
+        c.send(ClientMsg::Hello { proto: SINGULARITY_PROTOCOL_VERSION }).await;
+        let ch = c.challenge().await;
+        (c, ch)
     }
 
     /// Connects, sends `Hello`, reads the `Challenge`.

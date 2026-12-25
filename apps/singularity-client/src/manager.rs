@@ -26,7 +26,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::Serialize;
 use singularity_protocol::{
-    clean_name, is_terminal, login_payload, register_payload, ClientFrame, ClientMsg, ServerMsg, Snapshot, ERR_COMMANDER_TAKEN, ERR_LEFT,
+    clean_name, clean_text, is_terminal, login_payload, member_fingerprint, register_payload, valid_text_nonce, ClientFrame, Message, ClientMsg, ServerMsg, Snapshot, ERR_COMMANDER_TAKEN, ERR_LEFT,
     ERR_LIMIT, ERR_NOT_FOUND, ERR_TOO_MANY_ATTEMPTS,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -254,8 +254,9 @@ enum Cmd {
     VoiceJoin { channel_id: String, io: VoiceIo, reply: JoinReply },
     VoiceLeave { reply: oneshot::Sender<Result<(), SgError>> },
     VoiceSetState { muted: bool, deafened: bool, reply: oneshot::Sender<Result<(), SgError>> },
-    VoiceSetLists { lists: Vec<WhisperList>, reply: oneshot::Sender<Result<(), SgError>> },
-    VoiceSetDistrusted { users: Vec<String>, reply: oneshot::Sender<Result<(), SgError>> },
+    VoiceSetTrust { spec: TrustSpec, reply: oneshot::Sender<Result<TrustAck, SgError>> },
+    VoiceSetE2eOnly { on: bool, reply: oneshot::Sender<Result<(), SgError>> },
+    VoiceAllowStandard { channel_id: String, reply: oneshot::Sender<Result<(), SgError>> },
     Stop,
 }
 
@@ -266,6 +267,70 @@ pub struct WhisperList {
     pub slot: u8,
     pub channels: Vec<String>,
     pub users: Vec<String>,
+}
+
+/// One page of a channel's history, ascending by sequence. `more`: older
+/// messages exist.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TextPage {
+    pub messages: Vec<Message>,
+    pub more: bool,
+}
+
+/// Everything the user decided about whispering on one server, handed over
+/// in one piece: the lists, and the fingerprint the user expects of a
+/// member (one entry per person of a list, one per confirmed contact; a
+/// member may be named more than once). `rev` orders the hand-overs: one
+/// that is not newer than the one in force is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustSpec {
+    pub rev: u64,
+    pub lists: Vec<WhisperList>,
+    /// `(user id, fingerprint as `member_fingerprint` prints it)`.
+    pub expected: Vec<(String, String)>,
+}
+
+impl TrustSpec {
+    /// Stands for a hand-over that could not be read at all (the caller's
+    /// own check refused it): `voice_set_trust` refuses it too and, like
+    /// for every broken hand-over, leaves nothing in force.
+    pub fn unreadable(rev: u64) -> TrustSpec {
+        TrustSpec { rev, lists: Vec::new(), expected: vec![(String::new(), String::new())] }
+    }
+}
+
+/// What is in force after a `TrustSpec` was taken over: its revision and
+/// the members that do not show an expected fingerprint right now (they
+/// get no whisper key).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TrustAck {
+    pub rev: u64,
+    pub distrusted: Vec<String>,
+}
+
+/// `SgError::Server.code` of a hand-over that is not newer than the one in
+/// force (a client-side refusal, never sent by a server).
+pub const ERR_STALE: &str = "stale";
+/// Most `expected` entries of a `TrustSpec`.
+pub const MAX_EXPECTED: usize = 4096;
+
+/// A fingerprint without spaces, upper case: how two are compared.
+fn plain_fp(fp: &str) -> String {
+    fp.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase()
+}
+
+/// The members of `expected` that do not show the expected fingerprint in
+/// `snapshot`, sorted. A member that is gone, or whose keys do not decode,
+/// shows none.
+fn distrusted_in(expected: &[(String, String)], snapshot: Option<&Snapshot>) -> Vec<String> {
+    let shown = |user: &str| -> Option<String> {
+        let m = snapshot?.members.iter().find(|m| m.user_id == user)?;
+        Some(plain_fp(&member_fingerprint(&B64.decode(&m.sign_pub).ok()?, &B64.decode(&m.kem_pub).ok()?)))
+    };
+    let mut out: Vec<String> = expected.iter().filter(|(user, fp)| shown(user).as_deref() != Some(plain_fp(fp).as_str())).map(|(user, _)| user.clone()).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// A server answers a list change it rate-limited: the newest list of that
@@ -342,6 +407,8 @@ struct Inner {
     voice_emit: Mutex<()>,
     /// Serialises `voice_join`/`voice_leave`.
     voice_op: tokio::sync::Mutex<()>,
+    /// Servers with "send end-to-end only" on (`voice_set_e2e_only`).
+    e2e_only: Mutex<HashSet<String>>,
     #[cfg(test)]
     voice_reprobe: Mutex<Duration>,
     #[cfg(test)]
@@ -405,6 +472,7 @@ impl Manager {
                 voice: Mutex::new(None),
                 voice_emit: Mutex::new(()),
                 voice_op: tokio::sync::Mutex::new(()),
+                e2e_only: Mutex::new(HashSet::new()),
                 #[cfg(test)]
                 voice_reprobe: Mutex::new(crate::voice::driver::REPROBE_EVERY),
                 #[cfg(test)]
@@ -1009,6 +1077,15 @@ impl Manager {
                 | ClientMsg::VoiceTargetSet { .. }
                 | ClientMsg::VoiceCommander { .. }
                 | ClientMsg::SetWhisperBlock { .. }
+                // Text has its own calls (`text_*`).
+                | ClientMsg::MsgSend { .. }
+                | ClientMsg::MsgEdit { .. }
+                | ClientMsg::MsgDelete { .. }
+                | ClientMsg::MsgHistory { .. }
+                | ClientMsg::MsgSearch { .. }
+                // Files have their own calls (`file_*`).
+                | ClientMsg::FileBegin { .. }
+                | ClientMsg::FileGet { .. }
         ) {
             return Err(other("not allowed"));
         }
@@ -1095,14 +1172,23 @@ impl Manager {
         tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))
     }
 
-    /// Replaces all whisper lists of the voice session on `server_id`: a
-    /// slot (1..=8) that is not named is deleted. Only the slots that
-    /// changed are sent (the server limits list changes), and the lists are
-    /// kept for the session: announced again after a reconnect, and taken
-    /// over while it is interrupted. What each list reaches arrives as
-    /// `VoiceEvent::Target`. `NotInVoice` without a session, `VoiceBusy` if
-    /// it is on another server.
-    pub async fn voice_set_lists(&self, server_id: &str, lists: Vec<WhisperList>) -> Result<(), SgError> {
+    /// Hands the voice session on `server_id` everything the user decided
+    /// about whispering, in one step: all whisper lists (a slot 1..=8 that
+    /// is not named is deleted) and the fingerprints the user expects.
+    /// The client checks those against the member list it holds itself,
+    /// now and whenever that list changes, and keeps every whisper key from
+    /// a member that shows another fingerprint (reason `changed`). Until
+    /// the first hand-over a session releases no whisper key at all
+    /// (`no-trust`). Only the lists that changed are sent to the server;
+    /// everything is kept for the session, across a reconnect and a channel
+    /// switch on this server. The answer says what is in force; a change of
+    /// the member list reports it again as `VoiceEvent::Trust`.
+    ///
+    /// Refused, and nothing changed: `rev` not newer than the one in force
+    /// (`stale`). Refused, and every whisper key held back until a valid
+    /// hand-over: an invalid spec. `NotInVoice` without a session,
+    /// `VoiceBusy` if it is on another server.
+    pub async fn voice_set_trust(&self, server_id: &str, spec: TrustSpec) -> Result<TrustAck, SgError> {
         self.check_unlocked()?;
         match lock(&self.inner.voice).as_ref() {
             None => return Err(SgError::NotInVoice),
@@ -1112,29 +1198,50 @@ impl Manager {
         let tx = self.sender(server_id)?;
         let (reply, rx) = oneshot::channel();
         let call = async {
-            tx.send(Cmd::VoiceSetLists { lists, reply }).await.map_err(|_| SgError::Offline)?;
+            tx.send(Cmd::VoiceSetTrust { spec, reply }).await.map_err(|_| SgError::Offline)?;
             rx.await.unwrap_or(Err(SgError::Offline))
         };
         tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))
     }
 
-    /// Replaces the set of members of `server_id` the user no longer
-    /// trusts: it had confirmed their fingerprint and the keys the server
-    /// shows for them now are different. They get no whisper key from the
-    /// voice session (shown as held back, reason `changed`) until the set
-    /// says otherwise. Kept for the session like the lists. `NotInVoice`
-    /// without a session, `VoiceBusy` if it is on another server.
-    pub async fn voice_set_distrusted(&self, server_id: &str, users: Vec<String>) -> Result<(), SgError> {
+    /// Switches "send end-to-end only" for `server_id`. Kept by the client
+    /// for as long as it runs, also without a voice session: every voice
+    /// session on that server starts with it, so no channel frame leaves
+    /// in the standard mode before the user agreed (`voice_allow_standard`).
+    /// A running session takes it over at once.
+    pub async fn voice_set_e2e_only(&self, server_id: &str, on: bool) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        let tx = self.sender(server_id)?;
+        {
+            let mut set = lock(&self.inner.e2e_only);
+            if on {
+                set.insert(server_id.to_string());
+            } else {
+                set.remove(server_id);
+            }
+        }
+        let (reply, rx) = oneshot::channel();
+        let call = async {
+            tx.send(Cmd::VoiceSetE2eOnly { on, reply }).await.map_err(|_| SgError::Offline)?;
+            rx.await.unwrap_or(Err(SgError::Offline))
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))
+    }
+
+    /// The user agrees to send into `channel_id` although it runs in the
+    /// standard mode. Holds for the running voice session and its current
+    /// mode only: a mode change, a reconnect and a channel switch all ask
+    /// again. `NotInVoice` unless a joined session is in that channel.
+    pub async fn voice_allow_standard(&self, server_id: &str, channel_id: &str) -> Result<(), SgError> {
         self.check_unlocked()?;
         match lock(&self.inner.voice).as_ref() {
-            None => return Err(SgError::NotInVoice),
-            Some((s, _)) if s != server_id => return Err(SgError::VoiceBusy),
-            Some(_) => {}
+            Some((s, c)) if s == server_id && c == channel_id => {}
+            _ => return Err(SgError::NotInVoice),
         }
         let tx = self.sender(server_id)?;
         let (reply, rx) = oneshot::channel();
         let call = async {
-            tx.send(Cmd::VoiceSetDistrusted { users, reply }).await.map_err(|_| SgError::Offline)?;
+            tx.send(Cmd::VoiceAllowStandard { channel_id: channel_id.to_string(), reply }).await.map_err(|_| SgError::Offline)?;
             rx.await.unwrap_or(Err(SgError::Offline))
         };
         tokio::time::timeout(REQUEST_TIMEOUT, call).await.unwrap_or(Err(SgError::Timeout))
@@ -1156,6 +1263,141 @@ impl Manager {
     pub async fn whisper_block(&self, server_id: &str, user_id: &str, on: bool) -> Result<(), SgError> {
         self.check_unlocked()?;
         self.send_request(server_id, ClientMsg::SetWhisperBlock { user_id: user_id.to_string(), on }).await.map(|_| ())
+    }
+
+    /// Searches the text of the messages I may read on `server_id`, in
+    /// `channel_id` or in all channels: newest first, at most what the
+    /// server returns per search. `more` in the answer: there are further
+    /// matches, or older messages the server did not look at.
+    pub async fn text_search(&self, server_id: &str, query: &str, channel_id: Option<&str>) -> Result<TextPage, SgError> {
+        self.check_unlocked()?;
+        let query = singularity_protocol::clean_query(query).ok_or_else(|| other("invalid query"))?;
+        match self.send_request(server_id, ClientMsg::MsgSearch { query, channel_id: channel_id.map(String::from) }).await? {
+            ServerMsg::MsgFound { messages, more, .. } => Ok(TextPage { messages, more }),
+            m => Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        }
+    }
+
+    /// A nonce for `text_send`: 16 random bytes as hex.
+    pub fn new_text_nonce() -> String {
+        use rand_core::RngCore;
+        let mut b = [0u8; 16];
+        rand_core::OsRng.fill_bytes(&mut b);
+        hex::encode(b)
+    }
+
+    /// Writes `text` into a text channel or a voice channel's chat and
+    /// returns the stored message. The server can read it. `nonce` (from
+    /// `new_text_nonce`) names this attempt: after a timeout or a dropped
+    /// connection the caller sends again **with the same nonce**, and the
+    /// server answers with the message it stored the first time instead of
+    /// a second one. The others get the message as a `Delta` (`MsgPosted`);
+    /// the sender's own `Delta` is the `MsgSent` answer. `reply_to`: the id
+    /// of a message of the same channel that this one answers. `files`:
+    /// ids from `file_upload` into this channel; with at least one the
+    /// text may be empty.
+    pub async fn text_send(&self, server_id: &str, channel_id: &str, nonce: &str, text: &str, reply_to: Option<&str>, files: &[String]) -> Result<Message, SgError> {
+        self.check_unlocked()?;
+        let text = if files.is_empty() { clean_text(text) } else { singularity_protocol::clean_text_with_files(text) }.ok_or_else(|| other("invalid text"))?;
+        if !valid_text_nonce(nonce) {
+            return Err(other("invalid nonce"));
+        }
+        let msg = ClientMsg::MsgSend { channel_id: channel_id.to_string(), nonce: nonce.to_string(), text, reply_to: reply_to.map(String::from), files: files.to_vec(), gif: None };
+        match self.send_request(server_id, msg).await? {
+            ServerMsg::MsgSent { message, .. } => Ok(message),
+            m => Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        }
+    }
+
+    /// Sends a GIF picked from the provider's search as a message of its
+    /// own: only the reference (`gif_ok`), never the picture. Every reader's
+    /// client loads it from the provider itself. Refused with `invalid` by
+    /// a server that offers no GIF search. The nonce works as in
+    /// `text_send`.
+    pub async fn gif_send(&self, server_id: &str, channel_id: &str, nonce: &str, gif: singularity_protocol::GifRef, reply_to: Option<&str>) -> Result<Message, SgError> {
+        self.check_unlocked()?;
+        if !valid_text_nonce(nonce) || !singularity_protocol::gif_ok(&gif) {
+            return Err(other("invalid GIF"));
+        }
+        let msg = ClientMsg::MsgSend {
+            channel_id: channel_id.to_string(),
+            nonce: nonce.to_string(),
+            text: String::new(),
+            reply_to: reply_to.map(String::from),
+            files: Vec::new(),
+            gif: Some(gif),
+        };
+        match self.send_request(server_id, msg).await? {
+            ServerMsg::MsgSent { message, .. } => Ok(message),
+            m => Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        }
+    }
+
+    /// The address and the certificate pin of `server_id`, for the file
+    /// transfers (the same rule as its control connection).
+    fn transfer_target(&self, server_id: &str) -> Result<(String, Option<String>), SgError> {
+        self.state().into_iter().find(|v| v.server_id == server_id).map(|v| (v.url, v.cert_sha256)).ok_or_else(|| other("unknown server"))
+    }
+
+    /// Uploads `bytes` as a file named `name` into `channel_id` and returns
+    /// its id, to be named in a `text_send` within a few minutes (the
+    /// server removes what no message carries). The server can read the
+    /// file. Refused by the server: `forbidden` (no right to attach),
+    /// `limit` (too large, storage full, too many unfinished uploads),
+    /// `invalid` (empty, or no usable name).
+    pub async fn file_upload(&self, server_id: &str, channel_id: &str, name: &str, bytes: Vec<u8>) -> Result<String, SgError> {
+        self.check_unlocked()?;
+        if bytes.is_empty() || bytes.len() as u64 > crate::files::MAX_TRANSFER_BYTES {
+            return Err(other("invalid file size"));
+        }
+        let (url, pin) = self.transfer_target(server_id)?;
+        let begin = ClientMsg::FileBegin { channel_id: channel_id.to_string(), name: name.to_string(), size: bytes.len() as u64 };
+        let (file_id, token) = match self.send_request(server_id, begin).await? {
+            ServerMsg::FileTicket { file_id, token, .. } => (file_id, token),
+            m => return Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        };
+        crate::files::put(&url, pin.as_deref(), &token, bytes).await.map_err(SgError::Other)?;
+        Ok(file_id)
+    }
+
+    /// Fetches the content of a file of a message of `channel_id`. An
+    /// answer longer than `max` bytes is an error.
+    pub async fn file_download(&self, server_id: &str, channel_id: &str, file_id: &str, max: u64) -> Result<Vec<u8>, SgError> {
+        self.check_unlocked()?;
+        let (url, pin) = self.transfer_target(server_id)?;
+        let get = ClientMsg::FileGet { channel_id: channel_id.to_string(), file_id: file_id.to_string() };
+        let token = match self.send_request(server_id, get).await? {
+            ServerMsg::FileTicket { token, .. } => token,
+            m => return Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        };
+        crate::files::get(&url, pin.as_deref(), &token, max.min(crate::files::MAX_TRANSFER_BYTES)).await.map_err(SgError::Other)
+    }
+
+    /// Replaces the text of my own message. Everyone that may read the
+    /// channel, me included, gets the result as a `Delta` (`MsgChanged`).
+    pub async fn text_edit(&self, server_id: &str, channel_id: &str, id: &str, text: &str) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        let text = clean_text(text).ok_or_else(|| other("invalid text"))?;
+        self.send_request(server_id, ClientMsg::MsgEdit { channel_id: channel_id.to_string(), id: id.to_string(), text }).await.map(|_| ())
+    }
+
+    /// Deletes my own message, or anyone's with `MANAGE_MESSAGES`. The
+    /// server erases the text; it cannot be taken back from devices that
+    /// already loaded it.
+    pub async fn text_delete(&self, server_id: &str, channel_id: &str, id: &str) -> Result<(), SgError> {
+        self.check_unlocked()?;
+        self.send_request(server_id, ClientMsg::MsgDelete { channel_id: channel_id.to_string(), id: id.to_string() }).await.map(|_| ())
+    }
+
+    /// One page of a channel's history: the messages before sequence
+    /// `before` (`None`: the newest), ascending, at most `limit` and what
+    /// the server allows per page.
+    pub async fn text_history(&self, server_id: &str, channel_id: &str, before: Option<u64>, limit: u32) -> Result<TextPage, SgError> {
+        self.check_unlocked()?;
+        match self.send_request(server_id, ClientMsg::MsgHistory { channel_id: channel_id.to_string(), before, limit }).await? {
+            ServerMsg::MsgPage { messages, more, .. } => Ok(TextPage { messages, more }),
+            m => Err(SgError::Other(format!("unexpected reply: {}", msg_kind(&m)))),
+        }
     }
 
     /// (server_id, channel_id) of the voice session, from a successful join
@@ -1629,7 +1871,13 @@ struct WhisperMemo {
     lists: BTreeMap<u8, (Vec<String>, Vec<String>)>,
     /// The server showed me as my channel's commander.
     commander: bool,
-    /// Members whose confirmed identity has changed (no whisper key).
+    /// The hand-over in force: its revision and the expected
+    /// fingerprints. `None`: nothing valid was handed over, the session
+    /// releases no whisper key.
+    trust: Option<(u64, Vec<(String, String)>)>,
+    /// The highest revision seen, also of a refused hand-over.
+    rev: u64,
+    /// Who does not show an expected fingerprint, as last told the driver.
     distrusted: Vec<String>,
 }
 
@@ -1661,10 +1909,66 @@ impl WhisperMemo {
     /// server accepted the join).
     fn brief(&self, driver: &mut VoiceDriver) {
         // First who is not trusted, then the lists that could reach them.
-        driver.set_distrusted(&self.distrusted);
+        // Without a valid hand-over the driver is told nothing and holds
+        // every whisper key back.
+        if self.trust.is_some() {
+            driver.set_distrusted(&self.distrusted);
+        }
         for (slot, (channels, users)) in &self.lists {
             driver.set_list(*slot, channels.clone(), users.clone());
         }
+    }
+
+    /// Takes a hand-over: checks it, works out against `snapshot` who is
+    /// not trusted, and tells `driver` first that and then every list that
+    /// changed. Returns what is in force and the changed slots.
+    fn take(&mut self, spec: TrustSpec, snapshot: Option<&Snapshot>, mut driver: Option<&mut VoiceDriver>) -> Result<(TrustAck, Vec<u8>), SgError> {
+        if spec.rev <= self.rev {
+            return Err(SgError::Server { code: ERR_STALE.into(), text: "a newer whisper setup is in force".into() });
+        }
+        self.rev = spec.rev;
+        let bad_fp = |fp: &str| fp.is_empty() || fp.len() > 64 || !plain_fp(fp).chars().all(|c| c.is_ascii_hexdigit());
+        if spec.expected.len() > MAX_EXPECTED || spec.expected.iter().any(|(user, fp)| user.is_empty() || bad_fp(fp)) {
+            self.distrust_all(driver);
+            return Err(other("invalid whisper setup"));
+        }
+        let distrusted = distrusted_in(&spec.expected, snapshot);
+        if let Some(d) = driver.as_deref_mut() {
+            d.set_distrusted(&distrusted);
+        }
+        self.distrusted = distrusted.clone();
+        self.trust = Some((spec.rev, spec.expected));
+        match self.set(spec.lists, driver.as_deref_mut()) {
+            Ok(changed) => Ok((TrustAck { rev: spec.rev, distrusted }, changed)),
+            Err(e) => {
+                self.distrust_all(driver);
+                Err(e)
+            }
+        }
+    }
+
+    /// Nothing valid is in force: no whisper key until the next hand-over.
+    fn distrust_all(&mut self, driver: Option<&mut VoiceDriver>) {
+        self.trust = None;
+        self.distrusted.clear();
+        if let Some(d) = driver {
+            d.clear_trust();
+        }
+    }
+
+    /// The member list may have changed: who is not trusted now. Tells the
+    /// driver and returns the event to show if that set changed.
+    fn recheck(&mut self, snapshot: Option<&Snapshot>, driver: Option<&mut VoiceDriver>) -> Option<VoiceEvent> {
+        let (rev, expected) = self.trust.as_ref()?;
+        let now = distrusted_in(expected, snapshot);
+        if now == self.distrusted {
+            return None;
+        }
+        if let Some(d) = driver {
+            d.set_distrusted(&now);
+        }
+        self.distrusted = now.clone();
+        Some(VoiceEvent::Trust { rev: *rev, distrusted: now })
     }
 }
 
@@ -1812,7 +2116,10 @@ fn start_voice(shared: &Shared, entry: &ServerEntry, channel_id: &str, io: Voice
     let Some(identity) = Identity::from_b64(&entry.sign_sk, &entry.kem_sk) else {
         return Err((other(ERR_BAD_IDENTITY), io));
     };
-    let (driver, join) = VoiceDriver::start(identity, entry.user_id.clone(), &channel, &entry.url, io);
+    let (mut driver, join) = VoiceDriver::start(identity, entry.user_id.clone(), &channel, &entry.url, io);
+    // Before the first frame: "send end-to-end only" as the user left it.
+    let e2e_only = shared.mgr.upgrade().is_some_and(|m| lock(&m.e2e_only).contains(&shared.server_id));
+    driver.set_e2e_only(e2e_only);
     #[cfg(test)]
     let driver = driver.with_reprobe(shared.voice_reprobe);
     Ok((driver, join))
@@ -1971,24 +2278,26 @@ fn idle_cmd(c: Option<Cmd>, voice: &mut Voice, shared: &Shared) -> bool {
             let _ = reply.send(r);
             true
         }
-        Some(Cmd::VoiceSetLists { lists, reply }) => {
-            // An interrupted session takes them over into the rejoin.
+        Some(Cmd::VoiceSetTrust { spec, reply }) => {
+            // An interrupted session takes it over into the rejoin, which
+            // checks it against the member list of the new connection.
             let r = match voice {
-                Voice::Interrupted { whisper, .. } => whisper.set(lists, None).map(|_| ()),
+                Voice::Interrupted { whisper, .. } => {
+                    let v = lock(&shared.view);
+                    whisper.take(spec, v.snapshot.as_ref(), None).map(|(ack, _)| ack)
+                }
                 _ => Err(SgError::Offline),
             };
             let _ = reply.send(r);
             true
         }
-                Some(Cmd::VoiceSetDistrusted { users, reply }) => {
-            let r = match voice {
-                Voice::Interrupted { whisper, .. } => {
-                    whisper.distrusted = users;
-                    Ok(())
-                }
-                _ => Err(SgError::Offline),
-            };
-            let _ = reply.send(r);
+        Some(Cmd::VoiceSetE2eOnly { reply, .. }) => {
+            // The manager keeps the switch; the next session starts with it.
+            let _ = reply.send(Ok(()));
+            true
+        }
+        Some(Cmd::VoiceAllowStandard { reply, .. }) => {
+            let _ = reply.send(Err(SgError::NotInVoice));
             true
         }
         Some(Cmd::VoiceJoin { reply, .. }) => {
@@ -2188,8 +2497,15 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
         ServerMsg::Ok { req }
         | ServerMsg::InviteCreated { req, .. }
         | ServerMsg::Invites { req, .. }
+        | ServerMsg::Bans { req, .. }
+        | ServerMsg::Audit { req, .. }
+        | ServerMsg::Access { req, .. }
         | ServerMsg::Pong { req }
-        | ServerMsg::WhisperBlock { req, .. } => Some(*req),
+        | ServerMsg::WhisperBlock { req, .. }
+        | ServerMsg::MsgSent { req, .. }
+        | ServerMsg::MsgPage { req, .. }
+        | ServerMsg::MsgFound { req, .. }
+        | ServerMsg::FileTicket { req, .. } => Some(*req),
         ServerMsg::Error { req, .. } => *req,
         _ => None,
     }
@@ -2238,7 +2554,11 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
             }
             Ok((mut driver, join)) => {
                 let r = next_req(&mut req);
-                // The new session announces the lists again once it is joined.
+                // The new session announces the lists again once it is joined,
+                // with who is not trusted worked out on this connection's
+                // member list.
+                let mut whisper = whisper;
+                let _ = whisper.recheck(lock(&shared.view).snapshot.as_ref(), None);
                 whisper.brief(&mut driver);
                 *voice = Voice::Active(Box::new(ActiveVoice { driver, channel_id, join: Some((r, None)), hold: None, state, mode, whisper }));
                 if sock.send(&ClientFrame { req: r, msg: join }).await.is_err() {
@@ -2319,6 +2639,14 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                         if let Some(end) = on_message(msg, &mut waiters, shared) {
                             break end;
                         }
+                        // The member list may show other keys now.
+                        if let Voice::Active(a) = voice {
+                            let ActiveVoice { whisper, driver, .. } = &mut **a;
+                            let ev = whisper.recheck(lock(&shared.view).snapshot.as_ref(), Some(driver));
+                            if let Some(ev) = ev {
+                                shared.emit_voice(ev);
+                            }
+                        }
                     }
                 },
                 out = voice_next(voice) => {
@@ -2362,12 +2690,13 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                             // The lists are the user's and go along into the
                             // next channel of this server; the commander
                             // status ends with the channel.
-                            let (lists, distrusted) = match voice {
-                                Voice::Active(a) => (std::mem::take(&mut a.whisper.lists), std::mem::take(&mut a.whisper.distrusted)),
-                                Voice::Interrupted { whisper, .. } => (std::mem::take(&mut whisper.lists), std::mem::take(&mut whisper.distrusted)),
-                                Voice::None => (BTreeMap::new(), Vec::new()),
+                            let mut whisper = match voice {
+                                Voice::Active(a) => std::mem::take(&mut a.whisper),
+                                Voice::Interrupted { whisper, .. } => std::mem::take(whisper),
+                                Voice::None => WhisperMemo::default(),
                             };
-                            let whisper = WhisperMemo { lists, commander: false, distrusted };
+                            whisper.commander = false;
+                            let _ = whisper.recheck(lock(&shared.view).snapshot.as_ref(), None);
                             list_reqs.clear();
                             list_retry.clear();
                             list_retried.clear();
@@ -2412,37 +2741,43 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
                             }
                             continue;
                         }
-                        Some(Cmd::VoiceSetLists { lists, reply }) => {
-                            let res = match voice {
-                                Voice::Active(a) => {
-                                    let ActiveVoice { whisper, driver, .. } = &mut **a;
-                                    whisper.set(lists, Some(driver))
+                        Some(Cmd::VoiceSetTrust { spec, reply }) => {
+                            let res = {
+                                let v = lock(&shared.view);
+                                match voice {
+                                    Voice::Active(a) => {
+                                        let ActiveVoice { whisper, driver, .. } = &mut **a;
+                                        whisper.take(spec, v.snapshot.as_ref(), Some(driver))
+                                    }
+                                    // Announced by the session that joins again.
+                                    Voice::Interrupted { whisper, .. } => whisper.take(spec, v.snapshot.as_ref(), None),
+                                    Voice::None => Err(SgError::NotInVoice),
                                 }
-                                // Announced by the session that joins again.
-                                Voice::Interrupted { whisper, .. } => whisper.set(lists, None),
-                                Voice::None => Err(SgError::NotInVoice),
                             };
                             // A new spec is a new attempt: it may be retried once again.
-                            let _ = reply.send(res.map(|changed| {
+                            let _ = reply.send(res.map(|(ack, changed)| {
                                 for slot in changed {
                                     list_retried.remove(&slot);
                                     list_retry.remove(&slot);
                                 }
+                                ack
                             }));
                             continue;
                         }
-                        Some(Cmd::VoiceSetDistrusted { users, reply }) => {
+                        Some(Cmd::VoiceSetE2eOnly { on, reply }) => {
+                            if let Voice::Active(a) = voice {
+                                a.driver.set_e2e_only(on);
+                            }
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+                        Some(Cmd::VoiceAllowStandard { channel_id, reply }) => {
                             let res = match voice {
-                                Voice::Active(a) => {
-                                    a.driver.set_distrusted(&users);
-                                    a.whisper.distrusted = users;
+                                Voice::Active(a) if a.join.is_none() && a.channel_id == channel_id => {
+                                    a.driver.allow_standard();
                                     Ok(())
                                 }
-                                Voice::Interrupted { whisper, .. } => {
-                                    whisper.distrusted = users;
-                                    Ok(())
-                                }
-                                Voice::None => Err(SgError::NotInVoice),
+                                _ => Err(SgError::NotInVoice),
                             };
                             let _ = reply.send(res);
                             continue;
@@ -2524,8 +2859,9 @@ async fn connected(mut sock: Socket, rx: &mut mpsc::Receiver<Cmd>, shared: &Shar
 
 /// Handles one frame on an authenticated socket; `Some` ends the connection.
 fn on_message(msg: ServerMsg, waiters: &mut HashMap<u32, Waiter>, shared: &Shared) -> Option<End> {
-    // The answer to my own block change is also the change itself.
-    if matches!(msg, ServerMsg::WhisperBlock { .. }) {
+    // The answer to my own block change is also the change itself; so is
+    // the answer to my own message (the others get it as `MsgPosted`).
+    if matches!(msg, ServerMsg::WhisperBlock { .. } | ServerMsg::MsgSent { .. }) {
         shared.apply(msg.clone());
     }
     if let Some(r) = reply_req(&msg) {
@@ -2846,7 +3182,7 @@ mod tests {
             Err(SgError::Server { code, .. }) => assert_eq!(code, "forbidden"),
             other => panic!("{other:?}"),
         }
-        match b.m.request(&id, ClientMsg::CreateChannel { category_id: "nope".into(), kind: ChannelKind::Voice, name: "X".into() }).await {
+        match b.m.request(&id, ClientMsg::CreateChannel { category_id: "nope".into(), kind: ChannelKind::Voice, name: "X".into(), access: singularity_protocol::Access::Inherit }).await {
             Err(SgError::Server { code, .. }) => assert_eq!(code, "forbidden"),
             other => panic!("{other:?}"),
         }
@@ -3621,7 +3957,7 @@ mod tests {
         let ClientEvent::Delta { msg: ServerMsg::CategoryUpserted { category }, .. } = ev else { unreachable!() };
         let mut out = Vec::new();
         for name in names {
-            t.m.request(id, ClientMsg::CreateChannel { category_id: category.id.clone(), kind: ChannelKind::Voice, name: name.to_string() }).await.unwrap();
+            t.m.request(id, ClientMsg::CreateChannel { category_id: category.id.clone(), kind: ChannelKind::Voice, name: name.to_string(), access: singularity_protocol::Access::Inherit }).await.unwrap();
             let ev = wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::ChannelUpserted { channel }, .. } if channel.name == *name)).await;
             let ClientEvent::Delta { msg: ServerMsg::ChannelUpserted { channel }, .. } = ev else { unreachable!() };
             out.push(channel.id);
@@ -3689,6 +4025,43 @@ mod tests {
         assert!(got.iter().all(|o| o[..] == opus()[1..]), "played without the slot byte");
         hear(&au_b, &mut au_a, &f.b_id, 3).await;
         assert!(none_within(&mut f.a.rx, 300, |e| is_voice(e, |v| matches!(v, VoiceEvent::Transport { udp: false }))).await);
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn losing_sight_of_the_channel_ends_the_voice_session() {
+        use singularity_protocol::{Access, AccessTarget};
+        let (mut f, _sd) = funk().await;
+        let (io_b, _au_b) = audio();
+        f.b.m.voice_join(&f.id, &f.chans[0], io_b).await.unwrap();
+        wait_voice(&mut f.b.rx, 5, &f.id, joined).await;
+        // The owner makes the channel its own: `Access` travels like any command.
+        let target = AccessTarget::Channel { id: f.chans[0].clone() };
+        let only_a = Access::Only { roles: vec![], users: vec![f.a_id.clone()] };
+        f.a.m.request(&f.id, ClientMsg::SetAccess { target: target.clone(), access: only_a.clone() }).await.unwrap();
+        // B: the session ends with the reason, and the channel is gone like a deleted one.
+        let (mut left, mut hidden) = (None, false);
+        while left.is_none() || !hidden {
+            match wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Voice { ev: VoiceEvent::Left { .. }, .. } | ClientEvent::Delta { msg: ServerMsg::ChannelDeleted { .. }, .. })).await {
+                ClientEvent::Voice { ev: VoiceEvent::Left { reason }, .. } => left = Some(reason),
+                ClientEvent::Delta { msg: ServerMsg::ChannelDeleted { id }, .. } => hidden |= id == f.chans[0],
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(left.as_deref(), Some("no-access"));
+        assert_eq!(f.b.m.voice_channel(), None);
+        let snapshot = f.b.m.state()[0].snapshot.clone().unwrap();
+        assert!(snapshot.channels.iter().all(|c| c.id != f.chans[0]) && snapshot.voice.is_empty());
+        let (io, _au) = audio();
+        assert!(f.b.m.voice_join(&f.id, &f.chans[0], io).await.is_err(), "there is no such channel for B");
+        // The answer to `GetAccess` is a reply the manager hands back.
+        match f.a.m.request(&f.id, ClientMsg::GetAccess { target: target.clone() }).await.unwrap() {
+            ServerMsg::Access { target: t, access, .. } => assert_eq!((t, access), (target.clone(), only_a)),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(f.b.m.request(&f.id, ClientMsg::GetAccess { target }).await, Err(SgError::Server { code, .. }) if code == "forbidden"));
+        // The owner still has the channel, with its lock.
+        assert!(f.a.m.state()[0].snapshot.as_ref().unwrap().channels.iter().any(|c| c.id == f.chans[0] && c.restricted));
         f.run.shutdown().await;
     }
 
@@ -4157,6 +4530,7 @@ mod tests {
             name: "Funk".into(),
             position: 0,
             e2e: false,
+            restricted: false,
         };
         let snapshot = Snapshot {
             server_id: "sid".into(),
@@ -4168,6 +4542,9 @@ mod tests {
             members: vec![],
             voice: vec![],
             whisper_blocks: vec![],
+            text_heads: vec![],
+            gif_key: None,
+            password_set: false,
         };
         let shared = Shared {
             server_id: "sid".into(),
@@ -4208,6 +4585,7 @@ mod tests {
             kem_pub: B64.encode(id.kem_pub()),
             online: true,
             roles: vec![],
+            server_muted: false,
         };
         shared.apply(ServerMsg::MemberUpserted { member: member(&kira, "Kira") });
         // The server swaps her identity keys under her name.
@@ -4258,6 +4636,7 @@ mod tests {
             kem_pub: B64.encode(id.kem_pub()),
             online: true,
             roles: vec![],
+            server_muted: false,
         };
         // Kira comes with the Welcome snapshot.
         let mut welcome = lock(&shared.view).snapshot.clone().unwrap();
@@ -4327,6 +4706,7 @@ mod tests {
             name: "Funk".into(),
             position: 0,
             e2e: false,
+            restricted: false,
         };
         let (io, _au) = audio();
         let (driver, _join) = VoiceDriver::start(Identity::generate(), "u".into(), &channel, "ws://127.0.0.1:1/ws", io);
@@ -4588,6 +4968,25 @@ mod tests {
         (au_a, au_b)
     }
 
+    fn next_rev() -> u64 {
+        static REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        REV.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The fingerprint `m` sees for `user` on its first server.
+    fn fp_of(m: &Manager, user: &str) -> String {
+        let state = m.state();
+        let x = state[0].snapshot.as_ref().unwrap().members.iter().find(|x| x.user_id == user).unwrap().clone();
+        member_fingerprint(&B64.decode(&x.sign_pub).unwrap(), &B64.decode(&x.kem_pub).unwrap())
+    }
+
+    impl Manager {
+        /// Lists without any expected fingerprint, as a new hand-over.
+        async fn voice_set_lists(&self, server_id: &str, lists: Vec<WhisperList>) -> Result<(), SgError> {
+            self.voice_set_trust(server_id, TrustSpec { rev: next_rev(), lists, expected: Vec::new() }).await.map(|_| ())
+        }
+    }
+
     #[test]
     fn whisper_memo_names_the_changed_slots() {
         let mut memo = WhisperMemo::default();
@@ -4730,6 +5129,281 @@ mod tests {
         f.run.shutdown().await;
     }
 
+    /// Ten frames of `from` on `slot` (0: the channel), and `to` plays none.
+    async fn silent(from: &Audio, slot: u8, to: &mut Audio, from_id: &str) {
+        while to.played.try_recv().is_ok() {}
+        for _ in 0..10 {
+            from.opus_tx.send(if slot == 0 { opus() } else { opus_to(slot) }).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        while let Ok(p) = tokio::time::timeout_at(deadline, to.played.recv()).await {
+            let (u, o) = p.unwrap();
+            assert!(u != from_id || o.is_empty(), "a frame of {from_id} was played");
+        }
+    }
+
+    fn lock_is(on: bool) -> impl Fn(&VoiceEvent) -> bool {
+        move |e| *e == VoiceEvent::ChannelLock { locked: on }
+    }
+
+    /// SG-05: the lock sits in the client core. Nothing here plays the part
+    /// of a UI that stops the transmission: frames keep coming in.
+    #[tokio::test]
+    async fn e2e_only_holds_the_channel_until_agreed_and_asks_again() {
+        let port = free_port();
+        let sd = tempfile::tempdir().unwrap();
+        let run = server_at(sd.path(), port, false).await;
+        let mut f = funk_with(run, None).await;
+        // Set before any voice session exists.
+        f.a.m.voice_set_e2e_only(&f.id, true).await.unwrap();
+        let (io_a, mut au_a) = audio();
+        let (io_b, mut au_b) = audio();
+        f.a.m.voice_join(&f.id, &f.chans[0], io_a).await.unwrap();
+        f.b.m.voice_join(&f.id, &f.chans[0], io_b).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, lock_is(true)).await;
+        wait_voice(&mut f.b.rx, 5, &f.id, joined).await;
+        silent(&au_a, 0, &mut au_b, &f.a_id).await;
+        // Receiving goes on.
+        hear(&au_b, &mut au_a, &f.b_id, 3).await;
+        // An agreement names the channel of the session.
+        assert!(matches!(f.a.m.voice_allow_standard(&f.id, &f.chans[1]).await, Err(SgError::NotInVoice)));
+        silent(&au_a, 0, &mut au_b, &f.a_id).await;
+        f.a.m.voice_allow_standard(&f.id, &f.chans[0]).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, lock_is(false)).await;
+        hear(&au_a, &mut au_b, &f.a_id, 3).await;
+        // A reconnect is a new session: locked again, without anyone asking.
+        f.run.shutdown().await;
+        wait_voice(&mut f.a.rx, 5, &f.id, |e| *e == VoiceEvent::Interrupted).await;
+        f.run = server_at(sd.path(), port, false).await;
+        wait_voice(&mut f.a.rx, 20, &f.id, lock_is(true)).await;
+        wait_voice(&mut f.b.rx, 20, &f.id, joined).await;
+        hear(&au_b, &mut au_a, &f.b_id, 3).await;
+        silent(&au_a, 0, &mut au_b, &f.a_id).await;
+        f.a.m.voice_allow_standard(&f.id, &f.chans[0]).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, lock_is(false)).await;
+        hear(&au_a, &mut au_b, &f.a_id, 3).await;
+        // To end-to-end and back to standard: the agreement does not carry over.
+        f.a.m.request(&f.id, ClientMsg::SetVoiceEncryption { channel_id: f.chans[0].clone(), on: true }).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, |e| matches!(e, VoiceEvent::ModeChanged { e2e: true, .. })).await;
+        hear(&au_a, &mut au_b, &f.a_id, 3).await;
+        f.a.m.request(&f.id, ClientMsg::SetVoiceEncryption { channel_id: f.chans[0].clone(), on: false }).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, lock_is(true)).await;
+        silent(&au_a, 0, &mut au_b, &f.a_id).await;
+        // Switched off: free at once.
+        f.a.m.voice_set_e2e_only(&f.id, false).await.unwrap();
+        wait_voice(&mut f.a.rx, 5, &f.id, lock_is(false)).await;
+        hear(&au_a, &mut au_b, &f.a_id, 3).await;
+        f.run.shutdown().await;
+    }
+
+    fn held_as<'a>(user: &'a str, why: &'static str) -> impl Fn(&VoiceEvent) -> bool + 'a {
+        move |e| matches!(e, VoiceEvent::Target { slot: 1, recipients, .. } if recipients.iter().any(|r| r.user_id == user && r.held.as_deref() == Some(why)))
+    }
+
+    /// SG-06: lists and expected fingerprints arrive together, the client
+    /// checks them against its own member list, and an outdated or broken
+    /// hand-over never widens what is released.
+    #[tokio::test]
+    async fn the_whisper_setup_is_taken_as_one_and_checked_by_the_client() {
+        let port = free_port();
+        let sd = tempfile::tempdir().unwrap();
+        let run = server_at(sd.path(), port, false).await;
+        let mut f = funk_with(run, None).await;
+        let (au_a, mut au_b) = two_channels(&mut f).await;
+        let b_fp = fp_of(&f.a.m, &f.b_id);
+        let spec = |rev: u64, fp: &str| TrustSpec { rev, lists: vec![list(1, &[], &[&f.b_id])], expected: vec![(f.b_id.clone(), fp.to_string())] };
+        let base = next_rev() + 1000;
+        assert!(matches!(f.a.m.voice_set_trust("nope", spec(base, &b_fp)).await, Err(SgError::VoiceBusy)));
+        let ack = f.a.m.voice_set_trust(&f.id, spec(base, &b_fp)).await.unwrap();
+        assert_eq!(ack, TrustAck { rev: base, distrusted: vec![] });
+        wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
+        hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
+        // An older hand-over that arrives late changes nothing, also the same one again.
+        for old in [base - 1, base] {
+            let wrong = TrustSpec { rev: old, lists: vec![], expected: vec![] };
+            assert!(matches!(f.a.m.voice_set_trust(&f.id, wrong).await, Err(SgError::Server { code, .. }) if code == ERR_STALE));
+        }
+        hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
+        // A broken hand-over: refused, and nothing is released until a valid one.
+        let broken = TrustSpec { rev: base + 1, lists: vec![list(1, &[], &[&f.b_id])], expected: vec![(f.b_id.clone(), "not a fingerprint".into())] };
+        assert!(f.a.m.voice_set_trust(&f.id, broken).await.is_err());
+        wait_voice(&mut f.a.rx, 5, &f.id, held_as(&f.b_id, "no-trust")).await;
+        silent(&au_a, 1, &mut au_b, &f.a_id).await;
+        let ack = f.a.m.voice_set_trust(&f.id, spec(base + 2, &b_fp)).await.unwrap();
+        assert!(ack.distrusted.is_empty());
+        wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
+        hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
+        // The server restarts. While it is away the user's expectation
+        // changes to a fingerprint B does not show: the new session starts
+        // with that, B is never released, not even for a moment.
+        f.run.shutdown().await;
+        wait_voice(&mut f.a.rx, 5, &f.id, |e| *e == VoiceEvent::Interrupted).await;
+        let ack = f.a.m.voice_set_trust(&f.id, spec(base + 3, "1111 2222 3333 4444 5555")).await.unwrap();
+        assert_eq!(ack.distrusted, vec![f.b_id.clone()]);
+        f.run = server_at(sd.path(), port, false).await;
+        wait_voice(&mut f.a.rx, 20, &f.id, joined).await;
+        let seen = wait_voice(&mut f.a.rx, 10, &f.id, |e| matches!(e, VoiceEvent::Target { slot: 1, recipients, .. } if !recipients.is_empty())).await;
+        assert!(held_as(&f.b_id, "changed")(&seen), "the first target of the new session already holds B back: {seen:?}");
+        assert!(none_within(&mut f.a.rx, 500, |e| is_voice(e, |v| matches!(v, VoiceEvent::Target { slot: 1, recipients, .. } if recipients.iter().any(|r| r.held.is_none())))).await);
+        silent(&au_a, 1, &mut au_b, &f.a_id).await;
+        // Confirmed again with what B shows: released.
+        f.a.m.voice_set_trust(&f.id, spec(base + 4, &b_fp)).await.unwrap();
+        wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
+        hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
+        f.run.shutdown().await;
+    }
+
+    #[test]
+    fn a_hand_over_is_checked_against_the_member_list() {
+        let x = Identity::generate();
+        let y = Identity::generate();
+        let fp = |i: &Identity| member_fingerprint(&i.sign_pub(), &i.kem_pub());
+        let m = |id: &str, i: &Identity| singularity_protocol::Member { user_id: id.into(), name: "same name".into(), sign_pub: B64.encode(i.sign_pub()), kem_pub: B64.encode(i.kem_pub()), online: true, roles: vec![], server_muted: false };
+        let mut snap = Snapshot {
+            server_id: "sid".into(),
+            server_name: "S".into(),
+            me: "u".into(),
+            categories: vec![],
+            channels: vec![],
+            roles: vec![],
+            members: vec![m("x", &x), m("y", &y)],
+            voice: vec![],
+            whisper_blocks: vec![],
+            text_heads: vec![],
+            gif_key: None,
+            password_set: false,
+        };
+        let exp = |v: &[(&str, &str)]| v.iter().map(|(u, f)| (u.to_string(), f.to_string())).collect::<Vec<_>>();
+        // Right, wrong, gone, and one member named twice with one wrong entry.
+        assert!(distrusted_in(&exp(&[("x", &fp(&x)), ("y", &fp(&y))]), Some(&snap)).is_empty());
+        assert_eq!(distrusted_in(&exp(&[("x", &fp(&y)), ("y", &fp(&y))]), Some(&snap)), vec!["x"]);
+        assert_eq!(distrusted_in(&exp(&[("gone", &fp(&x))]), Some(&snap)), vec!["gone"]);
+        assert_eq!(distrusted_in(&exp(&[("y", &fp(&y)), ("y", &fp(&x))]), Some(&snap)), vec!["y"]);
+        // Without a member list nobody shows anything.
+        assert_eq!(distrusted_in(&exp(&[("x", &fp(&x))]), None), vec!["x"]);
+
+        let mut memo = WhisperMemo::default();
+        let spec = |rev, fpx: &str| TrustSpec { rev, lists: vec![list(1, &[], &["x"])], expected: exp(&[("x", fpx)]) };
+        let (ack, changed) = memo.take(spec(5, &fp(&x)), Some(&snap), None).unwrap();
+        assert_eq!((ack, changed), (TrustAck { rev: 5, distrusted: vec![] }, vec![1]));
+        assert!(memo.take(spec(5, &fp(&x)), Some(&snap), None).is_err() && memo.take(spec(4, &fp(&x)), Some(&snap), None).is_err());
+        assert!(memo.trust.is_some(), "a stale hand-over changes nothing");
+        // The member shows other keys now: found on the next look, reported once.
+        snap.members[0] = m("x", &y);
+        assert_eq!(memo.recheck(Some(&snap), None), Some(VoiceEvent::Trust { rev: 5, distrusted: vec!["x".into()] }));
+        assert_eq!(memo.recheck(Some(&snap), None), None);
+        // A broken hand-over leaves nothing in force; a later valid one does.
+        for bad in [exp(&[("x", "")]), exp(&[("", "AB")]), exp(&[("x", "zz")]), vec![("x".to_string(), "AB".to_string()); MAX_EXPECTED + 1]] {
+            let rev = memo.rev + 1;
+            assert!(memo.take(TrustSpec { rev, lists: vec![], expected: bad }, Some(&snap), None).is_err());
+            assert!(memo.trust.is_none());
+            assert_eq!(memo.recheck(Some(&snap), None), None);
+        }
+        let rev = memo.rev + 1;
+        assert!(memo.take(TrustSpec { rev, lists: vec![list(9, &[], &["x"])], expected: vec![] }, Some(&snap), None).is_err());
+        assert!(memo.trust.is_none(), "invalid lists leave nothing in force either");
+        let rev = memo.rev + 1;
+        assert_eq!(memo.take(spec(rev, &fp(&y)), Some(&snap), None).unwrap().0.distrusted, Vec::<String>::new());
+    }
+
+    fn delta_text(e: &ClientEvent) -> Option<&ServerMsg> {
+        match e {
+            ClientEvent::Delta { msg, .. } if matches!(msg, ServerMsg::MsgPosted { .. } | ServerMsg::MsgChanged { .. } | ServerMsg::MsgSent { .. }) => Some(msg),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn text_is_sent_read_edited_and_deleted() {
+        let port = free_port();
+        let sd = tempfile::tempdir().unwrap();
+        let run = server_at(sd.path(), port, false).await;
+        let mut f = funk_with(run, None).await;
+        // The chat of a voice channel: nobody is in voice.
+        let ch = f.chans[0].clone();
+        let nonce = Manager::new_text_nonce();
+        assert!(valid_text_nonce(&nonce) && nonce != Manager::new_text_nonce());
+        let m = f.a.m.text_send(&f.id, &ch, &nonce, "  Lage ruhig  ", None, &[]).await.unwrap();
+        assert_eq!(m.reply, None);
+        assert_eq!((m.seq, m.text.as_deref(), m.author.as_str()), (1, Some("Lage ruhig"), f.a_id.as_str()));
+        // B is told, A gets its own answer as the delta, and both snapshots know the head.
+        let got = wait_for(&mut f.b.rx, 5, |e| delta_text(e).is_some()).await;
+        assert!(matches!(delta_text(&got), Some(ServerMsg::MsgPosted { message }) if *message == m));
+        let own = wait_for(&mut f.a.rx, 5, |e| delta_text(e).is_some()).await;
+        assert!(matches!(delta_text(&own), Some(ServerMsg::MsgSent { message, .. }) if *message == m));
+        for mgr in [&f.a.m, &f.b.m] {
+            let heads = mgr.state()[0].snapshot.as_ref().unwrap().text_heads.clone();
+            assert_eq!(heads, vec![singularity_protocol::TextHead { channel_id: ch.clone(), last_seq: 1 }]);
+        }
+        // The same nonce again is the same message.
+        assert_eq!(f.a.m.text_send(&f.id, &ch, &nonce, "noch mal", None, &[]).await.unwrap(), m);
+        // B answers that message: everyone gets the answer with what it answers.
+        let answer = f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "verstanden", Some(&m.id), &[]).await.unwrap();
+        let reply = answer.reply.clone().unwrap();
+        assert_eq!((reply.id.as_str(), reply.seq, reply.author.as_str(), reply.excerpt.as_deref()), (m.id.as_str(), 1, f.a_id.as_str(), Some("Lage ruhig")));
+        let got = wait_for(&mut f.a.rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgPosted { .. }))).await;
+        assert!(matches!(delta_text(&got), Some(ServerMsg::MsgPosted { message }) if *message == answer));
+        assert!(matches!(f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "x", Some("nope"), &[]).await, Err(SgError::Server { code, .. }) if code == "not-found"));
+        f.b.m.text_delete(&f.id, &ch, &answer.id).await.unwrap();
+        // A GIF: this server offers no search (no key), so it takes none; a
+        // reference that points elsewhere never leaves the client.
+        let gif = singularity_protocol::GifRef { provider: "klipy".into(), id: "1".into(), title: "x".into(), url: "https://static.klipy.com/a/b.gif".into(), width: 10, height: 10 };
+        assert!(matches!(f.a.m.gif_send(&f.id, &ch, &Manager::new_text_nonce(), gif.clone(), None).await, Err(SgError::Server { code, .. }) if code == "invalid"));
+        let evil = singularity_protocol::GifRef { url: "https://evil.example/b.gif".into(), ..gif };
+        assert!(matches!(f.a.m.gif_send(&f.id, &ch, &Manager::new_text_nonce(), evil, None).await, Err(SgError::Other(_))));
+        // Search: without case, newest first; local checks first.
+        let found = f.a.m.text_search(&f.id, "LAGE", None).await.unwrap();
+        assert_eq!(found.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![m.id.as_str()]);
+        assert!(!found.more);
+        assert!(f.a.m.text_search(&f.id, "lage", Some(&f.chans[1])).await.unwrap().messages.is_empty());
+        assert!(f.a.m.text_search(&f.id, "x", None).await.is_err());
+        assert!(f.a.m.request(&f.id, ClientMsg::MsgSearch { query: "lage".into(), channel_id: None }).await.is_err());
+        // A file: B uploads, attaches it to a message without text, A fetches the same bytes.
+        let content = b"\x89PNG\r\n\x1a\n and the rest of a picture".to_vec();
+        let file = f.b.m.file_upload(&f.id, &ch, "/home/b/Lage.png", content.clone()).await.unwrap();
+        let carrier = f.b.m.text_send(&f.id, &ch, &Manager::new_text_nonce(), "", None, std::slice::from_ref(&file)).await.unwrap();
+        assert_eq!(carrier.files.len(), 1);
+        assert_eq!((carrier.files[0].name.as_str(), carrier.files[0].size, carrier.files[0].image.as_deref()), ("Lage.png", content.len() as u64, Some("image/png")));
+        assert_eq!(f.a.m.file_download(&f.id, &ch, &file, 1 << 20).await.unwrap(), content);
+        // A bound below the file's size is an error, not half a file.
+        assert!(f.a.m.file_download(&f.id, &ch, &file, 10).await.is_err());
+        assert!(matches!(f.a.m.file_download(&f.id, &ch, "nope", 1 << 20).await, Err(SgError::Server { code, .. }) if code == "not-found"));
+        assert!(f.a.m.file_upload(&f.id, &ch, "leer", Vec::new()).await.is_err());
+        assert!(f.a.m.request(&f.id, ClientMsg::FileGet { channel_id: ch.clone(), file_id: file.clone() }).await.is_err());
+        f.b.m.text_delete(&f.id, &ch, &carrier.id).await.unwrap();
+        assert!(matches!(f.a.m.file_download(&f.id, &ch, &file, 1 << 20).await, Err(SgError::Server { code, .. }) if code == "not-found"));
+        let page = f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap();
+        assert_eq!((page.messages[0].clone(), page.messages.len(), page.more), (m.clone(), 3, false));
+        // Local checks answer before anything is sent.
+        assert!(f.a.m.text_send(&f.id, &ch, &nonce, "   ", None, &[]).await.is_err());
+        assert!(f.a.m.text_send(&f.id, &ch, "kurz", "x", None, &[]).await.is_err());
+        assert!(f.a.m.text_edit(&f.id, &ch, &m.id, "").await.is_err());
+        // The plain request path does not carry text.
+        assert!(f.a.m.request(&f.id, ClientMsg::MsgHistory { channel_id: ch.clone(), before: None, limit: 1 }).await.is_err());
+        // Edit: everyone gets the change, the author too.
+        f.a.m.text_edit(&f.id, &ch, &m.id, "Lage unruhig").await.unwrap();
+        for rx in [&mut f.a.rx, &mut f.b.rx] {
+            // (The deletion of B's answer is announced before it.)
+            let ev = wait_for(rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgChanged { message }) if message.id == m.id)).await;
+            assert!(matches!(delta_text(&ev), Some(ServerMsg::MsgChanged { message }) if message.text.as_deref() == Some("Lage unruhig") && message.edited_at.is_some()));
+        }
+        assert!(matches!(f.b.m.text_edit(&f.id, &ch, &m.id, "x").await, Err(SgError::Server { code, .. }) if code == "forbidden"));
+        // The history is still there after the server restarted.
+        f.run.shutdown().await;
+        f.run = server_at(sd.path(), port, false).await;
+        wait_for(&mut f.b.rx, 20, |_| f.b.m.state()[0].conn == ConnState::Online).await;
+        let page = f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap();
+        assert_eq!(page.messages.iter().map(|m| m.text.as_deref()).collect::<Vec<_>>(), vec![Some("Lage unruhig"), None, None]);
+        // Delete: the text is gone for everyone.
+        wait_for(&mut f.a.rx, 20, |_| f.a.m.state()[0].conn == ConnState::Online).await;
+        f.a.m.text_delete(&f.id, &ch, &m.id).await.unwrap();
+        let ev = wait_for(&mut f.b.rx, 5, |e| matches!(delta_text(e), Some(ServerMsg::MsgChanged { message }) if message.id == m.id)).await;
+        assert!(matches!(delta_text(&ev), Some(ServerMsg::MsgChanged { message }) if message.text.is_none()));
+        assert_eq!(f.b.m.text_history(&f.id, &ch, None, 50).await.unwrap().messages[0].text, None);
+        f.run.shutdown().await;
+    }
+
     #[tokio::test]
     async fn commander_can_be_taken_again_after_a_channel_switch() {
         let (mut f, _dir) = funk().await;
@@ -4814,9 +5488,16 @@ mod tests {
         hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
         // A contact whose confirmed identity changed gets no key: held back
         // with the reason, and released again once the set is cleared.
-        f.a.m.voice_set_distrusted(&f.id, vec![f.b_id.clone()]).await.unwrap();
+        // The fingerprint is checked by the client itself, against its own
+        // member list: handed over together with the list.
+        let b_fp = fp_of(&f.a.m, &f.b_id);
+        let spec = |expected: &str| TrustSpec { rev: next_rev(), lists: vec![list(1, &[], &[&f.b_id])], expected: vec![(f.b_id.clone(), expected.to_string())] };
+        let ack = f.a.m.voice_set_trust(&f.id, spec("0000 0000 0000 0000 0000")).await.unwrap();
+        assert_eq!(ack.distrusted, vec![f.b_id.clone()]);
         wait_voice(&mut f.a.rx, 5, &f.id, |e| matches!(e, VoiceEvent::Target { slot: 1, recipients, .. } if recipients.iter().any(|r| r.user_id == f.b_id && r.held.as_deref() == Some("changed")))).await;
-        f.a.m.voice_set_distrusted(&f.id, vec![]).await.unwrap();
+        // Spaces and case do not matter.
+        let ack = f.a.m.voice_set_trust(&f.id, spec(&b_fp.replace(' ', "").to_lowercase())).await.unwrap();
+        assert!(ack.distrusted.is_empty());
         wait_target(&mut f.a.rx, &f.id, 1, &[&f.b_id]).await;
         hear_whisper(&au_a, 1, &mut au_b, &f.a_id, 3).await;
         // The plain request path does not take these messages.

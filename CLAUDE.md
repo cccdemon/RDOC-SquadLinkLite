@@ -79,16 +79,16 @@ Rust tests live in `#[cfg(test)]` modules inside the source files — there is
 no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
-`feat/singularity-fluestern` (2026-12-23): init 144,
-singularity-protocol 46, subraum-singularity 267 + 4 (with `test-hooks`, as
-`test-all.sh` runs it), singularity-client 272 + 30 (sg-load),
-src-tauri 121; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
+`feat/singularity-fluestern` (2026-12-25): init 145,
+singularity-protocol 68, subraum-singularity 375 + 4 (with `test-hooks`, as
+`test-all.sh` runs it), singularity-client 283 + 30 (sg-load),
+src-tauri 130; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 258). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 386). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -113,6 +113,13 @@ bash e2e/run.sh   # REAL 3-client mesh + server in containers: reproduces the
 bash e2e/desktop.sh   # REAL Linux desktop app (webkit2gtk) under Xvfb; probes
                       # the control API from inside (e2e/probe-control.py) —
                       # proves boot + webview
+bash e2e/text.sh          # text channels and the chat of a voice channel:
+                          # server and three headless members (`sg-smoke
+                          # say/history/edit/unsay`), with a server restart;
+                          # and a private channel that one of them does
+                          # not see (snapshot, history, search, file).
+                          # Not part of test-all.sh.
+                          # IMG=subraum-rust-local bash e2e/text.sh
 bash e2e/whisper.sh       # whisper lists, blocks and the command circle: a
                           # Singularity server and up to five headless
                           # members (`sg-smoke voice`), each in its own
@@ -318,8 +325,8 @@ selection and mic gain versus a webview-based client).
     two-`RTCPeerConnection` DataChannel echo proves send/receive, a public STUN
     reflexive candidate proves outbound UDP works, plus a signaling reachability
     probe.
-- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~65 `#[tauri::command]`
-  handlers (40 in `lib.rs`, 24 `sg_*` in `singularity.rs`) that validate input at the IPC boundary and drive the engine. Windows-only
+- **`apps/companion/src-tauri`** — thin Tauri v2 shell: ~86 `#[tauri::command]`
+  handlers (43 in `lib.rs`, 43 `sg_*` in `singularity.rs`) that validate input at the IPC boundary and drive the engine. Windows-only
   extras live here behind `#[cfg(windows)]` — Raw Input PTT (a `WH_KEYBOARD_LL` hook
   does *not* keep firing under a fullscreen/elevated game) and WASAPI per-session
   audio ducking. `main.rs` is a stub that calls `lib.rs::run()`; `run()` carries
@@ -352,6 +359,9 @@ selection and mic gain versus a webview-based client).
     languages** (EN/DE/IT/ES/FR; `?lang=` > `Accept-Language` > English).
     ~1.5k lines, second only to `main.rs` — adding one page string means
     adding five `match` arms, not one.
+    The home page also carries a dated status table and the target picture
+    (`road_text`, states in `ROAD_STATE`): update both when a part is
+    released, rolled out to the test server, or newly planned.
   - `assets/` — brand assets compiled into the binary (`include_str!`/
     `include_bytes!`) and served at `/assets/logo.svg` + `/assets/og-image.png`,
     so a deploy needs no files copied onto the host. `og-image.png` is rendered
@@ -364,8 +374,15 @@ selection and mic gain versus a webview-based client).
   `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (currently 3 on the whisper branch and on
-  the test server LXC 115, 2 on `main`), matched exactly via
+  `SINGULARITY_PROTOCOL_VERSION` (12 on branch `feat/singularity-fluestern`
+  since the visibility of categories and channels was added on 2026-12-25,
+  schema 11; 11 was the mute by a moderator, address bans and the owner
+  transfer; 10 was roles with a rank, kick, ban, moving members
+  and the settable server password; 2 on `main`; what the test
+  server LXC 115 runs is in the newest rollout note of
+  `docs/superpowers/plans/2026-12-23-singularity-4a-text.md`. An app build
+  in `test-build/` only connects to a server of exactly its protocol),
+  matched exactly via
   `Hello { proto }` and independent of the mesh `PROTOCOL_VERSION` in
   `crates/protocol` — bumping one never implies the other. Same no-shims rule:
   no `#[serde(default)]` on wire types.
@@ -373,12 +390,18 @@ selection and mic gain versus a webview-based client).
   server (EXPERIMENTAL, "Singularity" parts 1-2: members, roles, channel tree,
   invites, owner code, voice "Funk"; no text yet). axum WS, SQLCipher DB
   (`db.rs`, `store.rs`), own self-signed TLS (`tls.rs`), per-IP throttling
-  (`throttle.rs`). `voice.rs` is the voice control plane (occupancy, modes,
+  (`throttle.rs`). `view.rs` is who sees which category and channel
+  (`Visibility`, see "Singularity visibility rules"). `voice.rs` is the voice control plane (occupancy, modes,
   key relay, WS-fallback frames, commander per channel), `voice_targets.rs`
   the whisper targets (per sender and slot a maintained recipient set;
   `voice.rs` turns its changes into ready-to-send messages under the hub
   lock), `voice_udp.rs` the UDP router (session table, per-listener bundling
-  every 10 ms, rate and size limits). Subcommands
+  every 10 ms, rate and size limits, counters `VoiceStats`),
+  `voice_send.rs` the hand-over of finished datagrams to the OS: one by
+  one, or with `VOICE_SEND_BATCH` > 1 on Linux through `sendmmsg` (off by
+  default until measured; work order `Enhancements.md`, the user's file).
+  `SG_TEST_SEND_BATCH=32` makes every in-process test server (server and
+  client tests) use the batched path. Subcommands
   `owner-code` and `invite`. Deploy: `deploy/singularity/` (env table in its
   README).
 - **`apps/singularity-client`** — client core used by src-tauri
@@ -395,6 +418,7 @@ selection and mic gain versus a webview-based client).
   In src-tauri, `funk.rs` joins the voice engine to the shared audio path
   (mesh OR server voice owns it, never both) and the `sg_voice_*` commands
   (`sg_voice_join`, `sg_voice_leave`, `sg_voice_set_state`,
+  `sg_voice_set_trust`, `sg_voice_set_e2e_only`, `sg_voice_allow_standard`,
   `sg_voice_current`) in `singularity.rs` drive it. Every session start
   (mesh `connect`, the serverless offers, `sg_voice_join`) holds
   `AppState.audio_owner` from its busy check until the session is stored;
@@ -457,7 +481,9 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   so it runs on rolling distros with no system webkit. `bundle.linux.deb.depends`
   declares deb runtime deps.
 - Vite `build.target` must stay `esnext` — esbuild 0.28 errors when Tauri's default
-  lower target forces it to downlevel.
+  lower target forces it to downlevel. `optimizeDeps.esbuildOptions.target`
+  is `esnext` for the same reason: without it the dev server fails on
+  highlight.js while `pnpm build` still passes.
 - The Tauri CSP is strict (no `null`, no wildcards). Adding an outbound host means
   editing the CSP in `tauri.conf.json`.
 - Loopback detection parses the URL **host**, never a substring: `ws://` is allowed
@@ -472,6 +498,167 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   reverse proxy set `TRUSTED_PROXIES` (IPs/CIDRs) — otherwise every client
   shares the proxy's IP for the per-IP limits; `X-Forwarded-For` is honoured
   only from loopback and listed proxies, and an invalid entry is a start error.
+- **Singularity text (part 4a) rules:** text is never called encrypted
+  without the operator caveat; the fixed wording above every history is
+  "Text und Dateien kann der Betreiber dieses Servers lesen." Message text
+  is untrusted: it is rendered from the tree of `src/lib/markdown.ts`
+  (no HTML node, no image node) as React elements, never as HTML; the
+  webview never fetches an address because a message contains it; links go
+  through the `open_link` command (`link_ok`, http/https only) to the
+  system browser. A mention is a token naming an id (`<@user-id>`,
+  `<#channel-id>`, `src/lib/mentions.ts`) and one more node of that tree:
+  the name shown comes from the reader's own snapshot, never from the
+  message, and a name typed by hand is plain text (stage 1, UI only; the
+  server does not read the token yet, and its shape must not change).
+  The same holds for coloured code: `src/lib/highlight.ts` turns the
+  highlighter's tree (lowlight, a fixed set of grammars) into its own
+  node type and the view draws React elements; never add
+  `dangerouslySetInnerHTML`. A heading needs a space after its marks
+  (`# Title`), so `#name` stays text. Emoji are Unicode characters from
+  a list that ships with the app (`src/lib/emoji-data.json`, written by
+  `scripts/gen-emoji.mjs` from Unicode and CLDR files that are not
+  committed); nothing is fetched for them.
+  Messages are named `(origin server, id)` and edits and
+  deletions are stored as events (`message_events`), for the federation of
+  part 7; a deletion erases every stored copy of the text. Spec and plan:
+  `docs/superpowers/specs/2026-12-23-singularity-4-text-design.md`,
+  `plans/2026-12-23-singularity-4a-text.md`.
+- **Singularity files (part 4b) rules:** the webview never reaches a
+  server and never names a path: files are picked in Rust and named by a
+  handle (`sg_file_pick`), sent and fetched by the client core over HTTP
+  with the control connection's certificate rule
+  (`apps/singularity-client/src/files.rs`), authorised by one-time tickets
+  from the WebSocket (`server/singularity/src/files.rs`). Whether a file
+  is a picture is decided by its first bytes (`sniff_image`), on the
+  server at upload and again in the shell before bytes reach the webview
+  (`sg_file_image`); only PNG, JPEG, GIF and WebP up to 10 MB are shown,
+  everything else is download-only and never opened. On the server a file
+  is sealed with a key derived from `DATA_KEY` and held in memory whole
+  while it is transferred (`FILE_MAX_MB` ≤ 512, four transfers at a time).
+  A file dropped onto the text view or pasted into the composer is the
+  one case where content passes the webview (HTML5 `drop`/`paste`; the
+  window keeps `dragDropEnabled: false`, the channel tree's drags need
+  it): the webview still names no path, it hands the bytes to
+  `sg_file_take` as the raw request body (`tauri::ipc::Request`, name
+  percent-encoded in the header `sg-file-name`), and the shell cleans the
+  name and keeps the bytes in memory under the same kind of handle
+  (`Picked::Taken`), at most 64 MB a file and 256 MB waiting
+  (`MAX_TAKEN_BYTES`, mirrored by `TAKE_MAX_BYTES` in `sgtext.ts`);
+  larger files go through the dialog. A pasted item without a real name
+  is named by its sniffed bytes (`pastedName`), never by the MIME type
+  the webview reports.
+- **Singularity 4c rules:** link previews are fetched by the **server**
+  (`server/singularity/src/preview.rs`), never by a client; do not loosen
+  its fence (http/https on standard ports, every resolved address public,
+  connect to the checked address, every redirect checked again, size and
+  time limits) and keep `Fetcher::lenient` out of anything but tests. The
+  **GIF search is the one deliberate exception** to "the client fetches no
+  foreign address" (user decision 2026-12-24, because KLIPY's terms
+  demand client-side requests and forbid re-hosting): the webview asks
+  `api.klipy.com` with the operator's key from the snapshot
+  (`Snapshot.gif_key`, `GIF_API_KEY`) and shows pictures from
+  `static[12].klipy.com` only. A GIF in a message is a reference
+  (`GifRef`), checked by `gif_ok` on the server, in the shell and again in
+  the UI (`src/lib/gifs.ts`) before an address reaches an `<img>`. KLIPY's
+  ad items are never rendered. The CSP lists exactly those four hosts.
+- **Singularity moderation rules:** every role has a `rank`; a member
+  acts only on members and roles strictly below its own highest rank and
+  never hands out a right it does not hold (`may_shape_role`, `rank_of`).
+  Deleting another member's message follows the same rule
+  (`delete_message`: `MANAGE_MESSAGES` and a higher rank than the
+  author's; a departed author stands at rank 0).
+  The checks live in the store functions, inside the transaction that
+  makes the change (`store.rs`, section "moderation": `above`, `actor`),
+  not in `ws.rs` and never in the UI alone (`src/lib/moderation.ts` only
+  decides what is offered). The owner role is never edited, and never given or
+  taken by `SetMemberRoles`: the owner code makes owners (`ClaimOwner`),
+  and an owner may hand its role over (`TransferOwner`); built-in roles
+  keep their rank. A ban names the member's key (`bans.sign_pub`), never its
+  name; a kick is a forced departure (`left_at`), the key may register
+  again. `VoiceMove` ends the member's voice session on the server and
+  tells its client where to join (`VoiceMoved`), so a client that ignores
+  it is out of the old channel all the same. Each of these writes a line
+  to `audit`. A mute by a moderator (`VoiceServerMute`, `MUTE_MEMBERS`,
+  higher rank) is enforced on the server and nowhere else: `Inner::route`
+  in `voice.rs`, the one place the UDP path and the WebSocket fallback
+  share, drops every frame of a muted member, channel talk and all whisper
+  slots. It is stored (`users.server_muted`), loaded at start
+  (`load_server_mutes`), kept by user and not by voice session, and ends
+  only by an unmute or with the membership; `Member.server_muted` and
+  `VoiceStateInfo.server_muted` show it to everyone. A ban may also block
+  an address (`Ban { ip }`, `bans.addr`): the one the member is connected
+  from at that moment (`Hub::ip_of`, known only while connected; no
+  address is stored for anyone who is not being banned), an IPv4 address
+  as it is, an IPv6 address as its /64 (`address_key`). `ban_address`
+  refuses loopback and everything in `TRUSTED_PROXIES`, so do not bypass
+  it; a blocked address is refused with `banned` at `Register` and
+  `Login`, and `Unban` lifts key and address together. `TransferOwner`
+  is the one command that moves the owner role (an owner only; the old
+  owner becomes an admin, one transaction); `SetMemberRoles` still never
+  touches it. Not built: rights per channel (only who sees a channel
+  can be set, see the visibility rules), closing the connections of other members behind a freshly
+  banned address (they are refused at their next login).
+  The server password (asked at registration together with the invite)
+  starts as `SERVER_PASSWORD` and can be set, changed or removed from the
+  app with `MANAGE_SERVER` (`SetServerPassword`); from the first such
+  command on the database's value counts and the configuration's no longer
+  (`meta.server_password`: absent, empty for "removed", or salt and
+  SHA-256). That hash is fast: the guard against guessing is the per-IP
+  throttle, not the hash.
+- **Singularity visibility rules:** a category or a channel is seen by
+  everyone or only by listed roles and members (`Access`: `Everyone`,
+  `Inherit` for a channel, `Only { roles, users }`; allow lists only, no
+  denies). The rule is `singularity_protocol::sees`: a member sees a
+  channel if it holds `MANAGE_CHANNELS`, or if the access in force (the
+  channel's own, else its category's) admits it; a category is seen by who
+  its own access admits and by who sees a channel in it. **Who manages
+  channels sees everything**, so a private channel is private towards
+  members, not towards owner and admins.
+  - **Two functions decide, nothing else does:**
+    `Visibility::sees_channel` (does this member see it) and
+    `Visibility::viewers_of_channel` / `viewers_of_category` (who gets an
+    event about it), in `server/singularity/src/view.rs`.
+    `store::visibility(c)` reads the whole answer; `store::seen_channel`
+    is how a command gets a channel a member named.
+  - **A channel a member does not see answers `not-found`,** never
+    `forbidden`: exactly like one that does not exist, on every command
+    (text, files, search, voice join, mode switch, moving a member). A
+    member in such a voice channel is "not in voice" to who does not see
+    it (`VoiceMove`, `VoiceCommander` answer `not-in-voice`).
+  - **The tree leaves the server in two places only:** the snapshot
+    (`Visibility::visible`) and `ws::resync`. No command sends a
+    `ChannelUpserted`, `ChannelDeleted`, `CategoryUpserted` or
+    `CategoryDeleted` itself: it changes the database, and `ws::view`
+    (called under `mutate` by every command that can change roles,
+    members, access or the tree) sends each connected member the
+    difference of its own view (`view::shift`): hidden = deleted, shown =
+    upserted. `resync` also ends voice sessions in channels that went out
+    of sight (`VoiceEnded { reason: "no-access" }`) and hands the view to
+    the voice plane (`VoiceHub::set_view`). `VoiceState` is sent by
+    `ws::tell_voice_state` only: to the viewers of the channel, and `None`
+    only to who saw the member before.
+  - **`Hub::broadcast` refuses what is not for everyone**
+    (`hub::for_everyone`, a `match` without a catch-all): a new
+    `ServerMsg` must be placed there before it compiles. Text events go to
+    `store::text_readers`. Add no sender past these; the test
+    `the_tree_and_voice_states_leave_through_one_door` reads `ws.rs` for it.
+  - Positions are counted per viewer (no holes where hidden things stand).
+    The lists are told only to who manages channels (`GetAccess`); everyone
+    else learns `restricted` (the lock). A channel is created with its
+    access in one transaction (`create_channel_with`).
+  - Whisper: a listed channel the sender does not see matches nobody; two
+    commanders are in one circle only if each sees the other's channel
+    (`World::sees` in `voice_targets.rs`).
+  - **Known limits (decided, do not "fix" without asking):** the operator
+    reads text and files anyway; the moderation log names channels to who
+    may read it; what a member saw before it lost access it has seen (a
+    file ticket stays valid its few minutes); a whisper to a *person*
+    reaches it in a channel the sender does not see and tells the sender
+    that it is in voice, with the channel's id but not its name; the
+    member list is the same for everyone. No rights per channel, no deny
+    lists. Spec and plan:
+    `docs/superpowers/specs/2026-12-25-singularity-sichtbarkeit-design.md`,
+    `plans/2026-12-25-singularity-sichtbarkeit.md`.
 - **A display name never identifies a whisper target** (user rule, 2026-12-23):
   names only help choosing. A whisper list stores user ids and pins each
   person's fingerprint (`WhisperList.pins`); a person that shows another
@@ -502,6 +689,15 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
     key recipients in E2E mode, `peer` voice events) and flags anyone the
     server's channel list does not show ("nicht in der Kanalliste"). A
     member's keys never change within a connection.
+  - What may be sent is decided in the voice core (`voice/core.rs`), never
+    in the UI alone: "Nur E2E senden" (`set_e2e_only`, `allow_standard`,
+    event `channel_lock`; the agreement lasts one session and one mode) and
+    the whisper setup (`Manager::voice_set_trust`: lists and expected
+    fingerprints in one step with a revision; the client checks them
+    against its own member list, and a session that was handed nothing
+    valid releases no whisper key, `HELD_NO_TRUST`). Headless tools must
+    hand in a setup too (`sg-smoke` pins what it selects, `sg-load` calls
+    `set_distrusted(&[])`).
   - Server-to-client voice peer lists (`VoiceJoined.peers`) are not chunked:
     about 170 KB at 100 occupants. Accepted.
   - Do not export `MSYS_NO_PATHCONV` in the Git Bash session that runs

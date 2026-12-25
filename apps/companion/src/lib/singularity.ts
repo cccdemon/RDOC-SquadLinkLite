@@ -6,6 +6,8 @@
 // Snapshot::apply, clean_name, member_fingerprint) and
 // apps/singularity-client/src/manager.rs (ServerView, ConnState, ClientEvent).
 
+import type { TextHead, TextMessage } from "./sgtext";
+
 // ---------------------------------------------------------------- wire types
 
 export type ChannelKind = "voice" | "text" | "forum";
@@ -14,6 +16,9 @@ export interface Category {
   id: string;
   name: string;
   position: number;
+  /** Not every member sees this category. Who does is told only to those
+   *  that manage channels (`get_access`). */
+  restricted: boolean;
 }
 
 export interface Channel {
@@ -23,7 +28,22 @@ export interface Channel {
   name: string;
   position: number;
   e2e: boolean;
+  /** Not every member sees this channel (by its own access or by its
+   *  category's). */
+  restricted: boolean;
 }
+
+/** Who sees a category or a channel. There are allow lists only. `inherit`
+ *  is for a channel: whatever its category says. */
+export type Access = { kind: "everyone" } | { kind: "inherit" } | { kind: "only"; roles: string[]; users: string[] };
+
+/** What `set_access` and `get_access` name. */
+export type AccessTarget = { kind: "category"; id: string } | { kind: "channel"; id: string };
+
+/** Members one category or channel may name one by one. */
+export const MAX_ACCESS_USERS = 200;
+/** Roles a server may have, so also the most an access may name. */
+export const MAX_ROLES = 50;
 
 export interface VoiceStateInfo {
   user_id: string;
@@ -32,6 +52,8 @@ export interface VoiceStateInfo {
   deafened: boolean;
   /** Commander of its channel (at most one per channel). */
   commander: boolean;
+  /** Muted by a moderator: the server drops everything this member sends. */
+  server_muted: boolean;
 }
 
 /** How a whisper reaches its recipient: only the person is listed, its
@@ -88,6 +110,31 @@ export interface Role {
   name: string;
   perms: number;
   builtin: boolean;
+  /** Who stands above whom; the owner role has 1000. */
+  rank: number;
+}
+
+/** A banned key; the name is what the member was called. */
+export interface Ban {
+  id: string;
+  name: string;
+  fingerprint: string;
+  by_name: string;
+  at: number;
+  reason: string;
+  /** The address this ban blocks as well (an IPv4 address or the /64 of
+   *  an IPv6 address); null: the key only. */
+  address: string | null;
+}
+
+/** One line of the moderation log; names are those of the moment. */
+export interface AuditEntry {
+  id: number;
+  at: number;
+  actor_name: string;
+  action: string;
+  target: string;
+  detail: string;
 }
 
 /** Keys are standard base64. */
@@ -98,6 +145,8 @@ export interface Member {
   kem_pub: string;
   online: boolean;
   roles: string[];
+  /** Muted by a moderator, in voice or not, until a moderator lifts it. */
+  server_muted: boolean;
 }
 
 export interface Invite {
@@ -121,6 +170,13 @@ export interface Snapshot {
   voice: VoiceStateInfo[];
   /** The members whose direct whisper I have blocked (mine only). */
   whisper_blocks: string[];
+  /** The newest sequence number of every channel that has messages. */
+  text_heads: TextHead[];
+  /** The operator's key for KLIPY's GIF search; null: this server offers
+   *  none. */
+  gif_key: string | null;
+  /** Joining needs the server password beside an invite. */
+  password_set: boolean;
 }
 
 /** Server -> client, tagged by "t". */
@@ -133,15 +189,23 @@ export type ServerMsg =
   | { t: "invites"; req: number; invites: Invite[] }
   | { t: "pong"; req: number }
   | { t: "server_renamed"; name: string }
+  | { t: "server_password_changed"; set: boolean }
   | { t: "category_upserted"; category: Category }
   | { t: "category_deleted"; id: string }
   | { t: "channel_upserted"; channel: Channel }
   | { t: "channel_deleted"; id: string }
   | { t: "member_upserted"; member: Member }
   | { t: "member_left"; user_id: string }
+  | { t: "role_upserted"; role: Role }
+  | { t: "role_deleted"; id: string }
+  | { t: "bans"; req: number; bans: Ban[] }
+  | { t: "audit"; req: number; entries: AuditEntry[] }
+  /** Answer to `get_access`. */
+  | { t: "access"; req: number; target: AccessTarget; access: Access }
+  | { t: "voice_moved"; channel_id: string; by: string }
   | { t: "presence"; user_id: string; online: boolean }
   | { t: "voice_joined"; req: number; channel_id: string; session: VoiceSession; peers: VoicePeerInfo[]; secret: VoiceSecretInfo | null }
-  /** `state: null` = left voice. */
+  /** `state: null` = left voice, or went where I do not see it. */
   | { t: "voice_state"; user_id: string; state: VoiceStateInfo | null }
   | { t: "voice_peer_joined"; peer: VoicePeerInfo }
   | { t: "voice_peer_left"; user_id: string }
@@ -155,7 +219,15 @@ export type ServerMsg =
   | { t: "voice_target_dropped"; slot: number; dropped: string[] }
   | { t: "voice_source"; slot: number; from: VoiceTargetMember; on: boolean }
   /** Answer to `set_whisper_block`, only to the blocking member. */
-  | { t: "whisper_block"; req: number; user_id: string; on: boolean };
+  | { t: "whisper_block"; req: number; user_id: string; on: boolean }
+  /** Text: the answer to my own message, a new one of somebody else, an
+   *  edited or deleted one, a page of history. */
+  | { t: "msg_sent"; req: number; message: TextMessage }
+  | { t: "msg_posted"; message: TextMessage }
+  | { t: "msg_changed"; message: TextMessage }
+  | { t: "msg_page"; req: number; channel_id: string; messages: TextMessage[]; more: boolean }
+  | { t: "msg_found"; req: number; messages: TextMessage[]; more: boolean }
+  | { t: "file_ticket"; req: number; file_id: string; token: string };
 
 /** Client -> server, tagged by "t" (the shell adds `req`). */
 export type ClientMsg =
@@ -169,14 +241,29 @@ export type ClientMsg =
   | { t: "rename_category"; id: string; name: string }
   | { t: "move_category"; id: string; position: number }
   | { t: "delete_category"; id: string }
-  | { t: "create_channel"; category_id: string; kind: ChannelKind; name: string }
+  | { t: "create_channel"; category_id: string; kind: ChannelKind; name: string; access: Access }
   | { t: "rename_channel"; id: string; name: string }
   | { t: "move_channel"; id: string; category_id: string; position: number }
   | { t: "delete_channel"; id: string }
+  | { t: "set_access"; target: AccessTarget; access: Access }
+  | { t: "get_access"; target: AccessTarget }
   | { t: "create_invite"; expires_in_secs: number | null; max_uses: number | null }
   | { t: "list_invites" }
   | { t: "revoke_invite"; id: string }
   | { t: "leave" }
+  | { t: "set_server_password"; password: string | null }
+  | { t: "create_role"; name: string; perms: number; rank: number }
+  | { t: "update_role"; id: string; name: string; perms: number; rank: number }
+  | { t: "delete_role"; id: string }
+  | { t: "set_member_roles"; user_id: string; roles: string[] }
+  | { t: "kick"; user_id: string; reason: string }
+  | { t: "ban"; user_id: string; reason: string; ip: boolean }
+  | { t: "voice_server_mute"; user_id: string; on: boolean }
+  | { t: "transfer_owner"; user_id: string }
+  | { t: "unban"; id: string }
+  | { t: "list_bans" }
+  | { t: "list_audit" }
+  | { t: "voice_move"; user_id: string; channel_id: string }
   | { t: "ping" }
   | { t: "voice_join"; channel_id: string; sid: string; kem_pub: string; kem_sig: string }
   | { t: "voice_leave" }
@@ -256,7 +343,14 @@ export type VoiceEvent =
   | { t: "whisper_key_missing"; user_id: string; kind: WhisperKind; missing: boolean }
   /** I was commander when the connection dropped and could not take the
    *  status again; `taken`: the channel has another commander. */
-  | { t: "commander_lost"; taken: boolean };
+  | { t: "commander_lost"; taken: boolean }
+  /** "Nur E2E senden" locks (or no longer locks) sending into my channel:
+   *  while locked the voice core itself drops every channel frame. */
+  | { t: "channel_lock"; locked: boolean }
+  /** The whisper setup of revision `rev` is in force; `distrusted` do not
+   *  show the fingerprint I expect and get no whisper key. Sent when the
+   *  member list changes that set. */
+  | { t: "trust"; rev: number; distrusted: string[] };
 
 export type ClientEvent =
   | { t: "vault"; status: VaultStatus }
@@ -288,6 +382,9 @@ export const PERM = {
   MANAGE_SERVER: 16384,
   MANAGE_VOICE_ENCRYPTION: 32768,
   MANAGE_COMMANDERS: 65536,
+  MANAGE_MESSAGES: 131072,
+  MOVE_MEMBERS: 262144,
+  VIEW_AUDIT: 524288,
 } as const;
 
 export const NAME_MAX = 64;
@@ -310,6 +407,8 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
   switch (msg.t) {
     case "server_renamed":
       return { ...s, server_name: msg.name };
+    case "server_password_changed":
+      return { ...s, password_set: msg.set };
     case "category_upserted":
       return { ...s, categories: upsert(s.categories, msg.category, (c) => c.id) };
     case "category_deleted":
@@ -317,7 +416,20 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "channel_upserted":
       return { ...s, channels: upsert(s.channels, msg.channel, (c) => c.id) };
     case "channel_deleted":
-      return { ...s, channels: s.channels.filter((c) => c.id !== msg.id), voice: s.voice.filter((v) => v.channel_id !== msg.id) };
+      return {
+        ...s,
+        channels: s.channels.filter((c) => c.id !== msg.id),
+        voice: s.voice.filter((v) => v.channel_id !== msg.id),
+        text_heads: s.text_heads.filter((h) => h.channel_id !== msg.id),
+      };
+    case "msg_posted":
+    case "msg_sent": {
+      // The head only ever moves forward.
+      const { channel_id, seq } = msg.message;
+      const cur = s.text_heads.find((h) => h.channel_id === channel_id);
+      if (cur && cur.last_seq >= seq) return s;
+      return { ...s, text_heads: [...s.text_heads.filter((h) => h.channel_id !== channel_id), { channel_id, last_seq: seq }] };
+    }
     case "member_upserted":
       return { ...s, members: upsert(s.members, msg.member, (m) => m.user_id) };
     case "member_left":
@@ -326,6 +438,14 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
         members: s.members.filter((m) => m.user_id !== msg.user_id),
         voice: s.voice.filter((v) => v.user_id !== msg.user_id),
         whisper_blocks: s.whisper_blocks.filter((b) => b !== msg.user_id),
+      };
+    case "role_upserted":
+      return { ...s, roles: upsert(s.roles, msg.role, (r) => r.id) };
+    case "role_deleted":
+      return {
+        ...s,
+        roles: s.roles.filter((r) => r.id !== msg.id),
+        members: s.members.map((m) => (m.roles.includes(msg.id) ? { ...m, roles: m.roles.filter((r) => r !== msg.id) } : m)),
       };
     case "whisper_block": {
       const rest = s.whisper_blocks.filter((b) => b !== msg.user_id);
@@ -345,6 +465,12 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "error":
     case "invite_created":
     case "invites":
+    case "bans":
+    case "audit":
+    case "access":
+    // The shell joins the named channel; the list of who is where follows
+    // from the voice states.
+    case "voice_moved":
     case "pong":
     case "voice_joined":
     case "voice_peer_joined":
@@ -358,6 +484,10 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "voice_target_peer":
     case "voice_target_dropped":
     case "voice_source":
+    case "msg_changed":
+    case "msg_page":
+    case "msg_found":
+    case "file_ticket":
       return s;
     default: {
       const _never: never = msg;
@@ -518,6 +648,8 @@ const ERROR_TEXTS: Record<string, string> = {
   "unknown-user": "Der Server kennt dich nicht mehr. Du wurdest entfernt oder der Server wurde neu aufgesetzt.",
   superseded: "Du bist von einem anderen Gerät mit derselben Identität angemeldet worden.",
   left: "Du hast diesen Server verlassen.",
+  kicked: "Du wurdest von diesem Server entfernt. Mit einer neuen Einladung kannst du wieder beitreten.",
+  banned: "Du wurdest von diesem Server gebannt.",
   "too-many-attempts": "Zu viele Fehlversuche. Bitte warte ein paar Minuten und versuche es dann erneut.",
   // request errors
   "bad-invite": "Die Einladung ist ungültig, abgelaufen oder aufgebraucht.",
@@ -736,6 +868,10 @@ export function voiceLeftText(reason: string): string | null {
       return "Der Kanal wurde neu gestartet. Bitte erneut betreten.";
     case "mode-changed":
       return "Der Modus des Kanals hat sich geändert. Bitte erneut betreten.";
+    case "moved":
+      return "Du wurdest in einen anderen Kanal verschoben.";
+    case "no-access":
+      return "Du hast keinen Zugang mehr zu diesem Kanal.";
     default:
       return errorText(reason);
   }
@@ -765,6 +901,12 @@ export interface Funk {
   whispers: FunkWhisper[];
   /** The commander status could not be taken again after a reconnect. */
   commanderLost: "taken" | "refused" | null;
+  /** What the voice core last reported about its send lock ("Nur E2E
+   *  senden"); null: nothing yet for this session. */
+  locked: boolean | null;
+  /** Members the voice core holds back because they do not show the
+   *  fingerprint I expect, as it last reported them. */
+  distrusted: string[];
 }
 
 export interface FunkRecipient {
@@ -800,7 +942,11 @@ export type FunkAction =
   | { t: "removed"; serverId: string }
   /** The user closed the notice at `index` of `notices`. */
   | { t: "dismiss_notice"; index: number }
-  | { t: "dismiss_commander_lost" };
+  | { t: "dismiss_commander_lost" }
+  /** `sg_voice_allow_standard` succeeded: the core sends into the channel. */
+  | { t: "standard_allowed" }
+  /** `sg_voice_set_trust` was answered: who the core holds back. */
+  | { t: "trust_ack"; distrusted: string[] };
 
 const NOTICES_MAX = 5;
 
@@ -830,6 +976,7 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
         speaking: {}, keyMissing: {}, lossBad: false, e2e: kept ? kept.e2e : null, notices: kept ? kept.notices : [],
         peers: kept ? kept.peers : {},
         targets: kept ? kept.targets : {}, whispers: kept ? kept.whispers : [], commanderLost: kept ? kept.commanderLost : null,
+        locked: kept ? kept.locked : null, distrusted: kept ? kept.distrusted : [],
       };
     }
     case "restore":
@@ -845,6 +992,10 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
       return { ...f, notices: f.notices.filter((_, i) => i !== a.index) };
     case "dismiss_commander_lost":
       return f && f.commanderLost !== null ? { ...f, commanderLost: null } : f;
+    case "standard_allowed":
+      return f && f.locked !== false ? { ...f, locked: false } : f;
+    case "trust_ack":
+      return f ? { ...f, distrusted: a.distrusted } : f;
     case "voice": {
       if (!f || f.serverId !== a.serverId) return f;
       // Events carry no session identity: while a join is on its way they may
@@ -862,6 +1013,9 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
         if ((e.t === "target" || e.t === "whisper" || e.t === "whisper_key_missing" || e.t === "commander_lost") && f.e2e !== null) {
           return whisperEvent(f, e);
         }
+        // So do its lock and its trust report.
+        if (e.t === "channel_lock" && f.e2e !== null) return { ...f, locked: e.locked };
+        if (e.t === "trust" && f.e2e !== null) return { ...f, distrusted: e.distrusted };
         if (e.t === "mode_changed" && e.channel_id === f.channelId && f.e2e !== null) {
           return {
             ...f,
@@ -878,16 +1032,21 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
           // The lists are announced again by the new session; its `target`
           // events rebuild what they reach. A `commander_lost` belongs to
           // the rejoin and arrives after this.
-          return { ...f, state: "in", channelId: ev.channel_id, speaking: {}, keyMissing: {}, e2e: ev.e2e, peers: {}, targets: {}, whispers: [] };
+          // A new core reports its lock itself, right after this.
+          return { ...f, state: "in", channelId: ev.channel_id, speaking: {}, keyMissing: {}, e2e: ev.e2e, peers: {}, targets: {}, whispers: [], locked: null };
         case "left":
           return null;
         case "interrupted":
-          return { ...f, state: "interrupted", speaking: {}, e2e: null, udp: null, lossBad: false, peers: {}, targets: {}, whispers: [] };
+          return { ...f, state: "interrupted", speaking: {}, e2e: null, udp: null, lossBad: false, peers: {}, targets: {}, whispers: [], locked: null };
         case "target":
         case "whisper":
         case "whisper_key_missing":
         case "commander_lost":
           return whisperEvent(f, ev);
+        case "channel_lock":
+          return { ...f, locked: ev.locked };
+        case "trust":
+          return { ...f, distrusted: ev.distrusted };
         case "transport":
           return { ...f, udp: ev.udp };
         case "speaking":
@@ -918,7 +1077,9 @@ export function funkReducer(f: Funk | null, a: FunkAction, names: (userId: strin
   }
 }
 
-const NO_WHISPER: Pick<Funk, "targets" | "whispers" | "commanderLost"> = { targets: {}, whispers: [], commanderLost: null };
+const NO_WHISPER: Pick<Funk, "targets" | "whispers" | "commanderLost" | "locked" | "distrusted"> = {
+  targets: {}, whispers: [], commanderLost: null, locked: null, distrusted: [],
+};
 
 type WhisperEvent = Extract<VoiceEvent, { t: "target" | "whisper" | "whisper_key_missing" | "commander_lost" }>;
 
@@ -1040,10 +1201,55 @@ export function freeSlot(lists: WhisperList[]): number | null {
   return null;
 }
 
-/** What `sg_voice_set_lists` takes: every list, without the local parts. */
+/** The lists as the shell takes them: without the local parts. */
 export function listsForShell(lists: WhisperList[]): { slot: number; channels: string[]; users: string[] }[] {
   return lists.map((l) => ({ slot: l.slot, channels: l.channels, users: l.users }));
 }
+
+/** What `sg_voice_set_trust` takes besides the server and a revision: the
+ *  lists and, in one piece with them, every fingerprint I expect: the one
+ *  each person of a list was chosen with and the one I confirmed a contact
+ *  with. The voice core compares them with the member list it holds itself;
+ *  nothing here says who is trusted. Sorted, so equal setups are equal. */
+export function trustForShell(
+  lists: WhisperList[],
+  confirmed: Confirmed,
+): { lists: ReturnType<typeof listsForShell>; expected: { user: string; fingerprint: string }[] } {
+  const seen = new Set<string>();
+  const expected: { user: string; fingerprint: string }[] = [];
+  const add = (user: string, stored: string) => {
+    // A stored value that is no fingerprint must not make the member
+    // trusted, and must not make the shell refuse the whole setup: it is
+    // sent as one that matches nobody.
+    const fingerprint = /^[0-9A-Fa-f ]{1,64}$/.test(stored) && /[0-9A-Fa-f]/.test(stored) ? stored : "00";
+    const k = `${user}\n${fingerprint}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    expected.push({ user, fingerprint });
+  };
+  for (const l of lists) {
+    for (const id of l.users) {
+      const pin = l.pins[id];
+      if (pin !== undefined) add(id, pin);
+    }
+  }
+  for (const id of Object.keys(confirmed)) add(id, confirmed[id]);
+  expected.sort((a, b) => (a.user === b.user ? a.fingerprint.localeCompare(b.fingerprint) : a.user < b.user ? -1 : 1));
+  return { lists: listsForShell(lists), expected };
+}
+
+/** A revision for the next hand-over of the whisper setup: always above
+ *  `last`, and above every earlier run of the app (the shell outlives a
+ *  reloaded webview and refuses what is not newer). */
+export function nextTrustRev(last: number, now: number): number {
+  return Math.max(last + 1, Math.floor(now));
+}
+
+/** Whisper keys and buttons work only while the core has confirmed the
+ *  setup the UI shows. */
+export const TRUST_PENDING_TEXT = "Deine Flüsterlisten werden übergeben. Flüstern ist so lange gesperrt.";
+export const TRUST_FAILED_TEXT =
+  "Deine Flüsterlisten konnten nicht an den Funk übergeben werden. Flüstern ist gesperrt, bis das gelingt.";
 
 export interface ListEntry {
   id: string;
@@ -1140,6 +1346,8 @@ export function heldText(code: string): string {
       return "nicht freigegeben: laut Kanalliste kein Commander deiner Kategorie";
     case "changed":
       return "nicht freigegeben: Fingerabdruck hat sich seit deiner Bestätigung geändert";
+    case "no-trust":
+      return "nicht freigegeben: deine Flüsterlisten sind noch nicht bestätigt";
     default:
       return "nicht freigegeben: vom Server genannt, aber nicht in deiner Liste";
   }
@@ -1297,22 +1505,26 @@ export function e2eOnlyKey(serverId: string): string {
   return `sa.sg.e2eonly.${serverId}`;
 }
 
-/** What the user agreed to send into in the standard mode: this channel of
- *  this server, until the app restarts. */
-export function standardConsentKey(f: Pick<Funk, "serverId" | "channelId">): string {
-  return `${f.serverId}/${f.channelId}`;
+/** Whether "Nur E2E senden" is on for `serverId` (stored per server). */
+export function readE2eOnly(serverId: string): boolean {
+  try {
+    return localStorage.getItem(e2eOnlyKey(serverId)) === "1";
+  } catch {
+    return false;
+  }
 }
 
-/** With "Nur E2E senden" on: whether sending into my channel is blocked
- *  until I agree. It is whenever the voice core does not report the
- *  encrypted mode for it (standard, or not known yet: while joining and
- *  after an interruption) and I have not agreed for exactly this channel.
- *  A mode switch to standard, a reconnect and a channel switch all end up
- *  here again; the transport (UDP or fallback) plays no part. */
-export function standardBlocked(f: Funk | null, e2eOnly: boolean, consented: string | null): boolean {
+/** With "Nur E2E senden" on: whether sending into my channel is blocked.
+ *  The voice core decides and enforces that (`f.locked`, from its
+ *  `channel_lock` events); this is what the bar shows. Before the core's
+ *  first report for a session (while joining, after an interruption, after
+ *  a reloaded webview) the channel counts as blocked unless it is known to
+ *  run in the encrypted mode. An agreement lives in the core, for one
+ *  session and one mode. */
+export function standardBlocked(f: Funk | null, e2eOnly: boolean): boolean {
   if (!f || !e2eOnly) return false;
   if (f.e2e === true) return false;
-  return consented !== standardConsentKey(f);
+  return f.locked !== false;
 }
 
 export const STANDARD_BLOCKED_TEXT =
@@ -1338,12 +1550,24 @@ export function encryptionItem(perms: number, ch: Channel): { label: string; on:
 /** Tag of a key recipient the server does not list in my channel. */
 export const UNLISTED_TAG = "nicht in der Kanalliste";
 
+/** The mark of a member a moderator muted, in the channel tree. */
+export const SERVER_MUTED_TAG = "vom Moderator stumm";
+/** The line in the Funk bar of a member a moderator muted. */
+export const SERVER_MUTED_TEXT = "Du wurdest von einem Moderator stummgeschaltet. Niemand hört dich, bis ein Moderator das aufhebt.";
+
+/** Whether a moderator muted `userId` (the member list knows it also for
+ *  someone who is not in voice). */
+export function isServerMuted(s: Snapshot, userId: string): boolean {
+  return s.members.some((m) => m.user_id === userId && m.server_muted) || s.voice.some((v) => v.user_id === userId && v.server_muted);
+}
+
 /** State words after an occupant's name (the speaking mark is separate).
  *  `state` is null for someone only my client has in the channel;
  *  `unlisted` = the server does not list them in my channel (`unlistedPeers`),
  *  shown at once: only the bar notice waits for the grace (`longHidden`). */
 export function occupantTags(state: VoiceStateInfo | null, keyMissing: boolean, unlisted = false): string[] {
   const out: string[] = [];
+  if (state?.server_muted) out.push(SERVER_MUTED_TAG);
   if (state?.muted) out.push("Mikro aus");
   if (state?.deafened) out.push("Ton aus");
   if (keyMissing) out.push("Schlüssel fehlt");

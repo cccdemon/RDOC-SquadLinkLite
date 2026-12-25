@@ -379,6 +379,30 @@ impl VoiceDriver {
         self.handle(outs);
     }
 
+    /// Nothing valid is known about whom the user trusts: no whisper key
+    /// leaves this session until `set_distrusted` is called again.
+    pub fn clear_trust(&mut self) {
+        let now = Instant::now();
+        let Some(core) = self.core.as_mut() else { return };
+        let outs = core.clear_trust(&self.identity, now);
+        self.handle(outs);
+    }
+
+    /// Switches "send end-to-end only" (see `VoiceCore::set_e2e_only`).
+    pub fn set_e2e_only(&mut self, on: bool) {
+        let Some(core) = self.core.as_mut() else { return };
+        let outs = core.set_e2e_only(on);
+        self.handle(outs);
+    }
+
+    /// The user agrees to send in the standard mode (see
+    /// `VoiceCore::allow_standard`).
+    pub fn allow_standard(&mut self) {
+        let Some(core) = self.core.as_mut() else { return };
+        let outs = core.allow_standard();
+        self.handle(outs);
+    }
+
     /// Blocks or allows the direct whisper of `user` on this session.
     pub fn set_blocked(&mut self, user: &str, on: bool) {
         if let Some(core) = self.core.as_mut() {
@@ -730,7 +754,7 @@ mod tests {
         let cat_id = find_event(&mut sock, cat, |m| if let ServerMsg::CategoryUpserted { category } = m { Some(category.id.clone()) } else { None }).await;
         let mut out = Vec::new();
         for (i, e2e) in modes.iter().enumerate() {
-            let seen = ask(&mut sock, ClientMsg::CreateChannel { category_id: cat_id.clone(), kind: ChannelKind::Voice, name: format!("Funk {i}") }).await;
+            let seen = ask(&mut sock, ClientMsg::CreateChannel { category_id: cat_id.clone(), kind: ChannelKind::Voice, name: format!("Funk {i}"), access: singularity_protocol::Access::Inherit }).await;
             let name = format!("Funk {i}");
             let mut ch = find_event(&mut sock, seen, |m| match m {
                 ServerMsg::ChannelUpserted { channel } if channel.name == name => Some(channel.clone()),
@@ -1058,7 +1082,7 @@ mod tests {
     async fn standalone_with(timing: Timing, fake: Arc<Fake>, no_udp: bool) -> (VoiceDriver, tokio::task::AbortHandle) {
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let port = sock.local_addr().unwrap().port();
-        let channel = Channel { id: "ch".into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e: false };
+        let channel = Channel { id: "ch".into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e: false, restricted: false };
         let (_opus_tx, opus_rx) = mpsc::unbounded_channel();
         let (play_tx, _played) = mpsc::unbounded_channel();
         let io = VoiceIo { opus_rx, play_tx, bitrate: Arc::new(AtomicU32::new(0)) };

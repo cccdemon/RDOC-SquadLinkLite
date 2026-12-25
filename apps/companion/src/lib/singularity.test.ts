@@ -11,7 +11,10 @@ import {
   STANDARD_BLOCKED_TEXT,
   e2eOnlyKey,
   standardBlocked,
-  standardConsentKey,
+  trustForShell,
+  nextTrustRev,
+  TRUST_FAILED_TEXT,
+  TRUST_PENDING_TEXT,
   GONE_TAG,
   NOBODY_REACHABLE,
   SERVER_DECIDES,
@@ -92,7 +95,7 @@ import {
   type Views,
 } from "./singularity";
 
-const cat = (id: string, position: number): Category => ({ id, name: `cat-${id}`, position });
+const cat = (id: string, position: number): Category => ({ id, name: `cat-${id}`, position, restricted: false });
 const chan = (id: string, category_id: string, position = 0): Channel => ({
   id,
   category_id,
@@ -100,6 +103,7 @@ const chan = (id: string, category_id: string, position = 0): Channel => ({
   name: `ch-${id}`,
   position,
   e2e: false,
+  restricted: false,
 });
 const member = (user_id: string, roles: string[], online: boolean): Member => ({
   user_id,
@@ -108,6 +112,7 @@ const member = (user_id: string, roles: string[], online: boolean): Member => ({
   kem_pub: "a2Vt",
   online,
   roles,
+  server_muted: false,
 });
 const snap = (): Snapshot => ({
   server_id: "sid",
@@ -116,12 +121,15 @@ const snap = (): Snapshot => ({
   categories: [cat("c1", 0)],
   channels: [chan("h1", "c1")],
   roles: [
-    { id: "owner", name: "Owner", perms: 65535, builtin: true },
-    { id: "member", name: "Member", perms: 3, builtin: true },
+    { id: "owner", name: "Owner", perms: 65535, builtin: true, rank: 1000 },
+    { id: "member", name: "Member", perms: 3, builtin: true, rank: 0 },
   ],
   members: [member("a", ["owner"], true), member("b", ["member"], false)],
   voice: [],
   whisper_blocks: [],
+  text_heads: [],
+  gif_key: null,
+  password_set: false,
 });
 const view = (s: Snapshot | null = snap(), conn: ServerView["conn"] = { state: "online" }): ServerView => ({
   server_id: "sid",
@@ -497,7 +505,7 @@ describe("inviteLink", () => {
 
 // ------------------------------------------------------------------- funk
 
-const vs = (user_id: string, channel_id: string) => ({ user_id, channel_id, muted: false, deafened: false, commander: false });
+const vs = (user_id: string, channel_id: string) => ({ user_id, channel_id, muted: false, deafened: false, commander: false, server_muted: false });
 const nameOf = (id: string) => (id === "a" ? "Anna" : id === "b" ? "Bert" : id);
 
 describe("voice state in the snapshot", () => {
@@ -548,7 +556,7 @@ describe("funkReducer", () => {
     let f = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
     expect(f).toEqual({
       serverId: "S", channelId: "h1", state: "joining", udp: null, speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [], peers: {},
-      targets: {}, whispers: [], commanderLost: null,
+      targets: {}, whispers: [], commanderLost: null, locked: null, distrusted: [],
     });
     f = funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf);
     expect(f?.state).toBe("in");
@@ -682,6 +690,7 @@ describe("funkReducer", () => {
     expect(voiceLeftText("channel-deleted")).toBe("Der Kanal wurde gelöscht.");
     expect(voiceLeftText("superseded")).toBe("Du hast dich an einem anderen Gerät angemeldet.");
     expect(voiceLeftText("reset")).toBe("Der Kanal wurde neu gestartet. Bitte erneut betreten.");
+    expect(voiceLeftText("no-access")).toBe("Du hast keinen Zugang mehr zu diesem Kanal.");
     expect(voiceLeftText("audio")).toBe(errorText("audio"));
     expect(PERM.MANAGE_VOICE_ENCRYPTION).toBe(32768);
   });
@@ -718,6 +727,7 @@ describe("funk view helpers", () => {
     expect(occupantTags({ ...vs("a", "h1"), muted: true }, false)).toEqual(["Mikro aus"]);
     expect(occupantTags({ ...vs("a", "h1"), muted: true, deafened: true }, true)).toEqual(["Mikro aus", "Ton aus", "Schlüssel fehlt"]);
     expect(occupantTags(vs("a", "h1"), true)).toEqual(["Schlüssel fehlt"]);
+    expect(occupantTags({ ...vs("a", "h1"), server_muted: true, muted: true }, false)).toEqual(["vom Moderator stumm", "Mikro aus"]);
   });
   it("meshConnectErrorText explains funk-active and passes everything else through", () => {
     expect(meshConnectErrorText("funk-active")).toBe("Du bist noch in einem Funk-Kanal auf einem Server.");
@@ -750,7 +760,7 @@ describe("funk sessions (fix round 1)", () => {
     f = funkReducer(f, commit("B"), nameOf);
     expect(f).toEqual({
       serverId: "S", channelId: "B", state: "in", udp: null, speaking: {}, keyMissing: {}, lossBad: false, e2e: null, notices: [], peers: {},
-      targets: {}, whispers: [], commanderLost: null,
+      targets: {}, whispers: [], commanderLost: null, locked: null, distrusted: [],
     });
     // after the commit a left ends the session
     expect(funkReducer(f, ev({ t: "left", reason: "reset" }), nameOf)).toBeNull();
@@ -911,7 +921,7 @@ describe("final review (C items)", () => {
     const f = funkReducer(null, { t: "restore", serverId: "S", channelId: "h1", e2e: true, udp: false }, nameOf);
     expect(f).toEqual({
       serverId: "S", channelId: "h1", state: "in", udp: false, speaking: {}, keyMissing: {}, lossBad: false, e2e: true, notices: [], peers: {},
-      targets: {}, whispers: [], commanderLost: null,
+      targets: {}, whispers: [], commanderLost: null, locked: null, distrusted: [],
     });
     const g = funkReducer(null, { t: "restore", serverId: "S", channelId: "h1", e2e: null, udp: null }, nameOf);
     expect(g).toMatchObject({ e2e: null, udp: null });
@@ -1170,50 +1180,130 @@ describe("whisper texts and menus", () => {
   });
 });
 
+describe("text heads in the snapshot", () => {
+  const m = (channel_id: string, seq: number) => ({ origin: "s", id: `m${seq}`, channel_id, seq, author: "a", at: 1, edited_at: null, text: "x", reply: null, files: [], previews: [], gif: null });
+  it("follow new messages, mine and others', and never move back", () => {
+    let s = applyDelta(snap(), { t: "msg_posted", message: m("h1", 1) });
+    s = applyDelta(s, { t: "msg_sent", req: 3, message: m("h1", 2) });
+    s = applyDelta(s, { t: "msg_posted", message: m("h2", 7) });
+    expect([...s.text_heads].sort((a, b) => a.channel_id.localeCompare(b.channel_id))).toEqual([
+      { channel_id: "h1", last_seq: 2 },
+      { channel_id: "h2", last_seq: 7 },
+    ]);
+    const same = applyDelta(s, { t: "msg_posted", message: m("h1", 1) });
+    expect(same).toBe(s);
+  });
+  it("edits, deletions and pages do not touch the snapshot; a deleted channel loses its head", () => {
+    const s = applyDelta(snap(), { t: "msg_posted", message: m("h1", 1) });
+    expect(applyDelta(s, { t: "msg_changed", message: { ...m("h1", 1), text: null } })).toBe(s);
+    expect(applyDelta(s, { t: "msg_page", req: 1, channel_id: "h1", messages: [], more: false })).toBe(s);
+    expect(applyDelta(s, { t: "channel_deleted", id: "h1" }).text_heads).toEqual([]);
+    expect(PERM.MANAGE_MESSAGES).toBe(131072);
+  });
+});
+
 describe("Nur E2E senden", () => {
   const funk = (over: Partial<Funk>): Funk => ({
     ...funkReducer(funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf), { t: "commit", serverId: "S", channelId: "h1" }, nameOf)!,
     ...over,
   });
-  it("storage key and consent key", () => {
+  it("storage key and text", () => {
     expect(e2eOnlyKey("S1")).toBe("sa.sg.e2eonly.S1");
-    expect(standardConsentKey({ serverId: "S", channelId: "h1" })).toBe("S/h1");
     expect(STANDARD_BLOCKED_TEXT).toContain("Standard-Modus");
   });
   it("off, or outside Funk, nothing is blocked", () => {
-    expect(standardBlocked(null, true, null)).toBe(false);
-    expect(standardBlocked(funk({ e2e: false }), false, null)).toBe(false);
+    expect(standardBlocked(null, true)).toBe(false);
+    expect(standardBlocked(funk({ e2e: false, locked: true }), false)).toBe(false);
   });
   it("an encrypted channel is never blocked", () => {
-    expect(standardBlocked(funk({ e2e: true }), true, null)).toBe(false);
+    expect(standardBlocked(funk({ e2e: true }), true)).toBe(false);
   });
-  it("a standard channel is blocked until I agree for exactly that channel", () => {
-    const f = funk({ e2e: false });
-    expect(standardBlocked(f, true, null)).toBe(true);
-    expect(standardBlocked(f, true, "S/h2")).toBe(true);
-    expect(standardBlocked(f, true, "T/h1")).toBe(true);
-    expect(standardBlocked(f, true, "S/h1")).toBe(false);
-  });
-  it("a switch of the mode to standard blocks at once; back to encrypted frees it", () => {
-    let f: Funk | null = funk({ e2e: true });
-    expect(standardBlocked(f, true, null)).toBe(false);
-    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "mode_changed", channel_id: "h1", e2e: false, by: "b" } }, nameOf);
-    expect(standardBlocked(f, true, null)).toBe(true);
-    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "mode_changed", channel_id: "h1", e2e: true, by: "b" } }, nameOf);
-    expect(standardBlocked(f, true, null)).toBe(false);
-  });
-  it("while the mode is not known (joining, interrupted) it stays blocked, and a reconnect asks nothing new for the same channel", () => {
+  it("a standard channel is blocked until the voice core reports it free", () => {
     let f: Funk | null = funk({ e2e: false });
+    // Nothing reported yet for this session: blocked.
+    expect(standardBlocked(f, true)).toBe(true);
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "channel_lock", locked: true } }, nameOf);
+    expect(standardBlocked(f, true)).toBe(true);
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "channel_lock", locked: false } }, nameOf);
+    expect(standardBlocked(f, true)).toBe(false);
+  });
+  it("the answer to my agreement frees the channel, also when no event follows", () => {
+    let f: Funk | null = funk({ e2e: false });
+    f = funkReducer(f, { t: "standard_allowed" }, nameOf);
+    expect(f!.locked).toBe(false);
+    expect(standardBlocked(f, true)).toBe(false);
+    expect(funkReducer(f, { t: "standard_allowed" }, nameOf)).toBe(f);
+    expect(funkReducer(null, { t: "standard_allowed" }, nameOf)).toBeNull();
+  });
+  it("a new session knows nothing of an old agreement: a reconnect asks again", () => {
+    let f: Funk | null = funk({ e2e: false, locked: false });
+    expect(standardBlocked(f, true)).toBe(false);
     f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "interrupted" } }, nameOf);
-    expect(f!.e2e).toBeNull();
-    expect(standardBlocked(f, true, null)).toBe(true);
+    expect(f!.locked).toBeNull();
+    expect(standardBlocked(f, true)).toBe(true);
     f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "joined", channel_id: "h1", e2e: false } }, nameOf);
-    expect(standardBlocked(f, true, null)).toBe(true);
-    // Agreed before the interruption for this channel: still agreed after it.
-    expect(standardBlocked(f, true, "S/h1")).toBe(false);
-    // Another channel of the same server needs its own agreement.
-    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "joined", channel_id: "h2", e2e: false } }, nameOf);
-    expect(standardBlocked(f, true, "S/h1")).toBe(true);
+    expect(standardBlocked(f, true)).toBe(true);
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "channel_lock", locked: true } }, nameOf);
+    expect(standardBlocked(f, true)).toBe(true);
+  });
+  it("the lock of a session that is still joining is kept once its mode is known", () => {
+    let f: Funk | null = funkReducer(null, { t: "join", serverId: "S", channelId: "h1" }, nameOf);
+    // An older session's report is dropped.
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "channel_lock", locked: false } }, nameOf);
+    expect(f!.locked).toBeNull();
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "joined", channel_id: "h1", e2e: false } }, nameOf);
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "channel_lock", locked: true } }, nameOf);
+    f = funkReducer(f, { t: "commit", serverId: "S", channelId: "h1" }, nameOf);
+    expect(f!.locked).toBe(true);
+  });
+});
+
+describe("whisper setup for the shell", () => {
+  const wl = (slot: number, users: string[], pins: Record<string, string>): WhisperList => ({ slot, name: `L${slot}`, channels: [], users, pins, key: null });
+  it("lists and every expected fingerprint travel together", () => {
+    const t = trustForShell([wl(2, ["b", "c"], { b: "AAAA", c: "CCCC" }), wl(1, ["b", "d"], { b: "BBBB" })], { z: "EEEE", b: "AAAA" });
+    expect(t.lists).toEqual([
+      { slot: 2, channels: [], users: ["b", "c"] },
+      { slot: 1, channels: [], users: ["b", "d"] },
+    ]);
+    // b is expected with both fingerprints it was chosen with (one of them
+    // is wrong whatever it shows), an unpinned person (d) with none, and a
+    // confirmed contact outside every list is in it too.
+    expect(t.expected).toEqual([
+      { user: "b", fingerprint: "AAAA" },
+      { user: "b", fingerprint: "BBBB" },
+      { user: "c", fingerprint: "CCCC" },
+      { user: "z", fingerprint: "EEEE" },
+    ]);
+  });
+  it("equal setups serialize equally, whatever the order of the confirmations", () => {
+    const a = trustForShell([wl(1, ["b"], { b: "AAAA" })], { x: "1", y: "2" });
+    const b = trustForShell([wl(1, ["b"], { b: "AAAA" })], { y: "2", x: "1" });
+    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
+    expect(trustForShell([], {})).toEqual({ lists: [], expected: [] });
+    // A stored value that is no fingerprint is expected as one nobody shows.
+    expect(trustForShell([], { x: "—", y: "", z: "4F2A 91C0" }).expected).toEqual([
+      { user: "x", fingerprint: "00" },
+      { user: "y", fingerprint: "00" },
+      { user: "z", fingerprint: "4F2A 91C0" },
+    ]);
+  });
+  it("a revision is always newer than the last one and than an earlier run", () => {
+    expect(nextTrustRev(0, 1700000000000.7)).toBe(1700000000000);
+    expect(nextTrustRev(1700000000000, 1700000000000)).toBe(1700000000001);
+    // The clock went back: still newer.
+    expect(nextTrustRev(1700000000005, 1600000000000)).toBe(1700000000006);
+  });
+  it("the core's report of who it holds back is kept, a new one replaces it", () => {
+    let f: Funk | null = funkReducer(null, { t: "restore", serverId: "S", channelId: "h1", e2e: true, udp: true }, () => "");
+    expect(f!.distrusted).toEqual([]);
+    f = funkReducer(f, { t: "trust_ack", distrusted: ["b"] }, () => "");
+    expect(f!.distrusted).toEqual(["b"]);
+    f = funkReducer(f, { t: "voice", serverId: "S", ev: { t: "trust", rev: 7, distrusted: ["b", "c"] } }, () => "");
+    expect(f!.distrusted).toEqual(["b", "c"]);
+    expect(heldText("no-trust")).toContain("noch nicht bestätigt");
+    expect(TRUST_FAILED_TEXT).toContain("gesperrt");
+    expect(TRUST_PENDING_TEXT).toContain("gesperrt");
   });
 });
 

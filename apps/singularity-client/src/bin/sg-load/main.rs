@@ -410,6 +410,12 @@ mod tests {
             voice_port: 0,
             voice_public_port: 0,
             voice_channel_max: 100,
+            voice_send_batch: std::env::var("SG_TEST_SEND_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+            voice_stats_secs: 0,
+            file_max_bytes: 25 << 20,
+            files_max_bytes: 10 << 30,
+            link_preview: false,
+            gif_key: None,
             tls: TlsMode::Plain,
             server_password: None,
             data_key: Some("0123456789abcdef".into()),
@@ -461,7 +467,7 @@ mod tests {
         let mut req = 2;
         for (name, e2e) in channels {
             req += 1;
-            let seen = ask(&mut sock, req, ClientMsg::CreateChannel { category_id: cat.clone(), kind: ChannelKind::Voice, name: name.to_string() }).await;
+            let seen = ask(&mut sock, req, ClientMsg::CreateChannel { category_id: cat.clone(), kind: ChannelKind::Voice, name: name.to_string(), access: singularity_protocol::Access::Inherit }).await;
             let pick = |m: &ServerMsg| match m {
                 ServerMsg::ChannelUpserted { channel } if channel.name == *name => Some(channel.id.clone()),
                 _ => None,

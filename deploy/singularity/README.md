@@ -6,6 +6,55 @@ Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
 mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
 Teil 4) ist für den Betreiber lesbar.
 
+**Update (Sichtbarkeit von Kategorien und Kanälen):** Protokoll 12, Schema
+11. Die Umstellung ergänzt die Freigabe an Kategorien und Kanälen und
+entfernt eine nie benutzte Tabelle; alles, was es schon gibt, bleibt für
+alle sichtbar. Vorher das Daten-Volume sichern, ein Zurück gibt es nur mit
+der Sicherung. Server und Clients müssen zusammen aktualisiert werden. Was
+die Sichtbarkeit leistet und was nicht, steht unter
+[Sichtbarkeit](#sichtbarkeit).
+
+**Update (Stummschalten, Bann mit Adresse, Besitz übertragen):** Protokoll
+11, Schema 10. Die Umstellung ergänzt nur zwei Spalten; vorhandene Banne
+und Mitglieder bleiben, wie sie sind. Vorher das Daten-Volume sichern, ein
+Zurück gibt es nur mit der Sicherung. Was das für den Betrieb heißt, steht
+unter [Moderation](#moderation).
+
+**Update (Rollen und Moderation):** Protokoll 10, Schema 9. Die Umstellung
+legt die Rollen „Admin“ und „Moderator“ an und gibt jeder Rolle einen Rang;
+vorhandene Mitglieder behalten ihre Rollen. Vorher das Daten-Volume sichern,
+ein Zurück gibt es nur mit der Sicherung.
+
+**Update (Teil 4c, Suche, Linkvorschau, GIF-Suche):** Protokoll 8, Schema 8.
+Mit `LINK_PREVIEW=1` (Vorgabe) baut der Server selbst Verbindungen ins
+Internet auf: zu den Seiten, auf die Mitglieder verlinken. Er braucht dafür
+ausgehend DNS und TCP 80/443; wer das nicht will, setzt `LINK_PREVIEW=0`.
+Die GIF-Suche läuft nicht über den Server: Mit `GIF_API_KEY` sprechen die
+Apps der Mitglieder direkt mit KLIPY (`api.klipy.com`, `static.klipy.com`),
+und KLIPY sieht deren IP-Adressen und Suchwörter. Das gehört in die
+Datenschutzhinweise eines Servers, der den Schlüssel setzt.
+
+**Update (Teil 4b, Dateien):** Protokoll 6, Schema 6. Angehängte Dateien
+liegen im Daten-Volume unter `files/`, jede mit einem aus `DATA_KEY`
+abgeleiteten Schlüssel versiegelt; ohne `DATA_KEY` (nur Entwicklung) liegen
+sie offen. **Der Betreiber kann sie lesen**, so wie den Text. Das Volume
+wächst jetzt mit den Dateien (`FILES_MAX_GB`), und eine Sicherung braucht
+Datenbank und `files/` vom selben Zeitpunkt. Dateien, die an keiner
+Nachricht hängen, räumt der Server nach 15 Minuten weg; Dateien gelöschter
+Nachrichten und gelöschter Kanäle sofort bzw. binnen einer Minute. Hinter
+einem Reverse-Proxy müssen die Pfade `/files/…` wie `/ws` an den Server
+gehen, und der Proxy darf Uploads bis `FILE_MAX_MB` nicht kürzen.
+
+**Update (Teil 4a, Text):** Das Singularity-Protokoll ist jetzt Version 5,
+die Datenbank Schema 5 (Schema 4 brachte die Nachrichten, Schema 5 die
+Antworten auf eine Nachricht). Auch dieser Schritt geht nur in eine Richtung: vorher
+das Volume sichern. Neu in Schema 4: Nachrichten der Textkanäle und der Chats
+der Funkkanäle. Mitglieder dürfen ab Werk schreiben, Besitzer dürfen fremde
+Nachrichten löschen. **Der Betreiber kann alle Nachrichten lesen**: Sie
+liegen in der mit `DATA_KEY` verschlüsselten Datenbank, sind aber nicht
+Ende-zu-Ende verschlüsselt. Gelöschte Nachrichten entfernt der Server aus
+der Datenbank; in älteren Sicherungen des Volumes stehen sie weiter.
+
 **Update (Teil 3, Flüstern und Commander):** Das Singularity-Protokoll ist
 jetzt Version 3. Server und Clients müssen gemeinsam aktualisiert werden; eine
 ältere Gegenstelle wird beim Verbinden abgewiesen.
@@ -117,10 +166,16 @@ direkt (`VOICE_PUBLIC_PORT`, Standard 8443). Er muss von außen erreichbar sein
 | `VOICE_PORT` | wie `PORT` | UDP-Port für Funk; `0` ist ein Startfehler |
 | `VOICE_PUBLIC_PORT` | wie `VOICE_PORT` | UDP-Port, wie Clients ihn von außen sehen; nur setzen, wenn er außen anders heißt; `0` ist ein Startfehler |
 | `VOICE_CHANNEL_MAX` | `100` | Höchstzahl Personen pro Funk-Kanal, 2 bis 1000; alles andere ist ein Startfehler |
+| `FILE_MAX_MB` | `25` | Größte Datei, die ein Mitglied an eine Nachricht hängen darf, 1 bis 512 MB. Eine Datei steht beim Speichern und Ausliefern ganz im Arbeitsspeicher, höchstens vier Übertragungen laufen gleichzeitig: Der Server braucht dafür bis zu viermal diesen Wert an RAM |
+| `FILES_MAX_GB` | `10` | Speicher für alle angehängten Dateien zusammen, 1 bis 100000 GB. Ist er voll, lehnt der Server neue Dateien ab |
+| `LINK_PREVIEW` | `1` | `1`: Der Server ruft die Seiten ab, auf die Nachrichten verlinken, und zeigt Titel, Beschreibung und ein Bild. `0`: keine Abrufe. Der Server ruft nur öffentliche Adressen über Port 80 und 443 ab, nie Adressen des eigenen Netzes; verlinkte Seiten sehen dabei die Adresse des Servers |
+| `GIF_API_KEY` | leer | Ein App-Schlüssel von KLIPY (16 bis 128 Buchstaben und Ziffern). Ist er gesetzt, bekommen angemeldete Mitglieder ihn mitgeteilt, und ihre Apps suchen damit **direkt bei KLIPY** nach GIFs. Jedes Mitglied kann den Schlüssel also auslesen. Leer: keine GIF-Suche |
+| `VOICE_SEND_BATCH` | `1` | Wie viele Funk-Pakete der Server dem Betriebssystem pro Aufruf übergibt, 1 bis 64. `1` sendet einzeln. Mehr bündelt (nur Linux, sonst wird einzeln gesendet und das beim Start gemeldet). An Paketen, Empfängern und Bandbreite ändert das nichts. Experimentell, der Nutzen ist noch nicht gemessen |
+| `VOICE_STATS_SECS` | `0` | Schreibt alle so viele Sekunden (bis 3600) eine Zeile Funk-Zähler ins Log; `0` schreibt keine |
 | `TLS_CERT`, `TLS_KEY` | leer | eigenes Zertifikat, nur zusammen; die Dateien müssen für uid 10001 lesbar sein |
 | `TLS_SAN` | leer | zusätzliche Namen/IPs im selbstsignierten Zertifikat |
 | `PLAIN_HTTP` | aus | `1` = Klartext, TLS macht ein Proxy |
-| `SERVER_PASSWORD` | leer | Passwort zusätzlich zur Einladung |
+| `SERVER_PASSWORD` | leer | Passwort zusätzlich zur Einladung. Nur der Startwert: Sobald jemand mit dem Recht „Server verwalten“ das Passwort in der App setzt oder entfernt, gilt dessen Einstellung und diese Variable nicht mehr |
 | `TRUSTED_PROXIES` | leer | Proxys (IPs/CIDR, IPv4/IPv6), deren `X-Forwarded-For` gilt; leer = nur Loopback |
 | `ALLOW_PLAINTEXT_DATA` | aus | `1` = unverschlüsselte Datenbank, nur Entwicklung |
 
@@ -358,6 +413,128 @@ Was das heißt und was nicht:
   über den WebSocket-Rückfall. 100 Teilnehmer über das Internet wurden nicht
   gemessen.
 
+#### Mit Flüstern (Protokoll 3)
+
+Gemessen am 2026-12-23 mit dem Stand, der Flüstern und Führungskreis enthält
+(Image `fluestern-eb8711e`), auf demselben LXC-Container (2 Kerne, 2 GB RAM).
+Der Lastgenerator lief in einem eigenen Container auf demselben Rechner, jeder
+Lauf 300 Sekunden, alle Teilnehmer über UDP. Die ersten beiden Spalten
+wiederholen die Messung von oben. Die dritte ist eine Durchsage: 250
+Teilnehmer in fünf Kanälen zu je 50, **einer** sendet an die 249 anderen,
+dazu 2 Unbeteiligte in einem Kanal, den die Durchsage nicht nennt.
+
+| | 100 senden, Standard | 100 senden, Ende-zu-Ende | Durchsage an 249 |
+| --- | --- | --- | --- |
+| Zustellung (schlechtestes Paar Hörer/Sprecher) | 100 % | 100 % | 100 % |
+| Verzögerung p50 / p99 / Maximum | 15,5 / 21,1 / 69,8 ms | 9,4 / 14,5 / 43,1 ms | 9,4 / 11,1 / 23,9 ms |
+| Rückfälle auf WebSocket, Duplikate, falsch zugeordnet | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| Frames bei Unbeteiligten | – | – | 0 |
+| CPU des Servers (100 % = ein Kern), Median / Spitze | 51 % / 60 % | 51 % / 68 % | 13 % / 91 % |
+| Arbeitsspeicher des Servers, Spitze | 70 MiB | 68 MiB | 86 MiB |
+| Ausgehend am Server | 463 Mbit/s, 49 700 Pakete/s | 463 Mbit/s, 49 700 Pakete/s | 23 Mbit/s, 12 600 Pakete/s |
+| Eingehend am Server | 7,2 Mbit/s, 5 030 Pakete/s | 7,7 Mbit/s, 5 060 Pakete/s | 0,25 Mbit/s, 300 Pakete/s |
+
+- Der Umbau für das Flüstern hat den vollen Kanal nicht teurer gemacht: CPU
+  und Leitung liegen auf dem Stand der Messung oben.
+- Eine Durchsage an 249 Hörer kostet etwa ein Achtel eines Kerns. Die Spitze
+  von 91 % ist der Augenblick, in dem alle 252 Teilnehmer gleichzeitig
+  beitreten; danach lag die Last durchgehend bei 12 bis 14 %.
+- Der Sender hat seine Flüsterschlüssel an genau die 249 Empfänger
+  freigegeben, die beiden Unbeteiligten haben nichts gehört.
+- Der Arbeitsspeicher ist höher als oben, weil ein Server alle drei Läufe
+  hintereinander getragen hat: Frisch gestartet belegte er 4 MiB, nach dem
+  ersten vollen Kanal 68 MiB, und diesen Wert hielt er auch im Leerlauf. Über
+  die drei Läufe ist er nicht weiter gewachsen. Ob der Server den Speicher
+  nach einer Lastspitze wieder freigeben könnte, wurde nicht untersucht.
+- Netzwerkwerte sind Mittel über den ganzen Lauf samt Beitritt, gelesen aus
+  den Zählern der Netzwerkkarte des Servers.
+
+## Moderation
+
+- **Stummschalten.** Ein Moderator (Recht „Mitglieder stummschalten“, höherer
+  Rang) schaltet ein Mitglied stumm. Der Server verwirft dann alle
+  Sprachpakete dieses Mitglieds, im Kanal und beim Flüstern, über UDP und
+  über den Rückfall; auf die App des Mitglieds kommt es dabei nicht an. Die
+  Stummschaltung steht in der Datenbank und gilt, bis ein Moderator sie
+  aufhebt, auch über einen Neustart. Sie endet, wenn das Mitglied den Server
+  verlässt oder entfernt wird: Wer mit einer neuen Einladung wiederkommt,
+  ist ein neues Mitglied.
+- **Bann mit Adresse.** Ein Bann sperrt immer den Schlüssel. Auf Wunsch
+  sperrt er zusätzlich die Adresse, von der das Mitglied in diesem Moment
+  verbunden ist: eine IPv4-Adresse einzeln, bei IPv6 das ganze /64-Netz.
+  Eine gesperrte Adresse wird bei der Anmeldung und beim Beitritt mit
+  `banned` abgewiesen, **für alle**, die von dort kommen, also auch für
+  andere Mitglieder hinter demselben Anschluss, im selben Wohnheim oder
+  hinter demselben Mobilfunk-NAT. Wer schon verbunden ist, bleibt bis zum
+  nächsten Verbindungsaufbau verbunden. Ist das Mitglied beim Bann nicht
+  verbunden, gibt es keine Adresse; der Server merkt sich Adressen von
+  Mitgliedern sonst nicht. „Aufheben“ in der Bannliste hebt Schlüssel und
+  Adresse zusammen auf.
+- **Was nie gesperrt wird:** Loopback und die Adressen aus
+  `TRUSTED_PROXIES`. Hinter einem Reverse-Proxy muss `TRUSTED_PROXIES`
+  deshalb stimmen: Fehlt der Proxy dort, sieht der Server bei jedem Mitglied
+  die Adresse des Proxys, und ein Bann mit Adresse sperrt alle aus. Ein
+  solcher Bann lässt sich nur noch von einer anderen Adresse aus oder nach
+  Korrektur von `TRUSTED_PROXIES` und einem Neustart in der Bannliste
+  aufheben.
+- **Besitz übertragen.** Ein Besitzer gibt seine Rolle im Rechtsklick-Menü
+  eines Mitglieds ab und wird Admin. Zurück geht das nur durch den neuen
+  Besitzer. Als Betreiber kommst du unabhängig davon immer mit
+  `subraum-singularity owner-code` an einen neuen Besitzer-Code (siehe
+  [Besitzer werden](#besitzer-werden)).
+- Stummschalten, Aufheben, Bann (mit oder ohne Adresse) und die Übertragung
+  stehen im Moderationsprotokoll.
+
+## Sichtbarkeit
+
+Eine Kategorie oder ein Kanal ist für alle sichtbar oder nur für die
+genannten Rollen und Mitglieder. Es gibt nur Erlaubnisse; wer nicht genannt
+ist, sieht nichts davon. Eingestellt wird das in der App (Menü einer
+Kategorie oder eines Kanals, „Sichtbarkeit“).
+
+- **Die Regel.** Ein Mitglied sieht einen Kanal, wenn es Kanäle verwalten
+  darf, oder wenn die geltende Freigabe „alle“ lautet, oder wenn sie eine
+  seiner Rollen oder es selbst nennt. Geltend ist die Freigabe des Kanals;
+  hat er keine eigene, die seiner Kategorie. Mehrere Rollen addieren sich.
+- **Der Server setzt es durch.** Was ein Mitglied nicht sieht, bekommt
+  seine App gar nicht erst geschickt: nicht bei der Anmeldung, nicht als
+  Ereignis, nicht in der Suche. Jeder Befehl auf einen solchen Kanal wird
+  beantwortet, als gäbe es ihn nicht (`not-found`). Wer in einem solchen
+  Funkkanal steht, ist für dieses Mitglied nicht im Funk.
+- **Freigabe entzogen.** Der Kanal verschwindet sofort. Wer gerade in
+  diesem Funkkanal steht, wird vom Server aus dem Funk genommen.
+- **Wer Kanäle verwalten darf, sieht alles.** Das sind von Haus aus
+  Besitzer und Admin, dazu jede Rolle, der du das Recht „Kanäle anlegen,
+  ändern, löschen“ gibst. Ein privater Kanal ist privat gegenüber
+  Mitgliedern, nicht gegenüber diesen Rollen. Nur sie erfahren auch, wer
+  auf der Liste eines Kanals steht; alle anderen sehen höchstens das
+  Schloss.
+- **Verlässt jemand den Server oder wird entfernt,** verschwindet er aus
+  allen Listen. Wird eine Rolle gelöscht, verschwindet sie aus allen
+  Listen; ein Kanal, der nur für diese Rolle sichtbar war, ist danach nur
+  noch für die sichtbar, die Kanäle verwalten dürfen.
+
+Was die Sichtbarkeit **nicht** leistet:
+
+- Sie schützt vor Mitgliedern, nicht vor dir als Betreiber: Text und
+  Dateien kann der Betreiber dieses Servers lesen, auch in privaten
+  Kanälen. Für Funk gilt unverändert der Modus des Kanals
+  ([Die zwei Modi](#die-zwei-modi)).
+- Im Moderationsprotokoll stehen Kanalnamen, etwa bei „hat X nach Y
+  verschoben“ oder wenn eine Sichtbarkeit geändert wurde. Wer das Protokoll
+  lesen darf, liest dort auch Namen von Kanälen, die er nicht sieht. Wer auf
+  einer Liste steht, steht dort nicht.
+- Was ein Mitglied gesehen hat, bevor ihm die Freigabe entzogen wurde, hat
+  es gesehen. Ein Ticket für eine Datei, das es kurz vorher geholt hat,
+  bleibt die wenigen Minuten gültig, die ein Ticket gilt.
+- Flüstern an einzelne Personen hängt nicht an Kanälen. Es erreicht ein
+  Mitglied auch in einem Funkkanal, den der Flüsternde nicht sieht; der
+  Flüsternde erfährt dabei, dass die Person im Funk ist (und eine interne
+  Kennung des Kanals, nicht seinen Namen). Wer das nicht will, blockiert
+  das Flüstern dieser Person.
+- Rechte je Kanal („alle lesen, nur manche schreiben“) gibt es nicht: Wer
+  einen Kanal sieht, darf darin, was seine Rollen ihm überall erlauben.
+
 ## Wartung
 
 - Beim Start schreibt der Server `voice on udp <Adresse>, clients are told port
@@ -365,6 +542,14 @@ Was das heißt und was nicht:
   Clients nennt. Mit `RUST_LOG=subraum_singularity=debug` kommen Zeilen für Funk-Beitritt,
   bestätigte UDP-Adresse und Wechsel in den Rückfall dazu (nur Nutzer- und
   Kanal-ID, keine Schlüssel).
+- Mit `VOICE_STATS_SECS=10` schreibt der Server alle 10 Sekunden eine Zeile
+  `voice stats 10s: …` mit den Summen dieses Abschnitts: zugestellte
+  Sprachframes (`udp_frames`, `ws_frames`), UDP-Pakete und Bytes, Aufrufe
+  zum Senden (`send_calls`), Teilversand (`partial`), wegen vollem
+  Sendepuffer oder aus anderem Grund verworfene Pakete (`dropped_full`,
+  `dropped_error`) und die direkten Antworten an Clients (`replies`). Es
+  sind nur Zahlen: keine Inhalte, keine Schlüssel, keine Nutzer oder
+  Adressen.
 - Endet ein Funk-Teil des Servers unerwartet, beendet sich der ganze Server
   mit einem Fehler, statt ohne Funk weiterzulaufen; `restart: unless-stopped`
   startet ihn neu.

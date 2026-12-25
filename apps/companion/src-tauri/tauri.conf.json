@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "subraum",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "identifier": "org.raumdock.subraum",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -18,11 +18,12 @@
         "width": 960,
         "height": 800,
         "minWidth": 720,
-        "minHeight": 600
+        "minHeight": 600,
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://subraum.cc wss://subraum.cc https://squadlink.raumdock.org wss://squadlink.raumdock.org https://api.github.com https://raw.githubusercontent.com; img-src 'self' asset: http://asset.localhost data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://api.klipy.com https://subraum.cc wss://subraum.cc https://squadlink.raumdock.org wss://squadlink.raumdock.org https://api.github.com https://raw.githubusercontent.com; img-src 'self' asset: http://asset.localhost data: blob: https://static.klipy.com https://static1.klipy.com https://static2.klipy.com; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     }
   },
   "plugins": {

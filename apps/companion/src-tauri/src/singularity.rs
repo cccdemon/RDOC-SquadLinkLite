@@ -61,6 +61,12 @@ pub struct Sg {
     init: watch::Receiver<Init>,
     import_path: Mutex<Option<PathBuf>>,
     kdf: Arc<Flight>,
+    /// Files for the next messages, by a random handle: what the user
+    /// chose in `sg_file_pick` (the paths never leave Rust: the webview
+    /// can only name a handle, so it cannot make the shell read a file the
+    /// user did not pick) and what was dropped or pasted into the webview
+    /// (`sg_file_take`, held in memory).
+    picked: Mutex<Picks>,
 }
 
 impl Sg {
@@ -125,7 +131,7 @@ fn build_manager(dir: PathBuf, keystore: Arc<dyn Keystore>, sink: Sink) -> Resul
 #[cfg_attr(mobile, allow(dead_code))]
 pub fn install(app: &AppHandle) {
     let (tx, rx) = watch::channel(Init::Pending);
-    app.manage(Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()) });
+    app.manage(Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()), picked: Mutex::new(Picks::new()) });
     let app = app.clone();
     // Voice events also feed the Funk teardown task (funk.rs, "Session
     // lifecycle"). The sink runs under the Manager's voice lock, so it only
@@ -230,16 +236,62 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // their own commands (the voice core must see them), never as a
         // plain request.
         VoiceTargetSet { .. } | VoiceCommander { .. } | SetWhisperBlock { .. } => false,
+        // Text goes through `sg_text_*`: the manager makes the nonce and
+        // keeps the history.
+        MsgSend { .. } | MsgEdit { .. } | MsgDelete { .. } | MsgHistory { .. } => false,
+        MsgSearch { .. } => false,
+        // Files go through `sg_file_*` (a ticket is of no use to the webview).
+        FileBegin { .. } | FileGet { .. } => false,
         SetVoiceEncryption { channel_id, .. } => valid_id(channel_id),
         Ping | ListInvites => true,
         ClaimOwner { code } => (1..=128).contains(&code.len()),
         SetName { name } | SetServerName { name } | CreateCategory { name } => name_ok(name),
         RenameCategory { id, name } | RenameChannel { id, name } => valid_id(id) && name_ok(name),
         MoveCategory { id, .. } | DeleteCategory { id } | DeleteChannel { id } | RevokeInvite { id } => valid_id(id),
-        CreateChannel { category_id, name, .. } => valid_id(category_id) && name_ok(name),
+        CreateChannel { category_id, name, access, .. } => valid_id(category_id) && name_ok(name) && access_ok(access, true),
+        // Who sees a category or a channel: the server decides by right;
+        // here the shape, and that a category never inherits.
+        SetAccess { target, access } => target_ok(target) && access_ok(access, matches!(target, singularity_protocol::AccessTarget::Channel { .. })),
+        GetAccess { target } => target_ok(target),
         MoveChannel { id, category_id, .. } => valid_id(id) && valid_id(category_id),
         CreateInvite { expires_in_secs, max_uses } => valid_invite_request(*expires_in_secs, *max_uses),
+        // Moderation: the server decides by right and rank; here only the shape.
+        ListBans | ListAudit => true,
+        SetServerPassword { password } => password.as_deref().is_none_or(singularity_protocol::password_ok),
+        CreateRole { name, perms, rank } => name_ok(name) && role_shape_ok(*perms, *rank),
+        UpdateRole { id, name, perms, rank } => valid_id(id) && name_ok(name) && role_shape_ok(*perms, *rank),
+        DeleteRole { id } | Unban { id } => valid_id(id),
+        SetMemberRoles { user_id, roles } => valid_id(user_id) && roles.len() <= singularity_protocol::MAX_ROLES && roles.iter().all(|r| valid_id(r)),
+        Kick { user_id, reason } | Ban { user_id, reason, .. } => valid_id(user_id) && singularity_protocol::clean_reason(reason).is_some(),
+        VoiceMove { user_id, channel_id } => valid_id(user_id) && valid_id(channel_id),
+        // A moderator's mute of another member and the hand-over of the
+        // owner role: plain requests, the voice core has no part in them.
+        VoiceServerMute { user_id, .. } | TransferOwner { user_id } => valid_id(user_id),
     }
+}
+
+fn target_ok(target: &singularity_protocol::AccessTarget) -> bool {
+    use singularity_protocol::AccessTarget::*;
+    match target {
+        Category { id } | Channel { id } => valid_id(id),
+    }
+}
+
+/// An access as the webview may send it: `Inherit` only where there is
+/// something to inherit from (`channel`), the lists within the protocol's
+/// limits, every id of a plausible length and named once.
+fn access_ok(access: &singularity_protocol::Access, channel: bool) -> bool {
+    use singularity_protocol::{Access::*, MAX_ACCESS_USERS, MAX_ROLES};
+    let unique = |ids: &[String]| ids.iter().all(|id| valid_id(id)) && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len();
+    match access {
+        Everyone => true,
+        Inherit => channel,
+        Only { roles, users } => roles.len() <= MAX_ROLES && users.len() <= MAX_ACCESS_USERS && unique(roles) && unique(users),
+    }
+}
+
+fn role_shape_ok(perms: u64, rank: u32) -> bool {
+    perms & !singularity_protocol::perm::ALL == 0 && rank <= singularity_protocol::RANK_OWNER
 }
 
 /// True only if `server_id` is currently stopped on a certificate change and
@@ -571,6 +623,8 @@ fn leave_after_failed_join(e: &SgError) -> bool {
 /// `Left` reason (else `"offline"`) of a session that ended before this
 /// returned. A Funk session that already runs is left first: switching
 /// channels is one call. Resolves as soon as the server accepted the session.
+/// `e2e_only` is the UI's "Nur E2E senden" for this server: the session
+/// starts with it (see `sg_voice_set_e2e_only`).
 ///
 /// Contract with the UI: while this call is in flight the UI drops every
 /// voice event except `joined` / `mode_changed` of the target channel and
@@ -586,9 +640,17 @@ pub async fn sg_voice_join(
     channel_id: String,
     input_device: Option<String>,
     output_device: Option<String>,
+    e2e_only: bool,
 ) -> Result<(), String> {
     let (input, output) = voice_join_args(&server_id, &channel_id, input_device, output_device)?;
     let m = mgr(&app).await?;
+    // Before the session exists: it starts with the switch as the UI has
+    // it. A join that asks for the lock does not go on without it.
+    if let Err(e) = m.voice_set_e2e_only(&server_id, e2e_only).await {
+        if e2e_only {
+            return Err(err_string(&e));
+        }
+    }
     let st = app_state(&app)?;
     // Held until the Funk is stored (lock rule in funk.rs).
     let _owner = st.audio_owner.lock().await;
@@ -719,40 +781,106 @@ fn valid_whisper_lists(lists: &[WhisperListIn]) -> bool {
         })
 }
 
-/// Bound on the distrusted set the webview may send.
-const MAX_DISTRUSTED: usize = 1024;
+/// One expected fingerprint of a hand-over: the member and the
+/// fingerprint the user chose or confirmed it with.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ExpectedIn {
+    pub user: String,
+    pub fingerprint: String,
+}
+
+/// At most `MAX_EXPECTED` entries, each a well-formed id and a fingerprint
+/// of hex digits and spaces (at most 64 characters, at least one digit).
+fn valid_expected(expected: &[ExpectedIn]) -> bool {
+    let fp_ok = |f: &str| f.len() <= 64 && f.chars().all(|c| c.is_ascii_hexdigit() || c == ' ') && f.chars().any(|c| c.is_ascii_hexdigit());
+    expected.len() <= singularity_client::manager::MAX_EXPECTED && expected.iter().all(|e| valid_id(&e.user) && fp_ok(&e.fingerprint))
+}
 
 /// `None` (stop), 0 (own channel), 1..=8 (whisper list), 9 (command circle).
 fn valid_transmit_slot(slot: Option<u8>) -> bool {
     slot.is_none_or(|s| s <= 9)
 }
 
-/// Async worker: replaces all whisper lists of the running voice session
-/// (a slot that is not named is deleted). Nothing to do without a session.
+/// Async worker: hands the voice session on `server_id` the user's whole
+/// whisper setup in one step: all lists (a slot that is not named is
+/// deleted) and the fingerprints the user expects of the persons in them
+/// and of its confirmed contacts. The client core checks those against its
+/// own member list and answers with what is in force (`rev`, and the
+/// members held back as `distrusted`).
+///
+/// Errors: `"not-in-voice"` unless the running Funk session is on
+/// `server_id`; `"stale"` for a `rev` that is not newer than the one in
+/// force (nothing changes); `"invalid"` for a setup that does not validate.
+/// After `"invalid"` the session releases no whisper key until a valid
+/// hand-over: what the UI shows and what is in force never drift apart
+/// silently.
 #[tauri::command]
-pub async fn sg_voice_set_lists(app: AppHandle, lists: Vec<WhisperListIn>) -> Result<(), String> {
+pub async fn sg_voice_set_trust(
+    app: AppHandle,
+    server_id: String,
+    rev: u64,
+    lists: Vec<WhisperListIn>,
+    expected: Vec<ExpectedIn>,
+) -> Result<singularity_client::manager::TrustAck, String> {
+    use singularity_client::manager::{TrustSpec, WhisperList};
     state(&app)?;
-    if !valid_whisper_lists(&lists) {
-        return Err("invalid".into());
+    if !valid_server_id(&server_id) {
+        return Err(bad("server-id"));
     }
     let st = app_state(&app)?;
-    let Some((server, _)) = crate::funk::current(&st) else { return Ok(()) };
-    let lists = lists.into_iter().map(|l| singularity_client::manager::WhisperList { slot: l.slot, channels: l.channels, users: l.users }).collect();
-    mgr(&app).await?.voice_set_lists(&server, lists).await.map_err(|e| err_string(&e))
+    if crate::funk::current(&st).is_none_or(|(server, _)| server != server_id) {
+        return Err("not-in-voice".into());
+    }
+    let m = mgr(&app).await?;
+    if !valid_whisper_lists(&lists) || !valid_expected(&expected) {
+        // Refused by the core as well, which then holds everything back.
+        let _ = m.voice_set_trust(&server_id, TrustSpec::unreadable(rev)).await;
+        return Err("invalid".into());
+    }
+    let spec = TrustSpec {
+        rev,
+        lists: lists.into_iter().map(|l| WhisperList { slot: l.slot, channels: l.channels, users: l.users }).collect(),
+        expected: expected.into_iter().map(|e| (e.user, e.fingerprint)).collect(),
+    };
+    m.voice_set_trust(&server_id, spec).await.map_err(|e| match e {
+        SgError::Server { code, .. } => code,
+        SgError::Other(_) => "invalid".into(),
+        e => err_string(&e),
+    })
 }
 
-/// Async worker: replaces the set of members of the running voice session's
-/// server whose confirmed fingerprint has changed. They get no whisper key
-/// until confirmed again. Nothing to do without a session.
+/// Async worker: switches "send end-to-end only" for `server_id`. The
+/// client core keeps it (also without a voice session) and enforces it
+/// itself: with it on, nothing is sent into a channel in the standard mode
+/// until `sg_voice_allow_standard`. The lock is reported as the voice event
+/// `channel_lock`.
 #[tauri::command]
-pub async fn sg_voice_set_distrusted(app: AppHandle, users: Vec<String>) -> Result<(), String> {
+pub async fn sg_voice_set_e2e_only(app: AppHandle, server_id: String, on: bool) -> Result<(), String> {
     state(&app)?;
-    if users.len() > MAX_DISTRUSTED || !users.iter().all(|u| valid_id(u)) {
-        return Err("invalid".into());
+    if !valid_server_id(&server_id) {
+        return Err(bad("server-id"));
+    }
+    mgr(&app).await?.voice_set_e2e_only(&server_id, on).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: the user agrees to send into `channel_id` of `server_id`
+/// although it runs in the standard mode. Holds for the running voice
+/// session and its current mode only. `"not-in-voice"` unless the running
+/// Funk session is in exactly that channel.
+#[tauri::command]
+pub async fn sg_voice_allow_standard(app: AppHandle, server_id: String, channel_id: String) -> Result<(), String> {
+    state(&app)?;
+    if !valid_server_id(&server_id) {
+        return Err(bad("server-id"));
+    }
+    if !valid_id(&channel_id) {
+        return Err(bad("channel-id"));
     }
     let st = app_state(&app)?;
-    let Some((server, _)) = crate::funk::current(&st) else { return Ok(()) };
-    mgr(&app).await?.voice_set_distrusted(&server, users).await.map_err(|e| err_string(&e))
+    if crate::funk::current(&st) != Some((server_id.clone(), channel_id.clone())) {
+        return Err("not-in-voice".into());
+    }
+    mgr(&app).await?.voice_allow_standard(&server_id, &channel_id).await.map_err(|e| err_string(&e))
 }
 
 /// Sync, no lock but the session's own: which target the captured voice
@@ -794,6 +922,428 @@ pub async fn sg_whisper_block(app: AppHandle, server_id: String, user_id: String
         return Err("invalid".into());
     }
     mgr(&app).await?.whisper_block(&server_id, &user_id, on).await.map_err(|e| err_string(&e))
+}
+
+/// What the webview may send as a message text: what the server would
+/// store (`clean_text`: 1..=4000 characters after trimming, no control
+/// characters but line break and tab). Checked here so a refusal costs no
+/// round trip and nothing oversized crosses into the manager.
+fn valid_text(text: &str) -> bool {
+    // Bytes first: a cheap bound before the text is walked.
+    text.len() <= singularity_protocol::MAX_TEXT_CHARS * 4 + 64 && singularity_protocol::clean_text(text).is_some()
+}
+
+/// Ids of a text command: the server and the channel.
+fn valid_text_target(server_id: &str, channel_id: &str) -> bool {
+    valid_server_id(server_id) && valid_id(channel_id)
+}
+
+/// A fresh nonce for `sg_text_send`. The UI keeps it with the pending
+/// message and sends it again on a retry, so a message is never doubled.
+#[tauri::command]
+pub fn sg_text_nonce() -> String {
+    singularity_client::manager::Manager::new_text_nonce()
+}
+
+/// Async worker: writes `text` into a text channel or the chat of a voice
+/// channel and returns the stored message. The server can read it.
+/// `"invalid"` for a text, nonce or id that does not validate; otherwise
+/// the manager's code (`"forbidden"`, `"limit"`, `"not-found"`,
+/// `"offline"`, `"timeout"`). After `"offline"` or `"timeout"` the UI
+/// retries with the same nonce. `reply_to`: the id of the message of the
+/// same channel this one answers (`"not-found"` if it is gone).
+#[tauri::command]
+pub async fn sg_text_send(
+    app: AppHandle,
+    server_id: String,
+    channel_id: String,
+    nonce: String,
+    text: String,
+    reply_to: Option<String>,
+    files: Vec<String>,
+) -> Result<singularity_protocol::Message, String> {
+    state(&app)?;
+    // With files the text may be empty; otherwise it must be a message.
+    let text_ok = if files.is_empty() { valid_text(&text) } else { text.trim().is_empty() || valid_text(&text) };
+    if !valid_text_target(&server_id, &channel_id)
+        || !singularity_protocol::valid_text_nonce(&nonce)
+        || !text_ok
+        || reply_to.as_deref().is_some_and(|r| !valid_id(r))
+        || !valid_file_ids(&files)
+    {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_send(&server_id, &channel_id, &nonce, &text, reply_to.as_deref(), &files).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: searches the messages I may read on `server_id`, in
+/// `channel_id` or (`null`) in all channels: `{ messages, more }`, newest
+/// first. `"invalid"` for a query below two or above 100 characters.
+#[tauri::command]
+pub async fn sg_text_search(app: AppHandle, server_id: String, query: String, channel_id: Option<String>) -> Result<singularity_client::manager::TextPage, String> {
+    state(&app)?;
+    if !valid_server_id(&server_id) || query.len() > 1024 || singularity_protocol::clean_query(&query).is_none() || channel_id.as_deref().is_some_and(|c| !valid_id(c)) {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_search(&server_id, &query, channel_id.as_deref()).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: sends a GIF from KLIPY's search as a message: the
+/// reference only. `"invalid"` unless it is a well-formed reference to
+/// KLIPY's media hosts (`gif_ok`): the webview picked it, but what goes out
+/// is checked here.
+#[tauri::command]
+pub async fn sg_gif_send(
+    app: AppHandle,
+    server_id: String,
+    channel_id: String,
+    nonce: String,
+    gif: singularity_protocol::GifRef,
+    reply_to: Option<String>,
+) -> Result<singularity_protocol::Message, String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id)
+        || !singularity_protocol::valid_text_nonce(&nonce)
+        || !singularity_protocol::gif_ok(&gif)
+        || reply_to.as_deref().is_some_and(|r| !valid_id(r))
+    {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.gif_send(&server_id, &channel_id, &nonce, gif, reply_to.as_deref()).await.map_err(|e| match e {
+        SgError::Other(_) => "invalid".to_string(),
+        e => err_string(&e),
+    })
+}
+
+/// At most ten file ids, each well-formed and named once.
+fn valid_file_ids(files: &[String]) -> bool {
+    files.len() <= singularity_protocol::MAX_MESSAGE_FILES && files.iter().enumerate().all(|(i, f)| valid_id(f) && !files[..i].contains(f))
+}
+
+/// One file the user picked: the handle to name it by, and what the UI
+/// shows. Never its path.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PickedFile {
+    pub handle: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// Files picked and not yet uploaded that the shell remembers at most.
+const MAX_PICKED: usize = 64;
+
+/// A file waiting for its upload.
+enum Picked {
+    /// Chosen in the file dialog: read when it is uploaded.
+    Path(PathBuf),
+    /// Dropped or pasted into the webview, which never learns a path: the
+    /// cleaned name and the content.
+    Taken { name: String, bytes: Arc<Vec<u8>> },
+}
+
+type Picks = std::collections::HashMap<String, Picked>;
+
+/// The largest file `sg_file_take` accepts. Far below the client core's
+/// `MAX_TRANSFER_BYTES` (512 MB) on purpose: such a file exists in the
+/// webview, in the IPC request and here at the same time, and where the
+/// IPC falls back to JSON every byte becomes a number. The file dialog has
+/// no such cost and stays the way for anything larger. The webview checks
+/// the same number first (`TAKE_MAX_BYTES` in `sgtext.ts`).
+const MAX_TAKEN_BYTES: u64 = 64 * 1024 * 1024;
+/// All taken files that wait for their upload, together.
+const MAX_TAKEN_HELD: u64 = 256 * 1024 * 1024;
+// The ceiling never exceeds what the client core transfers.
+const _: () = assert!(MAX_TAKEN_BYTES <= singularity_client::files::MAX_TRANSFER_BYTES);
+/// Request header of `sg_file_take` with the percent-encoded file name.
+const TAKE_NAME_HEADER: &str = "sg-file-name";
+/// Longest value of that header (120 characters of four bytes, encoded,
+/// would be 1440).
+const MAX_TAKE_NAME_HEADER: usize = 2048;
+
+/// Decodes `%XX` escapes into UTF-8 text. `None` for a broken escape or
+/// bytes that are no UTF-8.
+fn percent_decode(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The name of a taken file from its header: decoded and cleaned like
+/// every file name (last path component, no control characters, bounded).
+/// `None` without a usable name.
+fn taken_name(header: Option<&str>) -> Option<String> {
+    let raw = header?;
+    if raw.len() > MAX_TAKE_NAME_HEADER {
+        return None;
+    }
+    singularity_protocol::clean_file_name(&percent_decode(raw)?)
+}
+
+/// Whether a taken file of `len` bytes is accepted while `held` bytes of
+/// earlier ones still wait: `"file-empty"`, or `"take-limit"`.
+fn taken_size_ok(len: u64, held: u64) -> Result<(), &'static str> {
+    if len == 0 {
+        return Err("file-empty");
+    }
+    if len > MAX_TAKEN_BYTES || held.saturating_add(len) > MAX_TAKEN_HELD {
+        return Err("take-limit");
+    }
+    Ok(())
+}
+
+/// The content of an `sg_file_take` request: the raw body, or, where the
+/// webview had to fall back to the JSON channel, an array of byte values.
+/// The length is checked before anything is copied.
+fn taken_bytes(body: &tauri::ipc::InvokeBody) -> Result<Vec<u8>, &'static str> {
+    match body {
+        tauri::ipc::InvokeBody::Raw(b) => {
+            taken_size_ok(b.len() as u64, 0)?;
+            Ok(b.clone())
+        }
+        tauri::ipc::InvokeBody::Json(serde_json::Value::Array(xs)) => {
+            taken_size_ok(xs.len() as u64, 0)?;
+            xs.iter().map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("invalid")).collect()
+        }
+        _ => Err("invalid"),
+    }
+}
+
+/// Bytes of taken files that wait in `picks`.
+fn taken_held(picks: &Picks) -> u64 {
+    picks.values().map(|p| if let Picked::Taken { bytes, .. } = p { bytes.len() as u64 } else { 0 }).sum()
+}
+
+/// Remembers a taken file under `handle`, within the same bounds as picked
+/// ones plus the memory budget.
+fn store_taken(picks: &mut Picks, handle: String, name: String, bytes: Vec<u8>) -> Result<PickedFile, &'static str> {
+    if picks.len() >= MAX_PICKED {
+        picks.clear();
+    }
+    let size = bytes.len() as u64;
+    taken_size_ok(size, taken_held(picks))?;
+    picks.insert(handle.clone(), Picked::Taken { name: name.clone(), bytes: Arc::new(bytes) });
+    Ok(PickedFile { handle, name, size })
+}
+
+#[cfg(desktop)]
+fn pick_files(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
+    let picked = app.dialog().file().set_title("subraum").blocking_pick_files().unwrap_or_default();
+    picked.into_iter().map(|p| p.into_path().map_err(|e| format!("error:{e}"))).collect()
+}
+
+#[cfg(not(desktop))]
+fn pick_files(_app: &AppHandle) -> Result<Vec<PathBuf>, String> {
+    Err(UNAVAILABLE.to_string())
+}
+
+#[cfg(desktop)]
+fn pick_save_as(app: &AppHandle, name: &str) -> Result<Option<PathBuf>, String> {
+    let picked = app.dialog().file().set_title("subraum").set_file_name(name).blocking_save_file();
+    picked.map(|p| p.into_path().map_err(|e| format!("error:{e}"))).transpose()
+}
+
+#[cfg(not(desktop))]
+fn pick_save_as(_app: &AppHandle, _name: &str) -> Result<Option<PathBuf>, String> {
+    Err(UNAVAILABLE.to_string())
+}
+
+/// Opens the native file dialog and remembers what the user chose. Returns
+/// at most ten files as `{ handle, name, size }`; an empty list = cancelled.
+/// Directories and files that cannot be read are left out.
+#[tauri::command]
+pub async fn sg_file_pick(app: AppHandle) -> Result<Vec<PickedFile>, String> {
+    mgr(&app).await?;
+    let a2 = app.clone();
+    let paths = tauri::async_runtime::spawn_blocking(move || pick_files(&a2)).await.map_err(|e| format!("error:{e}"))??;
+    let sg = state(&app)?;
+    let mut out = Vec::new();
+    let mut picked = sg.picked.lock().unwrap_or_else(|e| e.into_inner());
+    for path in paths.into_iter().take(singularity_protocol::MAX_MESSAGE_FILES) {
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        if picked.len() >= MAX_PICKED {
+            picked.clear();
+        }
+        let handle = singularity_client::manager::Manager::new_text_nonce();
+        out.push(PickedFile { handle: handle.clone(), name: file_name_of(&path), size: meta.len() });
+        picked.insert(handle, Picked::Path(path));
+    }
+    Ok(out)
+}
+
+/// Takes a file the user dropped onto or pasted into the webview, which
+/// has its content but no path: the request body is the content (raw, not
+/// JSON), the header `sg-file-name` its percent-encoded name. Returns the
+/// same `{ handle, name, size }` as `sg_file_pick`, with the cleaned name;
+/// the content waits in memory until `sg_file_upload` or `sg_file_forget`.
+/// `"invalid"` without a usable name or content, `"file-empty"`,
+/// `"take-limit"` beyond 64 MB (or 256 MB waiting in all).
+#[tauri::command]
+pub async fn sg_file_take(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<PickedFile, String> {
+    let sg = state(&app)?;
+    let name = taken_name(request.headers().get(TAKE_NAME_HEADER).and_then(|v| v.to_str().ok())).ok_or("invalid")?;
+    let bytes = taken_bytes(request.body())?;
+    mgr(&app).await?;
+    let handle = singularity_client::manager::Manager::new_text_nonce();
+    let mut picked = sg.picked.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(store_taken(&mut picked, handle, name, bytes)?)
+}
+
+/// Forgets a picked or taken file (the user removed it from the message).
+#[tauri::command]
+pub fn sg_file_forget(app: AppHandle, handle: String) -> Result<(), String> {
+    state(&app)?.picked.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    Ok(())
+}
+
+/// Async worker: uploads the picked file `handle` into `channel_id` and
+/// returns its file id, to be named in `sg_text_send` within a few minutes.
+/// `"invalid"` for an unknown handle (each uploads once) or bad ids,
+/// `"file-read"` if the file cannot be read any more, otherwise the
+/// manager's code (`"forbidden"`, `"limit"`, `"offline"`, …).
+#[tauri::command]
+pub async fn sg_file_upload(app: AppHandle, server_id: String, channel_id: String, handle: String) -> Result<String, String> {
+    let sg = state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) {
+        return Err("invalid".into());
+    }
+    // The handle is forgotten only once the upload succeeded, so a failed
+    // one can be tried again without picking the file a second time.
+    enum Source {
+        Path(PathBuf),
+        Taken(String, Arc<Vec<u8>>),
+    }
+    let source = match sg.picked.lock().unwrap_or_else(|e| e.into_inner()).get(&handle) {
+        Some(Picked::Path(p)) => Source::Path(p.clone()),
+        Some(Picked::Taken { name, bytes }) => Source::Taken(name.clone(), bytes.clone()),
+        None => return Err("invalid".into()),
+    };
+    let m = mgr(&app).await?;
+    let (name, bytes) = match source {
+        Source::Path(path) => {
+            let name = file_name_of(&path);
+            let bytes = tauri::async_runtime::spawn_blocking(move || {
+                let size = std::fs::metadata(&path).map_err(|_| "file-read".to_string())?.len();
+                if size == 0 || size > singularity_client::files::MAX_TRANSFER_BYTES {
+                    return Err("limit".to_string());
+                }
+                std::fs::read(&path).map_err(|_| "file-read".to_string())
+            })
+            .await
+            .map_err(|e| format!("error:{e}"))??;
+            (name, bytes)
+        }
+        // The upload consumes its bytes; the copy here stays for a retry.
+        Source::Taken(name, bytes) => (name, bytes.as_ref().clone()),
+    };
+    let id = m.file_upload(&server_id, &channel_id, &name, bytes).await.map_err(|e| match e {
+        SgError::Other(_) => "transfer".to_string(),
+        e => err_string(&e),
+    })?;
+    state(&app)?.picked.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    Ok(id)
+}
+
+/// Async worker: the bytes of an image attached to a message, for the
+/// history view (the webview cannot reach a server itself). Only what this
+/// client itself recognises as PNG, JPEG, GIF or WebP by its first bytes,
+/// and at most `MAX_INLINE_IMAGE_BYTES`: what a server claims about a file
+/// is not believed. `"invalid"` otherwise.
+#[tauri::command]
+pub async fn sg_file_image(app: AppHandle, server_id: String, channel_id: String, file_id: String) -> Result<tauri::ipc::Response, String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) || !valid_id(&file_id) {
+        return Err("invalid".into());
+    }
+    let bytes = mgr(&app)
+        .await?
+        .file_download(&server_id, &channel_id, &file_id, singularity_protocol::MAX_INLINE_IMAGE_BYTES)
+        .await
+        .map_err(|e| match e {
+            SgError::Other(_) => "transfer".to_string(),
+            e => err_string(&e),
+        })?;
+    if singularity_protocol::sniff_image(&bytes[..bytes.len().min(16)]).is_none() {
+        return Err("invalid".into());
+    }
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Async worker: saves a file of a message where the user says. Asks with
+/// the native save dialog (the cleaned `name` as the suggestion); the shell
+/// never opens or runs what it wrote. `false` = cancelled.
+#[tauri::command]
+pub async fn sg_file_save(app: AppHandle, server_id: String, channel_id: String, file_id: String, name: String) -> Result<bool, String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) || !valid_id(&file_id) || name.len() > 1024 {
+        return Err("invalid".into());
+    }
+    let suggested = singularity_protocol::clean_file_name(&name).unwrap_or_else(|| "datei".to_string());
+    let m = mgr(&app).await?;
+    let a2 = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || pick_save_as(&a2, &suggested)).await.map_err(|e| format!("error:{e}"))??;
+    let Some(path) = picked else { return Ok(false) };
+    let bytes = m.file_download(&server_id, &channel_id, &file_id, singularity_client::files::MAX_TRANSFER_BYTES).await.map_err(|e| match e {
+        SgError::Other(_) => "transfer".to_string(),
+        e => err_string(&e),
+    })?;
+    tauri::async_runtime::spawn_blocking(move || std::fs::write(&path, bytes).map_err(|_| "file-write".to_string()))
+        .await
+        .map_err(|e| format!("error:{e}"))??;
+    Ok(true)
+}
+
+/// Async worker: replaces the text of my own message.
+#[tauri::command]
+pub async fn sg_text_edit(app: AppHandle, server_id: String, channel_id: String, id: String, text: String) -> Result<(), String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) || !valid_id(&id) || !valid_text(&text) {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_edit(&server_id, &channel_id, &id, &text).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: deletes a message (my own, or any with the right).
+#[tauri::command]
+pub async fn sg_text_delete(app: AppHandle, server_id: String, channel_id: String, id: String) -> Result<(), String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) || !valid_id(&id) {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_delete(&server_id, &channel_id, &id).await.map_err(|e| err_string(&e))
+}
+
+/// Async worker: one page of a channel's history, `{ messages, more }`,
+/// ascending: the messages before sequence `before` (`null`: the newest).
+#[tauri::command]
+pub async fn sg_text_history(
+    app: AppHandle,
+    server_id: String,
+    channel_id: String,
+    before: Option<u64>,
+    limit: u32,
+) -> Result<singularity_client::manager::TextPage, String> {
+    state(&app)?;
+    if !valid_text_target(&server_id, &channel_id) || limit as usize > singularity_protocol::MAX_PAGE_MESSAGES {
+        return Err("invalid".into());
+    }
+    mgr(&app).await?.text_history(&server_id, &channel_id, before, limit).await.map_err(|e| err_string(&e))
 }
 
 /// The running Funk session (the shell's truth, not the manager's):
@@ -1094,7 +1644,67 @@ mod tests {
     }
 
     #[test]
+    fn access_request_validation() {
+        use singularity_protocol::{Access, AccessTarget, ChannelKind, MAX_ACCESS_USERS, MAX_ROLES};
+        let ok = |m: ClientMsg| valid_request(&m);
+        let only = |roles: &[&str], users: &[&str]| Access::Only { roles: roles.iter().map(|s| s.to_string()).collect(), users: users.iter().map(|s| s.to_string()).collect() };
+        let (channel, category) = (AccessTarget::Channel { id: "c".into() }, AccessTarget::Category { id: "k".into() });
+        let create = |access: Access| ClientMsg::CreateChannel { category_id: "k".into(), kind: ChannelKind::Text, name: "Stab".into(), access };
+        // Creating a channel carries its access.
+        assert!(ok(create(Access::Inherit)) && ok(create(Access::Everyone)) && ok(create(only(&["r"], &["u"]))) && ok(create(only(&[], &[]))));
+        assert!(!ok(create(only(&[""], &[]))));
+        assert!(!ok(create(only(&[], &[&"x".repeat(65)]))));
+        // Setting it: a category never inherits.
+        for access in [Access::Everyone, Access::Inherit, only(&["r1", "r2"], &["u"])] {
+            assert!(ok(ClientMsg::SetAccess { target: channel.clone(), access }));
+        }
+        assert!(ok(ClientMsg::SetAccess { target: category.clone(), access: Access::Everyone }));
+        assert!(ok(ClientMsg::SetAccess { target: category.clone(), access: only(&["r"], &[]) }));
+        assert!(!ok(ClientMsg::SetAccess { target: category.clone(), access: Access::Inherit }));
+        // The lists: bounded, no id twice, no empty or oversized id.
+        let many = |n: usize| (0..n).map(|i| format!("id{i}")).collect::<Vec<_>>();
+        assert!(ok(ClientMsg::SetAccess { target: channel.clone(), access: Access::Only { roles: many(MAX_ROLES), users: many(MAX_ACCESS_USERS) } }));
+        assert!(!ok(ClientMsg::SetAccess { target: channel.clone(), access: Access::Only { roles: many(MAX_ROLES + 1), users: vec![] } }));
+        assert!(!ok(ClientMsg::SetAccess { target: channel.clone(), access: Access::Only { roles: vec![], users: many(MAX_ACCESS_USERS + 1) } }));
+        assert!(!ok(ClientMsg::SetAccess { target: channel.clone(), access: only(&["r", "r"], &[]) }));
+        assert!(!ok(ClientMsg::SetAccess { target: channel.clone(), access: only(&[], &["u", "u"]) }));
+        assert!(!ok(ClientMsg::SetAccess { target: AccessTarget::Channel { id: "".into() }, access: Access::Everyone }));
+        assert!(!ok(ClientMsg::SetAccess { target: AccessTarget::Category { id: "x".repeat(65) }, access: Access::Everyone }));
+        // Reading it.
+        assert!(ok(ClientMsg::GetAccess { target: channel }) && ok(ClientMsg::GetAccess { target: category }));
+        assert!(!ok(ClientMsg::GetAccess { target: AccessTarget::Channel { id: "".into() } }));
+        assert!(!ok(ClientMsg::GetAccess { target: AccessTarget::Category { id: "x".repeat(65) } }));
+    }
+
+    #[test]
     fn voice_request_validation() {
+        // Moderation: shape only, the server decides by right and rank.
+        assert!(valid_request(&ClientMsg::Kick { user_id: "u".into(), reason: "".into() }));
+        assert!(!valid_request(&ClientMsg::Ban { user_id: "u".into(), reason: "a\nb".into(), ip: false }));
+        for ip in [false, true] {
+            assert!(valid_request(&ClientMsg::Ban { user_id: "u".into(), reason: "Spam".into(), ip }));
+            assert!(!valid_request(&ClientMsg::Ban { user_id: "".into(), reason: "".into(), ip }));
+        }
+        for on in [false, true] {
+            assert!(valid_request(&ClientMsg::VoiceServerMute { user_id: "u".into(), on }));
+            assert!(!valid_request(&ClientMsg::VoiceServerMute { user_id: "".into(), on }));
+            assert!(!valid_request(&ClientMsg::VoiceServerMute { user_id: "x".repeat(65), on }));
+        }
+        assert!(valid_request(&ClientMsg::TransferOwner { user_id: "u".into() }));
+        assert!(!valid_request(&ClientMsg::TransferOwner { user_id: "".into() }));
+        assert!(!valid_request(&ClientMsg::TransferOwner { user_id: "x".repeat(65) }));
+        assert!(!valid_request(&ClientMsg::Kick { user_id: "".into(), reason: "".into() }));
+        assert!(valid_request(&ClientMsg::CreateRole { name: "R".into(), perms: 3, rank: 10 }));
+        assert!(!valid_request(&ClientMsg::CreateRole { name: "R".into(), perms: 1 << 40, rank: 10 }));
+        assert!(!valid_request(&ClientMsg::CreateRole { name: " ".into(), perms: 0, rank: 10 }));
+        assert!(!valid_request(&ClientMsg::UpdateRole { id: "r".into(), name: "R".into(), perms: 0, rank: 5000 }));
+        assert!(valid_request(&ClientMsg::SetMemberRoles { user_id: "u".into(), roles: vec!["moderator".into()] }));
+        assert!(!valid_request(&ClientMsg::SetMemberRoles { user_id: "u".into(), roles: vec!["".into()] }));
+        assert!(valid_request(&ClientMsg::VoiceMove { user_id: "u".into(), channel_id: "c".into() }));
+        assert!(valid_request(&ClientMsg::ListBans) && valid_request(&ClientMsg::ListAudit));
+        assert!(valid_request(&ClientMsg::SetServerPassword { password: None }));
+        assert!(valid_request(&ClientMsg::SetServerPassword { password: Some("geheim".into()) }));
+        assert!(!valid_request(&ClientMsg::SetServerPassword { password: Some("abc".into()) }));
         assert!(valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "c".into(), on: true }));
         assert!(!valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "".into(), on: true }));
         assert!(!valid_request(&ClientMsg::SetVoiceEncryption { channel_id: "x".repeat(65), on: false }));
@@ -1136,6 +1746,113 @@ mod tests {
         assert!(!valid_whisper_lists(&with(vec!["c", "c"], vec![])), "a channel twice");
         assert!(!valid_whisper_lists(&with(vec![], vec!["u", "u"])), "a person twice");
         assert!(valid_whisper_lists(&with(vec!["x"], vec!["x"])), "a channel and a person may share an id string");
+    }
+
+    #[test]
+    fn expected_fingerprints_are_validated() {
+        let e = |user: &str, fp: &str| ExpectedIn { user: user.into(), fingerprint: fp.into() };
+        assert!(valid_expected(&[]));
+        assert!(valid_expected(&[e("u", "4F2A 91C0 77DE B318 0A5C"), e("u", "4f2a91c077deb3180a5c"), e("v", "0")]), "a member may be named twice");
+        for bad in ["", " ", "4F2G", "4F2A-91C0", &"A".repeat(65), "4F2A\n"] {
+            assert!(!valid_expected(&[e("u", bad)]), "{bad:?}");
+        }
+        assert!(!valid_expected(&[e("", "AB")]));
+        assert!(!valid_expected(&[e(&"x".repeat(MAX_ID + 1), "AB")]));
+        let many = |n: usize| (0..n).map(|i| e(&format!("u{i}"), "AB")).collect::<Vec<_>>();
+        assert!(valid_expected(&many(singularity_client::manager::MAX_EXPECTED)));
+        assert!(!valid_expected(&many(singularity_client::manager::MAX_EXPECTED + 1)));
+    }
+
+    #[test]
+    fn taken_file_names_are_decoded_and_cleaned() {
+        assert_eq!(percent_decode("Einf%C3%BCgung%201.png").as_deref(), Some("Einfügung 1.png"));
+        assert_eq!(percent_decode("plain.txt").as_deref(), Some("plain.txt"));
+        assert_eq!(percent_decode("").as_deref(), Some(""));
+        for bad in ["%", "%4", "a%zz", "%+1x", "%C3", "%FF%FE", "x%"] {
+            assert_eq!(percent_decode(bad), None, "{bad:?}");
+        }
+        assert_eq!(taken_name(Some("Einf%C3%BCgung-2026-12-24-090507.png")).as_deref(), Some("Einfügung-2026-12-24-090507.png"));
+        // A path in the name does not survive, nor control characters.
+        assert_eq!(taken_name(Some("..%2F..%2Fetc%2Fpasswd")).as_deref(), Some("passwd"));
+        assert_eq!(taken_name(Some("C%3A%5CUsers%5Cx%5Ca%0Ab.txt")).as_deref(), Some("ab.txt"));
+        assert_eq!(taken_name(Some("%E2%80%AEgnp.exe")).as_deref(), Some("gnp.exe"));
+        for bad in [None, Some(""), Some("%20%20"), Some("..."), Some("a%2F"), Some("%zz")] {
+            assert_eq!(taken_name(bad), None, "{bad:?}");
+        }
+        assert_eq!(taken_name(Some(&"a".repeat(MAX_TAKE_NAME_HEADER))).map(|n| n.len()), Some(singularity_protocol::MAX_FILE_NAME_CHARS));
+        assert_eq!(taken_name(Some(&"a".repeat(MAX_TAKE_NAME_HEADER + 1))), None);
+    }
+
+    #[test]
+    fn taken_file_sizes_are_bounded() {
+        assert_eq!(taken_size_ok(0, 0), Err("file-empty"));
+        assert_eq!(taken_size_ok(1, 0), Ok(()));
+        assert_eq!(taken_size_ok(MAX_TAKEN_BYTES, 0), Ok(()));
+        assert_eq!(taken_size_ok(MAX_TAKEN_BYTES + 1, 0), Err("take-limit"));
+        assert_eq!(taken_size_ok(1, MAX_TAKEN_HELD - 1), Ok(()));
+        assert_eq!(taken_size_ok(2, MAX_TAKEN_HELD - 1), Err("take-limit"));
+        assert_eq!(taken_size_ok(1, u64::MAX), Err("take-limit"));
+    }
+
+    #[test]
+    fn taken_content_is_the_raw_body_or_a_byte_array() {
+        use tauri::ipc::InvokeBody;
+        assert_eq!(taken_bytes(&InvokeBody::Raw(vec![1, 2, 255])), Ok(vec![1, 2, 255]));
+        assert_eq!(taken_bytes(&InvokeBody::Raw(Vec::new())), Err("file-empty"));
+        assert_eq!(taken_bytes(&InvokeBody::Json(serde_json::json!([0, 7, 255]))), Ok(vec![0, 7, 255]));
+        assert_eq!(taken_bytes(&InvokeBody::Json(serde_json::json!([]))), Err("file-empty"));
+        for bad in [serde_json::json!([256]), serde_json::json!([-1]), serde_json::json!([1.5]), serde_json::json!(["1"]), serde_json::json!({"a": 1}), serde_json::json!("abc"), serde_json::Value::Null] {
+            assert_eq!(taken_bytes(&InvokeBody::Json(bad.clone())), Err("invalid"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn taken_files_are_kept_within_the_budget() {
+        let mut picks = Picks::new();
+        picks.insert("p".into(), Picked::Path(PathBuf::from("/x/y")));
+        let got = store_taken(&mut picks, "h1".into(), "a.png".into(), vec![1, 2, 3]).unwrap();
+        assert_eq!((got.handle.as_str(), got.name.as_str(), got.size), ("h1", "a.png", 3));
+        assert_eq!(taken_held(&picks), 3);
+        assert!(matches!(picks.get("h1"), Some(Picked::Taken { name, bytes }) if name == "a.png" && **bytes == [1, 2, 3]));
+        assert_eq!(store_taken(&mut picks, "h2".into(), "b".into(), Vec::new()).unwrap_err(), "file-empty");
+        assert_eq!(picks.len(), 2);
+        // Forgetting frees the budget; a picked path costs none.
+        picks.remove("h1");
+        assert_eq!(taken_held(&picks), 0);
+        // A full table is emptied, as for picked files.
+        for i in 0..MAX_PICKED {
+            picks.insert(format!("x{i}"), Picked::Path(PathBuf::from("/x")));
+        }
+        store_taken(&mut picks, "h3".into(), "c".into(), vec![9]).unwrap();
+        assert_eq!(picks.len(), 1);
+    }
+
+    #[test]
+    fn attached_file_ids_are_validated() {
+        let ids = |n: usize| (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>();
+        assert!(valid_file_ids(&[]));
+        assert!(valid_file_ids(&ids(10)));
+        assert!(!valid_file_ids(&ids(11)));
+        assert!(!valid_file_ids(&["a".into(), "a".into()]));
+        assert!(!valid_file_ids(&["".into()]));
+        assert!(!valid_file_ids(&["x".repeat(MAX_ID + 1)]));
+    }
+
+    #[test]
+    fn message_texts_are_validated() {
+        assert!(valid_text("hallo"));
+        assert!(valid_text("  zwei\nZeilen\tmit Tab  "));
+        assert!(valid_text(&"ä".repeat(4000)));
+        for bad in ["", "   ", "\n", "a\u{0}b", "a\u{202E}b"] {
+            assert!(!valid_text(bad), "{bad:?}");
+        }
+        assert!(!valid_text(&"ä".repeat(4001)));
+        assert!(!valid_text(&"x".repeat(1_000_000)), "refused by size before it is walked");
+        assert!(valid_text_target(&"ab".repeat(32), "c1"));
+        assert!(!valid_text_target("kurz", "c1"));
+        assert!(!valid_text_target(&"ab".repeat(32), ""));
+        let n = sg_text_nonce();
+        assert!(singularity_protocol::valid_text_nonce(&n) && n != sg_text_nonce());
     }
 
     #[test]
@@ -1238,7 +1955,7 @@ mod tests {
     fn absent_or_failed_state_is_unavailable() {
         assert_eq!(futures::executor::block_on(mgr_of(None)).err().as_deref(), Some(UNAVAILABLE));
         let (_tx, rx) = watch::channel(Init::Failed);
-        let sg = Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()) };
+        let sg = Sg { init: rx, import_path: Mutex::new(None), kdf: Arc::new(Flight::default()), picked: Mutex::new(Picks::new()) };
         assert_eq!(futures::executor::block_on(mgr_of(Some(&sg))).err().as_deref(), Some(UNAVAILABLE));
     }
 

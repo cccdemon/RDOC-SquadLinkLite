@@ -124,6 +124,8 @@ struct Entry {
     /// The others have been told this user is online. Carried over on a
     /// supersede, so exactly one connection per stay owes the announcement.
     announced: bool,
+    /// The address this connection came from, once its task has said so.
+    ip: Option<String>,
 }
 
 #[derive(Default)]
@@ -181,8 +183,21 @@ impl Hub {
         g.next += 1;
         let id = g.next;
         let announced = g.conns.get(user_id).is_some_and(|e| e.announced);
-        let old = g.conns.insert(user_id.to_string(), Entry { id, tx, announced }).map(|e| e.tx);
+        let old = g.conns.insert(user_id.to_string(), Entry { id, tx, announced, ip: None }).map(|e| e.tx);
         (id, old)
+    }
+
+    /// Notes the address connection `id` came from, if it is still current.
+    pub fn set_ip(&self, user_id: &str, id: ConnId, ip: &str) {
+        if let Some(e) = self.inner.lock().unwrap().conns.get_mut(user_id).filter(|e| e.id == id) {
+            e.ip = Some(ip.to_string());
+        }
+    }
+
+    /// The address the user is connected from right now; `None` when it is
+    /// not connected. Nothing is kept once the connection is gone.
+    pub fn ip_of(&self, user_id: &str) -> Option<String> {
+        self.inner.lock().unwrap().conns.get(user_id).and_then(|e| e.ip.clone())
     }
 
     /// Sends `msg` to everyone else if `id` is still the current connection
@@ -255,6 +270,17 @@ impl Hub {
         g.send_except(user_id, &ServerMsg::MemberLeft { user_id: user_id.to_string() });
     }
 
+    /// A moderator removed `user_id`: its connection, if any, gets the
+    /// terminal error `code` and closes; everyone else gets `MemberLeft`.
+    /// One critical section, like [`Hub::member_left`].
+    pub fn member_removed(&self, user_id: &str, code: &str, text: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = g.conns.remove(user_id) {
+            e.tx.send(ServerMsg::Error { req: None, code: code.to_string(), text: text.to_string() });
+        }
+        g.send_except(user_id, &ServerMsg::MemberLeft { user_id: user_id.to_string() });
+    }
+
     /// Removes the entry if `id` is still current, announcing nothing even if
     /// it was announced (or inherited the announcement). For a connection
     /// refused because its user has left: the departure is reported once, by
@@ -291,15 +317,24 @@ impl Hub {
         }
     }
 
-    /// To every attached connection.
+    /// To every attached connection. Only for what every member may know
+    /// ([`for_everyone`]): anything else is refused here, so a message
+    /// about a channel can never reach someone who does not see it by
+    /// this way.
     pub fn broadcast(&self, msg: &ServerMsg) {
+        if !for_everyone(msg) {
+            return refuse(msg);
+        }
         for e in self.inner.lock().unwrap().conns.values() {
             e.tx.send(msg.clone());
         }
     }
 
-    /// To every attached connection except `user_id`'s.
+    /// To every attached connection except `user_id`'s; like `broadcast`.
     pub fn broadcast_except(&self, user_id: &str, msg: &ServerMsg) {
+        if !for_everyone(msg) {
+            return refuse(msg);
+        }
         self.inner.lock().unwrap().send_except(user_id, msg);
     }
 
@@ -307,6 +342,83 @@ impl Hub {
         if let Some(e) = self.inner.lock().unwrap().conns.get(user_id) {
             e.tx.send(msg);
         }
+    }
+
+    /// To those of `users` that are attached. The caller chose them: for a
+    /// message about a channel or a category, with `Visibility`.
+    pub fn send_to_many(&self, users: &[String], msg: &ServerMsg) {
+        let g = self.inner.lock().unwrap();
+        for e in users.iter().filter_map(|u| g.conns.get(u)) {
+            e.tx.send(msg.clone());
+        }
+    }
+
+    /// Every user with an attached connection, sorted.
+    pub fn attached(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.inner.lock().unwrap().conns.keys().cloned().collect();
+        out.sort();
+        out
+    }
+}
+
+fn refuse(msg: &ServerMsg) {
+    let kind = serde_json::to_value(msg).ok().and_then(|v| v.get("t").and_then(|t| t.as_str().map(String::from))).unwrap_or_default();
+    tracing::error!("refused to broadcast `{kind}`: it is not for every member");
+    debug_assert!(false, "`{kind}` must not be broadcast: send it to the members that see its channel");
+}
+
+/// Whether every member may get `msg`, whatever it sees: the server, the
+/// members, the roles. Everything that names a channel or a category, and
+/// every reply, goes to chosen recipients only and is `false` here.
+///
+/// No catch-all on purpose: a new `ServerMsg` is a compile error here
+/// until someone has decided where it belongs.
+pub fn for_everyone(msg: &ServerMsg) -> bool {
+    match msg {
+        ServerMsg::ServerRenamed { .. }
+        | ServerMsg::ServerPasswordChanged { .. }
+        | ServerMsg::MemberUpserted { .. }
+        | ServerMsg::MemberLeft { .. }
+        | ServerMsg::RoleUpserted { .. }
+        | ServerMsg::RoleDeleted { .. }
+        | ServerMsg::Presence { .. } => true,
+        // The tree and what happens in a channel: to who sees it.
+        ServerMsg::CategoryUpserted { .. }
+        | ServerMsg::CategoryDeleted { .. }
+        | ServerMsg::ChannelUpserted { .. }
+        | ServerMsg::ChannelDeleted { .. }
+        | ServerMsg::VoiceState { .. }
+        | ServerMsg::VoiceModeChanged { .. }
+        | ServerMsg::MsgPosted { .. }
+        | ServerMsg::MsgChanged { .. } => false,
+        // To one member, or to the members of one voice session.
+        ServerMsg::Challenge { .. }
+        | ServerMsg::Welcome { .. }
+        | ServerMsg::Ok { .. }
+        | ServerMsg::Error { .. }
+        | ServerMsg::InviteCreated { .. }
+        | ServerMsg::Invites { .. }
+        | ServerMsg::Pong { .. }
+        | ServerMsg::Bans { .. }
+        | ServerMsg::Audit { .. }
+        | ServerMsg::Access { .. }
+        | ServerMsg::VoiceMoved { .. }
+        | ServerMsg::VoiceJoined { .. }
+        | ServerMsg::VoicePeerJoined { .. }
+        | ServerMsg::VoicePeerLeft { .. }
+        | ServerMsg::VoiceSecret { .. }
+        | ServerMsg::VoiceKey { .. }
+        | ServerMsg::VoiceKeyRequested { .. }
+        | ServerMsg::VoiceEnded { .. }
+        | ServerMsg::VoiceTarget { .. }
+        | ServerMsg::VoiceTargetPeer { .. }
+        | ServerMsg::VoiceTargetDropped { .. }
+        | ServerMsg::VoiceSource { .. }
+        | ServerMsg::WhisperBlock { .. }
+        | ServerMsg::MsgSent { .. }
+        | ServerMsg::MsgFound { .. }
+        | ServerMsg::FileTicket { .. }
+        | ServerMsg::MsgPage { .. } => false,
     }
 }
 
@@ -318,6 +430,11 @@ mod tests {
         outbox(CONN_QUEUE_MAX)
     }
 
+    /// Something every member may get, to tell broadcasts apart by.
+    fn renamed(n: u32) -> ServerMsg {
+        ServerMsg::ServerRenamed { name: n.to_string() }
+    }
+
     #[test]
     fn a_full_queue_overflows_instead_of_growing() {
         let hub = Hub::new();
@@ -325,7 +442,7 @@ mod tests {
         let (fast, mut fast_rx) = chan();
         let (slow_id, _) = hub.attach("slow", slow);
         hub.attach("fast", fast);
-        let event = |n: u32| ServerMsg::Ok { req: n };
+        let event = renamed;
         for n in 0..10 {
             hub.broadcast(&event(n));
             // The reader that keeps up is not affected by the one that does not.
@@ -403,12 +520,79 @@ mod tests {
         let (tb, mut rb) = chan();
         hub.attach("a", ta);
         hub.attach("b", tb);
-        hub.broadcast(&ServerMsg::Pong { req: 1 });
-        assert_eq!(ra.try_recv().unwrap(), ServerMsg::Pong { req: 1 });
-        assert_eq!(rb.try_recv().unwrap(), ServerMsg::Pong { req: 1 });
-        hub.broadcast_except("a", &ServerMsg::Pong { req: 2 });
+        hub.broadcast(&renamed(1));
+        assert_eq!(ra.try_recv().unwrap(), renamed(1));
+        assert_eq!(rb.try_recv().unwrap(), renamed(1));
+        hub.broadcast_except("a", &renamed(2));
         assert!(ra.try_recv().is_err());
-        assert_eq!(rb.try_recv().unwrap(), ServerMsg::Pong { req: 2 });
+        assert_eq!(rb.try_recv().unwrap(), renamed(2));
+    }
+
+    #[test]
+    fn send_to_many_reaches_the_named_and_attached_only() {
+        let hub = Hub::new();
+        let ((ta, mut ra), (tb, mut rb), (tc, mut rc)) = (chan(), chan(), chan());
+        hub.attach("a", ta);
+        hub.attach("b", tb);
+        hub.attach("c", tc);
+        let msg = ServerMsg::ChannelDeleted { id: "x".into() };
+        hub.send_to_many(&["a".to_string(), "c".to_string(), "offline".to_string()], &msg);
+        assert_eq!(ra.try_recv().unwrap(), msg);
+        assert_eq!(rc.try_recv().unwrap(), msg);
+        assert!(rb.try_recv().is_err());
+        assert_eq!(hub.attached(), ["a", "b", "c"]);
+    }
+
+    /// One message of every kind that names a channel or a category, or
+    /// answers one member.
+    fn not_for_everyone() -> Vec<ServerMsg> {
+        use singularity_protocol::{Category, Channel, ChannelKind, VoiceStateInfo};
+        let channel = Channel { id: "c".into(), category_id: "k".into(), kind: ChannelKind::Text, name: "n".into(), position: 0, e2e: false, restricted: true };
+        vec![
+            ServerMsg::CategoryUpserted { category: Category { id: "k".into(), name: "n".into(), position: 0, restricted: true } },
+            ServerMsg::CategoryDeleted { id: "k".into() },
+            ServerMsg::ChannelUpserted { channel },
+            ServerMsg::ChannelDeleted { id: "c".into() },
+            ServerMsg::VoiceState { user_id: "u".into(), state: None },
+            ServerMsg::VoiceState {
+                user_id: "u".into(),
+                state: Some(VoiceStateInfo { user_id: "u".into(), channel_id: "c".into(), muted: false, deafened: false, commander: false, server_muted: false }),
+            },
+            ServerMsg::VoiceModeChanged { channel_id: "c".into(), e2e: true, by: "u".into() },
+            ServerMsg::VoiceMoved { channel_id: "c".into(), by: "u".into() },
+            ServerMsg::VoiceEnded { reason: "no-access".into() },
+            ServerMsg::Pong { req: 1 },
+        ]
+    }
+
+    #[test]
+    fn only_what_every_member_may_know_is_for_everyone() {
+        for msg in not_for_everyone() {
+            assert!(!for_everyone(&msg), "{msg:?}");
+        }
+        for msg in [renamed(1), ServerMsg::ServerPasswordChanged { set: true }, ServerMsg::MemberLeft { user_id: "u".into() }, ServerMsg::RoleDeleted { id: "r".into() }, online("u")] {
+            assert!(for_everyone(&msg), "{msg:?}");
+        }
+    }
+
+    /// The guard itself: a broadcast of something about a channel reaches
+    /// nobody (and trips the debug assertion, which is what a test build is).
+    #[test]
+    fn a_channel_event_cannot_be_broadcast() {
+        for msg in not_for_everyone() {
+            let hub = Hub::new();
+            let (ta, mut ra) = chan();
+            hub.attach("a", ta);
+            let h = hub.clone();
+            let m = msg.clone();
+            let tripped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || h.broadcast(&m))).is_err();
+            assert!(tripped || !cfg!(debug_assertions), "{msg:?}");
+            let h = hub.clone();
+            let m = msg.clone();
+            let tripped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || h.broadcast_except("b", &m))).is_err();
+            assert!(tripped || !cfg!(debug_assertions), "{msg:?}");
+            assert!(ra.try_recv().is_err(), "{msg:?} reached a member by broadcast");
+        }
     }
 
     fn online(id: &str) -> ServerMsg {
@@ -459,7 +643,7 @@ mod tests {
     }
 
     fn member(id: &str) -> Member {
-        Member { user_id: id.into(), name: id.into(), sign_pub: String::new(), kem_pub: String::new(), online: false, roles: vec![] }
+        Member { user_id: id.into(), name: id.into(), sign_pub: String::new(), kem_pub: String::new(), online: false, roles: vec![], server_muted: false }
     }
 
     fn upserted_online(rx: &mut Inbox) -> bool {
@@ -587,7 +771,7 @@ mod tests {
         let (tx_a, mut a_rx) = chan();
         hub.attach("w", tx_w);
         let (a1, _) = hub.attach("a", tx_a);
-        let member = |online| Member { user_id: "a".into(), name: "A".into(), sign_pub: String::new(), kem_pub: String::new(), online, roles: vec![] };
+        let member = |online| Member { user_id: "a".into(), name: "A".into(), sign_pub: String::new(), kem_pub: String::new(), online, roles: vec![], server_muted: false };
         let online_of = |m: ServerMsg| match m {
             ServerMsg::MemberUpserted { member } => member.online,
             other => panic!("{other:?}"),
@@ -626,7 +810,7 @@ mod tests {
         assert!(!hub.is_attached("a"), "the entry is gone at once");
         assert!(!hub.detach_offline("a", a), "the leaver's own cleanup finds nothing");
         assert!(w.try_recv().is_err(), "no Presence after MemberLeft");
-        hub.broadcast(&ServerMsg::Pong { req: 1 });
+        hub.broadcast(&renamed(1));
         assert!(a_rx.try_recv().is_err(), "a departed user receives no broadcast");
     }
 
@@ -660,9 +844,9 @@ mod tests {
         assert!(!hub.announce("a", a2, &online("a")));
         assert!(!hub.detach_offline("a", a2));
         assert!(!hub.detach_offline("a", a1));
-        hub.broadcast(&ServerMsg::Pong { req: 5 });
+        hub.broadcast(&renamed(5));
         assert!(r2.try_recv().is_err(), "no broadcast reaches the successor");
-        assert_eq!(w.try_recv().unwrap(), ServerMsg::Pong { req: 5 });
+        assert_eq!(w.try_recv().unwrap(), renamed(5));
         assert!(w.try_recv().is_err(), "the watcher saw exactly one MemberLeft and nothing more about a");
     }
 

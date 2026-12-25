@@ -62,6 +62,9 @@ pub const HELD_WRONG_KIND: &str = "wrong-kind";
 /// The user confirmed this member's identity once, and its keys are not
 /// the confirmed ones any more.
 pub const HELD_CHANGED: &str = "changed";
+/// Nobody told this session yet whom the user does not trust
+/// (`set_distrusted`): until then no whisper key leaves it.
+pub const HELD_NO_TRUST: &str = "no-trust";
 /// A speaker is active while a frame of it opened within this time.
 const SPEAKING_HOLD: Duration = Duration::from_millis(500);
 const LOSS_WINDOW: Duration = Duration::from_secs(5);
@@ -296,7 +299,16 @@ pub struct VoiceCore {
     blocked: HashSet<Id>,
     /// Members whose identity the user had confirmed and whose keys have
     /// changed since: they get no whisper key until confirmed again.
-    distrusted: HashSet<Id>,
+    /// `None` until the set was handed in once: nobody gets one.
+    distrusted: Option<HashSet<Id>>,
+    /// "Send end-to-end only": no frame goes to the channel in the standard
+    /// mode unless `standard_ok`.
+    e2e_only: bool,
+    /// The user agreed to send into this channel in the standard mode.
+    /// Ends with this session and with every mode change.
+    standard_ok: bool,
+    /// The lock last reported with `VoiceEvent::ChannelLock`.
+    lock_reported: bool,
 }
 
 impl VoiceCore {
@@ -337,7 +349,10 @@ impl VoiceCore {
             by_remote_index: HashMap::new(),
             view: None,
             blocked: HashSet::new(),
-            distrusted: HashSet::new(),
+            distrusted: None,
+            e2e_only: false,
+            standard_ok: false,
+            lock_reported: false,
         };
         (core, join)
     }
@@ -386,6 +401,7 @@ impl VoiceCore {
             self.install_secret(s, now);
         }
         self.check_exhausted(&mut out);
+        self.report_lock(&mut out);
         if self.phase == Phase::Joined {
             // Every remembered list, before any whisper key can send: the
             // server holds none for a new voice session.
@@ -440,17 +456,65 @@ impl VoiceCore {
     /// confirmed their identity (fingerprint) and the keys the server shows
     /// for them now are different ones. They are held back from every
     /// whisper target at once, with `HELD_CHANGED`, until the set says
-    /// otherwise.
+    /// otherwise. Before the first call nobody gets a whisper key
+    /// (`HELD_NO_TRUST`).
     pub fn set_distrusted(&mut self, identity: &Identity, users: &[Id], now: Instant) -> Vec<Out> {
         let next: HashSet<Id> = users.iter().cloned().collect();
         let mut out = Vec::new();
-        if next != self.distrusted {
-            self.distrusted = next;
+        if self.distrusted.as_ref() != Some(&next) {
+            self.distrusted = Some(next);
             if self.phase == Phase::Joined {
                 self.sync_all(identity, now, &mut out);
             }
         }
         out
+    }
+
+    /// Forgets whom the user trusts: every whisper recipient is held back
+    /// at once (`HELD_NO_TRUST`) until `set_distrusted` is called again.
+    pub fn clear_trust(&mut self, identity: &Identity, now: Instant) -> Vec<Out> {
+        let mut out = Vec::new();
+        if self.distrusted.take().is_some() && self.phase == Phase::Joined {
+            self.sync_all(identity, now, &mut out);
+        }
+        out
+    }
+
+    /// Switches "send end-to-end only" for the own channel: with it on,
+    /// `on_opus_to` drops every channel frame while the channel runs in the
+    /// standard mode, unless `allow_standard` was called for this session
+    /// and this mode. Receiving and whispering are not affected. The lock
+    /// is reported with `VoiceEvent::ChannelLock` whenever it changes.
+    pub fn set_e2e_only(&mut self, on: bool) -> Vec<Out> {
+        self.e2e_only = on;
+        let mut out = Vec::new();
+        self.report_lock(&mut out);
+        out
+    }
+
+    /// The user agrees to send into this channel although it runs in the
+    /// standard mode. Only taken while the session is joined and in the
+    /// standard mode; gone with the next mode change and with the session.
+    pub fn allow_standard(&mut self) -> Vec<Out> {
+        let mut out = Vec::new();
+        if self.phase == Phase::Joined && !self.ring.mode() {
+            self.standard_ok = true;
+            self.report_lock(&mut out);
+        }
+        out
+    }
+
+    /// Whether channel frames are dropped right now ("send end-to-end only").
+    pub fn channel_locked(&self) -> bool {
+        self.e2e_only && !self.ring.mode() && !self.standard_ok
+    }
+
+    fn report_lock(&mut self, out: &mut Vec<Out>) {
+        let locked = self.channel_locked();
+        if self.phase == Phase::Joined && locked != self.lock_reported {
+            self.lock_reported = locked;
+            out.push(Out::Event(VoiceEvent::ChannelLock { locked }));
+        }
     }
 
     /// Blocks or allows the direct whisper of `user` (also sent to the
@@ -614,10 +678,12 @@ impl VoiceCore {
 
     /// One captured Opus frame for `slot`: 0 the own channel, 1..=9 a
     /// whisper target. The slot was fixed when the frame was captured.
+    /// A channel frame is dropped while "send end-to-end only" locks the
+    /// channel (`channel_locked`), whatever the caller believes.
     /// A whisper target that does not exist, reaches nobody or has no key
     /// yields nothing: the frame is dropped, never sent to the channel.
     pub fn on_opus_to(&mut self, slot: u8, opus: &[u8], now: Instant) -> Vec<Out> {
-        if self.phase != Phase::Joined {
+        if self.phase != Phase::Joined || (slot == TARGET_CHANNEL && self.channel_locked()) {
             return Vec::new();
         }
         let mut inner = Vec::new();
@@ -899,10 +965,14 @@ impl VoiceCore {
             return;
         }
         self.ring.set_mode(e2e, now);
+        // An agreement to send in the standard mode never outlives the mode
+        // it was given in.
+        self.standard_ok = false;
         if self.phase != Phase::Joined {
             return;
         }
         out.push(Out::Event(VoiceEvent::ModeChanged { channel_id: self.channel_id.clone(), e2e, by: by.into() }));
+        self.report_lock(out);
         self.rotate_at = None;
         for p in self.peers.values_mut() {
             p.reset_missing_timer();
@@ -1070,8 +1140,10 @@ impl VoiceCore {
         if !m.usable {
             return Some(HELD_UNUSABLE);
         }
-        if self.distrusted.contains(user) {
-            return Some(HELD_CHANGED);
+        match &self.distrusted {
+            None => return Some(HELD_NO_TRUST),
+            Some(d) if d.contains(user) => return Some(HELD_CHANGED),
+            Some(_) => {}
         }
         let Some(view) = &self.view else {
             return Some(HELD_NO_VIEW);
@@ -1409,7 +1481,7 @@ mod tests {
     }
 
     fn channel(e2e: bool) -> Channel {
-        Channel { id: CH.into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e }
+        Channel { id: CH.into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e, restricted: false }
     }
 
     fn gen_of(e: u32) -> u16 {
@@ -1497,6 +1569,7 @@ mod tests {
             let identity = Identity::generate();
             self.sign_pubs.insert(name.into(), identity.sign_pub());
             let (mut core, msg) = VoiceCore::start(&identity, name.into(), &self.ch, self.t);
+            let _ = core.set_distrusted(&identity, &[], self.t);
             let ClientMsg::VoiceJoin { channel_id, sid, kem_pub, kem_sig } = msg else { panic!("not a join") };
             assert_eq!(channel_id, CH);
             assert_eq!(parse_sid(&sid), Some(core.sid()));
@@ -1750,7 +1823,7 @@ mod tests {
     }
 
     fn voice_state(user: &str, channel: Option<&str>) -> ServerMsg {
-        let state = channel.map(|c| VoiceStateInfo { user_id: user.into(), channel_id: c.into(), muted: false, deafened: false, commander: false });
+        let state = channel.map(|c| VoiceStateInfo { user_id: user.into(), channel_id: c.into(), muted: false, deafened: false, commander: false, server_muted: false });
         ServerMsg::VoiceState { user_id: user.into(), state }
     }
 
@@ -1804,6 +1877,61 @@ mod tests {
         net.all_hear_all();
         assert!(!frame_is_e2e(&net.speak("a")[0]));
         assert!(net.key_log.is_empty());
+    }
+
+    #[test]
+    fn e2e_only_drops_channel_frames_in_standard_mode() {
+        let lock = |on: bool| vec![Out::Event(VoiceEvent::ChannelLock { locked: on })];
+        let events = |out: Vec<Out>| -> Vec<VoiceEvent> { out.into_iter().filter_map(|o| if let Out::Event(e) = o { Some(e) } else { None }).collect() };
+        let mut net = Net::with(false, &["a", "b"]);
+        net.all_hear_all();
+        // Switched on in a standard channel: locked at once, and reported.
+        assert_eq!(net.node("a").core.set_e2e_only(true), lock(true));
+        assert!(net.node("a").core.set_e2e_only(true).is_empty(), "reported once");
+        for _ in 0..50 {
+            assert!(net.speak("a").is_empty(), "no channel frame leaves a locked core");
+        }
+        // Receiving is not affected.
+        let said = net.node("b").said + 1;
+        assert_eq!(net.speak("b").len(), 1);
+        net.run(ms(100), &[]);
+        assert!(net.heard("a", "b", &payload("b", said)));
+        // The user agrees: frames flow, in the standard mode.
+        assert_eq!(net.node("a").core.allow_standard(), lock(false));
+        assert!(!frame_is_e2e(&net.speak("a")[0]));
+        // To end-to-end and back: the agreement is gone, the lock is back
+        // before the first frame, whoever held a key down.
+        net.set_mode(true);
+        assert!(frame_is_e2e(&net.speak("a")[0]));
+        assert!(net.node("a").core.allow_standard().is_empty(), "nothing to agree to in the end-to-end mode");
+        net.set_mode(false);
+        assert!(net.node("a").events.contains(&VoiceEvent::ChannelLock { locked: true }));
+        assert!(net.speak("a").is_empty());
+        assert!(net.node("a").core.channel_locked());
+        // Switched off: free again.
+        assert_eq!(events(net.node("a").core.set_e2e_only(false)), vec![VoiceEvent::ChannelLock { locked: false }]);
+        assert_eq!(net.speak("a").len(), 1);
+    }
+
+    #[test]
+    fn a_session_that_starts_locked_says_so_after_joining() {
+        let t = Instant::now();
+        let id = Identity::generate();
+        let (mut core, join) = VoiceCore::start(&id, "a".into(), &channel(false), t);
+        assert!(core.set_e2e_only(true).is_empty(), "nothing to report before the join is answered");
+        let ClientMsg::VoiceJoin { sid, .. } = join else { panic!() };
+        let session = VoiceSession { sid, key_c2s: String::new(), key_s2c: String::new(), udp_port: 0, index: 1 };
+        let out = core.on_joined(&id, &session, &[], Some(&VoiceSecretInfo { epoch: epoch(1, 0), secret: B64.encode([1u8; 32]) }), &|_| None, t);
+        assert!(out.contains(&Out::Event(VoiceEvent::ChannelLock { locked: true })), "{:?}", out.len());
+        assert!(core.on_opus(b"x", t).is_empty());
+        // In an end-to-end channel the same switch locks nothing.
+        let (mut core, join) = VoiceCore::start(&id, "a".into(), &channel(true), t);
+        let _ = core.set_e2e_only(true);
+        let ClientMsg::VoiceJoin { sid, .. } = join else { panic!() };
+        let session = VoiceSession { sid, key_c2s: String::new(), key_s2c: String::new(), udp_port: 0, index: 1 };
+        let out = core.on_joined(&id, &session, &[], None, &|_| None, t);
+        assert!(!out.iter().any(|o| matches!(o, Out::Event(VoiceEvent::ChannelLock { .. }))));
+        assert_eq!(core.on_opus(b"x", t).len(), 1);
     }
 
     #[test]
@@ -2512,6 +2640,11 @@ mod tests {
         let (mut early, _) = VoiceCore::start(&id, "a".into(), &channel(false), t);
         let out = early.on_server(&id, &ServerMsg::VoiceEnded { reason: "superseded".into() }, &|_| None, t);
         assert_eq!(out, [Out::Event(VoiceEvent::Left { reason: "superseded".into() })]);
+        // The member no longer sees the channel: the same end, with its reason.
+        let (id, mut core) = joined_core(t);
+        let out = core.on_server(&id, &ServerMsg::VoiceEnded { reason: "no-access".into() }, &|_| None, t);
+        assert_eq!(out, [Out::Event(VoiceEvent::Left { reason: "no-access".into() })]);
+        assert!(core.on_opus(b"x", t).is_empty());
     }
 
     #[test]
@@ -2591,13 +2724,14 @@ mod tests {
 
         fn chan(&self, id: &str) -> Channel {
             let category_id = self.categories.get(id).cloned().unwrap_or_else(|| "cat".into());
-            Channel { id: id.into(), category_id, kind: ChannelKind::Voice, name: id.into(), position: 0, e2e: false }
+            Channel { id: id.into(), category_id, kind: ChannelKind::Voice, name: id.into(), position: 0, e2e: false, restricted: false }
         }
 
         fn add(&mut self, name: &str, ch: &str) {
             let identity = Identity::generate();
             self.sign_pubs.insert(name.into(), identity.sign_pub());
             let (mut core, msg) = VoiceCore::start(&identity, name.into(), &self.chan(ch), self.t);
+            let _ = core.set_distrusted(&identity, &[], self.t);
             let ClientMsg::VoiceJoin { sid, kem_pub, kem_sig, .. } = msg else { panic!("not a join") };
             let index = 100 + self.nodes.len() as u16;
             let session = VoiceSession { sid: sid.clone(), key_c2s: String::new(), key_s2c: String::new(), udp_port: 0, index };
@@ -2664,7 +2798,7 @@ mod tests {
         fn states(&self) -> Vec<VoiceStateInfo> {
             self.nodes
                 .iter()
-                .map(|n| VoiceStateInfo { user_id: n.user.clone(), channel_id: n.channel.clone(), muted: false, deafened: false, commander: self.commanders.contains(&n.user) })
+                .map(|n| VoiceStateInfo { user_id: n.user.clone(), channel_id: n.channel.clone(), muted: false, deafened: false, commander: self.commanders.contains(&n.user), server_muted: false })
                 .collect()
         }
 
@@ -2819,13 +2953,14 @@ mod tests {
     fn list_is_announced_after_join_and_again_after_rejoin() {
         let identity = Identity::generate();
         let t = Instant::now();
-        let ch = Channel { id: CH.into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e: false };
+        let ch = Channel { id: CH.into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e: false, restricted: false };
         let lists = |out: &[Out]| -> Vec<(u8, Vec<Id>, Vec<Id>)> {
             out.iter().filter_map(|o| if let Out::Control(ClientMsg::VoiceTargetSet { slot, channels, users }) = o { Some((*slot, channels.clone(), users.clone())) } else { None }).collect()
         };
         for _session in 0..2 {
             // A rejoin is a new core that is given the same lists.
             let (mut core, join) = VoiceCore::start(&identity, "me".into(), &ch, t);
+            let _ = core.set_distrusted(&identity, &[], t);
             let ClientMsg::VoiceJoin { sid, .. } = join else { panic!() };
             // Before the join is answered nothing is sent.
             assert!(core.set_list(&identity, 2, vec!["h".into()], vec![], t).is_empty());
@@ -2984,7 +3119,7 @@ mod tests {
         assert_eq!(w.target_of("a", 1), vec![released("b", Announce), held("x", Announce, HELD_NOT_IN_CHANNEL)]);
         assert!(w.keys("a").iter().all(|k| k.to == "b"));
         // The channel list now shows X in the listed channel.
-        let st = VoiceStateInfo { user_id: "x".into(), channel_id: "h2".into(), muted: false, deafened: false, commander: false };
+        let st = VoiceStateInfo { user_id: "x".into(), channel_id: "h2".into(), muted: false, deafened: false, commander: false, server_muted: false };
         w.deliver("a", ServerMsg::VoiceState { user_id: "x".into(), state: Some(st) });
         assert_eq!(w.target_of("a", 1), vec![released("b", Announce), released("x", Announce)]);
         let keys = w.keys("a");
@@ -3036,6 +3171,33 @@ mod tests {
         let after_rotation = w.heard("b", "a");
         w.run(ms(500), Some(("a", 1, &["b", "c"])));
         assert_eq!(w.heard("b", "a"), after_rotation, "the rotated key never went to the changed identity");
+    }
+
+    #[test]
+    fn nobody_is_keyed_before_the_trust_set_is_known() {
+        let mut w = W::new(&[("a", "h1"), ("b", "h2"), ("c", "h2")]);
+        // As a session starts: nobody said yet whom the user trusts.
+        let (i, t) = (w.i("a"), w.t);
+        let n = &mut w.nodes[i];
+        let _ = n.core.clear_trust(&n.identity, t);
+        w.set_list("a", 1, &["h2"], &["b"]);
+        w.show("a");
+        w.show("b");
+        let members = vec![w.member("b", Direct, true), w.member("c", Announce, true)];
+        w.target("a", 1, members);
+        assert_eq!(w.target_of("a", 1), vec![held("b", Direct, HELD_NO_TRUST), held("c", Announce, HELD_NO_TRUST)]);
+        assert!(w.keys("a").is_empty());
+        assert!(!w.say("a", 1, b"x", &["b", "c"]));
+        // Handed in: released. Forgotten again: cut off at once.
+        let n = &mut w.nodes[i];
+        let out = n.core.set_distrusted(&n.identity, &[], w.t);
+        w.absorb(i, out);
+        assert_eq!(w.target_of("a", 1), vec![released("b", Direct), released("c", Announce)]);
+        assert_eq!(w.keys("a").len(), 2);
+        let n = &mut w.nodes[i];
+        let out = n.core.clear_trust(&n.identity, w.t);
+        w.absorb(i, out);
+        assert_eq!(w.target_of("a", 1), vec![held("b", Direct, HELD_NO_TRUST), held("c", Announce, HELD_NO_TRUST)]);
     }
 
     #[test]
@@ -3185,12 +3347,12 @@ mod tests {
         assert!(heard > 0);
         assert!(w.whisper_events("b").contains(&("a".to_string(), Command, true)));
         // B's channel list says A is no commander any more.
-        let plain = VoiceStateInfo { user_id: "a".into(), channel_id: "h1".into(), muted: false, deafened: false, commander: false };
+        let plain = VoiceStateInfo { user_id: "a".into(), channel_id: "h1".into(), muted: false, deafened: false, commander: false, server_muted: false };
         w.deliver("b", ServerMsg::VoiceState { user_id: "a".into(), state: Some(plain) });
         w.run(ms(200), Some(("a", 9, &["b"])));
         assert_eq!(w.heard("b", "a"), heard, "dropped: not a commander of my category");
         // And A's own list says B is none: B is held back, the circle is empty for A.
-        let plain = VoiceStateInfo { user_id: "b".into(), channel_id: "h2".into(), muted: false, deafened: false, commander: false };
+        let plain = VoiceStateInfo { user_id: "b".into(), channel_id: "h2".into(), muted: false, deafened: false, commander: false, server_muted: false };
         w.deliver("a", ServerMsg::VoiceState { user_id: "b".into(), state: Some(plain) });
         assert_eq!(w.target_of("a", 9), vec![held("b", Command, HELD_NOT_COMMANDER), held("o", Command, HELD_NOT_COMMANDER)]);
         assert!(!w.say("a", 9, b"x", &["b"]));
@@ -3328,7 +3490,7 @@ mod tests {
         let mut net = Net::with(true, &["a", "b"]);
         let (ia, ib) = (net.i("a"), net.i("b"));
         let t = net.t;
-        let voice: Vec<VoiceStateInfo> = ["a", "b"].iter().map(|u| VoiceStateInfo { user_id: u.to_string(), channel_id: CH.into(), muted: false, deafened: false, commander: false }).collect();
+        let voice: Vec<VoiceStateInfo> = ["a", "b"].iter().map(|u| VoiceStateInfo { user_id: u.to_string(), channel_id: CH.into(), muted: false, deafened: false, commander: false, server_muted: false }).collect();
         let b_member = VoiceTargetMember { user_id: "b".into(), sid: net.nodes[ib].info.sid.clone(), kind: Direct, remote: None };
         let a = &mut net.nodes[ia];
         let _ = a.core.set_list(&a.identity, 1, vec![], vec!["b".into()], t);

@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use singularity_client::conn::ConnectError;
 use singularity_client::keystore::MemKeystore;
-use singularity_client::manager::{ClientEvent, ConnState, Manager, ServerView, SgError, WhisperList};
+use singularity_client::manager::{ClientEvent, ConnState, Manager, ServerView, SgError, TrustSpec, WhisperList};
 use singularity_client::voice::{VoiceEvent, VoiceIo};
-use singularity_protocol::{ChannelKind, ClientMsg, ServerMsg, Snapshot};
+use singularity_protocol::{Access, AccessTarget, ChannelKind, ClientMsg, ServerMsg, Snapshot};
 
 const USAGE: &str = "\
 usage: sg-smoke --dir <vault dir> [--pass <passphrase>] <command> [options]
@@ -27,8 +27,37 @@ commands:
   claim           --code <owner code>
   create-category --name <name>
   create-channel  --category <category name> --kind voice|text|forum --name <name>
+                  [--only-roles <role>[,<role>…]] [--only-users <member>[,<member>…]]
+                  with one of the two the channel is created visible only to
+                  the holders of those roles and to those members (an empty
+                  value: to nobody but who manages channels); without them
+                  it is seen like its category
+  set-access      --channel <channel name> | --category <category name>
+                  --to everyone|inherit|only [--only-roles …] [--only-users …]
+                  who sees it: everyone, like its category (a channel only),
+                  or only the roles and members named
+  get-access      --channel <channel name> | --category <category name>
+                  print {target,access} (only for who manages channels)
   set-e2e         --channel <voice channel name> --on true|false
                   switch the channel's voice end-to-end encryption
+  say             --channel <text or voice channel name> --text <text> [--reply <message id>] [--file <path>]
+                  write a message (the server can read it), with --reply as an
+                  answer to a message of that channel, with --file with that
+                  file attached (uploaded first); prints the stored
+                  message {origin,id,channel_id,seq,author,at,edited_at,text,reply}
+  fetch           --channel <name> --file <file id> --out <path>
+                  download a file of a message; prints {\"bytes\":n}
+  search          --query <text> [--channel <name>]
+                  print {messages,more}: the messages I may read that contain
+                  the text, newest first
+                  For say, fetch, search, history, edit and unsay a channel
+                  may be given as id:<channel id> instead of its name: that
+                  asks the server about a channel my snapshot does not show
+  history         --channel <name> [--limit <n>]
+                  print {messages,more}: the newest messages, oldest first
+  edit            --channel <name> --id <message id> --text <text>
+  unsay           --channel <name> --id <message id>
+                  delete a message; both print {\"ok\":true}
   snapshot        print the snapshot of the single server in the vault
   leave           leave the single server in the vault (removes this member on the
                   server and the vault entry); prints {\"left\":\"<server_id>\"}
@@ -108,9 +137,17 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "join" => &["url", "fp", "invite", "name"],
         "claim" => &["code"],
         "create-category" => &["name"],
-        "create-channel" => &["category", "kind", "name"],
+        "create-channel" => &["category", "kind", "name", "only-roles", "only-users"],
+        "set-access" => &["channel", "category", "to", "only-roles", "only-users"],
+        "get-access" => &["channel", "category"],
         "set-e2e" => &["channel", "on"],
         "voice" => &["channel", "secs", "send", "send-after", "commander", "appoint", "block", "unblock", "echo"],
+        "say" => &["channel", "text", "reply", "file"],
+        "fetch" => &["channel", "file", "out"],
+        "search" => &["query", "channel"],
+        "history" => &["channel", "limit"],
+        "edit" => &["channel", "id", "text"],
+        "unsay" => &["channel", "id"],
         "snapshot" | "status" | "leave" => &[],
         _ => return None,
     })
@@ -231,6 +268,32 @@ fn fingerprint_of(x: &singularity_protocol::Member) -> Option<String> {
     Some(singularity_protocol::member_fingerprint(&b64.decode(&x.sign_pub).ok()?, &b64.decode(&x.kem_pub).ok()?))
 }
 
+/// The whisper setup of a voice run: every person of a list is pinned to
+/// the fingerprint it showed when it was first chosen, and lists and pins
+/// are handed over together.
+#[derive(Default)]
+struct Setup {
+    rev: u64,
+    pins: std::collections::HashMap<String, String>,
+}
+
+impl Setup {
+    async fn apply(&mut self, m: &Manager, sid: &str, lists: Vec<WhisperList>) -> Result<(), SgError> {
+        let state = m.state();
+        let snapshot = state.iter().find(|v| v.server_id == sid).and_then(|v| v.snapshot.as_ref());
+        for user in lists.iter().flat_map(|l| &l.users) {
+            if !self.pins.contains_key(user) {
+                // Without a fingerprint: one that matches nobody.
+                let fp = snapshot.and_then(|s| s.members.iter().find(|x| &x.user_id == user)).and_then(fingerprint_of).unwrap_or_else(|| "00".into());
+                self.pins.insert(user.clone(), fp);
+            }
+        }
+        let expected = lists.iter().flat_map(|l| &l.users).filter_map(|u| self.pins.get(u).map(|fp| (u.clone(), fp.clone()))).collect();
+        self.rev += 1;
+        m.voice_set_trust(sid, TrustSpec { rev: self.rev, lists, expected }).await.map(|_| ())
+    }
+}
+
 /// Which members `who` selects. `fp:<hex>` selects by fingerprint (a
 /// prefix, spaces and case ignored); anything else is a display name.
 fn members_matching(s: &Snapshot, who: &str) -> Vec<String> {
@@ -261,6 +324,40 @@ async fn voice_channel_id(m: &Manager, name: &str) -> Result<String, Failure> {
     let is = |s: &Snapshot| s.channels.iter().any(|c| c.kind == ChannelKind::Voice && c.name == name);
     let v = wait_view(m, NAME_WAIT, &format!("voice channel {name:?}"), |v| v.snapshot.as_ref().is_some_and(is)).await?;
     Ok(snap(&v).channels.iter().find(|c| c.kind == ChannelKind::Voice && c.name == name).map(|c| c.id.clone()).unwrap_or_default())
+}
+
+/// The id of the text channel, or voice channel (its chat), called `name`
+/// in my snapshot. `id:<channel id>` is taken as it stands: the server is
+/// then asked about a channel whether my snapshot shows it or not.
+fn text_channel_id(v: &ServerView, name: &str) -> Result<String, Failure> {
+    if let Some(id) = name.strip_prefix("id:") {
+        return Ok(id.to_string());
+    }
+    match snap(v).channels.iter().find(|c| c.kind != ChannelKind::Forum && c.name == name) {
+        Some(c) => Ok(c.id.clone()),
+        None => run_err(format!("no text or voice channel named {name:?}")),
+    }
+}
+
+/// `Access::Only` from comma-separated role names and member selectors
+/// (a member as for `voice`: a display name, or `fp:<fingerprint>` when the
+/// name is not unique). A role name must be unique too.
+async fn only(m: &Manager, v: &ServerView, roles: Option<&str>, users: Option<&str>) -> Result<Access, Failure> {
+    let list = |s: Option<&str>| -> Vec<String> { s.unwrap_or("").split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect() };
+    let mut role_ids = Vec::new();
+    for name in list(roles) {
+        let found: Vec<&singularity_protocol::Role> = snap(v).roles.iter().filter(|r| r.name == name || r.id == name).collect();
+        match found.as_slice() {
+            [one] => role_ids.push(one.id.clone()),
+            [] => return run_err(format!("no role named {name:?}")),
+            _ => return run_err(format!("{name:?} matches {} roles; name one by its id", found.len())),
+        }
+    }
+    let mut user_ids = Vec::new();
+    for who in list(users) {
+        user_ids.push(member_id(m, &who).await?);
+    }
+    Ok(Access::Only { roles: role_ids, users: user_ids })
 }
 
 fn server_err(e: SgError) -> Failure {
@@ -307,6 +404,10 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
     let (play_tx, mut played) = tokio::sync::mpsc::unbounded_channel();
     let io = VoiceIo { opus_rx, play_tx, bitrate: Arc::new(std::sync::atomic::AtomicU32::new(0)) };
     m.voice_join(sid, &channel_id, io).await.map_err(server_err)?;
+    // Without a hand-over the session releases no whisper key, not even
+    // for the command circle.
+    let mut setup = Setup::default();
+    setup.apply(m, sid, Vec::new()).await.map_err(server_err)?;
 
     if commander {
         m.voice_commander(sid, &me, true).await.map_err(server_err)?;
@@ -331,7 +432,7 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
                 users.push(member_id(m, n).await?);
             }
             base_lists.push(WhisperList { slot: SMOKE_SLOT, channels: vec![], users });
-            m.voice_set_lists(sid, base_lists.clone()).await.map_err(server_err)?;
+            setup.apply(m, sid, base_lists.clone()).await.map_err(server_err)?;
             Some(SMOKE_SLOT)
         }
         Some(SendTo::Announce(names)) => {
@@ -340,7 +441,7 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
                 channels.push(voice_channel_id(m, n).await?);
             }
             base_lists.push(WhisperList { slot: SMOKE_SLOT, channels, users: vec![] });
-            m.voice_set_lists(sid, base_lists.clone()).await.map_err(server_err)?;
+            setup.apply(m, sid, base_lists.clone()).await.map_err(server_err)?;
             Some(SMOKE_SLOT)
         }
     };
@@ -396,7 +497,7 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
                                 let mut lists = base_lists.clone();
                                 lists.push(WhisperList { slot: ECHO_SLOT, channels: vec![], users: echo_to.clone() });
                                 // A refusal (rate limit) leaves the echo silent, nothing else.
-                                let _ = m.voice_set_lists(sid, lists).await;
+                                let _ = setup.apply(m, sid, lists).await;
                             }
                             echo_q.push_back((Instant::now() + ECHO_DELAY, opus));
                         }
@@ -525,8 +626,40 @@ async fn run(args: Args) -> Result<(), Failure> {
             let Some(category) = snap(&v).categories.iter().find(|c| c.name == cat) else {
                 return run_err(format!("no category named {cat:?}"));
             };
-            send(&m, &sid, ClientMsg::CreateChannel { category_id: category.id.clone(), kind, name: name.clone() }).await?;
+            let access = match (args.opt("only-roles"), args.opt("only-users")) {
+                (None, None) => Access::Inherit,
+                (roles, users) => only(&m, &v, roles, users).await?,
+            };
+            send(&m, &sid, ClientMsg::CreateChannel { category_id: category.id.clone(), kind, name: name.clone(), access }).await?;
             wait_view(&m, SETTLE_WAIT, "the new channel", |v| v.snapshot.as_ref().is_some_and(|s| s.channels.iter().any(|c| c.name == name))).await?;
+        }
+        "set-access" | "get-access" => {
+            let target = match (args.opt("channel"), args.opt("category")) {
+                (Some(name), None) => match snap(&v).channels.iter().find(|c| c.name == name) {
+                    Some(c) => AccessTarget::Channel { id: c.id.clone() },
+                    None => return run_err(format!("no channel named {name:?}")),
+                },
+                (None, Some(name)) => match snap(&v).categories.iter().find(|c| c.name == name) {
+                    Some(c) => AccessTarget::Category { id: c.id.clone() },
+                    None => return run_err(format!("no category named {name:?}")),
+                },
+                _ => return usage(format!("{} needs exactly one of --channel and --category", args.cmd)),
+            };
+            if args.cmd == "get-access" {
+                return match m.request(&sid, ClientMsg::GetAccess { target }).await {
+                    Ok(ServerMsg::Access { target, access, .. }) => print_json(&serde_json::json!({ "target": target, "access": access })),
+                    Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+                    Err(e) => Err(server_err(e)),
+                };
+            }
+            let access = match args.need("to")? {
+                "everyone" => Access::Everyone,
+                "inherit" => Access::Inherit,
+                "only" => only(&m, &v, args.opt("only-roles"), args.opt("only-users")).await?,
+                other => return usage(format!("--to must be everyone, inherit or only, not {other:?}")),
+            };
+            send(&m, &sid, ClientMsg::SetAccess { target, access }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
         }
         "set-e2e" => {
             let name = args.need("channel")?.to_string();
@@ -544,6 +677,48 @@ async fn run(args: Args) -> Result<(), Failure> {
                 v.snapshot.as_ref().is_some_and(|s| s.channels.iter().any(|c| c.id == id && c.e2e == on))
             })
             .await?;
+        }
+        "search" => {
+            let channel = match args.opt("channel") {
+                None => None,
+                Some(name) => Some(text_channel_id(&v, name)?),
+            };
+            print_json(&m.text_search(&sid, args.need("query")?, channel.as_deref()).await.map_err(server_err)?)?;
+        }
+        "say" | "history" | "edit" | "unsay" | "fetch" => {
+            let ch = text_channel_id(&v, args.need("channel")?)?;
+            match args.cmd.as_str() {
+                "say" => {
+                    let nonce = Manager::new_text_nonce();
+                    let mut files = Vec::new();
+                    if let Some(path) = args.opt("file") {
+                        let bytes = std::fs::read(path).map_err(|e| Failure::Run(format!("reading {path}: {e}")))?;
+                        files.push(m.file_upload(&sid, &ch, path, bytes).await.map_err(server_err)?);
+                    }
+                    print_json(&m.text_send(&sid, &ch, &nonce, args.need("text")?, args.opt("reply"), &files).await.map_err(server_err)?)?;
+                }
+                "fetch" => {
+                    let bytes = m.file_download(&sid, &ch, args.need("file")?, singularity_client::files::MAX_TRANSFER_BYTES).await.map_err(server_err)?;
+                    let out = args.need("out")?;
+                    std::fs::write(out, &bytes).map_err(|e| Failure::Run(format!("writing {out}: {e}")))?;
+                    print_json(&serde_json::json!({ "bytes": bytes.len() }))?;
+                }
+                "history" => {
+                    let limit = match args.opt("limit") {
+                        None => 50,
+                        Some(n) => n.parse::<u32>().map_err(|_| Failure::Usage(format!("--limit must be a number, not {n:?}")))?,
+                    };
+                    print_json(&m.text_history(&sid, &ch, None, limit).await.map_err(server_err)?)?;
+                }
+                "edit" => {
+                    m.text_edit(&sid, &ch, args.need("id")?, args.need("text")?).await.map_err(server_err)?;
+                    print_json(&serde_json::json!({ "ok": true }))?;
+                }
+                _ => {
+                    m.text_delete(&sid, &ch, args.need("id")?).await.map_err(server_err)?;
+                    print_json(&serde_json::json!({ "ok": true }))?;
+                }
+            }
         }
         "voice" => return voice(&m, &mut events, &sid, &args).await,
         "leave" => {
