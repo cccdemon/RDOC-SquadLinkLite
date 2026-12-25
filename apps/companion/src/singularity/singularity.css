@@ -133,6 +133,10 @@
   border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; width: 44px; text-align: center; flex: none;
 }
 .sg-ch.sel .sg-kind { color: var(--txt); border-color: var(--steel); }
+.sg-chicon { flex: none; color: var(--dim); vertical-align: -3px; }
+.sg-ch.sel .sg-chicon, .sg-ch.in .sg-chicon { color: var(--txt); }
+.sg-ttlname { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.sg-inch { display: inline-flex; align-items: center; gap: 4px; }
 /* Drop position while dragging: a Patina line on the edge it will land on. */
 .sg-ch.drop-before::before, .sg-ch.drop-after::after, .sg-cat.drop-before::before, .sg-cat.drop-after::after {
   content: ""; position: absolute; left: 0; right: 0; height: 2px; background: var(--patina);

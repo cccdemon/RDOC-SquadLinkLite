@@ -26,7 +26,6 @@ import {
   commanderItems,
   dropTarget,
   encryptionItem,
-  kindLabel,
   occupantTags,
   shortId,
   type Category,
@@ -40,7 +39,7 @@ import {
   type TreeCategory,
 } from "../lib/singularity";
 import { AccessDialog, Lock, NewChannelDialog } from "./AccessDialog";
-import { ErrorLine, Menu, Modal, NameDialog, asCode, useAlive, type MenuItem } from "./common";
+import { ChannelIcon, ErrorLine, Menu, Modal, NameDialog, asCode, useAlive, type MenuItem } from "./common";
 import { VolumeDialog } from "./FunkBar";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
@@ -457,7 +456,7 @@ export function ChannelTree(props: {
                   aria-current={voice ? mine : ch.id === selected}
                   onClick={() => (voice ? props.onVoice(ch.id) : props.onSelect(ch.id))}
                 >
-                  <span className="sg-kind">{kindLabel(ch.kind)}</span>
+                  <ChannelIcon kind={ch.kind} />
                   {voice && ch.e2e && <span className="sg-kind sg-e2e">E2E</span>}
                   <bdi className="sg-chname">{ch.name}</bdi>
                   {ch.restricted && <Lock />}

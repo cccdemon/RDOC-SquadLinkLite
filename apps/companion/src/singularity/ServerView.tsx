@@ -28,7 +28,7 @@ import { TextView } from "./TextView";
 import { ConnNotice, UnsavedNotice } from "./ConnNotice";
 import { MemberList } from "./MemberList";
 import { ExportDialog, ServerMenu } from "./ServerMenu";
-import { ErrorLine, type Call, asCode } from "./common";
+import { ChannelIcon, ErrorLine, type Call, asCode } from "./common";
 
 const COMING = "Forum folgt in einem späteren Ausbauschritt.";
 
@@ -157,7 +157,8 @@ export function ServerView({
     right = (
       <>
         <div className="sg-ttl">
-          <b>
+          <b className="sg-ttlname">
+            <ChannelIcon kind={channel.kind} />
             <bdi>{channel.name}</bdi>
           </b>
           <span className="sg-mono sg-dim">

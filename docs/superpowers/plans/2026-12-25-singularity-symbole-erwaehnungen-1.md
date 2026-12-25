@@ -13,9 +13,11 @@ Spec: `docs/superpowers/specs/2026-12-25-singularity-symbole-erwaehnungen-design
 
 ## Task 1: channel symbols (B2)
 
-- [ ] `ChannelIcon({ kind })` in `apps/companion/src/singularity/common.tsx`: three SVGs on a 16 px grid, `currentColor`, `aria-label` and `title` from `kindLabel` (FUNK, TEXT, FORUM stay as the words for screen readers and tooltips).
-- [ ] Use it wherever a channel is named: channel tree (replaces the word badge `.sg-kind`; the E2E badge and the lock stay beside it), header of the text view (`ServerView.tsx`), search hits, "Kanal anlegen" (kind choice), the move dialog, the visibility dialog's title.
-- [ ] CSS in `singularity.css`; nothing else changes its size or position in the tree row (drag targets stay).
+- [x] `ChannelIcon({ kind })` in `apps/companion/src/singularity/common.tsx`: three SVGs on a 16 px grid, `currentColor`, `aria-label` and `title` from `kindLabel` (FUNK, TEXT, FORUM stay as the words for screen readers and tooltips).
+- [x] Use it wherever a channel is named: channel tree (replaces the word badge `.sg-kind`; the E2E badge and the lock stay beside it), header of the text view (`ServerView.tsx`), search hits, "Kanal anlegen" (kind choice), the move dialog, the visibility dialog's title.
+- [x] CSS in `singularity.css`; nothing else changes its size or position in the tree row (drag targets stay).
+
+**Done.** The visibility dialog's title carries no symbol (its target may be a category). The three drawings were rendered once and looked at; nobody has seen them in the app.
 
 ## Task 2: mentions, pure logic (B3 stage 1)
 

@@ -59,7 +59,7 @@ import {
   type TextMessage,
 } from "../lib/sgtext";
 import { PERM, shortId, type Channel, type Snapshot } from "../lib/singularity";
-import { asCode, type Call } from "./common";
+import { ChannelIcon, asCode, type Call } from "./common";
 
 type OnLink = (href: string, shown: string) => void;
 
@@ -705,7 +705,7 @@ export function TextView(props: {
               {found.messages.map((m) => {
                 const here = m.channel_id === channelId;
                 const loaded = here && messages.some((x) => x.seq === m.seq);
-                const where = props.snapshot.channels.find((c) => c.id === m.channel_id)?.name ?? "";
+                const where = props.snapshot.channels.find((c) => c.id === m.channel_id);
                 return (
                   <button
                     key={`${m.channel_id}:${m.seq}`}
@@ -721,7 +721,11 @@ export function TextView(props: {
                     <span className="sg-msghead">
                       <bdi className="sg-msgname">{nameOf(m.author) ?? shortId(m.author)}</bdi>
                       <span className="sg-mono sg-dim">{timeLabel(m.at, now)}</span>
-                      {!here && <bdi className="sg-dim">in {where}</bdi>}
+                      {!here && where && (
+                        <span className="sg-dim sg-inch">
+                          in <ChannelIcon kind={where.kind} /> <bdi>{where.name}</bdi>
+                        </span>
+                      )}
                     </span>
                     <span className="sg-replytext">{excerptOf(m.text ?? "")}</span>
                   </button>

@@ -3,7 +3,45 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { cleanName, errorPayload, errorText, fileErrorText, type ChannelKind } from "../lib/singularity";
+import { cleanName, errorPayload, errorText, fileErrorText, kindLabel, type ChannelKind } from "../lib/singularity";
+
+/** The symbol of a channel's kind: a hash for text, a loudspeaker for
+ *  voice, a list of topics for a forum. Drawn here, so it looks the same
+ *  on every system; the word (FUNK, TEXT, FORUM) stays as its name for
+ *  screen readers and as the tooltip. */
+export function ChannelIcon({ kind }: { kind: ChannelKind }) {
+  const word = kindLabel(kind);
+  return (
+    <svg
+      className={`sg-chicon sg-chicon-${kind}`}
+      viewBox="0 0 16 16"
+      width="15"
+      height="15"
+      role="img"
+      aria-label={word}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <title>{word}</title>
+      {kind === "text" && <path d="M6.4 2.5 5 13.5M11 2.5 9.6 13.5M3 6h10.5M2.5 10H13" />}
+      {kind === "voice" && (
+        <>
+          <path d="M2.5 6.3h2.3L8.3 3.4v9.2L4.8 9.7H2.5z" />
+          <path d="M10.8 6.1a2.9 2.9 0 0 1 0 3.8M12.7 4.2a5.6 5.6 0 0 1 0 7.6" />
+        </>
+      )}
+      {kind === "forum" && (
+        <>
+          <path d="M6.5 4h7M6.5 8h5M6.5 12h7" />
+          <path d="M3 4h.01M3 8h.01M3 12h.01" strokeWidth="2.2" />
+        </>
+      )}
+    </svg>
+  );
+}
 
 /** The `call` of useSingularity: invoke wrapper that rejects with the shell's
  *  error string. */
@@ -248,7 +286,7 @@ export function NameDialog(props: {
             <legend>Art</legend>
             {KINDS.map((k) => (
               <label key={k.kind} className="sg-ck">
-                <input type="radio" name="sg-kind" checked={kind === k.kind} onChange={() => setKind(k.kind)} /> {k.label}
+                <input type="radio" name="sg-kind" checked={kind === k.kind} onChange={() => setKind(k.kind)} /> <ChannelIcon kind={k.kind} /> {k.label}
               </label>
             ))}
           </fieldset>

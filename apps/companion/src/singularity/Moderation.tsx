@@ -24,7 +24,7 @@ import {
   rolesByRank,
   rolesToSet,
 } from "../lib/moderation";
-import { ErrorLine, Modal, asCode, useAlive } from "./common";
+import { ChannelIcon, ErrorLine, Modal, asCode, useAlive } from "./common";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 
@@ -205,7 +205,7 @@ export function MoveDialog(props: { snapshot: Snapshot; target: Member; request:
             disabled={cmd.working}
             onClick={() => void cmd.run(() => request({ t: "voice_move", user_id: target.user_id, channel_id: c.id }))}
           >
-            <bdi>{c.name}</bdi>
+            <ChannelIcon kind="voice" /> <bdi>{c.name}</bdi>
           </button>
         ))}
       </div>
