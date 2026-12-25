@@ -46,9 +46,13 @@ Spec: `docs/superpowers/specs/2026-12-25-singularity-symbole-erwaehnungen-design
 
 ## Task 5: docs, checks, rollout
 
-- [ ] `CHANGELOG.md` (Unveröffentlicht), `CLAUDE.md` (moderation rules: rank on delete; text rules: mention node; test counts), register (B2, B8 done; B3 stage 1 done, stage 2 open), `docs/projekt/Stand.md`.
-- [ ] Checks on the final state: protocol, server (with `test-hooks`), client, src-tauri tests; clippy `-D warnings` in both roots; `pnpm build`, `pnpm test`; `e2e/text.sh`.
-- [ ] Roll the server out to LXC 115 (volume backup first), headless login; app build in `test-build/`.
+- [x] `CHANGELOG.md` (Unveröffentlicht), `CLAUDE.md` (moderation rules: rank on delete; text rules: mention node; test counts), register (B2, B8 done; B3 stage 1 done, stage 2 open), `docs/projekt/Stand.md`.
+- [x] Checks on the final state: protocol, server (with `test-hooks`), client, src-tauri tests; clippy `-D warnings` in both roots; `pnpm build`, `pnpm test`; `e2e/text.sh`.
+- [x] Roll the server out to LXC 115 (volume backup first), headless login; app build in `test-build/`.
+
+**Done.** Checks on the final state (2026-12-25): server 375 + 4 (with `test-hooks`), frontend 368 (vitest), `pnpm build`, clippy `-D warnings` over the Singularity crates, `e2e/text.sh` PASS (24 checks). Not run again, because nothing they cover changed: protocol (68), client (283 + 30), src-tauri (130), `e2e/whisper.sh`.
+
+> **Rolled out 2026-12-25, 10:16 UTC** (standing permission for LXC 115): `subraum-singularity:sym-67c63a6` (also `latest`), protocol 12 / schema 11 unchanged; the only server change is the rank rule in `delete_message`. Volume saved before the switch to `/root/backups/singularity-data-20261225-101632.tgz`; the previous image is tagged `before-sym-20261225-101632` (= `vis-389c59c`). Checked: same server id in the start log, a headless member logged in and got its snapshot. Not checked there: `healthz` on its own (no curl in the container), deleting anything, mentions. Matching app: `test-build/0.5.0-sym-67c63a6` (the build `0.5.0-vis-389c59c` still connects, protocol 12, but has no symbols and shows mentions as raw tokens). Nobody has seen symbols, the suggestion list or the mention chips in the running app.
 
 ## Not in this plan
 
