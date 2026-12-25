@@ -467,7 +467,12 @@ encode or the seal into the per-peer path. The old shared-track design is what
 because the library has no equivalent: the connection state (no getters, only
 handler events), close-on-drop (a dropped peer connection keeps its driver and
 sockets), and a 5 s bound on the non-trickle gathering wait. Handler callbacks
-run on the connection's driver task: spawn anything that waits.
+run on the connection's driver task: spawn anything that waits. `pc.rs` binds
+no socket on IPv6 unique-local addresses (`usable_local_ip`): the library drops
+a socket whose read fails with "no route to host", which macOS reports there
+after the STUN request, and ICE then hung on a pair it had already validated
+(one connect in five between two meshes on one machine). Do not remove the
+filter without repeating that measurement.
 
 ## Conventions and gotchas
 
