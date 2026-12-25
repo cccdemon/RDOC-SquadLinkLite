@@ -710,6 +710,20 @@ color:var(--accent-2);flex:none;min-width:14rem}
 .spec dd,.spec .v{margin:0;color:var(--ink)}
 /* State carries the word, never colour alone. */
 .spec .no,.spec .yes{color:var(--ink)}
+/* Status and operator tables: the labels are phrases, not identifiers, so the
+   label column has a fixed width and wraps. The state is a framed word in ink:
+   Patina is not a state colour, and neither is grey. */
+.spec.road{max-width:none}
+.spec.road .k{flex:0 0 13rem}
+.spec .st{font-family:var(--mono);font-size:.75rem;line-height:1.5;letter-spacing:.07em;
+text-transform:uppercase;color:var(--ink);border:1px solid var(--dim);
+padding:.05rem .4rem;flex:0 0 9.5rem;text-align:center}
+/* A command to copy: mono on the surface, scrolls sideways instead of wrapping. */
+.cmd{font-family:var(--mono);font-size:.8125rem;line-height:1.5;background:var(--surface);
+color:var(--ink);padding:.6rem .8rem;margin:.5rem 0 0;overflow-x:auto;white-space:pre}
+/* A notice that must not be skimmed: framed, in ink. */
+.note{border:1px solid var(--dim);padding:.7rem .9rem}
+.spec.road+h3{margin-top:2rem}
 
 /* ── Steps: a real sequence, so it is numbered. ────────────────────────── */
 .steps{counter-reset:s;list-style:none;padding:0;margin:1.2rem 0;max-width:var(--prose)}
@@ -769,6 +783,8 @@ main{padding:0 1rem 3rem}
 .diagram{padding:.9rem}
 .spec div{flex-direction:column;gap:.2rem}
 .spec dt,.spec .k{min-width:0}
+.spec.road .k{flex:none}
+.spec .st{flex:none;align-self:flex-start}
 footer .rdoc{margin-left:0}
 }
 @media (prefers-reduced-motion:reduce){
