@@ -16,6 +16,7 @@
 //!   track, which only stamps its SSRC and payload type.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -36,6 +37,7 @@ use webrtc::peer_connection::{
     register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
     PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceCandidateType,
     RTCIceGatheringState, RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState, Registry,
+    SettingEngineBuilder,
 };
 use webrtc::rtp_transceiver::RtpSender;
 
@@ -164,6 +166,46 @@ impl<E: Events> PeerConnectionEventHandler for Handler<E> {
     }
 }
 
+/// Which local addresses get a socket and a host candidate. IPv6 unique-local
+/// addresses (fc00::/7) do not: the library asks the STUN server from every
+/// socket, macOS answers a unique-local source towards a global address with
+/// "no route to host" on that socket's next read, and the library then drops
+/// the socket for good. A pair across it that ICE had just validated (two
+/// members on one LAN or one machine) can no longer complete its nomination,
+/// and ICE sat in `checking` until it failed: one connection in five in the
+/// mesh tests on a machine with two such addresses. Such peers still reach
+/// each other over IPv4 and over global IPv6.
+fn usable_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => true,
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) != 0xfc00,
+    }
+}
+
+async fn build_pc(
+    ice_servers: &[RTCIceServer],
+    handler: Arc<dyn PeerConnectionEventHandler>,
+    filtered: bool,
+) -> Result<Arc<dyn PeerConnection>> {
+    let mut media = MediaEngine::default();
+    media.register_default_codecs()?;
+    let registry = register_default_interceptors(Registry::new(), &mut media)?;
+    let mut settings = SettingEngineBuilder::new();
+    if filtered {
+        settings = settings.with_ip_filter(usable_local_ip);
+    }
+    let pc = PeerConnectionBuilder::new()
+        .with_configuration(RTCConfigurationBuilder::new().with_ice_servers(ice_servers.to_vec()).build())
+        .with_setting_engine(settings.build())
+        .with_media_engine(media)
+        .with_interceptor_registry(registry)
+        .with_handler(handler)
+        .with_udp_addrs(if filtered { vec!["0.0.0.0:0", "[::]:0"] } else { vec!["0.0.0.0:0"] })
+        .build()
+        .await?;
+    Ok(Arc::new(pc))
+}
+
 /// One peer connection with its tracked state. Closes itself when dropped.
 pub(crate) struct Conn {
     pub(crate) pc: Arc<dyn PeerConnection>,
@@ -179,23 +221,20 @@ impl Conn {
         ice_servers: Vec<RTCIceServer>,
         events: impl FnOnce(Arc<ConnState>) -> E,
     ) -> Result<Conn> {
-        let mut media = MediaEngine::default();
-        media.register_default_codecs()?;
-        let registry = register_default_interceptors(Registry::new(), &mut media)?;
         let state = Arc::new(ConnState::new());
-        let handler = Arc::new(Handler { state: state.clone(), events: events(state.clone()) });
-        let pc: Arc<dyn PeerConnection> = Arc::new(
-            PeerConnectionBuilder::new()
-                .with_configuration(RTCConfigurationBuilder::new().with_ice_servers(ice_servers).build())
-                .with_media_engine(media)
-                .with_interceptor_registry(registry)
-                .with_handler(handler as Arc<dyn PeerConnectionEventHandler>)
-                // A wildcard is bound once per usable interface of its
-                // family (no loopback, no link-local), on an ephemeral port.
-                .with_udp_addrs(vec!["0.0.0.0:0", "[::]:0"])
-                .build()
-                .await?,
-        );
+        let handler: Arc<dyn PeerConnectionEventHandler> =
+            Arc::new(Handler { state: state.clone(), events: events(state.clone()) });
+        // A wildcard is bound once per usable interface of its family (no
+        // loopback, no link-local), on an ephemeral port; `usable_local_ip`
+        // narrows that further. With a filter the library refuses to build a
+        // connection that has no interface left, where it would otherwise bind
+        // the bare wildcard so a relay can still carry it: fall back to exactly
+        // that, so a machine that is offline right now still gets its
+        // connection object, as before.
+        let pc = match build_pc(&ice_servers, handler.clone(), true).await {
+            Ok(pc) => pc,
+            Err(_) => build_pc(&ice_servers, handler, false).await?,
+        };
         let _ = state.pc.set(Arc::downgrade(&pc));
         Ok(Conn { pc, state, leg: Mutex::new(None) })
     }
@@ -414,6 +453,16 @@ mod tests {
             assert!(rx_fast.recv().await.is_some());
         }
         assert_eq!(out.legs(), 2, "the closed leg is pruned, the slow one stays");
+    }
+
+    #[test]
+    fn unique_local_ipv6_gets_no_socket_everything_else_does() {
+        for ok in ["192.168.1.5", "10.0.0.1", "100.64.0.1", "2a02:3100::1", "2001:db8::1"] {
+            assert!(usable_local_ip(ok.parse().unwrap()), "{ok}");
+        }
+        for no in ["fd1a:e83a::1", "fc00::1", "fdff:ffff::1"] {
+            assert!(!usable_local_ip(no.parse().unwrap()), "{no}");
+        }
     }
 
     #[tokio::test]
