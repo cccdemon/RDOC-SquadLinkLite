@@ -1041,6 +1041,7 @@ export function TextView(props: {
           )}
           <MentionInput
             inputRef={inputRef}
+            bar
             value={draft}
             picks={picks}
             snapshot={props.snapshot}

@@ -28,8 +28,10 @@ Spec: `docs/superpowers/specs/2026-12-25-singularity-chat-gestaltung-design.md` 
 
 ## Task 3: formatting bar and shortcuts
 
-- [ ] `src/lib/format.ts`: pure `wrapSelection(value, start, end, mark)` and `prefixLines(value, start, end, prefix)` returning the new value and selection; toggles off when the selection already carries the mark. Tests.
-- [ ] Bar above the composer: Fett, Kursiv, Durchgestrichen, Code, Zitat, Liste, Link, Spoiler (text buttons with tooltips that name the shortcut and the Markdown). Shortcuts Ctrl/Cmd+B, +I, +E in the composer and the edit field. The mention picks survive (labels are not touched by wrapping).
+- [x] `src/lib/format.ts`: pure `wrapSelection(value, start, end, mark)` and `prefixLines(value, start, end, prefix)` returning the new value and selection; toggles off when the selection already carries the mark. Tests.
+- [x] Bar above the composer: Fett, Kursiv, Durchgestrichen, Code, Zitat, Liste, Link, Spoiler (text buttons with tooltips that name the shortcut and the Markdown). Shortcuts Ctrl/Cmd+B, +I, +E in the composer and the edit field. The mention picks survive (labels are not touched by wrapping).
+
+**Done.** The bar and the shortcuts live in `MentionInput` (it owns the field and its selection); the bar shows in the composer, the shortcuts also work while editing. Known limit: an edit made by the bar is not on the field's undo stack. Nobody has seen the bar on screen.
 
 ## Task 4: emoji
 

@@ -314,6 +314,15 @@
 button.sg-mention-ch { border: none; cursor: pointer; display: inline-flex; align-items: center; gap: 3px; vertical-align: baseline; }
 button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-mention-ch .sg-chicon { color: inherit; width: 12px; height: 12px; }
+/* The formatting bar above the composer. */
+.sg-fmtbar { display: flex; flex-wrap: wrap; gap: 2px; margin-bottom: 3px; }
+.sg-fmt { background: none; border: 1px solid transparent; border-radius: 3px; color: var(--dim); font-family: var(--sans); font-size: 12px; line-height: 1; padding: 4px 7px; cursor: pointer; min-width: 26px; }
+.sg-fmt:hover:not(:disabled), .sg-fmt:focus-visible { color: var(--txt); border-color: var(--line); background: var(--fill); }
+.sg-fmt:disabled { opacity: 0.5; cursor: default; }
+.sg-fmt-b { font-weight: 700; }
+.sg-fmt-i { font-style: italic; }
+.sg-fmt-s { text-decoration: line-through; }
+.sg-fmt-c { font-family: var(--mono); font-size: 11px; }
 /* The suggestion list above a text field. */
 .sg-mwrap { position: relative; }
 .sg-msugg { position: absolute; left: 0; bottom: 100%; margin: 0 0 2px; padding: 3px; list-style: none; z-index: 5; min-width: 220px; max-width: 100%; background: var(--panel); border: 1px solid var(--steel); box-sizing: border-box; }

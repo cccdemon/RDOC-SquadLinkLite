@@ -1,4 +1,6 @@
-// A text field that offers members after "@" and channels after "#".
+// The text field of a message: it offers members after "@" and channels
+// after "#", and writes Markdown marks from a small bar and from
+// shortcuts (`lib/format.ts`).
 //
 // A name typed by hand stays plain text: only a choice from the list
 // becomes a mention, and the field remembers which id the chosen label
@@ -6,9 +8,24 @@
 // nothing I cannot see is ever named here.
 
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type MutableRefObject } from "react";
+import { applyFormat, formatKey, type FormatKind } from "../lib/format";
 import { insertMention, mentionQuery, suggest, type MentionPick, type Suggestion } from "../lib/mentions";
 import { fingerprintOf, type Snapshot } from "../lib/singularity";
 import { ChannelIcon } from "./common";
+
+const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "Cmd" : "Strg";
+
+/** The bar's buttons: what they show, what they say, what they write. */
+const FORMATS: { kind: FormatKind; face: string; cls: string; tip: string }[] = [
+  { kind: "bold", face: "F", cls: "b", tip: `Fett (${MOD}+B): **Text**` },
+  { kind: "italic", face: "K", cls: "i", tip: `Kursiv (${MOD}+I): *Text*` },
+  { kind: "strike", face: "S", cls: "s", tip: "Durchgestrichen: ~~Text~~" },
+  { kind: "code", face: "</>", cls: "c", tip: `Code (${MOD}+E): \`Text\`. Mehrere Zeilen: \`\`\` davor und danach, mit Sprache für Farben (\`\`\`rust)` },
+  { kind: "quote", face: "Zitat", cls: "", tip: "Zitat: > am Zeilenanfang" },
+  { kind: "list", face: "Liste", cls: "", tip: "Liste: - am Zeilenanfang (nummeriert: 1.)" },
+  { kind: "link", face: "Link", cls: "", tip: "Link: [Text](https://adresse)" },
+  { kind: "spoiler", face: "Spoiler", cls: "", tip: "Verdeckter Text, erst nach einem Klick lesbar: ||Text||" },
+];
 
 /** The first two groups of a member's fingerprint, once computed. */
 function ShortFingerprint({ keys }: { keys: { sign_pub: string; kem_pub: string } }) {
@@ -39,14 +56,16 @@ export function MentionInput(props: {
   placeholder?: string;
   label: string;
   disabled?: boolean;
+  /** Shows the formatting bar above the field; the shortcuts work without. */
+  bar?: boolean;
 }) {
   const own = useRef<HTMLTextAreaElement | null>(null);
   const [caret, setCaret] = useState(0);
   const [index, setIndex] = useState(0);
   // The query the user closed the list for; it stays closed until it changes.
   const [closed, setClosed] = useState<string | null>(null);
-  // Where the caret belongs after a choice was inserted.
-  const wantCaret = useRef<number | null>(null);
+  // The selection to restore after this component changed the text.
+  const wantSel = useRef<[number, number] | null>(null);
 
   const q = props.disabled ? null : mentionQuery(props.value, caret);
   const key = q ? `${q.kind}${q.from}:${q.query}` : null;
@@ -55,18 +74,31 @@ export function MentionInput(props: {
 
   useEffect(() => setIndex(0), [key]);
   useLayoutEffect(() => {
-    if (wantCaret.current === null || !own.current) return;
-    own.current.setSelectionRange(wantCaret.current, wantCaret.current);
-    wantCaret.current = null;
+    if (wantSel.current === null || !own.current) return;
+    own.current.setSelectionRange(wantSel.current[0], wantSel.current[1]);
+    wantSel.current = null;
   });
 
   const choose = (s: Suggestion) => {
     if (!q) return;
     const r = insertMention(props.value, q, caret, s, props.picks);
-    wantCaret.current = r.caret;
+    wantSel.current = [r.caret, r.caret];
     setCaret(r.caret);
     props.onChange(r.draft, r.picks);
     own.current?.focus();
+  };
+
+  const format = (kind: FormatKind) => {
+    const el = own.current;
+    if (!el || props.disabled) return;
+    const e = applyFormat(kind, props.value, el.selectionStart, el.selectionEnd);
+    wantSel.current = [e.start, e.end];
+    setCaret(e.end);
+    props.onChange(
+      e.value,
+      props.picks.filter((p) => e.value.includes(p.label)),
+    );
+    el.focus();
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -88,11 +120,38 @@ export function MentionInput(props: {
         return;
       }
     }
+    const f = formatKey(e);
+    if (f !== null) {
+      e.preventDefault();
+      format(f);
+      return;
+    }
     props.onKeyDown?.(e);
   };
 
   return (
     <div className="sg-mwrap">
+      {props.bar && (
+        <div className="sg-fmtbar" role="toolbar" aria-label="Formatierung">
+          {FORMATS.map((f) => (
+            <button
+              key={f.kind}
+              type="button"
+              className={`sg-fmt${f.cls ? ` sg-fmt-${f.cls}` : ""}`}
+              title={f.tip}
+              aria-label={f.tip}
+              disabled={props.disabled}
+              // Not on click: the field must keep its selection.
+              onMouseDown={(e) => {
+                e.preventDefault();
+                format(f.kind);
+              }}
+            >
+              {f.face}
+            </button>
+          ))}
+        </div>
+      )}
       {items.length > 0 && (
         <ul className="sg-msugg" role="listbox" aria-label={q?.kind === "@" ? "Mitglieder" : "Kanäle"}>
           {items.map((s, i) => (
