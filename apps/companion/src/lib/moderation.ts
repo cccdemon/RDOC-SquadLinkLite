@@ -45,6 +45,16 @@ export function mayDeleteMessage(s: Snapshot, me: string, author: string): boole
   return (permsOf(s, me) & PERM.MANAGE_MESSAGES) !== 0 && rankOf(s, me) > rankOf(s, author);
 }
 
+/** Whether "remove this reaction (moderation)" is offered for an emoji
+ *  that `users` reacted with: the right, and at least one of them other
+ *  than me below my rank (a departed member stands at rank 0). The server
+ *  removes exactly those and leaves the others. */
+export function mayRemoveReaction(s: Snapshot, me: string, users: string[]): boolean {
+  if ((permsOf(s, me) & PERM.MANAGE_MESSAGES) === 0) return false;
+  const mine = rankOf(s, me);
+  return users.some((u) => u !== me && rankOf(s, u) < mine);
+}
+
 /** What I may do to `target`: nothing to myself and nothing to anyone of my
  *  rank or above. */
 export function memberActions(s: Snapshot, me: string, target: string): MemberActions {

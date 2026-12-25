@@ -16,6 +16,7 @@
 // The tree only ever renders the server's state: a move or rename sends a
 // request and waits for the server's event; nothing is reordered locally.
 
+import { countAria, countLabel } from "../lib/notify";
 import { memberActions, moveTargets } from "../lib/moderation";
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
@@ -75,6 +76,9 @@ export function ChannelTree(props: {
   onSelect(channelId: string): void;
   /** Channels with messages I have not read here. */
   unread: Set<string>;
+  /** My unread mentions by channel, as they are shown (muted ones are
+   *  not in it). */
+  mentions: Record<string, number>;
   /** Occupants of the voice channels come from here. */
   snapshot: Snapshot | null;
   /** My voice session if it is on this server. */
@@ -444,6 +448,7 @@ export function ChannelTree(props: {
             const occ = voice && props.snapshot ? channelOccupants(props.snapshot, ch.id, mf ? mf.peers : null) : [];
             const mine = mf !== null;
             const more = canManage || encryptionItem(perms, ch) !== null;
+            const at = props.mentions[ch.id] ?? 0;
             return (
               <div
                 key={ch.id}
@@ -470,6 +475,11 @@ export function ChannelTree(props: {
                       NEU
                     </span>
                   )}
+                  {!voice && at > 0 && (
+                    <span className="sg-kind sg-atn" aria-label={countAria(at)} title={countAria(at)}>
+                      @ {countLabel(at)}
+                    </span>
+                  )}
                   {occ.length > 0 && (
                     <span className="sg-count" aria-label={`${occ.length} im Kanal`}>
                       {occ.length}
@@ -481,11 +491,12 @@ export function ChannelTree(props: {
                     type="button"
                     className={`sg-ibtn sg-chatbtn${ch.id === selected ? " on" : ""}`}
                     title="Chat dieses Funkkanals"
-                    aria-label={`Chat von ${ch.name}${props.unread.has(ch.id) ? ", ungelesene Nachrichten" : ""}`}
+                    aria-label={`Chat von ${ch.name}${props.unread.has(ch.id) ? ", ungelesene Nachrichten" : ""}${at > 0 ? `, ${countAria(at)}` : ""}`}
                     aria-pressed={ch.id === selected}
                     onClick={() => props.onSelect(ch.id)}
                   >
                     Chat{props.unread.has(ch.id) ? " ●" : ""}
+                    {at > 0 && <span className="sg-atn"> @ {countLabel(at)}</span>}
                   </button>
                 )}
                 {more && (

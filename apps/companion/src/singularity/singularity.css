@@ -449,3 +449,56 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-acc-list { list-style: none; margin: 4px 0; padding: 0; max-height: 120px; overflow-y: auto; }
 .sg-acc-list li, .sg-acc-row { display: flex; align-items: baseline; gap: 8px; font-size: 13px; padding: 1px 0; }
 .sg-acc-who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Reactions under a message: outlined chips, the emoji and its count. Mine
+   carries the word "ich"; Patina repeats it. */
+.sg-reacts { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.sg-react { display: inline-flex; align-items: center; gap: 4px; background: none; border: 1px solid var(--line); border-radius: 3px; padding: 1px 6px; color: var(--dim); font-size: 12px; line-height: 18px; cursor: pointer; }
+.sg-react:hover, .sg-react:focus-visible { border-color: var(--steel); color: var(--txt); outline: none; }
+.sg-react[aria-disabled="true"] { cursor: default; }
+.sg-react[aria-disabled="true"]:hover { border-color: var(--line); color: var(--dim); }
+.sg-react.mine { border-color: var(--patina); color: var(--txt); background: var(--fill); }
+.sg-react .sg-emoji { font-size: 14px; width: auto; }
+.sg-reactme { font-family: var(--mono); font-size: 9px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--patina); }
+.sg-react.add { font-family: var(--mono); padding: 1px 8px; }
+.sg-react.add.on { border-color: var(--steel); color: var(--txt); background: var(--fill); }
+/* The picker for a reaction stands in the flow under the message, so the
+   list scrolls to it and nothing is cut off at the list's edge. */
+.sg-reactpick .sg-emojipick { position: static; margin: 0; }
+
+/* Unread mentions: "@ n" in the tree, on a voice channel's Chat button and
+   on a server's tab. The sign and the number are the word; Copper repeats
+   it (the same colour as NEU). */
+.sg-kind.sg-atn { color: var(--copper); border-color: var(--copper); width: auto; white-space: nowrap; }
+.sg-chatbtn .sg-atn { color: var(--copper); font-family: var(--mono); }
+.sg-tabatn { font-family: var(--mono); font-size: 10px; font-weight: 400; color: var(--copper); margin-left: 6px; }
+
+/* The member column next to an open channel: a third column of .sg-main.
+   From 1000 px window width it stands beside the text (tree 250, column
+   220, the rest is text); below that it lies over the text's right side,
+   only while asked for. COLUMN_NARROW_PX in lib/members.ts is the same
+   number. */
+.sg-main { position: relative; }
+.sg-ttl { flex-wrap: wrap; }
+.sg-ttlkind { margin-left: auto; }
+.sg-colbtn { flex: none; }
+.btn.sg-tog.sg-colbtn.on { border-color: var(--patina); }
+.btn.sg-tog.sg-colbtn.on i { color: var(--patina); }
+.sg-col {
+  width: 220px; flex: none; box-sizing: border-box; border-left: 1px solid var(--line); background: var(--bg);
+  padding: 12px 10px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+}
+@media (max-width: 999px) {
+  .sg-col { position: absolute; top: 0; right: 0; bottom: 0; z-index: 4; width: min(240px, 60%); }
+}
+.sg-colhead { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.sg-colhead .hsec { margin-bottom: 0; }
+.sg-colhead .hsec .sg-dim { display: block; text-transform: none; letter-spacing: 0; margin-top: 2px; }
+.sg-colnote { font-size: 11px; }
+.sg-colgroup { display: flex; flex-direction: column; gap: 2px; }
+.sg-colttl { font-family: var(--mono); font-size: 10px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--dim); margin: 4px 0 2px; overflow-wrap: anywhere; }
+.sg-colrow { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border: 1px solid transparent; border-radius: 3px; min-width: 0; }
+.sg-colrow:hover { border-color: var(--line); }
+.sg-colname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
+.sg-colrow.off .sg-colname { color: var(--dim); font-weight: 400; }
+.sg-colrow .badge { margin-left: 0; padding: 1px 4px; font-size: 9px; flex: none; max-width: none; }

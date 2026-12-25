@@ -11,7 +11,7 @@
 // (`lib/mentions.ts`). No tables, images, HTML or nesting of blocks. Every scan moves forward, so the cost is bounded by the length of
 // the text times a small constant.
 
-import { mentionAt } from "./mentions";
+import { mentionAt, type MentionKind } from "./mentions";
 
 export type Inline =
   | { t: "text"; text: string }
@@ -22,8 +22,12 @@ export type Inline =
   | { t: "spoiler"; children: Inline[] }
   | { t: "code"; text: string }
   | { t: "link"; href: string; text: string }
-  /** A member (@) or channel (#) named by its id; the view looks the name up. */
-  | { t: "mention"; kind: "@" | "#"; id: string }
+  /** A member (@), a channel (#), a role or everyone, named by its id; the
+   *  view looks the name up. This parser does not know what the server
+   *  honoured: a role or everyone mention is a node here in any case, and
+   *  the view draws it as a mention only if `honoured` (`lib/mentions.ts`)
+   *  says so for the message, else as plain text. */
+  | { t: "mention"; kind: MentionKind; id: string }
   | { t: "br" };
 
 export type Block =

@@ -8,9 +8,7 @@ Specs (German; read them first, they hold the decisions):
 
 Register entries B3, B11, B13, B15 in `2026-12-25-anforderungen.md`. The three items are bundled so that the protocol is bumped once.
 
-**State of this plan:** written 2026-12-25. The eight questions are decided (next section). **Tasks 1 to 5 and 11 are built** (2026-12-25: protocol, schema, server, client core, `sg-smoke`, the end-to-end script; each task has a "Deviation" note where the code differs from what is written here). Tasks 6 to 10, 12 and 13 are open.
-
-**Before any app is built from this state (hand-over to Tasks 6 and 7):** the webview does not know the new events yet. `applyDelta` in `apps/companion/src/lib/singularity.ts` ends in a `default` branch that returns the message in place of the snapshot, so a `msg_reaction`, `mentioned`, `mentions_changed` or `viewers_changed` from a protocol-13 server would break the view of that server. Task 7 adds them to the `ServerMsg` union; until then this branch is for the headless tools and the tests only. Of Task 6 only the arms of `valid_request` exist (the match is exhaustive): `MsgReact` and `MsgReactionRemove` are refused, `MentionsRead` and `GetViewers` pass with a valid id; no `sg_text_react` command yet.
+**State of this plan:** written 2026-12-25. The eight questions are decided (next section). **Tasks 1 to 11 are built and on `main`** (2026-12-25): protocol, schema, server, client core, `sg-smoke`, the shell, the UI and the end-to-end script; each task has a "Deviation" note where the code differs from what is written here. Nothing of the UI has been seen on a screen, and the mention sound has never been heard: the checklist "Am Bildschirm zu prüfen" at the end is open. Tasks 12 (docs) and 13 (rollout, app build) follow.
 
 ## Decided by Torsten (2026-12-25, by dialog)
 
@@ -241,64 +239,116 @@ Deviations (Task 5):
 
 Files: `apps/companion/src-tauri/src/singularity.rs`, `apps/companion/src-tauri/src/lib.rs`, `apps/companion/src-tauri/capabilities/default.json`.
 
-- [ ] `valid_request`: `MsgReact { .. }` (and the D7 command) `=> false` (text goes through `sg_text_*`); `MentionsRead { channel_id, .. } => valid_id(channel_id)`; `GetViewers { channel_id } => valid_id(channel_id)`.
-- [ ] `#[tauri::command] sg_text_react(app, server_id, channel_id, id, emoji, on)`: `valid_id` on the three ids, `singularity_protocol::reaction_ok(&emoji)`, then `Manager::text_react`. D7: `sg_text_reaction_remove`. Register in `generate_handler!` next to `sg_text_delete`.
-- [ ] D1 (a): `core:window:allow-request-user-attention` in `capabilities/default.json` (the webview calls `getCurrentWindow().requestUserAttention(…)`; no Rust code). D1 (b): `tauri-plugin-notification` behind `cfg(desktop)`, its permission, and a check on all three desktop systems; ask before the download. D1 (c): a cue command that plays without a voice session; write a short design note into this plan before building it.
-- [ ] Tests next to the existing validator tests: the new `valid_request` arms; `sg_text_react`'s validation as a pure function (`react_args_ok`), following the pattern of the other IPC validators.
-- [ ] `cargo test` and `cargo clippy --all-targets -- -D warnings` in `apps/companion/src-tauri`.
-- [ ] Commit: `feat(app): shell commands for reactions, mention read marks, viewers`
+- [x] `valid_request`: `MsgReact { .. }` (and the D7 command) `=> false` (text goes through `sg_text_*`); `MentionsRead { channel_id, .. } => valid_id(channel_id)`; `GetViewers { channel_id } => valid_id(channel_id)`.
+- [x] `#[tauri::command] sg_text_react(app, server_id, channel_id, id, emoji, on)`: `valid_id` on the three ids, `singularity_protocol::reaction_ok(&emoji)`, then `Manager::text_react`. D7: `sg_text_reaction_remove`. Register in `generate_handler!` next to `sg_text_delete`.
+- [x] D1 (a): `core:window:allow-request-user-attention` in `capabilities/default.json` (the webview calls `getCurrentWindow().requestUserAttention(…)`; no Rust code). D1 (b): `tauri-plugin-notification` behind `cfg(desktop)`, its permission, and a check on all three desktop systems; ask before the download. D1 (c): a cue command that plays without a voice session; write a short design note into this plan before building it.
+- [x] Tests next to the existing validator tests: the new `valid_request` arms; `sg_text_react`'s validation as a pure function (`react_args_ok`), following the pattern of the other IPC validators.
+- [x] `cargo test` and `cargo clippy --all-targets -- -D warnings` in `apps/companion/src-tauri`.
+- [x] Commit: `feat(app): shell commands for reactions, mention read marks, viewers`
+
+Design note for the sound (D1 c), written before it was built: all audio stays in Rust. With a voice session running (mesh or server voice) the cue is one more source of that session's mixer (`Earcon::mention_cue`, mix key `CUE_KEY`, apart from the click's key): nothing is opened, closed or interrupted. Without a session `companion_core::audio::play_cue` opens the output device alone (never the microphone), plays about 0.3 s and closes it. `AppState.audio_owner` says who owns the audio path, so the command `mention_cue` takes it with `try_lock` for exactly that time: a session start that arrives in that moment waits for the cue instead of opening the device a second time, and a cue that finds the lock taken (a start under way, or another cue) is dropped.
+
+Deviations (Task 6):
+- The `valid_request` arms existed already (Tasks 2 to 4); this task added their tests (`reactions_mentions_and_viewers_at_the_boundary`) and `react_args_ok` with `react_args` (`apps/companion/src-tauri/src/singularity.rs`).
+- **The sound is built** (`mention_cue` in `src-tauri/src/lib.rs`, `play_cue`, `mention_cue_samples`, `Earcon::mention_cue` in `apps/companion-core/src/audio.rs`, `Engine::mention_cue`, `Funk::mention_cue`). Tested: the samples, the resampling to the device rate, that the cue is a mixer source of its own, that it reaches a running Funk session. **Not tested and not heard:** `play_cue` itself (it needs an output device), on any system. In a serverless 1:1 session there is no cue (that mode exposes no mixer input). `audio_owner` has one more taker than its comment said; the comment in `AppState` names it.
+- **New dependencies:** `tauri-plugin-notification` 2.8.1 (Rust, in the desktop-only target table of `src-tauri/Cargo.toml`, registered under `cfg(desktop)`) and `@tauri-apps/plugin-notification` 2.8.1 (`package.json`). `Cargo.lock` grew by the plugin and what it pulls in (`notify-rust`, `mac-notification-sys`, `tauri-winrt-notification` and their parts). `pnpm audit --audit-level moderate`: no known vulnerabilities.
+- The permissions are in a capability of their own, `capabilities/desktop.json` (`platforms`: linux, macOS, windows; window `main` only): `core:window:allow-request-user-attention` and three of the plugin (`allow-notify`, `allow-is-permission-granted`, `allow-request-permission`), not `notification:default`. `default.json` is untouched, so the Android build meets no permission of a plugin it does not have. **Not checked:** an Android build, the unsigned macOS build (a notification of an unsigned app may be dropped by the system or shown under another name) and the MSIX.
+- The tracked files under `src-tauri/gen/schemas/` changed with the plugin (generated by the build).
+- Commit message: `feat(app): shell commands for reactions, the mention cue and the notification plugin`.
 
 ## Task 7: frontend logic (pure, vitest)
 
 Files: `apps/companion/src/lib/singularity.ts`, `sgtext.ts`, `mentions.ts`, `markdown.ts`, new `reactions.ts`, `notify.ts`, `members.ts`, and their `*.test.ts`.
 
-- [ ] `singularity.ts`: `Reaction`, `BroadMentions`, `MentionHead`; `Snapshot.mentions`; the new `ServerMsg` and `ClientMsg` variants; `applyDelta` handles `mentioned`, `mentions_changed` and drops a head on `channel_deleted` (its exhaustive switch must not compile without them).
-- [ ] `sgtext.ts`: `TextMessage.reactions` and `.mentions`; action `{ t: "reaction"; channelId; id; emoji; userId; on }` in `textReducer` (changes a loaded message, ignores one that is not loaded; idempotent); tests.
-- [ ] `reactions.ts`: `reactionOk(emoji)` (the mirror of `reaction_ok`, with the same cases as the Rust test); `REACTIONS_MAX = 20`; `chips(message, me)` → `{ emoji, count, mine }[]`; `canReact(perms, channel, online)` (the write rights of `text_rights`); `mayAdd(message, emoji)` (the 21st emoji is not offered); `whoText(users, names)` → "Kira, Tom und 3 weitere" (names from the own snapshot, a departed member reads "früheres Mitglied"); D7: `mayRemoveReaction(snapshot, me)`.
-- [ ] `mentions.ts`: the existing exports and token shapes stay; tests of stage 1 pass unchanged. Added: role and everyone tokens in `mentionAt`, `TOKEN_ALL`, `CUT_TOKEN`; `Known.roles`; `suggest("@", …)` offers roles and "alle" only with `canMentionRoles` (marked "Rolle"), members first; `mentionLabel` for a role ("@Moderator", unknown: `@unbekannte-rolle`) and for everyone (`@alle`); `encodeMentions` / `decodeMentions` / `plainMentions` for the new kinds; `honoured(mentions, token)`; `mentionsMe(message, me, myRoles)` (named, or an honoured role I hold, or honoured everyone) replaces `mentionsUser` at its one call site.
-- [ ] `markdown.ts`: the mention node carries the new kinds; a role or everyone token that is not honoured is a text node (the parser gets the message's `mentions`, or the view decides at draw time; pick the one that keeps `parse` pure and say which in the "Done" note). Tests: honoured and not honoured, inside code, inside a spoiler.
-- [ ] `notify.ts`: storage keys `sa.sg.mention.notify` (device, default on), `sa.sg.mention.mute.<serverId>`, and the roles-and-all switch per server or per device (D4); `loadMentionPrefs`; `shownCount(head, prefs)` (D3); `shouldNotify(event, prefs, { focused, shownChannel })` (never for the channel that is open in a focused window; never when muted); `tabCount(heads, prefs)`; `countLabel(n)` ("99+"); `notifyText(author, channel)` (D2).
-- [ ] `members.ts`: `columnMembers(snapshot, channel, viewers: string[] | null)` (unrestricted: all members; restricted: the server's list; `null` while loading) and `columnGroups(…)` → groups by highest role in rank order (`rolesByRank`, `topRole`), then by name and id, offline per D8; `columnTitle(channel)`; `needsViewers(channel)` (= `restricted`); `staleOn(msg, channelId)` (true for `viewers_changed` of that channel).
-- [ ] `pnpm build` and `pnpm test`.
-- [ ] Commit: `feat(app): pure logic for reactions, mentions stage 2, member column`
+- [x] `singularity.ts`: `Reaction`, `BroadMentions`, `MentionHead`; `Snapshot.mentions`; the new `ServerMsg` and `ClientMsg` variants; `applyDelta` handles `mentioned`, `mentions_changed` and drops a head on `channel_deleted` (its exhaustive switch must not compile without them).
+- [x] `sgtext.ts`: `TextMessage.reactions` and `.mentions`; action `{ t: "reaction"; channelId; id; emoji; userId; on }` in `textReducer` (changes a loaded message, ignores one that is not loaded; idempotent); tests.
+- [x] `reactions.ts`: `reactionOk(emoji)` (the mirror of `reaction_ok`, with the same cases as the Rust test); `REACTIONS_MAX = 20`; `chips(message, me)` → `{ emoji, count, mine }[]`; `canReact(perms, channel, online)` (the write rights of `text_rights`); `mayAdd(message, emoji)` (the 21st emoji is not offered); `whoText(users, names)` → "Kira, Tom und 3 weitere" (names from the own snapshot, a departed member reads "früheres Mitglied"); D7: `mayRemoveReaction(snapshot, me)`.
+- [x] `mentions.ts`: the existing exports and token shapes stay; tests of stage 1 pass unchanged. Added: role and everyone tokens in `mentionAt`, `TOKEN_ALL`, `CUT_TOKEN`; `Known.roles`; `suggest("@", …)` offers roles and "alle" only with `canMentionRoles` (marked "Rolle"), members first; `mentionLabel` for a role ("@Moderator", unknown: `@unbekannte-rolle`) and for everyone (`@alle`); `encodeMentions` / `decodeMentions` / `plainMentions` for the new kinds; `honoured(mentions, token)`; `mentionsMe(message, me, myRoles)` (named, or an honoured role I hold, or honoured everyone) replaces `mentionsUser` at its one call site.
+- [x] `markdown.ts`: the mention node carries the new kinds; a role or everyone token that is not honoured is a text node (the parser gets the message's `mentions`, or the view decides at draw time; pick the one that keeps `parse` pure and say which in the "Done" note). Tests: honoured and not honoured, inside code, inside a spoiler.
+- [x] `notify.ts`: storage keys `sa.sg.mention.notify` (device, default on), `sa.sg.mention.mute.<serverId>`, and the roles-and-all switch per server or per device (D4); `loadMentionPrefs`; `shownCount(head, prefs)` (D3); `shouldNotify(event, prefs, { focused, shownChannel })` (never for the channel that is open in a focused window; never when muted); `tabCount(heads, prefs)`; `countLabel(n)` ("99+"); `notifyText(author, channel)` (D2).
+- [x] `members.ts`: `columnMembers(snapshot, channel, viewers: string[] | null)` (unrestricted: all members; restricted: the server's list; `null` while loading) and `columnGroups(…)` → groups by highest role in rank order (`rolesByRank`, `topRole`), then by name and id, offline per D8; `columnTitle(channel)`; `needsViewers(channel)` (= `restricted`); `staleOn(msg, channelId)` (true for `viewers_changed` of that channel).
+- [x] `pnpm build` and `pnpm test`.
+- [x] Commit: `feat(app): pure logic for reactions, mentions stage 2, member column`
+
+Deviations (Task 7; `pnpm test`: 453 tests in 22 files, 401 before):
+- `NOT_DRAWN_YET` and its test are gone; `applyDelta` (`apps/companion/src/lib/singularity.ts`) knows the five new messages and does not compile without them.
+- `Reaction` and `BroadMentions` are defined next to `TextMessage` in `sgtext.ts` and re-exported from `singularity.ts`.
+- **Markdown: the parser stays pure, the view decides.** `parseInline` makes a mention node for every well-formed token (`kind`: `"@"`, `"#"`, `"role"`, `"everyone"`); `TextView` draws a role or everyone node as a mention only if `honoured(message.mentions, token)` says so. One that is not honoured is drawn as its label in plain text ("@Moderator" without the mark), not as the raw token: the words stay, the mention does not.
+- `mentions.ts`: `Names.role` and `Known.roles` are optional, so the stage-1 tests compile unchanged. `mentionsMe(message, me, myRoles)` answers `"direct"`, `"broad"` or `null` (the mute switches need the kind), and my own message never mentions me through a role or everyone, as on the server. `mentionsUser` stays (used by `mentionsMe`). Added `broadRefused` and `BROAD_REFUSED_TEXT` for the composer's line.
+- `suggest` lists members before roles and "alle" whatever the match, and cuts at 8 as before: with many members the roles appear once a letter is typed.
+- `notify.ts`: `mentionSignals` answers what happens (`attention`, `toast`, `sound`), `shouldNotify` is "any of them". Window focused and the channel open: nothing. Window focused, another channel: the sound only. Window not focused: all three. A fourth switch was added without being asked for, "Ton bei Erwähnung" (`sa.sg.mention.sound`, device, default on), so that the sound can be turned off without losing the notification. The roles-and-all switch is `sa.sg.mention.mutebroad.<serverId>` (D4 a). `notifyText(ev, author, channel, text, names)` builds title and body; the body goes through `plainMentions`, then `coverSpoilers`, then `excerptOf` (140 characters), in that order so that no token is ever cut. `mentionShown` is D3's "stumm also takes the highlight".
+- `mayRemoveReaction(snapshot, me, users)` lives in `moderation.ts` and takes the reactors: it is offered only if one of them other than me stands below me.
+- `reactions.ts` also has `hasRoom`, `chipLabel`, `reactionErrorText`; `canReact` takes the channel's kind (a voice channel's chat needs `JOIN` too).
+- `applyReaction` (`sgtext.ts`) keeps an emoji in its place when its first reactor leaves; the server moves it (Task 2's deviation). The two orders agree again when the page is loaded anew.
+- `members.ts`: the title is the constant `COLUMN_TITLE`; `columnGroups(snapshot, members)` takes what `columnMembers` returned.
 
 ## Task 8: UI — reactions
 
 Files: `apps/companion/src/singularity/TextView.tsx`, `EmojiPicker.tsx`, `ServerShell.tsx` or `useSingularity.ts` (where `msg_posted` / `msg_changed` deltas are turned into `textDispatch`), `singularity.css`.
 
-- [ ] The delta `msg_reaction` dispatches the `reaction` action.
-- [ ] Under a message: one chip per emoji ("👍 3"), marked when I reacted, `title` and `aria-label` from `whoText`; a click toggles through `sg_text_react`; a "+" chip opens the existing `EmojiPicker` (and feeds "zuletzt benutzt"). The message's menu gets "Reagieren". Nothing is offered offline, on a deleted message, or without the write right.
-- [ ] Errors go through `textErrorText` (`limit`: "Mehr Reaktionen passen nicht an diese Nachricht."); a failed toggle changes nothing on screen (the chip follows the server's event, not the click).
-- [ ] D7: the chip's right-click menu offers "Reaktion entfernen (Moderation)" to who may.
-- [ ] Emoji are text in a `<span>`; no `dangerouslySetInnerHTML`; a reaction that fails `reactionOk` is not drawn.
-- [ ] Look at it once in the browser with sample data (`pnpm dev`) and say so in the "Done" note; say plainly that it was not seen in the app.
-- [ ] Commit: `feat(app): reactions under messages`
+- [x] The delta `msg_reaction` dispatches the `reaction` action.
+- [x] Under a message: one chip per emoji ("👍 3"), marked when I reacted, `title` and `aria-label` from `whoText`; a click toggles through `sg_text_react`; a "+" chip opens the existing `EmojiPicker` (and feeds "zuletzt benutzt"). The message's menu gets "Reagieren". Nothing is offered offline, on a deleted message, or without the write right.
+- [x] Errors go through `textErrorText` (`limit`: "Mehr Reaktionen passen nicht an diese Nachricht."); a failed toggle changes nothing on screen (the chip follows the server's event, not the click).
+- [x] D7: the chip's right-click menu offers "Reaktion entfernen (Moderation)" to who may.
+- [x] Emoji are text in a `<span>`; no `dangerouslySetInnerHTML`; a reaction that fails `reactionOk` is not drawn.
+- [ ] Look at it once in the browser with sample data (`pnpm dev`) and say so in the "Done" note; say plainly that it was not seen in the app. **Not done:** see the deviation below.
+- [x] Commit: `feat(app): reactions under messages`
+
+Deviations (Task 8):
+- **Nobody has seen it, not in a browser either.** `pnpm dev` without the Tauri shell shows no server tab (every `sg_*` call fails), and a page with sample data would have been a harness of its own; the agent that built this has no screen. What stands behind it: `tsc`, the build, and the vitest tests of the pure parts. The points to look at are in "For Torsten, at the screen" at the end of this plan.
+- The delta is turned into the `reaction` action in `apps/companion/src/singularity/useSingularity.ts` (where `msg_posted` is handled).
+- The chips are the component `Reactions` in `TextView.tsx`. A chip of mine carries the word "ich" (a coloured state has its word in this app). Without the write right or offline the chips are shown and do nothing (`aria-disabled`), so that the right click of a moderator still works.
+- "Reagieren" stands with "Antworten" in the message's head (shown on hover, like the others); the "+" chip appears only once a message has a reaction. The picker opens in the flow under the message (not floating), so the list scrolls to it; picking an emoji I already reacted with does not take it back.
+- The moderation entry is offered only when one of the reactors other than me stands below me (`mayRemoveReaction`), and only online.
+- A failed reaction shows its own line (`reactionErrorText`), apart from the composer's error.
 
 ## Task 9: UI — mentions stage 2
 
 Files: `MentionInput.tsx`, `TextView.tsx`, `ChannelTree.tsx`, `ServerShell.tsx`, `ServerView.tsx`, `ServerMenu.tsx`, `Moderation.tsx` (role editor shows the new right through `PERM_LIST`), `App.tsx` (the settings block that holds "Server-Modus (experimentell)"), `singularity.css`.
 
-- [ ] Suggestions after `@` list roles and "alle" for holders of the right; the fingerprint rule for equal member names stays.
-- [ ] A honoured role or everyone mention is drawn like a member mention; one that is not honoured is plain text. A message that mentions me (`mentionsMe`) keeps the stage-1 background.
-- [ ] Channel tree: "@ n" next to a channel with unread mentions (`shownCount`), also on the "Chat" entry of a voice channel, with an `aria-label` ("3 ungelesene Erwähnungen"); the server tab shows the sum (`tabCount`) next to its unread dot.
-- [ ] Reading: when `onRead(channelId, seq)` fires for a channel with a head, send `{ t: "mentions_read", channel_id, upto: seq }` through `sg_request`; failures are silent (the next read tries again).
-- [ ] Notification per D1 on a `mentioned` delta when `shouldNotify` says so; never built from the message text unless D2 = (b), and then through `plainMentions` and as plain text.
-- [ ] Switches: "Benachrichtigung bei Erwähnung" in the app settings (device); in the server's menu "Erwähnungen dieses Servers stumm" and "Erwähnungen von Rollen und allen stumm" (D4 decides where the second one lives).
-- [ ] After a broad mention that was not honoured (`MsgSent.message.mentions` lacks what the text holds) the composer shows one line: "Die Erwähnung von Rollen oder allen wurde nicht zugestellt." (no right, or too many in a short time).
-- [ ] Browser check with sample data; note it.
-- [ ] Commit: `feat(app): mention counters, role and everyone mentions, notification switches`
+- [x] Suggestions after `@` list roles and "alle" for holders of the right; the fingerprint rule for equal member names stays.
+- [x] A honoured role or everyone mention is drawn like a member mention; one that is not honoured is plain text. A message that mentions me (`mentionsMe`) keeps the stage-1 background.
+- [x] Channel tree: "@ n" next to a channel with unread mentions (`shownCount`), also on the "Chat" entry of a voice channel, with an `aria-label` ("3 ungelesene Erwähnungen"); the server tab shows the sum (`tabCount`) next to its unread dot.
+- [x] Reading: when `onRead(channelId, seq)` fires for a channel with a head, send `{ t: "mentions_read", channel_id, upto: seq }` through `sg_request`; failures are silent (the next read tries again).
+- [x] Notification per D1 on a `mentioned` delta when `shouldNotify` says so; never built from the message text unless D2 = (b), and then through `plainMentions` and as plain text.
+- [x] Switches: "Benachrichtigung bei Erwähnung" in the app settings (device); in the server's menu "Erwähnungen dieses Servers stumm" and "Erwähnungen von Rollen und allen stumm" (D4 decides where the second one lives).
+- [x] After a broad mention that was not honoured (`MsgSent.message.mentions` lacks what the text holds) the composer shows one line: "Die Erwähnung von Rollen oder allen wurde nicht zugestellt." (no right, or too many in a short time).
+- [ ] Browser check with sample data; note it. **Not done** (as for Task 8: no screen, and no server tab without the shell).
+- [x] Commit: `feat(app): mention counters, role and everyone mentions, notification switches`
+
+Deviations (Task 9):
+- **Not seen on a screen, not heard, and no notification was ever shown** by the agent that built it. See the checklist at the end.
+- **Reading is reported from `ServerView.tsx` by an effect, not from `onRead`:** whenever the open channel has a head and a read mark, `mentions_read` goes out with the read mark as `upto` (once per mark and count; a failure is silent and the next change tries again). `onRead` alone would miss the mention whose `mentioned` event arrives after its message was already marked read. It is sent **only while the window has the focus**: a mention that arrives while the window is in the background keeps its "@ n" also in the open channel, until the window is focused again. Reading clears the server's rows whether the server is muted or not.
+- The notification is triggered in `ServerShell.tsx` (`onMention`), fed by `useSingularity` (third argument). The hook keeps the last 40 posted messages by id (`recentPut`), because `mentioned` names its message and does not carry it. If the text is not at hand the notification has a title and no body.
+- What happens when: `mentionSignals` (Task 7). The window asks for attention with `UserAttentionType.Informational` (one bounce on macOS, a flashing taskbar entry on Windows).
+- **The sound plays at a fixed volume** (`volume: 1`, through the output device chosen in the settings, `sa.audio`). Inside a session the master volume applies to it like to every source; the click's volume slider does not. A slider of its own is not built.
+- The first OS notification asks the system for its permission (`requestPermission`); on macOS that is the system's own question. If it is refused, nothing is shown and nothing is said about it in the app.
+- The switches: "Benachrichtigung bei Erwähnung" and "Ton bei Erwähnung" stand in the app's settings panel in a section "Erwähnungen (Server)" that `ServerShell` puts there (the slot the whisper section already uses), with a sentence saying that the notification shows the beginning of the message. The two "stumm" switches are entries with AN / AUS in the server's menu (the gear). All four are written in one place (`singularity/mentionPrefs.ts`), so tabs, tree and history redraw at once.
+- The "@ n" on a tab is shown for the open server too (the unread dot is not): its tree may be scrolled away from the channel.
+- Role and everyone suggestions are offered in the composer only, **not while editing** a message: the server honours no role or everyone mention that an edit adds.
+- The line "Die Erwähnung von Rollen oder allen wurde nicht zugestellt." appears after `sg_text_send` answered with a message whose text holds a role or everyone token that `Message.mentions` lacks (`broadRefused`); it goes with the next send or by "Schließen".
+- `App.tsx` and `Moderation.tsx` needed no change (the settings section is portalled in; the role editor lists the right through `PERM_LIST` since Task 1).
 
 ## Task 10: UI — member column
 
 Files: new `apps/companion/src/singularity/MemberColumn.tsx`, `MemberList.tsx`, `ServerView.tsx`, `singularity.css`.
 
-- [ ] Move the row and its right-click menu out of `MemberList` into a shared piece (`MemberRow`, the menu builder, the moderation dialogs) so that list and column offer the same actions. No "⋯" button (Torsten, 2026-12-25: the right click is enough).
-- [ ] `MemberColumn`: shown to the right of an open channel (text, voice chat, forum); title "Mitglieder dieses Kanals" with the count; groups with the role name as heading; a compact row (lamp, name, FUNK badge, the trust and mute badges; the fingerprint in the `title` and in the menu, the full row stays in the member list).
-- [ ] For a restricted channel: `GetViewers` when the column opens and again on `viewers_changed` for it, on reconnect, and when the channel changes; while loading "Lade …"; on `not-found` the column closes with the channel. Under the title the line "Nur wer Zugang hat." with the lock (`LOCK_LABEL`).
-- [ ] Layout: `.sg-main` gets a third column (about 220 px); below a window width of about 1000 px it is hidden and a button "Mitglieder" in the channel's title line toggles it over the text; the choice is kept per device (`sa.sg.memberscol`). The window's `minWidth` is 720: check that tree, text and column never overlap at that size.
-- [ ] With no channel open the right pane stays the full member list as today.
-- [ ] Browser check with sample data at 720, 1000 and 1400 px; note it.
-- [ ] Commit: `feat(app): member column next to an open channel`
+- [x] Move the row and its right-click menu out of `MemberList` into a shared piece (`MemberRow`, the menu builder, the moderation dialogs) so that list and column offer the same actions. No "⋯" button (Torsten, 2026-12-25: the right click is enough).
+- [x] `MemberColumn`: shown to the right of an open channel (text, voice chat, forum); title "Mitglieder dieses Kanals" with the count; groups with the role name as heading; a compact row (lamp, name, FUNK badge, the trust and mute badges; the fingerprint in the `title` and in the menu, the full row stays in the member list).
+- [x] For a restricted channel: `GetViewers` when the column opens and again on `viewers_changed` for it, on reconnect, and when the channel changes; while loading "Lade …"; on `not-found` the column closes with the channel. Under the title the line "Nur wer Zugang hat." with the lock (`LOCK_LABEL`).
+- [x] Layout: `.sg-main` gets a third column (about 220 px); below a window width of about 1000 px it is hidden and a button "Mitglieder" in the channel's title line toggles it over the text; the choice is kept per device (`sa.sg.memberscol`). The window's `minWidth` is 720: check that tree, text and column never overlap at that size.
+- [x] With no channel open the right pane stays the full member list as today.
+- [ ] Browser check with sample data at 720, 1000 and 1400 px; note it. **Not done** (no screen). The widths are argued from the CSS only: tree 250 px, column 220 px, so at 1000 px the text keeps 530 px; below 1000 px the column is taken out of the row and lies over the right 240 px of the text, at 720 px the text itself keeps 470 px.
+- [x] Commit: `feat(app): member column next to an open channel`
+
+Deviations (Task 10; `pnpm test`: 454 tests):
+- **Not seen on a screen.** In particular nobody has checked that tree, text and column do not overlap at 720 px.
+- The shared piece is `apps/companion/src/singularity/MemberActions.tsx`: the hook `useMemberMenu` (the right-click menu, the moderation dialogs, the error line) and `useFingerprints` / `keyOf` (moved there; `MemberList.tsx` re-exports them). There is no `MemberRow` component: list and column draw different rows and share the menu and the dialogs, which is what makes the actions the same.
+- **No column for a forum channel:** its pane already is the full member list (the forum itself is not built). The column stands next to text channels and voice chats.
+- The fingerprint is in the row's tooltip; it is not an entry of the menu (the menu's fingerprint entries are "bestätigen" and "vergessen", as in the list). The role is the group's heading, so a row carries no role badge; the badges are FUNK (without the channel's name), STUMM, BLOCKIERT, BESTÄTIGT / GEÄNDERT.
+- Layout: from 1000 px the column stands beside the text and "Mitglieder AN / AUS" in the channel's title line keeps the choice (`sa.sg.memberscol`, "0" = closed). Below 1000 px the stored choice is not used: the column is closed, the same button lays it over the text, and it closes with every change of channel ("Ausblenden" in the column closes it too, because there it covers the button).
+- `viewers_changed` reaches the column as a counter per server and channel (`viewersRev` from `useSingularity`, `bumpViewers` in `lib/members.ts`); `staleOn` of Task 7 was removed again, nothing used it.
+- A restricted channel while offline shows the last loaded list, or "Der Server ist nicht erreichbar." if none was loaded. A failed request other than `not-found` reads "Die Liste konnte nicht geladen werden."; there is no retry button, the next change (reconnect, `viewers_changed`, another channel) asks again.
 
 ## Task 11: end to end
 
@@ -340,7 +390,7 @@ Not part of the build; after review. LXC 115 may be redeployed without asking (s
 - [ ] App: `pnpm tauri build` into `test-build/0.5.0-p13-<commit>/` (gitignored; never loose in the repo root). Builds of protocol 12 no longer connect to LXC 115; say so in the rollout note.
 - [ ] Add the dated rollout note at the end of this plan in the form of the earlier ones (image, backup file, previous image, what was checked, what was not), and update the newest-rollout pointers in `CLAUDE.md` and `docs/ToDo-und-Done.md`.
 - [ ] `server/init/src/i18n.rs`: status table and `road_text` / `ROAD_STATE` (five languages) say what runs on the test server. Editing is part of this task; **deploying the site is not** (production runs the tag `prod-init-…` and is not rebuilt from `main` before a protocol-3 release).
-- [ ] For Torsten, at the screen (nobody has seen any of it): react and un-react, the chip tooltip; a mention of a member, of a role, of all, with and without the right; the "@ n" mark after a restart of the app; the three switches; the column at three window sizes, on an open and on a private channel; the right-click menu in the column.
+- [ ] For Torsten, at the screen (nobody has seen any of it): the list "Am Bildschirm zu prüfen" at the end of this plan.
 
 ## Contradictions found while planning
 
@@ -359,3 +409,56 @@ Between specs, or between a spec and the code; each needs a line in the spec (Ta
 11. **The spec's own superseded proposal still stands in its body:** forum symbol "zwei überlappende Sprechblasen" (`…-symbole-erwaehnungen-design.md:27-29`), revoked further down (`:98-101`). Not part of this plan; noted because the file is read first.
 12. **CLAUDE.md is stale in two places this plan touches:** `CLAUDE.md:398` ("no text yet" for `server/singularity`) and `CLAUDE.md:518` (stage 1 only).
 13. **Stage 1's highlight and its rendering disagree:** `mentionsUser` (`mentions.ts:66-68`) is a substring test, while `markdown.ts:128-135` makes a mention node only outside code. A token inside a code block highlights the message without showing a mention. The server rule of this plan follows the substring test.
+
+## Am Bildschirm zu prüfen (für Torsten)
+
+Tasks 6 bis 10 hat ein Agent ohne Bildschirm gebaut. Geprüft sind Typen, Build und die Tests der reinen Logik. **Gesehen, gehört oder angeklickt hat das niemand**, auch nicht im Browser. Gebraucht wird ein Server mit Protokoll 13 (Task 13) und eine App aus diesem Stand. Ein Punkt je Zeile:
+
+Reaktionen
+- [ ] „Reagieren“ im Kopf einer Nachricht öffnet die Emoji-Auswahl unter der Nachricht; ein Klick setzt die Reaktion.
+- [ ] Der Chip zeigt Emoji und Zahl; meiner trägt „ich“ und ist umrandet.
+- [ ] Klick auf meinen Chip nimmt die Reaktion zurück, Klick auf einen fremden reagiert mit.
+- [ ] Der Tooltip eines Chips nennt, wer reagiert hat (ab vier Personen „… und n weitere“).
+- [ ] „+“ neben den Chips öffnet die Auswahl; das gewählte Emoji steht danach unter „Zuletzt benutzt“.
+- [ ] Die Auswahl ist am unteren Rand des Verlaufs ganz zu sehen (der Verlauf rollt zu ihr).
+- [ ] Ein zweites Mitglied sieht die Reaktion sofort, ohne neu zu laden.
+- [ ] Ohne Schreibrecht und ohne Verbindung sind die Chips zu sehen, aber ohne Wirkung; „Reagieren“ fehlt.
+- [ ] Als Moderator: Rechtsklick auf einen Chip eines Mitglieds bietet „Reaktion entfernen (Moderation)“; bei einem Chip nur von Admins oder nur von mir fehlt der Eintrag.
+- [ ] Die Emoji sehen auf Windows, macOS und Linux brauchbar aus (Schrift des Systems).
+
+Erwähnungen
+- [ ] Nach „@“ stehen Mitglieder, danach Rollen (mit „Rolle“) und „alle“; ohne das Recht „Rollen und alle erwähnen“ nur Mitglieder.
+- [ ] Eine Rollen- und eine „@alle“-Erwähnung sind in der Nachricht hervorgehoben; meine eigene Rolle stärker.
+- [ ] Ohne das Recht gesendet: der Name steht als normaler Text da, und unter dem Verlauf erscheint „Die Erwähnung von Rollen oder allen wurde nicht zugestellt.“
+- [ ] Eine Nachricht, die mich erwähnt, hat den farbigen Rand und Hintergrund.
+- [ ] Im Kanalbaum steht „@ n“ am Kanal, bei Funkkanälen am Knopf „Chat“; am Server-Reiter steht die Summe.
+- [ ] „@ n“ ist nach einem Neustart der App noch da und verschwindet, wenn der Kanal geöffnet und das Fenster im Vordergrund ist.
+- [ ] Fenster im Hintergrund: Erwähnung lässt das Symbol im Dock hüpfen oder den Eintrag in der Taskleiste blinken.
+- [ ] Fenster im Hintergrund: Die Systemmeldung erscheint mit „<Name> hat dich in <Kanal> erwähnt“ und dem Anfang der Nachricht; Erwähnungen darin sind ausgeschrieben (kein „<@…>“), verdeckter Text bleibt verdeckt.
+- [ ] macOS: Beim ersten Mal fragt das System nach der Erlaubnis für Mitteilungen. Kommt die Meldung auch aus der unsignierten App, und unter welchem Namen?
+- [ ] Windows (Installer und MSIX) und Linux: Kommt die Systemmeldung, und unter welchem Namen?
+- [ ] Der Ton ist zu hören, ohne dass ein Funkkanal oder Mesh-Raum offen ist, und kommt aus dem in den Einstellungen gewählten Ausgabegerät.
+- [ ] Der Ton ist zu hören, während ein Funkkanal offen ist, und stört das Gespräch nicht (kein Knacken, kein Aussetzer, keine Unterbrechung des Sendens).
+- [ ] Der Ton ist zu hören, während ein Mesh-Raum offen ist.
+- [ ] Einen Funkkanal genau in dem Moment betreten, in dem der Ton spielt: der Beitritt klappt (er wartet höchstens etwa eine halbe Sekunde).
+- [ ] Die Lautstärke des Tons passt (sie ist fest eingestellt; im Funk regelt die Gesamtlautstärke mit).
+- [ ] Fenster im Vordergrund, anderer Kanal offen: nur Ton und „@ n“, keine Systemmeldung.
+- [ ] Fenster im Vordergrund, der Kanal selbst offen: nichts außer der Hervorhebung.
+- [ ] Einstellungen, Abschnitt „Erwähnungen (Server)“: „Benachrichtigung bei Erwähnung“ aus, dann keine Systemmeldung; „Ton bei Erwähnung“ aus, dann kein Ton.
+- [ ] Server-Menü (Zahnrad): „Erwähnungen dieses Servers stumm“ nimmt Meldung, Ton, „@ n“ und die Hervorhebung weg; ein anderer Server bleibt davon unberührt.
+- [ ] Server-Menü: „Erwähnungen von Rollen und allen stumm“ nimmt dasselbe nur für Rollen und „@alle“ weg; eine Erwähnung mit Namen kommt weiter an.
+- [ ] Rollen-Dialog: Das Recht „Rollen und alle erwähnen“ lässt sich einer Rolle nehmen und geben.
+
+Mitgliederspalte
+- [ ] Rechts neben einem offenen Textkanal und neben dem Chat eines Funkkanals steht „Mitglieder dieses Kanals“ mit Anzahl.
+- [ ] Die Gruppen tragen die Rollennamen in der Reihenfolge des Rangs, darunter „Mitglieder“, am Ende „Offline“.
+- [ ] Privater Kanal: die Zeile „Nur wer Zugang hat.“ steht da, und die Liste zeigt nur, wer Zugang hat (samt Besitzer und Admins).
+- [ ] Privater Kanal: Wird jemandem der Zugang gegeben oder genommen, ändert sich die Liste ohne neu zu laden.
+- [ ] Rechtsklick auf ein Mitglied in der Spalte bietet dasselbe wie in der großen Mitgliederliste; Kick, Bann, Rollen und Verschieben öffnen ihre Dialoge.
+- [ ] Der Tooltip einer Zeile zeigt den Fingerabdruck.
+- [ ] Fenster 1400 px breit: Baum, Text und Spalte stehen nebeneinander, nichts überlappt.
+- [ ] Fenster 1000 px breit: ebenso; der Text ist noch gut lesbar.
+- [ ] Fenster 720 px breit (Mindestbreite): die Spalte ist zu; „Mitglieder“ in der Titelzeile legt sie über den Text, „Ausblenden“ schließt sie; Baum und Text überlappen nicht.
+- [ ] „Mitglieder AN / AUS“ merkt sich die Wahl über einen Neustart (breites Fenster).
+- [ ] Ohne offenen Kanal ist rechts die volle Mitgliederliste wie bisher, mit Rechtsklick-Menü wie bisher.
+- [ ] Die Titelzeile des Kanals bricht bei schmalem Fenster sauber um (Name, Art, Knopf).

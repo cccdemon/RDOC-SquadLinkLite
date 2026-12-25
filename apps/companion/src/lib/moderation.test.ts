@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PERM, applyDelta, type Member, type Role, type Snapshot } from "./singularity";
-import { banAddressText, mayDeleteMessage, passwordProblem } from "./moderation";
+import { banAddressText, mayDeleteMessage, mayRemoveReaction, passwordProblem } from "./moderation";
 import { PERM_LIST, assignableRoles, auditText, cleanReason, editableRoles, mayShapeRole, memberActions, moveTargets, rankOf, rolesToSet, topRole } from "./moderation";
 
 const ALL = 2 ** 21 - 1;
@@ -36,6 +36,7 @@ function snap(): Snapshot {
     text_heads: [],
     gif_key: null,
     password_set: false,
+    mentions: [],
   } as unknown as Snapshot;
 }
 
@@ -46,6 +47,22 @@ describe("moderation", () => {
     expect(rankOf(s, "m1")).toBe(500);
     expect(rankOf(s, "u")).toBe(0);
     expect(rankOf(s, "nobody")).toBe(0);
+  });
+
+  it("offers to remove reactions of lower ranks only", () => {
+    const s = snap();
+    // The right and somebody below me.
+    expect(mayRemoveReaction(s, "m1", ["u"])).toBe(true);
+    expect(mayRemoveReaction(s, "m1", ["gone"])).toBe(true);
+    expect(mayRemoveReaction(s, "m1", ["m2", "a", "u"])).toBe(true);
+    // Nobody below me, or only myself (my own I take back with a click).
+    expect(mayRemoveReaction(s, "m1", ["m2", "a", "o"])).toBe(false);
+    expect(mayRemoveReaction(s, "m1", ["m1"])).toBe(false);
+    expect(mayRemoveReaction(s, "m1", [])).toBe(false);
+    // Rank without the right.
+    expect(mayRemoveReaction(s, "rl", ["u"])).toBe(false);
+    expect(mayRemoveReaction(s, "u", ["u"])).toBe(false);
+    expect(mayRemoveReaction(s, "o", ["a", "m1"])).toBe(true);
   });
 
   it("deletes messages of lower ranks only", () => {

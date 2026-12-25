@@ -38,6 +38,9 @@ tauri-plugin-dialog = "2"
 # mobile target, so keep it out of Android/iOS builds.
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "2"
+# OS notification for a mention (Singularity, protocol 13). Desktop only: the
+# Android build must not pull it in.
+tauri-plugin-notification = "2"
 
 # Configurable PTT via Windows Raw Input — keeps firing while a fullscreen /
 # elevated game holds the foreground (a WH_KEYBOARD_LL hook does not).

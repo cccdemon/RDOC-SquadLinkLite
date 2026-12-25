@@ -11,6 +11,13 @@
 
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { invoke } from "@tauri-apps/api/core";
+import { UserAttentionType, getCurrentWindow } from "@tauri-apps/api/window";
+import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
+import { namesOf } from "../lib/mentions";
+import type { ViewersRev } from "../lib/members";
+import { NOTIFY_KEY, SOUND_KEY, countAria, countLabel, mentionSignals, notifyText, tabCount } from "../lib/notify";
+import { readMentionPrefs, setMentionSwitch, useMentionSwitches } from "./mentionPrefs";
 import { isFileDrag, unreadChannels, type TextState } from "../lib/sgtext";
 import {
   CMD_KEY_STORAGE,
@@ -51,12 +58,12 @@ import {
 import { AddServerDialog } from "./AddServerDialog";
 import { FunkBar, readPeerVol, storePeerVol } from "./FunkBar";
 import { CommanderKeyDialog, WhisperEditor, type WhisperKeys } from "./WhisperEditor";
-import { keyOf, useFingerprints } from "./MemberList";
+import { keyOf, useFingerprints } from "./MemberActions";
 import { VaultDialog } from "./VaultDialog";
 import { ServerView, readLastRead } from "./ServerView";
 import { ErrorLine, Modal, asCode, isBusy, useAlive } from "./common";
 import { drafts } from "../lib/sgdrafts";
-import { useSingularity } from "./useSingularity";
+import { storedDevices, useSingularity, type MentionEvent } from "./useSingularity";
 import "./singularity.css";
 
 const TAB_KEY = "sa.sgtab";
@@ -150,8 +157,24 @@ function readConfirmed(serverId: string): Confirmed {
   }
 }
 
+/** A notification of the operating system. The first one asks the system
+ *  for its permission (macOS shows its own question). Title and body are
+ *  plain text, built by `notifyText`; nothing here is markup. Where there
+ *  is no notification plugin (a mobile build) the calls fail and nothing
+ *  happens. */
+async function toast(title: string, body: string): Promise<void> {
+  try {
+    let ok = await isPermissionGranted();
+    if (!ok) ok = (await requestPermission()) === "granted";
+    if (ok) sendNotification(body === "" ? { title } : { title, body });
+  } catch {
+    /* no notification on this system */
+  }
+}
+
 const NO_MEMBERS: Member[] = [];
 const NO_TEXTS: TextState = {};
+const NO_REV: ViewersRev = {};
 
 function readLists(serverId: string): WhisperList[] {
   try {
@@ -191,11 +214,40 @@ export function ServerShell(props: {
   // A reloaded webview took over a running session: nothing is sent until
   // pressed again, and the shell gets this webview's audio settings (deafen
   // is the master volume). The server's mute/deafen follows on "in" below.
-  const sg = useSingularity(true, () => {
-    audioRef.current.stopTransmit();
-    audioRef.current.pushSettings();
-  });
+  // Somebody mentioned me. What tells me is decided by `mentionSignals`
+  // (the switches, whether the window has the focus, which channel is
+  // open): the window asks for attention, the system notifies, the shell
+  // plays the sound (all audio is the shell's). The "@ n" marks follow the
+  // snapshot by themselves.
+  const mentionCtx = useRef<{ views: Record<string, View>; shown: string; shownChannel: { serverId: string; channelId: string | null } | null }>({ views: {}, shown: MESH, shownChannel: null });
+  const onMention = (ev: MentionEvent) => {
+    const ctx = mentionCtx.current;
+    const snap = ctx.views[ev.serverId]?.snapshot;
+    if (!snap) return;
+    const open = ctx.shown === ev.serverId && ctx.shownChannel?.serverId === ev.serverId ? ctx.shownChannel.channelId : null;
+    const sig = mentionSignals(ev, readMentionPrefs(ev.serverId), { focused: document.hasFocus(), shownChannel: open });
+    if (sig.attention) getCurrentWindow().requestUserAttention(UserAttentionType.Informational).catch(() => {});
+    if (sig.sound) invoke("mention_cue", { outputDevice: storedDevices().outputDevice, volume: 1 }).catch(() => {});
+    if (sig.toast) {
+      // Names from my own snapshot; the text only through the plain-text
+      // path (`notifyText`), never as markup and never with a token in it.
+      const author = snap.members.find((m) => m.user_id === ev.author)?.name ?? "Jemand";
+      const channel = snap.channels.find((c) => c.id === ev.channel_id)?.name ?? "einem Kanal";
+      const t = notifyText(ev, author, channel, ev.text, namesOf(snap));
+      void toast(t.title, t.body);
+    }
+  };
+  const sg = useSingularity(
+    true,
+    () => {
+      audioRef.current.stopTransmit();
+      audioRef.current.pushSettings();
+    },
+    onMention,
+  );
   const { vault, vaultError, views, call, failure, funk } = sg;
+  // Redraw the tabs when a mention switch flips.
+  useMentionSwitches();
   // A server that left the list takes its unsent drafts with it; the files
   // they held in the shell are released.
   const knownServers = useRef<string[]>([]);
@@ -295,6 +347,7 @@ export function ServerShell(props: {
   // (taken once), and which channel the shown server view has open.
   const [openChat, setOpenChat] = useState<{ serverId: string; channelId: string } | null>(null);
   const [shownChannel, setShownChannel] = useState<{ serverId: string; channelId: string | null } | null>(null);
+  mentionCtx.current = { views, shown, shownChannel };
   const funkChatOpen = !!funk && shown === funk.serverId && shownChannel?.serverId === funk.serverId && shownChannel.channelId === funk.channelId;
   // Read marks live per device in localStorage; the server view writes
   // them, and while the chat is open it counts as read.
@@ -567,7 +620,7 @@ export function ServerShell(props: {
     [],
   );
 
-  const tabButton = (id: string, label: ReactNode, mark?: string, unread = false) => (
+  const tabButton = (id: string, label: ReactNode, mark?: string, unread = false, mentions = 0) => (
     <button
       key={id}
       type="button"
@@ -578,6 +631,11 @@ export function ServerShell(props: {
     >
       {label}
       {unread && <span className="sg-tabdot" role="img" aria-label="Ungelesene Nachrichten" title="Ungelesene Nachrichten" />}
+      {mentions > 0 && (
+        <span className="sg-atn sg-tabatn" aria-label={countAria(mentions)} title={countAria(mentions)}>
+          @ {countLabel(mentions)}
+        </span>
+      )}
       {mark ? <i className={mark === "…" ? "wait" : ""}>{mark}</i> : null}
     </button>
   );
@@ -639,6 +697,7 @@ export function ServerShell(props: {
         onSettings={props.onSettings}
         texts={sg.texts[sid] ?? NO_TEXTS}
         textDispatch={(a) => sg.textDispatch(sid, a)}
+        viewersRev={sg.viewersRev[sid] ?? NO_REV}
         open={openChat && openChat.serverId === sid ? openChat.channelId : null}
         onOpened={() => setOpenChat(null)}
         onShown={(channelId) => setShownChannel({ serverId: sid, channelId })}
@@ -676,6 +735,9 @@ export function ServerShell(props: {
                       tabMark(v),
                       // The open server shows its unread channels in the tree.
                       v.server_id !== shown && unreadChannels(v.snapshot?.text_heads ?? [], readLastRead(v.server_id)).size > 0,
+                      // Unread mentions, also for the open server: its tree
+                      // may be scrolled away from the channel.
+                      tabCount(v.snapshot?.mentions ?? [], readMentionPrefs(v.server_id)),
                     ),
                   )}
               {tabButton(ADD, "+")}
@@ -729,6 +791,17 @@ export function ServerShell(props: {
       {props.settingsSlot &&
         createPortal(
           <div className="sg-setsec">
+            <label>Erwähnungen (Server)</label>
+            <label className="ckrow">
+              <input type="checkbox" checked={readMentionPrefs("").notify} onChange={(e) => setMentionSwitch(NOTIFY_KEY, e.target.checked ? null : "0")} /> Benachrichtigung bei Erwähnung
+            </label>
+            <label className="ckrow">
+              <input type="checkbox" checked={readMentionPrefs("").sound} onChange={(e) => setMentionSwitch(SOUND_KEY, e.target.checked ? null : "0")} /> Ton bei Erwähnung
+            </label>
+            <div className="sub2">
+              Die Benachrichtigung des Systems zeigt, wer dich wo erwähnt hat, und den Anfang der Nachricht (140 Zeichen). Das kann auf dem Sperrbildschirm oder in einer
+              Bildschirmübertragung zu sehen sein. Gilt für dieses Gerät. Einzelne Server schaltest du in deren Menü stumm.
+            </div>
             <label>Flüstern und Führungskreis (Server-Funk)</label>
             {!funk || !funkSnapshot ? (
               <div className="sub2">

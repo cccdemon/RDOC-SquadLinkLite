@@ -132,6 +132,7 @@ const snap = (): Snapshot => ({
   text_heads: [],
   gif_key: null,
   password_set: false,
+  mentions: [],
 });
 const view = (s: Snapshot | null = snap(), conn: ServerView["conn"] = { state: "online" }): ServerView => ({
   server_id: "sid",
@@ -238,13 +239,6 @@ describe("buildTree", () => {
 });
 
 describe("applyDelta / reduce", () => {
-  it("keeps the snapshot on protocol 13 events the view does not draw yet", () => {
-    const s = { server_name: "x" } as unknown as Parameters<typeof applyDelta>[0];
-    for (const t of ["msg_reaction", "mentioned", "mentions_changed", "viewers_changed"]) {
-      expect(applyDelta(s, { t, channel_id: "c" } as unknown as Parameters<typeof applyDelta>[1])).toBe(s);
-    }
-  });
-
   it("mirrors the Rust reducer", () => {
     let s: Snapshot = deepFreeze(snap());
     const step = (m: ServerMsg) => {
@@ -1198,7 +1192,7 @@ describe("whisper texts and menus", () => {
 });
 
 describe("text heads in the snapshot", () => {
-  const m = (channel_id: string, seq: number) => ({ origin: "s", id: `m${seq}`, channel_id, seq, author: "a", at: 1, edited_at: null, text: "x", reply: null, files: [], previews: [], gif: null });
+  const m = (channel_id: string, seq: number) => ({ origin: "s", id: `m${seq}`, channel_id, seq, author: "a", at: 1, edited_at: null, text: "x", reply: null, files: [], previews: [], gif: null, reactions: [], mentions: { everyone: false, roles: [] } });
   it("follow new messages, mine and others', and never move back", () => {
     let s = applyDelta(snap(), { t: "msg_posted", message: m("h1", 1) });
     s = applyDelta(s, { t: "msg_sent", req: 3, message: m("h1", 2) });
@@ -1397,5 +1391,39 @@ describe("whisper list pins", () => {
   it("stored pins survive cleaning only for listed users", () => {
     expect(cleanWhisperList({ slot: 1, name: "x", channels: [], users: ["a"], pins: { a: "A1", z: "Z1", b: 3 } })?.pins).toEqual({ a: "A1" });
     expect(cleanWhisperList({ slot: 1, name: "x", channels: [], users: ["a"] })?.pins).toEqual({});
+  });
+});
+
+describe("protocol 13: mention heads and the events that leave the snapshot alone", () => {
+  const head = (channel_id: string, direct: number, broad: number) => ({ channel_id, direct, broad });
+
+  it("a mention replaces the head of its channel", () => {
+    let s = applyDelta(snap(), { t: "mentioned", channel_id: "h1", id: "m1", seq: 4, author: "b", broad: false, head: head("h1", 1, 0) });
+    expect(s.mentions).toEqual([head("h1", 1, 0)]);
+    s = applyDelta(s, { t: "mentioned", channel_id: "h1", id: "m2", seq: 5, author: "b", broad: true, head: head("h1", 1, 1) });
+    s = applyDelta(s, { t: "mentioned", channel_id: "h2", id: "m3", seq: 1, author: "b", broad: true, head: head("h2", 0, 1) });
+    expect(s.mentions).toEqual([head("h1", 1, 1), head("h2", 0, 1)]);
+  });
+
+  it("a head without a count is removed", () => {
+    const s0 = { ...snap(), mentions: [head("h1", 2, 1), head("h2", 0, 1)] };
+    const s = applyDelta(s0, { t: "mentions_changed", head: head("h1", 0, 0) });
+    expect(s.mentions).toEqual([head("h2", 0, 1)]);
+    expect(applyDelta(s, { t: "mentions_changed", head: head("h2", 0, 3) }).mentions).toEqual([head("h2", 0, 3)]);
+    // Nothing known, nothing to remove: the very same snapshot.
+    const s1 = snap();
+    expect(applyDelta(s1, { t: "mentions_changed", head: head("h9", 0, 0) })).toBe(s1);
+  });
+
+  it("a deleted channel takes its head with it", () => {
+    const s0 = { ...snap(), mentions: [head("h1", 2, 1), head("h2", 0, 1)] };
+    expect(applyDelta(s0, { t: "channel_deleted", id: "h1" }).mentions).toEqual([head("h2", 0, 1)]);
+  });
+
+  it("reactions and viewers do not touch the snapshot", () => {
+    const s = snap();
+    expect(applyDelta(s, { t: "msg_reaction", channel_id: "h1", id: "m", emoji: "👍", user_id: "b", on: true })).toBe(s);
+    expect(applyDelta(s, { t: "viewers_changed", channel_id: "h1" })).toBe(s);
+    expect(applyDelta(s, { t: "viewers", req: 1, channel_id: "h1", users: ["a"] })).toBe(s);
   });
 });

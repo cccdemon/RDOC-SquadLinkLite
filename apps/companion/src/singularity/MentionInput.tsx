@@ -63,6 +63,9 @@ export function MentionInput(props: {
   disabled?: boolean;
   /** Shows the formatting bar above the field; the shortcuts work without. */
   bar?: boolean;
+  /** I hold the right to mention roles and everyone: the list after "@"
+   *  offers them. Without it they are not offered (they would stay text). */
+  canMentionRoles?: boolean;
 }) {
   const own = useRef<HTMLTextAreaElement | null>(null);
   const [caret, setCaret] = useState(0);
@@ -82,7 +85,7 @@ export function MentionInput(props: {
     key === closed
       ? []
       : q
-        ? suggest(q.kind, q.query, props.snapshot).map((m): Item => ({ t: "m", m }))
+        ? suggest(q.kind, q.query, props.snapshot, { canMentionRoles: props.canMentionRoles === true }).map((m): Item => ({ t: "m", m }))
         : eq
           ? searchEmoji(eq.query, SUGGEST_MAX).map((e): Item => ({ t: "e", e }))
           : [];
@@ -206,9 +209,9 @@ export function MentionInput(props: {
       )}
       {picking && <EmojiPicker onPick={pickEmoji} onClose={() => setPicking(false)} />}
       {items.length > 0 && (
-        <ul className="sg-msugg" role="listbox" aria-label={q ? (q.kind === "@" ? "Mitglieder" : "Kanäle") : "Emoji"}>
+        <ul className="sg-msugg" role="listbox" aria-label={q ? (q.kind === "@" ? (props.canMentionRoles ? "Mitglieder, Rollen und alle" : "Mitglieder") : "Kanäle") : "Emoji"}>
           {items.map((it, i) => (
-            <li key={it.t === "m" ? it.m.id : it.e.char} role="option" aria-selected={i === at}>
+            <li key={it.t === "m" ? `${it.m.kind}:${it.m.id}` : it.e.char} role="option" aria-selected={i === at}>
               <button
                 type="button"
                 className={`sg-msuggbtn${i === at ? " on" : ""}`}
@@ -229,6 +232,7 @@ export function MentionInput(props: {
                     {it.m.kind === "#" && it.m.channelKind ? <ChannelIcon kind={it.m.channelKind} /> : <span className="sg-mono sg-dim">@</span>}
                     <bdi className="sg-msuggname">{it.m.name}</bdi>
                     {it.m.keys && <ShortFingerprint keys={it.m.keys} />}
+                    {it.m.tag && <span className="sg-mono sg-dim">{it.m.tag}</span>}
                   </>
                 )}
               </button>

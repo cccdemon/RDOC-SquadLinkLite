@@ -28,6 +28,8 @@ struct AppState {
     /// Held by session starts (mesh, serverless, Funk) from the `busy` check
     /// until the new session is stored, so two starts cannot both see "free"
     /// and open two audio rigs. Never taken by stop/transmit/setter commands.
+    /// `mention_cue` takes it with `try_lock` while it has the output device
+    /// open without a session (about 0.4 s); a start waits that long.
     audio_owner: tokio::sync::Mutex<()>,
     /// Local control API (Stream Deck etc.); None until the server is up.
     control: Mutex<Option<Arc<control::ControlServer>>>,
@@ -1416,6 +1418,41 @@ fn ptt_latch_cue(state: State<AppState>, on: bool) {
     route_audio(&state, |e| e.ptt_latch_cue(on), |f| f.ptt_latch_cue(on));
 }
 
+/// Sound for a mention (Singularity). With a session running (mesh or server
+/// voice) the cue is mixed into that session's output: nothing is opened and
+/// nothing is interrupted. Without one, the output device alone is opened for
+/// the length of the cue (about 0.4 s, never the microphone) and closed again.
+///
+/// The standalone path holds `audio_owner` while the device is open: a
+/// session start that arrives in that moment waits for the cue to end rather
+/// than opening the device a second time, and a cue never starts while a
+/// session start is under way. A cue that finds the lock taken (a start, or
+/// another cue) is dropped: at most one plays at a time. In a serverless 1:1
+/// session there is no cue (that mode exposes no mixer input).
+#[tauri::command]
+async fn mention_cue(state: State<'_, AppState>, output_device: Option<String>, volume: f32) -> Result<(), String> {
+    let volume = clamp_vol(volume);
+    let output_device = clean_device(output_device)?;
+    let Ok(_owner) = state.audio_owner.try_lock() else { return Ok(()) };
+    if funk::busy(&state) != funk::Busy::Free {
+        route_audio(&state, |e| e.mention_cue(volume), |f| f.mention_cue(volume));
+        return Ok(());
+    }
+    // `_owner` lives until the blocking task is done: the device is closed
+    // before any session start gets past its `busy` check.
+    let played = tauri::async_runtime::spawn_blocking(move || companion_core::audio::play_cue(output_device.as_deref(), volume)).await;
+    match played {
+        Ok(Ok(())) => Ok(()),
+        // No output device, or it refused the stream: the mark and the
+        // notification still tell the user. Detail to the log only.
+        Ok(Err(e)) => {
+            eprintln!("mention cue: {e}");
+            Err("audio".into())
+        }
+        Err(_) => Err("audio".into()),
+    }
+}
+
 #[tauri::command]
 fn set_low_bandwidth(state: State<AppState>, on: bool) {
     if let Some(e) = state.engine.lock().unwrap().as_ref() {
@@ -1628,6 +1665,9 @@ pub fn run() {
             }
         }));
         builder = builder.plugin(tauri_plugin_dialog::init()); // Singularity is desktop-only
+        // OS notification for a mention (Singularity). Its permissions are in
+        // `capabilities/desktop.json`, which names the desktop platforms only.
+        builder = builder.plugin(tauri_plugin_notification::init());
     }
     builder
         .plugin(tauri_plugin_deep_link::init())
@@ -1777,6 +1817,7 @@ pub fn run() {
             set_earcon,
             set_earcon_volume,
             ptt_latch_cue,
+            mention_cue,
             singularity::sg_supported,
             singularity::sg_vault_status,
             singularity::sg_vault_create,
@@ -1810,6 +1851,8 @@ pub fn run() {
             singularity::sg_text_send,
             singularity::sg_text_edit,
             singularity::sg_text_delete,
+            singularity::sg_text_react,
+            singularity::sg_text_reaction_remove,
             singularity::sg_text_history,
             singularity::sg_text_search,
             singularity::sg_gif_send,

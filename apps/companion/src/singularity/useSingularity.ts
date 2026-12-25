@@ -23,6 +23,8 @@ import {
   type Views,
 } from "../lib/singularity";
 import { textReducer, type TextAction, type TextState } from "../lib/sgtext";
+import { recentPut, recentText, type RecentText } from "../lib/notify";
+import { bumpViewers, type ViewersRev } from "../lib/members";
 import { asCode, type Call } from "./common";
 
 export interface Singularity {
@@ -59,6 +61,9 @@ export interface Singularity {
    *  were opened). New, edited and deleted messages arrive by themselves. */
   texts: Record<string, TextState>;
   textDispatch(serverId: string, a: TextAction): void;
+  /** Per server and channel: moves on when the server said that who sees
+   *  a restricted channel changed (the member column asks again). */
+  viewersRev: Record<string, ViewersRev>;
 }
 
 function toViews(list: ServerView[]): Views {
@@ -68,7 +73,7 @@ function toViews(list: ServerView[]): Views {
 }
 
 /** Device names the mesh `connect` uses (the gear settings, "sa.audio"). */
-function storedDevices(): { inputDevice: string | null; outputDevice: string | null } {
+export function storedDevices(): { inputDevice: string | null; outputDevice: string | null } {
   try {
     const s = JSON.parse(localStorage.getItem("sa.audio") || "{}") as { input?: unknown; output?: unknown };
     return {
@@ -80,11 +85,27 @@ function storedDevices(): { inputDevice: string | null; outputDevice: string | n
   }
 }
 
+/** A `mentioned` event as the caller gets it: with the text of the message
+ *  if it came by a moment before (it does: the mentioned member reads the
+ *  channel), else null. */
+export interface MentionEvent {
+  serverId: string;
+  channel_id: string;
+  author: string;
+  broad: boolean;
+  text: string | null;
+}
+
 /** `onRestored`: a reloaded webview took over a Funk session the shell still
- *  runs; the caller re-sends its audio settings and transmit state. */
-export function useSingularity(enabled: boolean, onRestored?: () => void): Singularity {
+ *  runs; the caller re-sends its audio settings and transmit state.
+ *  `onMention`: somebody mentioned me (the caller decides what tells me). */
+export function useSingularity(enabled: boolean, onRestored?: () => void, onMention?: (ev: MentionEvent) => void): Singularity {
   const onRestoredRef = useRef(onRestored);
   onRestoredRef.current = onRestored;
+  const onMentionRef = useRef(onMention);
+  onMentionRef.current = onMention;
+  // The newest messages by id: a `mentioned` event names its message only.
+  const recent = useRef<RecentText[]>([]);
   const [vault, setVault] = useState<VaultStatus | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [views, setViews] = useState<Views>({});
@@ -245,6 +266,8 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
     });
   }, []);
 
+  const [viewersRev, setViewersRev] = useState<Record<string, ViewersRev>>({});
+
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
@@ -270,7 +293,11 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
         });
       } else if (ev.t === "delta") {
         const m = ev.msg;
+        if (m.t === "viewers_changed") setViewersRev((all) => ({ ...all, [ev.server_id]: bumpViewers(all[ev.server_id] ?? {}, m.channel_id) }));
+        if (m.t === "msg_posted") recent.current = recentPut(recent.current, { id: m.message.id, text: m.message.text });
+        if (m.t === "mentioned") onMentionRef.current?.({ serverId: ev.server_id, channel_id: m.channel_id, author: m.author, broad: m.broad, text: recentText(recent.current, m.id) });
         if (m.t === "msg_posted" || m.t === "msg_sent" || m.t === "msg_changed") textDispatch(ev.server_id, { t: "message", message: m.message });
+        else if (m.t === "msg_reaction") textDispatch(ev.server_id, { t: "reaction", channelId: m.channel_id, id: m.id, emoji: m.emoji, userId: m.user_id, on: m.on });
         else if (m.t === "channel_deleted") textDispatch(ev.server_id, { t: "drop", channelId: m.id });
         else if (m.t === "voice_moved") setFunkMoved((prev) => ({ serverId: ev.server_id, channelId: m.channel_id, seq: (prev?.seq ?? 0) + 1 }));
       }
@@ -323,5 +350,6 @@ export function useSingularity(enabled: boolean, onRestored?: () => void): Singu
     funkMoved,
     texts,
     textDispatch,
+    viewersRev,
   };
 }

@@ -52,6 +52,10 @@ impl Gains {
 /// bus and tanh limiter like any other source.
 pub const EARCON_KEY: &str = "__earcon__";
 
+/// Mix key of the mention cue: a source of its own, so a cue never cuts a
+/// pending click and a click never cuts the cue.
+pub const CUE_KEY: &str = "__cue__";
+
 /// A short "radio click" played LOCALLY through the subraum output device at the
 /// start of an incoming transmission, so the listener can tell subraum voice
 /// apart from game/other audio. Toggleable; off = `click()` is a no-op.
@@ -122,6 +126,104 @@ impl Earcon {
             b.extend(src.iter().map(|&s| (s as f32 * vol).clamp(-32768.0, 32767.0) as i16));
         }
     }
+
+    /// The mention cue, mixed into the running session's output like any
+    /// other source: nothing is opened, closed or interrupted. `volume` is
+    /// the caller's (0.0 mute … 2.0); the click's own volume and its on/off
+    /// toggle do not apply, the cue has its own switch in the UI.
+    pub fn mention_cue(&self, volume: f32) {
+        let samples = mention_cue_samples(volume);
+        if samples.is_empty() {
+            return;
+        }
+        let mut m = self.mix.lock().unwrap();
+        let b = m.entry(CUE_KEY.to_string()).or_default();
+        b.clear(); // a second mention replaces an unplayed cue, it does not queue
+        b.extend(samples);
+    }
+}
+
+/// Render the mention cue: two soft bell notes (a fifth apart, the second
+/// ringing out), about 0.3 s at 48 kHz mono i16. Unlike the click and the
+/// latch tones, so it is not taken for someone keying up.
+fn render_mention() -> Vec<i16> {
+    let sr = OPUS_SR as f32;
+    let mut out: Vec<i16> = Vec::new();
+    for (start_s, freq, len_s, tau_s) in [(0.0f32, 880.0f32, 0.11f32, 0.035f32), (0.10, 1318.5, 0.20, 0.060)] {
+        let start = (start_s * sr) as usize;
+        let n = (len_s * sr) as usize;
+        if out.len() < start + n {
+            out.resize(start + n, 0);
+        }
+        for k in 0..n {
+            let t = k as f32 / sr;
+            // 5 ms attack, exponential decay, and a fade over the last 10 ms so
+            // the note ends at zero.
+            let tail = ((len_s - t) / 0.010).clamp(0.0, 1.0);
+            let env = (1.0 - (-t / 0.005).exp()) * (-t / tau_s).exp() * tail;
+            let v = (2.0 * std::f32::consts::PI * freq * t).sin() * env * 0.25;
+            let mixed = out[start + k] as f32 + v * 32767.0;
+            out[start + k] = mixed.clamp(-32768.0, 32767.0) as i16;
+        }
+    }
+    out
+}
+
+/// The mention cue at `volume` (0.0 … 2.0, anything else is unity), 48 kHz
+/// mono. Empty when muted.
+pub fn mention_cue_samples(volume: f32) -> Vec<i16> {
+    let vol = if volume.is_finite() { volume.clamp(0.0, 2.0) } else { 1.0 };
+    if vol <= 0.0 {
+        return Vec::new();
+    }
+    render_mention().into_iter().map(|s| (s as f32 * vol).clamp(-32768.0, 32767.0) as i16).collect()
+}
+
+/// 48 kHz mono samples as the playback ring of a device running at `rate`.
+fn at_device_rate(samples: &[i16], rate: u32) -> VecDeque<i16> {
+    if rate == OPUS_SR {
+        return samples.iter().copied().collect();
+    }
+    let f: Vec<f32> = samples.iter().map(|&s| s as f32 / 32768.0).collect();
+    let mut o: Vec<f32> = Vec::new();
+    Resampler::new(OPUS_SR, rate).process(&f, &mut o);
+    o.into_iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16).collect()
+}
+
+/// Longest time `play_cue` keeps the output device open.
+const CUE_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Plays the mention cue when NO session runs: opens the output device only
+/// (never the microphone), plays the samples, and closes it again. Blocks for
+/// the length of the cue (about 0.4 s, at most `CUE_MAX`): call it from a
+/// blocking thread. `output` is the user's chosen device (`None` = the
+/// system default), found the way a session finds it.
+///
+/// With a session running do NOT call this: use `Earcon::mention_cue`, which
+/// mixes the cue into the stream that is already open.
+pub fn play_cue(output: Option<&str>, volume: f32) -> Result<()> {
+    let samples = mention_cue_samples(volume);
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let host = cpal::default_host();
+    let want = output.map(str::to_string).or_else(|| std::env::var("OUT_DEVICE").ok());
+    let picked = choose(&host, false, want.as_deref())?;
+    let ring = at_device_rate(&samples, picked.rate);
+    let length = std::time::Duration::from_millis(ring.len() as u64 * 1000 / picked.rate.max(1) as u64);
+    let play: Buf = Arc::new(Mutex::new(ring));
+    let stream = build_output(&picked, play.clone())?;
+    stream.play().map_err(|e| anyhow!("Output-Stream startet nicht: {e}"))?;
+    // Wait until the ring is drained (plus what the device still holds), but
+    // never longer than CUE_MAX: a device that takes nothing must not keep
+    // this thread and the device.
+    let deadline = std::time::Instant::now() + (length + std::time::Duration::from_millis(300)).min(CUE_MAX);
+    while std::time::Instant::now() < deadline && !play.lock().unwrap().is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    drop(stream);
+    Ok(())
 }
 
 /// Render the click once: two short decaying ticks ("k-chk", ~28 ms total) at
@@ -1210,6 +1312,56 @@ mod gains_and_earcon_tests {
         e.set_volume(f32::NAN);
         e.click();
         assert_eq!(queued(&m), render_click());
+    }
+
+    #[test]
+    fn the_mention_cue_is_a_source_of_its_own() {
+        let m = mix();
+        let e = Earcon::new(m.clone(), Arc::new(AtomicBool::new(false))); // click OFF: the cue has its own switch
+        e.set_volume(0.0); // and its own volume
+        e.click();
+        e.mention_cue(1.0);
+        let cue: Vec<i16> = m.lock().unwrap().get(CUE_KEY).map(|b| b.iter().copied().collect()).unwrap_or_default();
+        assert_eq!(cue, render_mention());
+        assert!(queued(&m).is_empty(), "the click's buffer is not touched");
+        // A pending click survives a cue, and a second cue replaces the first.
+        e.set_enabled(true);
+        e.set_volume(1.0);
+        e.click();
+        e.mention_cue(0.5);
+        assert_eq!(queued(&m), render_click());
+        assert_eq!(m.lock().unwrap().get(CUE_KEY).map(|b| b.len()), Some(render_mention().len()));
+        // Muted: nothing is queued and nothing is replaced.
+        e.mention_cue(0.0);
+        assert_eq!(m.lock().unwrap().get(CUE_KEY).map(|b| b.len()), Some(render_mention().len()));
+    }
+
+    #[test]
+    fn the_mention_cue_is_short_audible_and_ends_at_zero() {
+        let cue = render_mention();
+        assert!(cue.len() > 48000 * 250 / 1000 && cue.len() < 48000 * 400 / 1000, "len {}", cue.len());
+        assert!(cue.iter().any(|&s| s.abs() > 1000));
+        assert!(cue.iter().all(|&s| s.abs() < 12000), "well below full scale");
+        assert!(cue.last().unwrap().abs() < 50 && cue[0].abs() < 50, "no click at either end");
+        assert_ne!(cue, render_latch(true));
+        // Volume: scaled, clamped, muted, and NaN is unity.
+        let peak = |v: &[i16]| v.iter().map(|s| s.abs() as i32).max().unwrap_or(0);
+        assert!((peak(&mention_cue_samples(0.5)) - peak(&cue) / 2).abs() <= 1);
+        assert!(peak(&mention_cue_samples(9.0)) <= 32767 && peak(&mention_cue_samples(9.0)) > peak(&cue));
+        assert!(mention_cue_samples(0.0).is_empty() && mention_cue_samples(-1.0).is_empty());
+        assert_eq!(mention_cue_samples(f32::NAN), cue);
+    }
+
+    #[test]
+    fn a_cue_is_resampled_to_the_device_rate() {
+        let cue = render_mention();
+        assert_eq!(at_device_rate(&cue, OPUS_SR), cue.iter().copied().collect::<VecDeque<i16>>());
+        for rate in [44_100u32, 96_000, 16_000] {
+            let ring = at_device_rate(&cue, rate);
+            let want = cue.len() as f64 * rate as f64 / OPUS_SR as f64;
+            assert!((ring.len() as f64 - want).abs() <= 2.0, "rate {rate}: {} vs {want}", ring.len());
+            assert!(ring.iter().any(|&s| s.abs() > 1000));
+        }
     }
 
     #[test]

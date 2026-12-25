@@ -6,7 +6,9 @@
 // Snapshot::apply, clean_name, member_fingerprint) and
 // apps/singularity-client/src/manager.rs (ServerView, ConnState, ClientEvent).
 
-import type { TextHead, TextMessage } from "./sgtext";
+import type { BroadMentions, Reaction, TextHead, TextMessage } from "./sgtext";
+
+export type { BroadMentions, Reaction };
 
 // ---------------------------------------------------------------- wire types
 
@@ -177,6 +179,16 @@ export interface Snapshot {
   gif_key: string | null;
   /** Joining needs the server password beside an invite. */
   password_set: boolean;
+  /** My unread mentions, only for channels that have any. */
+  mentions: MentionHead[];
+}
+
+/** My unread mentions in one channel: by name (`direct`), and through a
+ *  role or everyone (`broad`). A message that does both counts as direct. */
+export interface MentionHead {
+  channel_id: string;
+  direct: number;
+  broad: number;
 }
 
 /** Server -> client, tagged by "t". */
@@ -227,6 +239,17 @@ export type ServerMsg =
   | { t: "msg_changed"; message: TextMessage }
   | { t: "msg_page"; req: number; channel_id: string; messages: TextMessage[]; more: boolean }
   | { t: "msg_found"; req: number; messages: TextMessage[]; more: boolean }
+  /** Somebody reacted to a message or took a reaction back; to everyone
+   *  that may read the channel, the actor included. */
+  | { t: "msg_reaction"; channel_id: string; id: string; emoji: string; user_id: string; on: boolean }
+  /** I was mentioned (only to me); `head` is my new count for the channel. */
+  | { t: "mentioned"; channel_id: string; id: string; seq: number; author: string; broad: boolean; head: MentionHead }
+  /** My count changed without a new mention: read, edited, deleted. */
+  | { t: "mentions_changed"; head: MentionHead }
+  /** Answer to `get_viewers`: everyone that sees the channel, sorted. */
+  | { t: "viewers"; req: number; channel_id: string; users: string[] }
+  /** Who sees a restricted channel changed; ask again if the list is shown. */
+  | { t: "viewers_changed"; channel_id: string }
   | { t: "file_ticket"; req: number; file_id: string; token: string };
 
 /** Client -> server, tagged by "t" (the shell adds `req`). */
@@ -273,7 +296,13 @@ export type ClientMsg =
   | { t: "voice_key_request"; from: string; slot: number }
   | { t: "voice_target_set"; slot: number; channels: string[]; users: string[] }
   | { t: "voice_commander"; user_id: string; on: boolean }
-  | { t: "set_whisper_block"; user_id: string; on: boolean };
+  | { t: "set_whisper_block"; user_id: string; on: boolean }
+  /** Reactions go through `sg_text_react` / `sg_text_reaction_remove`,
+   *  never through `sg_request`. */
+  | { t: "msg_react"; channel_id: string; id: string; emoji: string; on: boolean }
+  | { t: "msg_reaction_remove"; channel_id: string; id: string; emoji: string }
+  | { t: "mentions_read"; channel_id: string; upto: number }
+  | { t: "get_viewers"; channel_id: string };
 
 // --------------------------------------------------------------- client types
 
@@ -404,13 +433,7 @@ function upsert<T>(list: readonly T[], item: T, id: (x: T) => string): T[] {
 
 /** Same rules as Snapshot::apply in Rust, but pure. Non-event messages return
  *  the very same snapshot object. */
-/** Events of protocol 13 the view does not draw yet (plan
- *  `2026-12-26-singularity-protokoll-13.md`, Task 7 gives them types and
- *  state). Until then they must leave the snapshot as it is. */
-export const NOT_DRAWN_YET: readonly string[] = ["msg_reaction", "mentioned", "mentions_changed", "viewers_changed"];
-
 export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
-  if (NOT_DRAWN_YET.includes((msg as { t: string }).t)) return s;
   switch (msg.t) {
     case "server_renamed":
       return { ...s, server_name: msg.name };
@@ -428,7 +451,16 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
         channels: s.channels.filter((c) => c.id !== msg.id),
         voice: s.voice.filter((v) => v.channel_id !== msg.id),
         text_heads: s.text_heads.filter((h) => h.channel_id !== msg.id),
+        mentions: s.mentions.filter((h) => h.channel_id !== msg.id),
       };
+    case "mentioned":
+    case "mentions_changed": {
+      // The head replaces what was known; one without a count is removed.
+      const rest = s.mentions.filter((h) => h.channel_id !== msg.head.channel_id);
+      const empty = msg.head.direct === 0 && msg.head.broad === 0;
+      if (empty && rest.length === s.mentions.length) return s;
+      return { ...s, mentions: empty ? rest : [...rest, msg.head] };
+    }
     case "msg_posted":
     case "msg_sent": {
       // The head only ever moves forward.
@@ -495,6 +527,11 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "msg_page":
     case "msg_found":
     case "file_ticket":
+    // A reaction changes a loaded message (`textReducer`), not the snapshot;
+    // the viewers of a channel are asked for by the member column.
+    case "msg_reaction":
+    case "viewers":
+    case "viewers_changed":
       return s;
     default: {
       const _never: never = msg;

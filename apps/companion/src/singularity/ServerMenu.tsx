@@ -5,6 +5,8 @@
 // Passphrases and the owner code live only in the dialog's state and go with
 // it when it closes.
 
+import { broadMuteKey, muteKey } from "../lib/notify";
+import { readMentionPrefs, setMentionSwitch, useMentionSwitches } from "./mentionPrefs";
 import { useRef, useState, type FormEvent } from "react";
 import { PERM, type ClientMsg, type ServerMsg, type ServerView, type VaultStatus } from "../lib/singularity";
 import { ErrorLine, LOCAL_REMOVE_TEXT, Menu, Modal, NameDialog, asCode, isBusy, useAlive, type Call, type MenuItem } from "./common";
@@ -59,6 +61,21 @@ export function ServerMenu(props: {
   if (perms & PERM.MANAGE_ROLES) items.push({ label: "Rollen", onSelect: () => setDialog("roles") });
   if (perms & PERM.BAN_MEMBERS) items.push({ label: "Bannliste", onSelect: () => setDialog("bans") });
   if (perms & PERM.VIEW_AUDIT) items.push({ label: "Moderationsprotokoll", onSelect: () => setDialog("audit") });
+  // Mentions, on this device and for this server only (decisions D3, D4):
+  // "stumm" turns off the notification, the sound, the "@ n" mark and the
+  // highlight of the message.
+  useMentionSwitches();
+  const mp = readMentionPrefs(view.server_id);
+  items.push({
+    label: "Erwähnungen dieses Servers stumm",
+    checked: mp.muted,
+    onSelect: () => setMentionSwitch(muteKey(view.server_id), mp.muted ? null : "1"),
+  });
+  items.push({
+    label: "Erwähnungen von Rollen und allen stumm",
+    checked: mp.broadMuted,
+    onSelect: () => setMentionSwitch(broadMuteKey(view.server_id), mp.broadMuted ? null : "1"),
+  });
   items.push({ label: "Besitzer-Code eingeben", onSelect: () => setDialog("owner") });
   items.push({ label: "Identität exportieren", onSelect: () => setDialog("export") });
   if (vault?.unlocked) items.push({ label: "Passphrase ändern", onSelect: () => setDialog("passphrase") });
