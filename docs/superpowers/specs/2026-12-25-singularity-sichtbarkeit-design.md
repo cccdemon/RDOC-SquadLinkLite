@@ -47,6 +47,16 @@ Entscheidung 3 oben.
    Mitglieder und ihre Rollen. Wer „Citizen“ ist, ist also sichtbar, auch
    wenn der Betrachter die Star-Citizen-Kanäle nicht sieht.
 
+## Nachtrag 2026-12-25: wer Zugang hat, ist für die Sehenden sichtbar
+
+Torsten, 2026-12-25: Wer einen eingeschränkten Kanal sieht, darf auch sehen,
+wer sonst Zugang dazu hat („ja selbstverständlich“). Anlass ist die
+Mitgliederspalte je Kanal (B11 der Anforderungsliste). Diese Lieferung (B1)
+gibt die Freigabelisten nur den Verwaltern; die Liste der Mitglieder mit
+Zugang für alle Sehenden kommt als eigener Protokollschritt mit B11. Wer
+einen Kanal nicht sieht, erfährt weiterhin nichts darüber, auch nicht, wer
+ihn sieht.
+
 ## Was der Nutzer sieht
 
 - **Kanalbaum:** Versteckte Kategorien und Kanäle fehlen. Ein
