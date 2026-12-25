@@ -55,7 +55,7 @@ commands:
                   print {messages,more}: the messages I may read that contain
                   the text, newest first
                   For say, fetch, search, history, edit, unsay, react,
-                  unreact, mentions-read and viewers a channel may be given
+                  unreact, react-remove, mentions-read and viewers a channel may be given
                   as id:<channel id> instead of its name: that asks the
                   server about a channel my snapshot does not show
   history         --channel <name> [--limit <n>]
@@ -69,6 +69,15 @@ commands:
   unreact         --channel <name> --id <message id> --emoji <emoji>
                   add my reaction to a message or take it back; both print
                   {\"ok\":true} (also when nothing changed)
+  react-remove    --channel <name> --id <message id> --emoji <emoji>
+                  as a moderator: remove that reaction of the members below
+                  me from a message; prints {\"ok\":true}
+  set-roles       --member <member> --roles <role>[,<role>…]
+                  give the member exactly these roles (a role by name or
+                  id, an empty value: none but \"member\"); prints {\"ok\":true}
+  watch           --secs <S>
+                  stay connected for S seconds and print {events:[…]}: every
+                  message the server sent me in that time, as it came
   mentions        print {mentions:[{channel,channel_id,direct,broad}]}: my
                   unread mentions per channel as the snapshot has them
                   (direct: by name; broad: through a role or everyone)
@@ -168,7 +177,9 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "history" => &["channel", "limit"],
         "edit" => &["channel", "id", "text"],
         "unsay" => &["channel", "id"],
-        "react" | "unreact" => &["channel", "id", "emoji"],
+        "react" | "unreact" | "react-remove" => &["channel", "id", "emoji"],
+        "set-roles" => &["member", "roles"],
+        "watch" => &["secs"],
         "mentions" => &[],
         "mentions-read" => &["channel", "upto"],
         "viewers" => &["channel"],
@@ -608,10 +619,10 @@ async fn voice(m: &Manager, events: &mut tokio::sync::mpsc::UnboundedReceiver<Cl
 
 async fn run(args: Args) -> Result<(), Failure> {
     std::fs::create_dir_all(&args.dir)?;
-    // Only `voice` and `mentions-read` look at the events; the other
-    // commands poll the view.
+    // Only `voice`, `mentions-read` and `watch` look at the events; the
+    // other commands poll the view.
     let (ev_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let sink: singularity_client::manager::Sink = if args.cmd == "voice" || args.cmd == "mentions-read" {
+    let sink: singularity_client::manager::Sink = if matches!(args.cmd.as_str(), "voice" | "mentions-read" | "watch") {
         Arc::new(move |e| {
             let _ = ev_tx.send(e);
         })
@@ -769,6 +780,37 @@ async fn run(args: Args) -> Result<(), Failure> {
             let ch = text_channel_id(&v, args.need("channel")?)?;
             m.text_react(&sid, &ch, args.need("id")?, args.need("emoji")?, args.cmd == "react").await.map_err(server_err)?;
             return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "react-remove" => {
+            let ch = text_channel_id(&v, args.need("channel")?)?;
+            m.text_reaction_remove(&sid, &ch, args.need("id")?, args.need("emoji")?).await.map_err(server_err)?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "set-roles" => {
+            let user_id = member_id(&m, args.need("member")?).await?;
+            let mut roles = Vec::new();
+            for name in args.need("roles")?.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                let found: Vec<&singularity_protocol::Role> = snap(&v).roles.iter().filter(|r| r.name == name || r.id == name).collect();
+                match found.as_slice() {
+                    [one] => roles.push(one.id.clone()),
+                    [] => return run_err(format!("no role named {name:?}")),
+                    _ => return run_err(format!("{name:?} matches {} roles; name one by its id", found.len())),
+                }
+            }
+            send(&m, &sid, ClientMsg::SetMemberRoles { user_id, roles }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "watch" => {
+            let secs = args.need("secs")?;
+            let secs: u64 = secs.parse().ok().filter(|s| (1..=600).contains(s)).ok_or_else(|| Failure::Usage(format!("--secs must be 1..=600, not {secs:?}")))?;
+            let end = tokio::time::Instant::now() + Duration::from_secs(secs);
+            let mut seen: Vec<ServerMsg> = Vec::new();
+            while let Ok(Some(e)) = tokio::time::timeout_at(end, events.recv()).await {
+                if let ClientEvent::Delta { msg, .. } = e {
+                    seen.push(msg);
+                }
+            }
+            return print_json(&serde_json::json!({ "events": seen }));
         }
         "say" | "history" | "edit" | "unsay" | "fetch" => {
             let ch = text_channel_id(&v, args.need("channel")?)?;

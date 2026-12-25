@@ -126,6 +126,14 @@ bash e2e/text.sh          # text channels and the chat of a voice channel:
                           # say/history/edit/unsay`), with a server restart;
                           # and a private channel that one of them does
                           # not see (snapshot, history, search, file).
+                          # Protocol 13 too: reactions and their removal
+                          # by a moderator (`react`, `react-remove`,
+                          # `set-roles`), the counters of unread mentions
+                          # and the limit of three role or everyone
+                          # mentions in ten seconds, who sees a
+                          # restricted channel (`viewers`), and that the
+                          # member without access hears nothing of these
+                          # while connected (`sg-smoke watch`).
                           # Not part of test-all.sh.
                           # IMG=subraum-rust-local bash e2e/text.sh
 bash e2e/whisper.sh       # whisper lists, blocks and the command circle: a

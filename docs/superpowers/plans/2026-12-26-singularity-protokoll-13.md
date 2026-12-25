@@ -8,7 +8,7 @@ Specs (German; read them first, they hold the decisions):
 
 Register entries B3, B11, B13, B15 in `2026-12-25-anforderungen.md`. The three items are bundled so that the protocol is bumped once.
 
-**State of this plan:** written 2026-12-25. The eight questions are decided (next section). **Tasks 1 to 5 are built** (2026-12-25: protocol, schema, server, client core, `sg-smoke`; each task has a "Deviation" note where the code differs from what is written here). Tasks 6 to 13 are open.
+**State of this plan:** written 2026-12-25. The eight questions are decided (next section). **Tasks 1 to 5 and 11 are built** (2026-12-25: protocol, schema, server, client core, `sg-smoke`, the end-to-end script; each task has a "Deviation" note where the code differs from what is written here). Tasks 6 to 10, 12 and 13 are open.
 
 **Before any app is built from this state (hand-over to Tasks 6 and 7):** the webview does not know the new events yet. `applyDelta` in `apps/companion/src/lib/singularity.ts` ends in a `default` branch that returns the message in place of the snapshot, so a `msg_reaction`, `mentioned`, `mentions_changed` or `viewers_changed` from a protocol-13 server would break the view of that server. Task 7 adds them to the `ServerMsg` union; until then this branch is for the headless tools and the tests only. Of Task 6 only the arms of `valid_request` exist (the match is exhaustive): `MsgReact` and `MsgReactionRemove` are refused, `MentionsRead` and `GetViewers` pass with a valid id; no `sg_text_react` command yet.
 
@@ -304,11 +304,20 @@ Files: new `apps/companion/src/singularity/MemberColumn.tsx`, `MemberList.tsx`, 
 
 File: `e2e/text.sh` (and its header comment).
 
-- [ ] Reactions: A reacts to B's message, B's `history` shows it; the same after the server restart; A's `unreact` removes it; a reaction by the member that does not see the private channel is refused, and that member's history of its own channels shows nothing of it.
-- [ ] Mentions: B mentions A by token, A's `mentions` shows 1 direct; after the restart still 1; `mentions-read` clears it; `<@everyone>` by the owner in the private channel raises the head of the member that sees it and **not** of the one that does not; `<@everyone>` by a plain member raises nobody's.
-- [ ] Viewers: `viewers` on the private channel lists the admitted member and the owner for both of them; the third member gets "not-found".
-- [ ] `IMG=subraum-rust-local bash e2e/text.sh` passes; note the number of checks (24 before this plan).
-- [ ] Commit: `test(e2e): reactions, mention counters and viewers in text.sh`
+- [x] Reactions: A reacts to B's message, B's `history` shows it; the same after the server restart; A's `unreact` removes it; a reaction by the member that does not see the private channel is refused, and that member's history of its own channels shows nothing of it.
+- [x] Mentions: B mentions A by token, A's `mentions` shows 1 direct; after the restart still 1; `mentions-read` clears it; `<@everyone>` by the owner in the private channel raises the head of the member that sees it and **not** of the one that does not; `<@everyone>` by a plain member raises nobody's.
+- [x] Viewers: `viewers` on the private channel lists the admitted member and the owner for both of them; the third member gets "not-found".
+- [x] `IMG=subraum-rust-local bash e2e/text.sh` passes; note the number of checks (24 before this plan).
+- [x] Commit: `test(e2e): reactions, mention counters and viewers in text.sh`
+
+Deviations (Task 11, built 2026-12-25; `e2e/text.sh` passes with 47 checks, 24 before):
+- **"`<@everyone>` by a plain member raises nobody's" is not what the server does and not what D5 decided:** every member holds `MENTION_ROLES`, so a plain member's `<@everyone>` is honoured (`perm::MEMBER_DEFAULT`, `store::honoured_mentions`). The script asserts that instead, and the guard D5 names: of four `<@everyone>` by one plain member within ten seconds the first three are honoured and the fourth is stored but not honoured (`BROAD_BURST`, `broad_fits` in `ws.rs`), and the counters of the others rise by three. The limit of six a minute is not run here (it needs a minute; the unit tests have it). If the four runs take longer than nine seconds on a slow machine, the script waits a minute and sends them once more.
+- The `<@everyone>` in the private channel is sent by the admitted member, not by the owner: the head of the owner (who sees the channel) rises, the third member's does not; a mention of the third member by name in the same message counts nothing either, also not after it is given access later.
+- `sg-smoke` got three small subcommands the checks need: `react-remove` (D7, `Manager::text_reaction_remove`), `set-roles --member --roles` (`SetMemberRoles`; the removal by a moderator and the role mention need a moderator) and `watch --secs` (stays connected and prints every message the server sent). With `watch` the script shows that the member without access gets **no event** while reactions and mentions happen in the private channel, and exactly the one reaction it may see.
+- `sg-smoke` prints objects it builds itself with their keys in alphabetical order (`serde_json::json!`): `mentions` prints `{broad,channel,channel_id,direct}` and the events of `watch` likewise; the script's patterns follow that.
+- The order of emoji after a take-back is asserted as Task 2's deviation describes it (the emoji whose first member left moves behind the other).
+- Not run end to end: the line a removed reaction writes to the moderation log (`sg-smoke` has no command for the log), `ViewersChanged` (only that the member without access never gets one), the 20 emoji and 500 reactions limits, the cap of 100 unread mentions.
+
 
 ## Task 12: docs and checks
 
