@@ -30,13 +30,15 @@ Source: `docs/superpowers/specs/2026-12-25-bedienbarkeit-review.md` (German; the
 
 ## Task 4: whispering explained (J3-1, J3-2, J3-3, J3-9)
 
-- [ ] One sentence in the whisper editor: the own channel does not hear a whisper.
-- [ ] One vocabulary (decide it from Q2 of the review and write it at the top of `src/lib/singularity.ts` as a comment table: "Flüsterliste", "Gruppenliste", "Raumliste", "Commander", "Führungskreis") and use it everywhere.
-- [ ] The hold buttons name who will hear ("Flüstert an: Kira, Mo, +3"); pure helper with tests, names only for display, targets stay ids and pinned fingerprints.
+- [x] One sentence in the whisper editor: the own channel does not hear a whisper.
+- [x] One vocabulary (decide it from Q2 of the review and write it at the top of `src/lib/singularity.ts` as a comment table: "Flüsterliste", "Gruppenliste", "Raumliste", "Commander", "Führungskreis") and use it everywhere.
+- [x] The hold buttons name who will hear ("Flüstert an: Kira, Mo, +3"); pure helper with tests, names only for display, targets stay ids and pinned fingerprints.
 
 ## Task 5: stale and uneven texts (J4-1, Q2 and the list in `docs/projekt/Stand.md` section 8)
 
-- [ ] Remove or correct every UI sentence that describes a past state ("Text gibt es noch nicht", "bis die Rollen kommen", the owner-code hint). A grep list of the sentences goes into this task's note.
+- [x] Remove or correct every UI sentence that describes a past state ("Text gibt es noch nicht", "bis die Rollen kommen", the owner-code hint). A grep list of the sentences goes into this task's note.
+
+**Done (tasks 4 and 5).** Words chosen by the user by dialog on 2026-12-25: "An Personen" / "Durchsage (in Kanäle)" and "Commander"; the table stands as a comment above `WHISPER_MODE_LABEL` in `src/lib/singularity.ts`. In the code the list modes are still `group` and `room`. The names on the hold buttons are a tooltip (`holdTip`), not text on the button. Stale sentences found by grep in the UI: only the owner-code hint (two places), corrected; "Text gibt es noch nicht" and "bis die Rollen kommen" stand in documents, not in the UI, and belong to B10. The fingerprint hint in the join dialog ("aus dem Server-Log") is still true.
 
 ## Task 6: small corrections (J4-7, J4-4, J3-11, J3-7, Q1)
 
@@ -56,4 +58,6 @@ Source: `docs/superpowers/specs/2026-12-25-bedienbarkeit-review.md` (German; the
 
 ## Task 8: docs, checks, build
 
-- [ ] `CHANGELOG.md`, register, `docs/projekt/Stand.md`; `pnpm build`, `pnpm test`; src-tauri tests if a command changed; app build in `test-build/`.
+- [x] `CHANGELOG.md`, register, `docs/projekt/Stand.md`; `pnpm build`, `pnpm test`; src-tauri tests if a command changed; app build in `test-build/`.
+
+**Done.** vitest 392, `pnpm build`; no command of the shell changed. App: `test-build/0.5.0-ux1` (see the register for the commit). Seen once in a browser harness with canned data: the restored draft with its reply target, attached file and failed message while offline, the divider "Neu seit deinem letzten Besuch", the new-channel dialog with Forum greyed. Not seen: the Funk bar (STANDARD mark, locked talk button, tooltips), the tab dot, the join dialog, anything in the real app.

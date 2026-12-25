@@ -24,8 +24,10 @@ import {
   peerVolKey,
   E2E_MARK_TIP,
   STANDARD_MARK_TIP,
+  holdTip,
   sendingLabel,
   talkLabel,
+  targetUsers,
   targetCount,
   unlistedNotice,
   whisperLine,
@@ -59,6 +61,8 @@ function HoldButton(props: {
   label: string;
   slot: number;
   count: number;
+  /** The names of who hears this target right now, for the tooltip. */
+  heard: string[];
   sending: string | null;
   disabled: boolean;
   audio: FunkAudio;
@@ -71,7 +75,7 @@ function HoldButton(props: {
       type="button"
       className={`btn sm sg-talk sg-hold${props.sending ? " live" : ""}`}
       aria-pressed={props.sending !== null}
-      title={empty ? NOBODY_REACHABLE : "Halten zum Flüstern"}
+      title={empty ? NOBODY_REACHABLE : holdTip(props.heard)}
       disabled={props.disabled || empty}
       onPointerDown={() => audio.whisperDown(slot)}
       onPointerUp={up}
@@ -140,6 +144,7 @@ export function FunkBar(props: {
   // Muted by a moderator: the server drops channel talk and every whisper,
   // so no control here pretends to send.
   const holdOff = audio.micMuted || funk.state !== "in" || props.whisperOff || props.serverMuted;
+  const heard = (slot: number) => targetUsers(funk, slot).map(props.nameOf);
   const sendingTo = (slot: number) => (audio.target === slot && !props.serverMuted ? sendingLabel(slot, props.lists) : null);
 
   return (
@@ -220,6 +225,7 @@ export function FunkBar(props: {
                 label={`◆ ${COMMAND_CIRCLE}`}
                 slot={COMMAND_SLOT}
                 count={targetCount(funk, COMMAND_SLOT)}
+                heard={heard(COMMAND_SLOT)}
                 sending={sendingTo(COMMAND_SLOT)}
                 disabled={holdOff}
                 audio={audio}
@@ -231,7 +237,7 @@ export function FunkBar(props: {
           )}
           {props.lists.map((l) => (
             <span key={l.slot} className="sg-holdgroup">
-              <HoldButton label={l.name} slot={l.slot} count={targetCount(funk, l.slot)} sending={sendingTo(l.slot)} disabled={holdOff} audio={audio} />
+              <HoldButton label={l.name} slot={l.slot} count={targetCount(funk, l.slot)} heard={heard(l.slot)} sending={sendingTo(l.slot)} disabled={holdOff} audio={audio} />
               <button type="button" className="sg-link" aria-label={`Liste ${l.name} bearbeiten`} title="Liste bearbeiten oder löschen" onClick={() => props.onEditList(l.slot)}>
                 Bearbeiten
               </button>

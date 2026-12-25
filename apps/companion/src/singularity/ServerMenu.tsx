@@ -229,7 +229,7 @@ function OwnerDialog(props: { request: Request; onClose(): void }) {
     <Modal label="Besitzer-Code eingeben" onClose={props.onClose}>
       <form onSubmit={submit}>
         <h4>Besitzer-Code eingeben</h4>
-        <div className="sg-s sg-s0">Wenn du diesen Server hostest: Code aus dem Server-Log eingeben.</div>
+        <div className="sg-s sg-s0">Wenn du diesen Server betreibst: Hol dir den Code auf dem Host mit „subraum-singularity owner-code“.</div>
         <label htmlFor="sg-owner-code">Besitzer-Code</label>
         <input
           id="sg-owner-code"

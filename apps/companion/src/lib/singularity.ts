@@ -1362,8 +1362,31 @@ export const NOBODY_REACHABLE = "niemand erreichbar";
 
 export const COMMAND_CIRCLE = "Führungskreis";
 
+/** How a whisper reaches me, in the line about who whispers to me. */
 function kindWord(kind: WhisperKind): string {
-  return kind === "direct" ? "direkt" : kind === "announce" ? "Durchsage" : COMMAND_CIRCLE;
+  return kind === "direct" ? "an dich" : kind === "announce" ? "Durchsage" : COMMAND_CIRCLE;
+}
+
+/** How one of my own targets reaches a recipient, in the editor's list. */
+export function recipientKindWord(kind: WhisperKind): string {
+  return kind === "direct" ? "als Person" : kind === "announce" ? "Durchsage" : COMMAND_CIRCLE;
+}
+
+export const HOLD_TIP = "Halten zum Flüstern. Dein eigener Kanal hört dich dabei nicht.";
+
+/** The tooltip of a whisper button: who hears it right now, by name, the
+ *  first few and how many more. Names are for reading only: who gets a key
+ *  is decided by id and pinned fingerprint in the voice core. */
+export function holdTip(names: string[], max = 6): string {
+  if (names.length === 0) return HOLD_TIP;
+  const shown = names.slice(0, max).join(", ");
+  const more = names.length > max ? ` und ${names.length - max} weitere` : "";
+  return `${HOLD_TIP} Es hört dich: ${shown}${more}.`;
+}
+
+/** The members a target reaches right now (held-back ones do not count). */
+export function targetUsers(f: Funk | null, slot: number): string[] {
+  return f?.targets[slot]?.recipients.filter((r) => r.held === null).map((r) => r.userId) ?? [];
 }
 
 /** One line per person whispering to me: `◂ Anna · direkt`. */
@@ -1745,11 +1768,19 @@ export function parsePeerVol(raw: string | null): number | null {
  *  channels ("room"). */
 export type WhisperMode = "group" | "room";
 
-export const WHISPER_MODE_LABEL: Record<WhisperMode, string> = { group: "Gruppe", room: "Raum" };
+// The words for whispering, the same everywhere (user decision 2026-12-25):
+//   a list of persons  -> "An Personen"; who is whispered to reads "an dich"
+//   a list of channels -> "Durchsage (in Kanäle)"; the listener reads
+//                         "Durchsage"; the right is "Durchsagen in Kanäle machen"
+//   the commanders' round -> "Führungskreis"; the role is "Commander"
+// In the code the two list modes are still `group` and `room`.
+export const WHISPER_MODE_LABEL: Record<WhisperMode, string> = { group: "An Personen", room: "Durchsage (in Kanäle)" };
 export const WHISPER_MODE_HINT: Record<WhisperMode, string> = {
   group: "Von dir an einzelne Personen, egal in welchem Kanal sie sind.",
   room: "Von dir in einen oder mehrere Kanäle: Alle dort hören dich.",
 };
+/** True for every whisper, whatever its target. */
+export const WHISPER_OWN_CHANNEL_NOTE = "Solange du flüsterst, hört dich dein eigener Kanal nicht. Hältst du mehrere Flüstertasten, gilt die zuletzt gedrückte.";
 
 /** The mode a stored list is in. A list from before the modes may hold
  *  both; it counts as "room" only when it names no person. */

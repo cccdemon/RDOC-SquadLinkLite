@@ -309,6 +309,30 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 - **Server-Verbindung trotz totem IPv6-Eintrag.** Hat ein Server eine IPv6-Adresse im DNS, die nicht erreichbar ist, probiert die App nach 2 Sekunden die nächste Adresse, statt nach 10 Sekunden mit „no answer“ aufzugeben.
 
 ### Geändert
+- **Server-Modus: Bedienbarkeit, die erste Runde.**
+  - Angefangener Text, Anhänge, das Antwortziel und fehlgeschlagene
+    Nachrichten bleiben je Kanal erhalten, wenn du den Kanal wechselst oder
+    die Verbindung abreißt. Ohne Verbindung bleibt der Kanal stehen, die
+    Meldung dazu steht darüber, und du kannst weiterschreiben.
+  - Das Serverpasswort wird beim Beitritt nur noch abgefragt, wenn der
+    Server eines verlangt, und zwar im zweiten Schritt beim Namen.
+  - Ein Punkt am Reiter zeigt Server mit ungelesenen Nachrichten; im
+    Verlauf steht „Neu seit deinem letzten Besuch“ über der ersten neuen
+    Nachricht.
+  - Flüstern heißt überall gleich: Listen „An Personen“ und „Durchsage (in
+    Kanäle)“, beim Empfänger „an dich“ und „Durchsage“, das Recht
+    „Durchsagen in Kanäle machen“. Die Rechte der Führungsrolle heißen
+    „Commander sein“ und „Commander ernennen“. Der Editor sagt jetzt, dass
+    der eigene Kanal beim Flüstern nicht mithört, und der Tooltip einer
+    Flüstertaste nennt, wer gerade zuhört.
+  - Wer von einem Moderator stummgeschaltet ist, sieht einen gesperrten
+    Sprechknopf „Stumm (Moderation)“ statt „SENDET“.
+  - Kleinigkeiten: Die Statuszeile zeigt die höchste eigene Rolle statt
+    immer „Mitglied“; „Forum“ ist beim Anlegen eines Kanals ausgegraut, bis
+    es das Forum gibt; die Funkleiste markiert einen Kanal im Standard-Modus
+    mit STANDARD, beide Marken erklären sich per Tooltip; „Liste löschen“
+    fragt nach; der Hinweis zum Besitzer-Code nennt den richtigen Weg
+    (`subraum-singularity owner-code`).
 - **Server-Modus: Fremde Nachrichten löscht nur, wer im Rang höher steht.**
   Bisher reichte das Recht „Nachrichten anderer löschen“, sodass ein
   Moderator die Nachricht eines Besitzers löschen konnte. Jetzt gilt die

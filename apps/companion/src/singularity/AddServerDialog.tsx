@@ -616,7 +616,7 @@ export function AddServerDialog(props: {
       body = (
         <form onSubmit={submitOwner}>
           <h4>3 · Dieser Server hat noch keinen Besitzer</h4>
-          <div className="sg-s sg-s0">Wenn du ihn hostest: Code aus dem Server-Log eingeben.</div>
+          <div className="sg-s sg-s0">Wenn du diesen Server betreibst: Hol dir den Code auf dem Host mit „subraum-singularity owner-code“.</div>
           <label htmlFor="sg-add-owner">Besitzer-Code</label>
           <input
             id="sg-add-owner"

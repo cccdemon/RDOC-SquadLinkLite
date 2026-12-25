@@ -32,6 +32,7 @@ import {
   listEntries,
   listsForShell,
   loadWhisperLists,
+  holdTip,
   sendingLabel,
   talkLabel,
   talkIdSlot,
@@ -1107,7 +1108,10 @@ describe("whisper state in the Funk reducer", () => {
 
 describe("whisper texts and menus", () => {
   it("receive lines", () => {
-    expect(whisperLine("Anna", "direct", false)).toBe("◂ Anna · direkt");
+    expect(whisperLine("Anna", "direct", false)).toBe("◂ Anna · an dich");
+    expect(holdTip([])).toBe("Halten zum Flüstern. Dein eigener Kanal hört dich dabei nicht.");
+    expect(holdTip(["Kira", "Mo"])).toBe("Halten zum Flüstern. Dein eigener Kanal hört dich dabei nicht. Es hört dich: Kira, Mo.");
+    expect(holdTip(["a", "b", "c"], 2)).toMatch(/Es hört dich: a, b und 1 weitere\.$/);
     expect(whisperLine("Anna", "announce", false)).toBe("◂ Anna · Durchsage");
     expect(whisperLine("Anna", "command", false)).toBe("◂ Anna · Führungskreis");
     expect(whisperLine("Anna", "direct", true)).toBe("◂ Anna · Schlüssel fehlt");

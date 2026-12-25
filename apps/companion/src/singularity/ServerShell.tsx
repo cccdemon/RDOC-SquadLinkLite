@@ -814,7 +814,7 @@ export function ServerShell(props: {
                 <div className="sub2">
                   {mayCommand
                     ? "Dasselbe geht im Kanalbaum: Rechtsklick auf deinen Namen im Funk-Kanal. Andere ernennst du dort mit „Zum Commander machen“, wenn du das Recht dazu hast."
-                    : "Dir fehlt auf diesem Server das Recht „Kanal-Commander“. Der Besitzer vergibt es über eine Rolle; ein anderer Commander-Verwalter kann dich im Kanalbaum per Rechtsklick auf deinen Namen ernennen."}
+                    : "Dir fehlt auf diesem Server das Recht „Commander sein“. Der Besitzer vergibt es über eine Rolle; ein anderer Commander-Verwalter kann dich im Kanalbaum per Rechtsklick auf deinen Namen ernennen."}
                 </div>
               </>
             )}
