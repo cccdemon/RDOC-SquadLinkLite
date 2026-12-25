@@ -934,7 +934,7 @@ mod tests {
     async fn tick_packs_room_frames_then_whispers() {
         let hub = VoiceHub::new(10, 9000);
         let router = VoiceRouter::new(hub.clone(), Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
-        let chan = |id: &str| Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e: false };
+        let chan = |id: &str| Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e: false, restricted: false };
         let queues: Vec<Arc<VoiceQueue>> = (0..3).map(|_| Arc::new(VoiceQueue::default())).collect();
         let mut index = Vec::new();
         for (i, (user, ch)) in [("a", "h1"), ("b", "h1"), ("c", "h2")].into_iter().enumerate() {
@@ -975,7 +975,7 @@ mod tests {
     async fn four_in_a_channel_two_talk_one_whispers() {
         let hub = VoiceHub::new(10, 9000);
         let router = VoiceRouter::new(hub.clone(), Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap())).with_send(32, 0);
-        let chan = Channel { id: "h".into(), category_id: "c".into(), kind: ChannelKind::Voice, name: "h".into(), position: 0, e2e: false };
+        let chan = Channel { id: "h".into(), category_id: "c".into(), kind: ChannelKind::Voice, name: "h".into(), position: 0, e2e: false, restricted: false };
         let queues: Vec<Arc<VoiceQueue>> = (0..4).map(|_| Arc::new(VoiceQueue::default())).collect();
         let mut index = Vec::new();
         for (i, user) in ["a", "b", "c", "d"].into_iter().enumerate() {
@@ -1558,7 +1558,7 @@ mod tests {
     }
 
     fn chan(id: &str, e2e: bool) -> Channel {
-        Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e }
+        Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e, restricted: false }
     }
 
     #[tokio::test]

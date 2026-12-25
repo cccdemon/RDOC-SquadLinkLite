@@ -34,6 +34,7 @@ use singularity_protocol::{
 };
 use zeroize::Zeroizing;
 
+use crate::view::Visibility;
 use crate::voice_targets::{Changes, ListSpec, Targets, World};
 use crate::voice_udp::{Dest, Media, Outbound, VoiceQueue, MODE_GRACE, ROOM_FRAMES_MAX};
 
@@ -52,6 +53,10 @@ pub const ENDED_CHANNEL_DELETED: &str = "channel-deleted";
 /// The channel's secret generation is exhausted: everyone was taken out of
 /// voice, the next join starts a fresh room.
 pub const ENDED_RESET: &str = "reset";
+/// The member no longer sees the channel it was in.
+pub const ENDED_NO_ACCESS: &str = "no-access";
+/// A moderator moved the member; `VoiceMoved` follows.
+pub const ENDED_MOVED: &str = "moved";
 
 /// A 32-byte key, wiped on drop.
 pub type Key = Zeroizing<[u8; 32]>;
@@ -380,12 +385,16 @@ struct Inner {
     /// frame of theirs. Kept by user, not by seat, so leaving voice and
     /// coming back changes nothing.
     server_muted: HashSet<Id>,
+    /// Who sees which channel, as of the last [`VoiceHub::set_view`]. The
+    /// empty view of a new hub hides everything from everyone.
+    view: Arc<Visibility>,
 }
 
 /// The seats and rooms as the target rules read them.
 struct View<'a> {
     seats: &'a HashMap<Id, Seat>,
     rooms: &'a HashMap<Id, Room>,
+    view: &'a Visibility,
 }
 
 impl World for View<'_> {
@@ -407,6 +416,10 @@ impl World for View<'_> {
 
     fn category_of(&self, channel: &str) -> Option<&Id> {
         self.rooms.get(channel).map(|r| &r.category_id)
+    }
+
+    fn sees(&self, user: &str, channel: &str) -> bool {
+        self.view.sees_channel(user, channel)
     }
 }
 
@@ -473,15 +486,15 @@ impl Inner {
 
     /// The target changes after `user_id` joined, left or got new rights.
     fn user_changed(&mut self, user_id: &str) -> Changes {
-        let Inner { seats, rooms, targets, .. } = self;
-        targets.user_changed(&View { seats, rooms }, user_id)
+        let Inner { seats, rooms, targets, view, .. } = self;
+        targets.user_changed(&View { seats, rooms, view }, user_id)
     }
 
     /// The target changes after a commander status or a channel's category
     /// changed.
     fn refresh_command(&mut self, category_id: &str) -> Changes {
-        let Inner { seats, rooms, targets, .. } = self;
-        targets.refresh_command(&View { seats, rooms }, category_id)
+        let Inner { seats, rooms, targets, view, .. } = self;
+        targets.refresh_command(&View { seats, rooms, view }, category_id)
     }
 
     /// The messages for `changes`. `gone`: the voice sessions that have
@@ -671,8 +684,18 @@ pub struct VoiceHub {
 
 impl VoiceHub {
     pub fn new(channel_max: usize, public_port: u16) -> Self {
+        #[allow(unused_mut)]
+        let mut inner = Inner::default();
+        // The unit tests of this crate drive the hub without a channel
+        // tree: there everyone sees every channel until a test (or the
+        // server it starts) says otherwise with `set_view`. Outside tests
+        // a new hub hides everything until the server hands in the view.
+        #[cfg(test)]
+        {
+            inner.view = Arc::new(Visibility::open());
+        }
         VoiceHub {
-            inner: Arc::default(),
+            inner: Arc::new(Mutex::new(inner)),
             channel_max,
             public_port,
             #[cfg(feature = "test-hooks")]
@@ -888,17 +911,30 @@ impl VoiceHub {
         g.news(changed, &[], None)
     }
 
+    /// Who sees which channel changed (or is known for the first time).
+    /// The whisper lists and command circles follow at once: a channel a
+    /// sender no longer sees leaves its targets. Returns what that did.
+    pub fn set_view(&self, view: Arc<Visibility>) -> TargetNews {
+        let mut g = self.lock();
+        g.view = view;
+        let changed = {
+            let Inner { seats, rooms, targets, view, .. } = &mut *g;
+            targets.view_changed(&View { seats, rooms, view })
+        };
+        g.news(changed, &[], None)
+    }
+
     /// Sets, replaces or (empty `spec`) deletes the whisper list in `slot`
     /// of `sender`'s voice session. `not-in-voice` without one; `invalid`
     /// as [`Targets::set_list`] says.
     pub fn set_list(&self, sender: &str, slot: u8, spec: ListSpec) -> Result<ListSet, &'static str> {
         let mut g = self.lock();
         let changed = {
-            let Inner { seats, rooms, targets, .. } = &mut *g;
+            let Inner { seats, rooms, targets, view, .. } = &mut *g;
             if !seats.contains_key(sender) {
                 return Err(ERR_NOT_IN_VOICE);
             }
-            targets.set_list(&View { seats, rooms }, sender, slot, spec)?
+            targets.set_list(&View { seats, rooms, view }, sender, slot, spec)?
         };
         let (members, dropped) = {
             let Inner { seats, targets, .. } = &mut *g;
@@ -912,8 +948,8 @@ impl VoiceHub {
     pub fn set_block(&self, blocker: &str, blocked: &str, on: bool) -> TargetNews {
         let mut g = self.lock();
         let changed = {
-            let Inner { seats, rooms, targets, .. } = &mut *g;
-            targets.set_block(&View { seats, rooms }, blocker, blocked, on)
+            let Inner { seats, rooms, targets, view, .. } = &mut *g;
+            targets.set_block(&View { seats, rooms, view }, blocker, blocked, on)
         };
         g.news(changed, &[], None)
     }
@@ -1363,7 +1399,7 @@ mod tests {
     use crate::voice_targets::Delta;
 
     fn chan(id: &str, e2e: bool) -> Channel {
-        Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e }
+        Channel { id: id.into(), category_id: "c".into(), kind: ChannelKind::Voice, name: id.into(), position: 0, e2e, restricted: false }
     }
 
     fn sid(n: u8) -> [u8; 8] {

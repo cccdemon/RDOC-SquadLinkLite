@@ -29,10 +29,15 @@ pub trait World {
     /// The commanders of the occupied channels of one category.
     fn commanders(&self, category: &str) -> Vec<&Id>;
     fn category_of(&self, channel: &str) -> Option<&Id>;
+    /// Whether `user` sees `channel` (`Visibility::sees_channel`). A
+    /// channel the sender does not see is, to its lists, one that does
+    /// not exist.
+    fn sees(&self, user: &str, channel: &str) -> bool;
 }
 
-/// A whisper list as the client set it. Ids that name no channel or nobody
-/// in voice stay in it and match nobody.
+/// A whisper list as the client set it. Ids that name no channel, a
+/// channel the sender does not see, or nobody in voice stay in it and
+/// match nobody (a channel that becomes visible later matches from then on).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ListSpec {
     pub channels: Vec<Id>,
@@ -170,6 +175,12 @@ impl Targets {
         self.recompute_all(w, senders)
     }
 
+    /// Who sees which channel changed: every target is looked at again.
+    pub fn view_changed(&mut self, w: &dyn World) -> Changes {
+        let senders = self.senders.keys().cloned().collect();
+        self.recompute_all(w, senders)
+    }
+
     /// `user` joined, left or switched voice, or its rights changed. On a
     /// switch call it once while the user is out and once when it is in
     /// again: the second voice session is a new recipient for every sender.
@@ -299,7 +310,10 @@ impl Targets {
                 circle.sort();
                 let mut t = Target::default();
                 for c in circle.into_iter().filter(|c| *c != sender) {
-                    if fits(&t, total, 1) {
+                    // Only commanders that see each other's channel form a
+                    // circle: neither learns of a channel hidden from it.
+                    let mutual = w.channel_of(c).is_some_and(|theirs| w.sees(sender, theirs) && w.sees(c, channel));
+                    if mutual && fits(&t, total, 1) {
                         t.recipients.insert(c.clone(), WhisperKind::Command);
                         total += 1;
                     }
@@ -313,7 +327,7 @@ impl Targets {
         for (i, spec) in s.lists.iter().enumerate() {
             let Some(spec) = spec else { continue };
             let mut t = Target::default();
-            for ch in spec.channels.iter().filter(|_| channels_allowed) {
+            for ch in spec.channels.iter().filter(|ch| channels_allowed && w.sees(sender, ch)) {
                 let there: Vec<&Id> = w.occupants(ch).into_iter().filter(|u| *u != sender).collect();
                 if there.is_empty() {
                     continue;
@@ -427,6 +441,8 @@ mod tests {
         /// channel -> commander
         commanders: BTreeMap<Id, Id>,
         whisperers: HashSet<Id>,
+        /// (user, channel) pairs the user does not see.
+        hidden: HashSet<(Id, Id)>,
     }
 
     impl Fake {
@@ -472,6 +488,59 @@ mod tests {
         fn category_of(&self, channel: &str) -> Option<&Id> {
             self.categories.get(channel)
         }
+        fn sees(&self, user: &str, channel: &str) -> bool {
+            !self.hidden.contains(&(user.to_string(), channel.to_string()))
+        }
+    }
+
+    #[test]
+    fn a_channel_the_sender_does_not_see_matches_nobody() {
+        let mut w = world();
+        w.put("a", "x");
+        w.put("b", "secret");
+        w.hidden.insert(("s".into(), "secret".into()));
+        let mut t = Targets::default();
+        let ch = t.set_list(&w, "s", 1, spec(&["x", "secret"], &[])).unwrap();
+        assert_eq!(ch.deltas, vec![d("s", 1, "a", Some(Announce))]);
+        assert_eq!(got(&t, "s", 1), pairs(&[("a", Announce)]));
+        assert!(t.dropped("s", 1).is_empty(), "not even as a dropped channel");
+        // Someone joining the hidden channel changes nothing for the sender.
+        w.put("c", "secret");
+        assert!(t.user_changed(&w, "c").is_empty());
+        // The list keeps the id: once the sender sees the channel, it counts.
+        w.hidden.clear();
+        let ch = t.view_changed(&w);
+        assert_eq!(ch.deltas, vec![d("s", 1, "b", Some(Announce)), d("s", 1, "c", Some(Announce))]);
+        // And when it is hidden again, its occupants are gone from the target.
+        w.hidden.insert(("s".into(), "secret".into()));
+        let ch = t.view_changed(&w);
+        assert_eq!(ch.deltas, vec![d("s", 1, "b", None), d("s", 1, "c", None)]);
+        assert_eq!(got(&t, "s", 1), pairs(&[("a", Announce)]));
+        assert!(t.view_changed(&w).is_empty());
+        t.assert_consistent();
+    }
+
+    #[test]
+    fn a_command_circle_is_only_among_commanders_that_see_each_other() {
+        let mut w = Fake::default();
+        w.put("a", "x");
+        w.put("b", "y");
+        w.put("c", "secret");
+        for u in ["a", "b", "c"] {
+            w.command(u);
+        }
+        // "a" does not see the channel of "c"; "c" sees everything.
+        w.hidden.insert(("a".into(), "secret".into()));
+        let mut t = Targets::default();
+        let _ = t.refresh_command(&w, "k");
+        assert_eq!(got(&t, "a", TARGET_COMMAND), pairs(&[("b", Command)]));
+        assert_eq!(got(&t, "b", TARGET_COMMAND), pairs(&[("a", Command), ("c", Command)]));
+        // Not from the other side either: "c" would give itself away.
+        assert_eq!(got(&t, "c", TARGET_COMMAND), pairs(&[("b", Command)]));
+        w.hidden.clear();
+        let ch = t.view_changed(&w);
+        assert_eq!(ch.deltas, vec![d("a", TARGET_COMMAND, "c", Some(Command)), d("c", TARGET_COMMAND, "a", Some(Command))]);
+        t.assert_consistent();
     }
 
     fn spec(channels: &[&str], users: &[&str]) -> ListSpec {

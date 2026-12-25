@@ -28,8 +28,8 @@ use ipnet::IpNet;
 use rand::RngCore;
 use singularity_protocol::voice::{is_list_slot, kem_sig_payload, parse_body, parse_sid, Body, KEM_CT_LEN, TARGET_CHANNEL, TARGET_COMMAND, WRAPPED_KEY_LEN};
 use singularity_protocol::{
-    is_terminal, login_payload, perm, register_payload, Category, Channel, ChannelKind, ClientFrame, ClientMsg, Id, Member, ServerMsg,
-    VoiceKeyOut, VoiceStateInfo, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_BANNED, ERR_INVALID, ERR_KICKED, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
+    is_terminal, login_payload, perm, register_payload, Access, AccessTarget, ChannelKind, ClientFrame, ClientMsg, Id, Member, ServerMsg,
+    VoiceKeyOut, VoiceStateInfo, MAX_ACCESS_USERS, MAX_ROLES, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_BANNED, ERR_INVALID, ERR_KICKED, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
     ERR_COMMANDER_TAKEN, ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER, KEM_PUB_LEN, MAX_LIST_CHANNELS,
     MAX_LIST_USERS, NONCE_LEN, SIGN_PUB_LEN,
     SINGULARITY_PROTOCOL_VERSION,
@@ -41,7 +41,10 @@ use crate::db::Db;
 use crate::hub::{outbox, ConnId, Hub, Inbox, Outbox};
 use crate::store::{self, ServerMeta, StoreError};
 use crate::throttle::{Throttle, CONN_MAX_FAILURES};
-use crate::voice::{CommanderError, LeaveOutcome, Perms, Renewal, TargetNews, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_RESET, ENDED_SUPERSEDED};
+use crate::view::{self, Visibility};
+use crate::voice::{
+    CommanderError, LeaveOutcome, Perms, Renewal, TargetNews, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_MOVED, ENDED_NO_ACCESS, ENDED_RESET, ENDED_SUPERSEDED,
+};
 use crate::voice_targets::ListSpec;
 use crate::voice_udp::{VoiceQueue, WS_SEND_BATCH};
 use crate::{unix_now, unix_now_ms, Limits};
@@ -243,6 +246,9 @@ pub(crate) struct AppState {
     /// Held across "write to the DB, then broadcast" of every mutating
     /// command, so events reach everyone in the order they were committed.
     pub mutate: tokio::sync::Mutex<()>,
+    /// Who sees which category and channel, as the members were last told.
+    /// Never read directly: [`view`] brings it up to date first.
+    pub view: Mutex<Arc<Visibility>>,
     pub limits: Limits,
     /// Every authenticated connection's [`command_burst`], from the config.
     pub command_burst: f64,
@@ -794,7 +800,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
             if let Some(out) = st.voice.leave(&user_id) {
                 tracing::debug!(user = %user_id, channel = %out.channel_id, "voice end: {ENDED_SUPERSEDED}");
                 old.send(ServerMsg::VoiceEnded { reason: ENDED_SUPERSEDED.into() });
-                voice_left(st, &user_id, &out);
+                voice_left(st, &user_id, &out).await;
             }
         }
         old.send(error(None, ERR_SUPERSEDED, "signed in from another connection"));
@@ -815,6 +821,14 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     // of ours to remove. So the same DB job that builds the snapshot checks
     // again: a departure that commits after this check runs its
     // `member_left` after our `attach` and removes us itself.
+    //
+    // A member that has just registered is not in the view the events are
+    // addressed with yet: it is taken in here, before its snapshot is read,
+    // so no change of the tree after the snapshot passes it by.
+    if matches!(joined, Joined::Registered(_)) {
+        let _order = st.mutate.lock().await;
+        view(st).await;
+    }
     let hub = st.hub.clone();
     let uid = user_id.clone();
     let snap = st
@@ -829,7 +843,9 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     let welcomed = match snap {
         Ok(Some(mut snapshot)) => {
             // Read after `attach`, like the presence: a later change reaches us as an event.
-            snapshot.voice = st.voice.states();
+            // Only who stands in a channel this member sees: to it, anyone
+            // in a hidden channel is not in voice.
+            snapshot.voice = st.voice.states().into_iter().filter(|v| snapshot.channels.iter().any(|c| c.id == v.channel_id)).collect();
             // Only a member that is logged in learns the operator's key.
             snapshot.gif_key = st.gif_key.clone();
             snapshot.password_set = st.password.read().unwrap().is_some();
@@ -1050,7 +1066,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
                 Some(out) => {
                     tracing::debug!(user = %s.user_id, channel = %out.channel_id, "voice leave");
                     s.reply(ServerMsg::Ok { req });
-                    voice_left(st, &s.user_id, &out);
+                    voice_left(st, &s.user_id, &out).await;
                 }
                 None => s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
             }
@@ -1061,7 +1077,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
             match st.voice.set_state(&s.user_id, muted, deafened) {
                 Some(state) => {
                     s.reply(ServerMsg::Ok { req });
-                    st.hub.broadcast(&ServerMsg::VoiceState { user_id: s.user_id.clone(), state: Some(state) });
+                    tell_voice_state(st, &*view(st).await, &s.user_id, None, Some(state));
                 }
                 None => s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
             }
@@ -1119,8 +1135,16 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
 /// the moderation log. Permission
 /// and rank are checked by the store inside the transaction that makes
 /// the change, so a role taken away in the same moment cannot be used.
+///
+/// Roles and members decide who sees what: whatever the command was, the
+/// view is brought up to date before the lock is released ([`view`]).
 async fn moderate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
     let _order = st.mutate.lock().await;
+    moderate_locked(st, s, req, msg).await;
+    view(st).await;
+}
+
+async fn moderate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
     let me = s.user_id.clone();
     let now = unix_now();
     match msg {
@@ -1194,7 +1218,7 @@ async fn moderate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
                     s.reply(ServerMsg::Ok { req });
                     st.hub.broadcast_member(m);
                     if let Some(state) = state {
-                        st.hub.broadcast(&ServerMsg::VoiceState { user_id: target, state: Some(state) });
+                        tell_voice_state(st, &*view(st).await, &target, None, Some(state));
                     }
                 }
                 Err(e) => s.fail(req, e),
@@ -1226,7 +1250,10 @@ async fn moderate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             Err(e) => s.fail(req, e),
         },
         ClientMsg::VoiceMove { user_id, channel_id } => {
-            match st.voice.channel_of(&user_id) {
+            // Someone in a channel the actor does not see is, to the actor,
+            // not in voice: the answer must not say otherwise.
+            let seen = view(st).await;
+            match st.voice.channel_of(&user_id).filter(|ch| seen.sees_channel(&me, ch)) {
                 None => return s.reply(error(Some(req), ERR_NOT_IN_VOICE, "that member is not in voice")),
                 Some(now_in) if now_in == channel_id => return s.reply(error(Some(req), ERR_INVALID, "already there")),
                 Some(_) => {}
@@ -1236,10 +1263,10 @@ async fn moderate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
                 Ok(()) => {
                     s.reply(ServerMsg::Ok { req });
                     if let Some(out) = st.voice.leave(&target) {
-                        voice_left(st, &target, &out);
+                        voice_left(st, &target, &out).await;
                     }
                     // The session ends first, then the client is told where to go.
-                    st.hub.send_to(&target, ServerMsg::VoiceEnded { reason: "moved".into() });
+                    st.hub.send_to(&target, ServerMsg::VoiceEnded { reason: ENDED_MOVED.into() });
                     st.hub.send_to(&target, ServerMsg::VoiceMoved { channel_id: into, by: s.user_id.clone() });
                 }
                 Err(e) => s.fail(req, e),
@@ -1257,7 +1284,7 @@ async fn remove_member(st: &AppState, s: &Session, req: u32, target: Id, ban: bo
         Ok(()) => {
             s.reply(ServerMsg::Ok { req });
             if let Some(out) = st.voice.leave(&target) {
-                voice_left(st, &target, &out);
+                voice_left(st, &target, &out).await;
             }
             st.voice.forget_blocks(&target);
             let (code, text) = if ban { (ERR_BANNED, "banned from this server") } else { (ERR_KICKED, "removed from this server") };
@@ -1276,10 +1303,40 @@ async fn refresh_all_voice_perms(st: &AppState) {
 }
 
 /// The commands that change shared state: one at a time, DB write and
-/// broadcast together, so every client sees the events in commit order.
+/// events together, so every client sees the events in commit order.
+///
+/// Nothing here sends a category or a channel itself. The command changes
+/// the database; [`view`] then tells every member the difference between
+/// what it saw and what it sees now. That is the only way the tree leaves
+/// the server after the snapshot, so no command can tell a member about
+/// something it does not see.
 async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
     let _order = st.mutate.lock().await;
-    let events: Result<Vec<ServerMsg>, StoreError> = match msg {
+    mutate_locked(st, s, req, msg).await;
+    view(st).await;
+}
+
+/// Ids a member names are bounded before they reach the store.
+fn id_ok(id: &Id) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID_LEN
+}
+
+fn target_ok(target: &AccessTarget) -> bool {
+    match target {
+        AccessTarget::Category { id } | AccessTarget::Channel { id } => id_ok(id),
+    }
+}
+
+fn access_ok(access: &Access) -> bool {
+    match access {
+        Access::Everyone | Access::Inherit => true,
+        // Twice the limits: an id named twice counts once in the store.
+        Access::Only { roles, users } => roles.len() <= 2 * MAX_ROLES && users.len() <= 2 * MAX_ACCESS_USERS && roles.iter().all(id_ok) && users.iter().all(id_ok),
+    }
+}
+
+async fn mutate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
+    let done: Result<Vec<ServerMsg>, StoreError> = match msg {
         ClientMsg::SetServerName { name } => {
             if !s.allowed(st, req, perm::MANAGE_SERVER).await {
                 return;
@@ -1316,24 +1373,48 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             }
             return;
         }
+        // The right is checked by the store, in the transaction and before
+        // the target is looked at: without it the answer is `forbidden`
+        // for every id, existing or not.
+        ClientMsg::SetAccess { target, access } => {
+            if !target_ok(&target) || !access_ok(&access) {
+                return s.reply(error(Some(req), ERR_INVALID, "malformed access"));
+            }
+            let me = s.user_id.clone();
+            store_call(st, move |c| store::set_access(c, &me, &target, &access, unix_now())).await.map(|()| Vec::new())
+        }
+        ClientMsg::GetAccess { target } => {
+            if !target_ok(&target) {
+                return s.reply(error(Some(req), ERR_INVALID, "malformed id"));
+            }
+            let (me, asked) = (s.user_id.clone(), target.clone());
+            match store_call(st, move |c| store::get_access(c, &me, &asked)).await {
+                Ok(access) => s.reply(ServerMsg::Access { req, target, access }),
+                Err(e) => s.fail(req, e),
+            }
+            return;
+        }
         ClientMsg::DeleteChannel { id } => {
             if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
                 return;
             }
+            // Who saw the channel, read while it still exists: they hear
+            // that its occupants are out of voice.
+            let before = view(st).await;
             let gone = id.clone();
             match structure(st, ClientMsg::DeleteChannel { id }).await {
-                Ok(events) => {
+                Ok(()) => {
                     s.reply(ServerMsg::Ok { req });
                     let (users, targets) = st.voice.drop_channel(&gone);
-                    voice_ended(st, &gone, users, ENDED_CHANNEL_DELETED);
+                    voice_ended(st, &before, &gone, users, ENDED_CHANNEL_DELETED);
                     send_targets(st, targets);
-                    for e in &events {
-                        st.hub.broadcast(e);
-                    }
                 }
                 Err(e) => s.fail(req, e),
             }
             return;
+        }
+        ClientMsg::CreateChannel { ref access, .. } if !access_ok(access) => {
+            return s.reply(error(Some(req), ERR_INVALID, "malformed access"));
         }
         msg @ (ClientMsg::CreateCategory { .. }
         | ClientMsg::RenameCategory { .. }
@@ -1344,7 +1425,7 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
                 return;
             }
-            structure(st, msg).await
+            structure(st, msg).await.map(|()| Vec::new())
         }
         ClientMsg::MoveChannel { id, category_id, position } => {
             if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
@@ -1352,12 +1433,12 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             }
             let (moved, into) = (id.clone(), category_id.clone());
             match structure(st, ClientMsg::MoveChannel { id, category_id, position }).await {
-                Ok(events) => {
+                Ok(()) => {
                     s.reply(ServerMsg::Ok { req });
-                    for e in &events {
-                        st.hub.broadcast(e);
-                    }
-                    // The command circles follow the channel into its category.
+                    // The tree first (a channel that inherits may be seen
+                    // by others in its new category), then the command
+                    // circles follow the channel into its category.
+                    view(st).await;
                     send_targets(st, st.voice.channel_moved(&moved, &into));
                 }
                 Err(e) => s.fail(req, e),
@@ -1404,9 +1485,10 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     };
-    match events {
+    match done {
         Ok(events) => {
             s.reply(ServerMsg::Ok { req });
+            // Only what every member may know is left to send here.
             for e in &events {
                 st.hub.broadcast(e);
             }
@@ -1415,36 +1497,23 @@ async fn mutate(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
     }
 }
 
-/// The category and channel commands (permission already checked) and the
-/// events they produce, in the order they are sent.
-async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, StoreError> {
-    let cat_up = |cs: Vec<Category>| cs.into_iter().map(|category| ServerMsg::CategoryUpserted { category }).collect::<Vec<_>>();
-    let chan_up = |cs: Vec<Channel>| cs.into_iter().map(|channel| ServerMsg::ChannelUpserted { channel }).collect::<Vec<_>>();
-    Ok(match msg {
-        ClientMsg::CreateCategory { name } => cat_up(vec![store_call(st, move |c| store::create_category(c, &name)).await?]),
-        ClientMsg::RenameCategory { id, name } => cat_up(vec![store_call(st, move |c| store::rename_category(c, &id, &name)).await?]),
-        ClientMsg::MoveCategory { id, position } => cat_up(store_call(st, move |c| store::move_category(c, &id, position)).await?),
-        ClientMsg::DeleteCategory { id } => {
-            let gone = id.clone();
-            let renumbered = store_call(st, move |c| store::delete_category(c, &id)).await?;
-            let mut ev = vec![ServerMsg::CategoryDeleted { id: gone }];
-            ev.extend(cat_up(renumbered));
-            ev
+/// The category and channel commands (permission already checked): the
+/// change in the database and nothing else. What the members hear of it is
+/// [`view`]'s to say, each of them only what it sees.
+async fn structure(st: &AppState, msg: ClientMsg) -> Result<(), StoreError> {
+    match msg {
+        ClientMsg::CreateCategory { name } => store_call(st, move |c| store::create_category(c, &name)).await.map(drop),
+        ClientMsg::RenameCategory { id, name } => store_call(st, move |c| store::rename_category(c, &id, &name)).await.map(drop),
+        ClientMsg::MoveCategory { id, position } => store_call(st, move |c| store::move_category(c, &id, position)).await.map(drop),
+        ClientMsg::DeleteCategory { id } => store_call(st, move |c| store::delete_category(c, &id)).await.map(drop),
+        // The access is stored with the channel, in one transaction: the
+        // channel is never there with another one.
+        ClientMsg::CreateChannel { category_id, kind, name, access } => {
+            store_call(st, move |c| store::create_channel_with(c, &category_id, kind, &name, &access)).await.map(drop)
         }
-        ClientMsg::CreateChannel { category_id, kind, name } => {
-            chan_up(vec![store_call(st, move |c| store::create_channel(c, &category_id, kind, &name)).await?])
-        }
-        ClientMsg::RenameChannel { id, name } => chan_up(vec![store_call(st, move |c| store::rename_channel(c, &id, &name)).await?]),
-        ClientMsg::MoveChannel { id, category_id, position } => {
-            chan_up(store_call(st, move |c| store::move_channel(c, &id, &category_id, position)).await?)
-        }
-        ClientMsg::DeleteChannel { id } => {
-            let gone = id.clone();
-            let renumbered = store_call(st, move |c| store::delete_channel(c, &id)).await?;
-            let mut ev = vec![ServerMsg::ChannelDeleted { id: gone }];
-            ev.extend(chan_up(renumbered));
-            ev
-        }
+        ClientMsg::RenameChannel { id, name } => store_call(st, move |c| store::rename_channel(c, &id, &name)).await.map(drop),
+        ClientMsg::MoveChannel { id, category_id, position } => store_call(st, move |c| store::move_channel(c, &id, &category_id, position)).await.map(drop),
+        ClientMsg::DeleteChannel { id } => store_call(st, move |c| store::delete_channel(c, &id)).await.map(drop),
         ClientMsg::Hello { .. }
         | ClientMsg::Register { .. }
         | ClientMsg::Login { .. }
@@ -1454,6 +1523,8 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::CreateInvite { .. }
         | ClientMsg::ListInvites
         | ClientMsg::RevokeInvite { .. }
+        | ClientMsg::SetAccess { .. }
+        | ClientMsg::GetAccess { .. }
         | ClientMsg::VoiceJoin { .. }
         | ClientMsg::VoiceLeave
         | ClientMsg::VoiceSetState { .. }
@@ -1484,8 +1555,8 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<Vec<ServerMsg>, Stor
         | ClientMsg::VoiceServerMute { .. }
         | ClientMsg::TransferOwner { .. }
         | ClientMsg::Leave
-        | ClientMsg::Ping => return Err(StoreError::Invalid),
-    })
+        | ClientMsg::Ping => Err(StoreError::Invalid),
+    }
 }
 
 /// `ClaimOwner`: failures count toward the connection (3 strikes) and the IP.
@@ -1504,6 +1575,8 @@ async fn claim_owner(st: &AppState, s: &mut Session, req: u32, code: String) -> 
             refresh_voice_perms(st, &s.user_id).await;
             s.reply(ServerMsg::Ok { req });
             st.hub.broadcast_member(member);
+            // An owner manages channels: it sees everything from now on.
+            view(st).await;
             Flow::Continue
         }
         Err(StoreError::BadOwnerCode) => {
@@ -1538,11 +1611,12 @@ async fn leave(st: &AppState, s: &mut Session, req: u32) -> Flow {
         Ok(()) => {
             s.reply(ServerMsg::Ok { req });
             if let Some(out) = st.voice.leave(&s.user_id) {
-                voice_left(st, &s.user_id, &out);
+                voice_left(st, &s.user_id, &out).await;
             }
             // The store dropped the leaver's blocks and those against it.
             st.voice.forget_blocks(&s.user_id);
             st.hub.member_left(&s.user_id, s.conn_id);
+            view(st).await;
             Flow::Close
         }
         Err(e) => {
@@ -1561,13 +1635,123 @@ async fn leave(st: &AppState, s: &mut Session, req: u32) -> Flow {
 // previous one). `VoiceKeys` and `VoiceKeyRequest` only relay and take no
 // global lock.
 
+// ------------------------------------------------------------ visibility
+//
+// Who sees what is answered by `Visibility` and by nothing else. `view`
+// hands out the one that is in force; `resync` tells the members when it
+// changed; `tell_voice_state` is the only sender of `VoiceState`.
+
+/// The visibility in force. Caller holds `st.mutate`.
+///
+/// Read from the database every time, so it cannot be stale. If it is not
+/// what the members were last told (a command of this very moment changed
+/// an access, a role, a member or the tree), they are told the difference
+/// first ([`resync`]). So whoever asks for the view may address events
+/// with it: every recipient knows the channel by then.
+///
+/// If the database cannot be read, the empty view comes back: nobody sees
+/// anything, so nothing is sent rather than sent too far.
+async fn view(st: &AppState) -> Arc<Visibility> {
+    let fresh = match store_call(st, |c| store::visibility(c)).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("reading who sees what: {e}");
+            return Arc::default();
+        }
+    };
+    let old = st.view.lock().unwrap().clone();
+    if *old == fresh {
+        return old;
+    }
+    let new = Arc::new(fresh);
+    *st.view.lock().unwrap() = new.clone();
+    resync(st, &old, &new);
+    new
+}
+
+/// The members saw `old` and see `new` from now on. Caller holds `st.mutate`.
+///
+/// 1. Nobody stays in a voice channel it no longer sees: its session ends
+///    with `no-access`.
+/// 2. The whisper lists and command circles drop channels their sender no
+///    longer sees.
+/// 3. Every connected member gets the difference of its own tree
+///    ([`view::shift`]): what is hidden now as a deletion, what is shown
+///    now as an upsert, and for a channel that appeared who is in voice
+///    there. This is the ONLY place `CategoryUpserted`, `CategoryDeleted`,
+///    `ChannelUpserted` and `ChannelDeleted` are sent from.
+fn resync(st: &AppState, old: &Visibility, new: &Arc<Visibility>) {
+    for state in st.voice.states() {
+        if new.sees_channel(&state.user_id, &state.channel_id) {
+            continue;
+        }
+        let Some(out) = st.voice.leave(&state.user_id) else { continue };
+        tracing::debug!(user = %state.user_id, channel = %out.channel_id, "voice end: {ENDED_NO_ACCESS}");
+        st.hub.send_to(&state.user_id, ServerMsg::VoiceEnded { reason: ENDED_NO_ACCESS.into() });
+        for u in &out.remaining {
+            st.hub.send_to(u, ServerMsg::VoicePeerLeft { user_id: state.user_id.clone() });
+        }
+        // Who saw the member there and still sees the channel. Who lost
+        // sight of the channel hears of its "deletion" below; who gained
+        // it never heard of this member being in it.
+        let after = new.viewers_of_channel(&out.channel_id);
+        let mut told: Vec<Id> = old.viewers_of_channel(&out.channel_id).into_iter().filter(|u| after.contains(u)).collect();
+        told.push(state.user_id.clone());
+        st.hub.send_to_many(&told, &ServerMsg::VoiceState { user_id: state.user_id.clone(), state: None });
+        send_targets(st, out.targets);
+    }
+    send_targets(st, st.voice.set_view(new.clone()));
+    let in_voice = st.voice.states();
+    for user in st.hub.attached() {
+        // Someone the old view did not know has no "before": it registered
+        // a moment ago and reads its snapshot after this (see `session`).
+        if !old.knows(&user) || !new.knows(&user) {
+            continue;
+        }
+        let shift = view::shift(old, new, &user);
+        for msg in shift.msgs {
+            st.hub.send_to(&user, msg);
+        }
+        for state in in_voice.iter().filter(|v| shift.appeared.contains(&v.channel_id)) {
+            st.hub.send_to(&user, ServerMsg::VoiceState { user_id: state.user_id.clone(), state: Some(state.clone()) });
+        }
+    }
+}
+
+/// The ONLY sender of `VoiceState` besides [`resync`]. `state`: where the
+/// member is now, told to who sees that channel. `left`: the channel it
+/// was in before; who saw it there and does not see where it is now is
+/// told `None`. So to a member that does not see a channel, whoever is in
+/// it is not in voice, and nothing is ever said about a member to someone
+/// who did not see it in voice before. Caller holds `st.mutate`.
+///
+/// The member itself always hears of its own state (it may be on its way
+/// out of the server and in no view any more).
+fn tell_voice_state(st: &AppState, view: &Visibility, user_id: &str, left: Option<&str>, state: Option<VoiceStateInfo>) {
+    let me = user_id.to_string();
+    let mut now = state.as_ref().map(|s| view.viewers_of_channel(&s.channel_id)).unwrap_or_default();
+    if state.is_some() {
+        if !now.contains(&me) {
+            now.push(me.clone());
+        }
+        st.hub.send_to_many(&now, &ServerMsg::VoiceState { user_id: me.clone(), state });
+    }
+    if let Some(left) = left {
+        let mut gone: Vec<Id> = view.viewers_of_channel(left).into_iter().filter(|u| !now.contains(u)).collect();
+        if !now.contains(&me) && !gone.contains(&me) {
+            gone.push(me.clone());
+        }
+        st.hub.send_to_many(&gone, &ServerMsg::VoiceState { user_id: me, state: None });
+    }
+}
+
 /// Tells the others that `user_id` left voice: `VoicePeerLeft` to the
-/// channel, `VoiceState{None}` to everyone. Caller holds `st.mutate`.
-fn voice_left(st: &AppState, user_id: &str, out: &LeaveOutcome) {
+/// channel, `VoiceState{None}` to who saw it there. Caller holds `st.mutate`.
+async fn voice_left(st: &AppState, user_id: &str, out: &LeaveOutcome) {
     for u in &out.remaining {
         st.hub.send_to(u, ServerMsg::VoicePeerLeft { user_id: user_id.to_string() });
     }
-    st.hub.broadcast(&ServerMsg::VoiceState { user_id: user_id.to_string(), state: None });
+    tell_voice_state(st, &*view(st).await, user_id, Some(&out.channel_id), None);
     for (to, msg) in &out.targets.msgs {
         st.hub.send_to(to, msg.clone());
     }
@@ -1585,17 +1769,18 @@ fn send_targets(st: &AppState, news: TargetNews) {
 
 /// The server took `users` out of voice together (their room is gone, so
 /// there is nobody left to send `VoicePeerLeft` to): `VoiceEnded` to each,
-/// `VoiceState{None}` to everyone. Caller holds `st.mutate`.
-fn voice_ended(st: &AppState, channel_id: &str, users: Vec<String>, reason: &str) {
+/// `VoiceState{None}` to who saw them there. `seen`: the view in which
+/// the channel still exists. Caller holds `st.mutate`.
+fn voice_ended(st: &AppState, seen: &Visibility, channel_id: &str, users: Vec<String>, reason: &str) {
     for user_id in users {
         tracing::debug!(user = %user_id, channel = %channel_id, "voice end: {reason}");
         st.hub.send_to(&user_id, ServerMsg::VoiceEnded { reason: reason.into() });
-        st.hub.broadcast(&ServerMsg::VoiceState { user_id, state: None });
+        tell_voice_state(st, seen, &user_id, Some(channel_id), None);
     }
 }
 
 /// Sends what a secret renewal produced. Caller holds `st.mutate`.
-fn send_renewal(st: &AppState, channel_id: &str, renewal: Renewal) {
+async fn send_renewal(st: &AppState, channel_id: &str, renewal: Renewal) {
     match renewal {
         Renewal::Secret { secret, occupants } => {
             for u in &occupants {
@@ -1603,7 +1788,7 @@ fn send_renewal(st: &AppState, channel_id: &str, renewal: Renewal) {
             }
         }
         Renewal::Reset { removed, targets } => {
-            voice_ended(st, channel_id, removed, ENDED_RESET);
+            voice_ended(st, &*view(st).await, channel_id, removed, ENDED_RESET);
             send_targets(st, targets);
         }
     }
@@ -1621,7 +1806,7 @@ async fn end_voice_on_close(st: &AppState, user_id: &str, conn_id: ConnId) {
     if st.hub.is_current(user_id, conn_id) {
         if let Some(out) = st.voice.leave(user_id) {
             tracing::debug!(user = %user_id, channel = %out.channel_id, "voice end: connection closed");
-            voice_left(st, user_id, &out);
+            voice_left(st, user_id, &out).await;
         }
     }
 }
@@ -1640,7 +1825,7 @@ async fn refresh_voice_perms(st: &AppState, user_id: &str) {
         let out = st.voice.set_perms(user_id, Perms::from_bits(perms));
         if out.lost_commander {
             if let Some(state) = st.voice.state(user_id) {
-                st.hub.broadcast(&ServerMsg::VoiceState { user_id: user_id.to_string(), state: Some(state) });
+                tell_voice_state(st, &*view(st).await, user_id, None, Some(state));
             }
         }
         send_targets(st, out.targets);
@@ -1658,7 +1843,9 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
     let got = store_call(st, move |c| {
         let perms = store::perms_of(c, &uid)?;
         let sign_pub = store::user_for_login(c, &uid)?.sign_pub;
-        Ok((perms, sign_pub, store::channel(c, &channel_id)))
+        // A channel the member does not see is `not-found`, like one that
+        // does not exist.
+        Ok((perms, sign_pub, store::seen_channel(c, &uid, &channel_id)))
     })
     .await;
     let (perms, sign_pub, channel) = match got {
@@ -1688,6 +1875,7 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
         Ok(out) => out,
         Err(code) => return s.reply(error(Some(req), code, code)),
     };
+    let mut left_channel = None;
     if let Some(left) = out.left {
         tracing::debug!(user = %s.user_id, channel = %left.channel_id, "voice end: switched channels");
         for u in &left.remaining {
@@ -1695,6 +1883,7 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
         }
         // The old session leaves every target before the new one enters any.
         send_targets(st, left.targets);
+        left_channel = Some(left.channel_id);
     }
     tracing::debug!(user = %s.user_id, channel = %channel.id, "voice join");
     let others: Vec<String> = out.peers.iter().map(|p| p.user_id.clone()).collect();
@@ -1711,7 +1900,9 @@ async fn voice_join(st: &AppState, s: &Session, req: u32, channel_id: String, si
         commander: false,
         server_muted: false,
     });
-    st.hub.broadcast(&ServerMsg::VoiceState { user_id: s.user_id.clone(), state: Some(state) });
+    // Who saw the member in its old channel and does not see the new one
+    // hears that it left voice.
+    tell_voice_state(st, &*view(st).await, &s.user_id, left_channel.as_deref(), Some(state));
     for u in &others {
         st.hub.send_to(u, ServerMsg::VoicePeerJoined { peer: out.me.clone() });
     }
@@ -1751,6 +1942,11 @@ async fn voice_commander(st: &AppState, s: &Session, req: u32, user_id: Id, on: 
     if user_id != s.user_id && !s.allowed(st, req, perm::MANAGE_COMMANDERS).await {
         return;
     }
+    let seen = view(st).await;
+    // Someone in a channel the actor does not see is not in voice to it.
+    if user_id != s.user_id && !st.voice.channel_of(&user_id).is_some_and(|ch| seen.sees_channel(&s.user_id, &ch)) {
+        return s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice"));
+    }
     let change = match st.voice.set_commander(&s.user_id, &user_id, on) {
         Ok(change) => change,
         Err(CommanderError::NotInVoice) => return s.reply(error(Some(req), ERR_NOT_IN_VOICE, "not in voice")),
@@ -1761,7 +1957,7 @@ async fn voice_commander(st: &AppState, s: &Session, req: u32, user_id: Id, on: 
     // Who lost it first: nobody ever sees two commanders in one channel.
     for u in change.lost.iter().chain(change.gained.iter()) {
         if let Some(state) = st.voice.state(u) {
-            st.hub.broadcast(&ServerMsg::VoiceState { user_id: u.clone(), state: Some(state) });
+            tell_voice_state(st, &seen, u, None, Some(state));
         }
     }
     send_targets(st, change.targets);
@@ -1852,15 +2048,13 @@ async fn run_preview(st: Arc<AppState>, fetcher: Arc<crate::preview::Fetcher>, j
     let PreviewJob { channel_id, message_id, urls } = job;
     let stored = store_call(&st, move |c| {
         let m = store::set_previews(c, &channel_id, &message_id, &urls, found, unix_now())?;
-        let readers = text_readers(c, &m)?;
+        let readers = store::text_readers(c, &m.channel_id)?;
         Ok((m, readers))
     })
     .await;
     match stored {
         Ok((message, readers)) => {
-            for user in &readers {
-                st.hub.send_to(user, ServerMsg::MsgChanged { message: message.clone() });
-            }
+            st.hub.send_to_many(&readers, &ServerMsg::MsgChanged { message });
         }
         // Edited or deleted meanwhile: the pictures written above have no row.
         Err(_) => st.files.sweep_now.notify_one(),
@@ -1916,16 +2110,15 @@ async fn msg_send(
     let stored = store_call(st, move |c| {
         let (m, new) = store::post_message_with(c, &author, &channel_id, &nonce, &text, reply_to.as_deref(), &files, gif.as_ref(), unix_now_ms())?;
         // A repeated nonce answers the sender only: the others have it.
-        let readers = if new { text_readers(c, &m)? } else { Vec::new() };
+        let readers = if new { store::text_readers(c, &m.channel_id)? } else { Vec::new() };
         Ok((m, readers))
     })
     .await;
     match stored {
         Ok((message, readers)) => {
             s.reply(ServerMsg::MsgSent { req, message: message.clone() });
-            for user in readers.iter().filter(|u| **u != s.user_id) {
-                st.hub.send_to(user, ServerMsg::MsgPosted { message: message.clone() });
-            }
+            let others: Vec<Id> = readers.iter().filter(|u| **u != s.user_id).cloned().collect();
+            st.hub.send_to_many(&others, &ServerMsg::MsgPosted { message: message.clone() });
             // A repeated nonce has no readers: its previews exist or are on their way.
             if !readers.is_empty() {
                 queue_previews(st, &message);
@@ -1933,12 +2126,6 @@ async fn msg_send(
         }
         Err(e) => s.fail(req, e),
     }
-}
-
-/// Who gets the events of `m`'s channel: the members that may read it.
-fn text_readers(c: &rusqlite::Connection, m: &TextMessage) -> Result<Vec<String>, StoreError> {
-    let channel = store::channel(c, &m.channel_id)?;
-    store::members_with(c, store::text_rights(&channel, false))
 }
 
 /// `MsgEdit` (`text: Some`) and `MsgDelete` (`None`): answered with `Ok`,
@@ -1959,16 +2146,14 @@ async fn msg_change(st: &AppState, s: &mut Session, req: u32, channel_id: Id, id
             Some(text) => store::edit_message(c, &user, &channel_id, &id, &text, unix_now_ms())?,
             None => store::delete_message(c, &user, &channel_id, &id, unix_now_ms())?,
         };
-        let readers = text_readers(c, &m)?;
+        let readers = store::text_readers(c, &m.channel_id)?;
         Ok((m, readers))
     })
     .await;
     match changed {
         Ok((message, readers)) => {
             s.reply(ServerMsg::Ok { req });
-            for user in &readers {
-                st.hub.send_to(user, ServerMsg::MsgChanged { message: message.clone() });
-            }
+            st.hub.send_to_many(&readers, &ServerMsg::MsgChanged { message: message.clone() });
             // A deleted message's files, and an edited one's preview
             // pictures, leave the disk now, not in a minute.
             st.files.sweep_now.notify_one();
@@ -2071,16 +2256,19 @@ fn voice_keys(st: &AppState, s: &Session, req: u32, keys: Vec<VoiceKeyOut>) {
 
 /// Permission already checked; under `mutate`. Switching to the mode the
 /// channel already has is a no-op (`Ok`, no events).
+///
+/// The right to switch the mode does not come with the right to manage
+/// channels, so its holder may not see the channel: `not-found` then.
 async fn set_voice_encryption(st: &AppState, s: &Session, req: u32, channel_id: String, on: bool) {
-    let id = channel_id.clone();
+    let (id, me) = (channel_id.clone(), s.user_id.clone());
     let switched = store_call(st, move |c| {
-        let was = store::channel(c, &id)?.e2e;
+        let was = store::seen_channel(c, &me, &id)?.e2e;
         Ok((was, store::set_channel_e2e(c, &id, on)?))
     })
     .await;
-    let channel = match switched {
+    match switched {
         Ok((was, _)) if was == on => return s.reply(ServerMsg::Ok { req }),
-        Ok((_, channel)) => channel,
+        Ok((_, _)) => {}
         Err(e) => return s.fail(req, e),
     };
     s.reply(ServerMsg::Ok { req });
@@ -2093,9 +2281,10 @@ async fn set_voice_encryption(st: &AppState, s: &Session, req: u32, channel_id: 
     for u in &occupants {
         st.hub.send_to(u, changed.clone());
     }
-    st.hub.broadcast(&ServerMsg::ChannelUpserted { channel });
+    // The channel with its new mode, to who sees it.
+    view(st).await;
     if let Some(renewal) = renewal {
-        send_renewal(st, &channel_id, renewal);
+        send_renewal(st, &channel_id, renewal).await;
     }
 }
 
@@ -2110,7 +2299,7 @@ pub(crate) async fn rotate_secrets(st: &AppState) {
     }
     let _order = st.mutate.lock().await;
     for (channel_id, renewal) in st.voice.rotate_due(Instant::now()) {
-        send_renewal(st, &channel_id, renewal);
+        send_renewal(st, &channel_id, renewal).await;
     }
 }
 
@@ -2788,7 +2977,7 @@ pub(crate) mod tests {
     }
 
     async fn make_channel(o: &mut TestClient, m: &mut TestClient, cat: &str, kind: ChannelKind, name: &str) -> Channel {
-        let req = o.send(ClientMsg::CreateChannel { category_id: cat.into(), kind, name: name.into() }).await;
+        let req = o.send(ClientMsg::CreateChannel { category_id: cat.into(), kind, name: name.into(), access: Access::Inherit }).await;
         ok(o, req).await;
         let ch = match (o.next().await, m.next().await) {
             (ServerMsg::ChannelUpserted { channel: a }, ServerMsg::ChannelUpserted { channel: b }) => {
@@ -2944,7 +3133,7 @@ pub(crate) mod tests {
             ClientMsg::RenameCategory { id: cat.id.clone(), name: "X".into() },
             ClientMsg::MoveCategory { id: cat.id.clone(), position: 0 },
             ClientMsg::DeleteCategory { id: cat.id.clone() },
-            ClientMsg::CreateChannel { category_id: cat.id.clone(), kind: ChannelKind::Text, name: "X".into() },
+            ClientMsg::CreateChannel { category_id: cat.id.clone(), kind: ChannelKind::Text, name: "X".into(), access: Access::Inherit },
             ClientMsg::RenameChannel { id: ch.id.clone(), name: "X".into() },
             ClientMsg::MoveChannel { id: ch.id.clone(), category_id: cat.id.clone(), position: 0 },
             ClientMsg::DeleteChannel { id: ch.id.clone() },
@@ -3109,7 +3298,7 @@ pub(crate) mod tests {
             ClientMsg::CreateCategory { name: long.clone() },
             ClientMsg::CreateCategory { name: "tab\there".into() },
             ClientMsg::RenameCategory { id: cat.id.clone(), name: bidi.into() },
-            ClientMsg::CreateChannel { category_id: cat.id.clone(), kind: ChannelKind::Voice, name: long },
+            ClientMsg::CreateChannel { category_id: cat.id.clone(), kind: ChannelKind::Voice, name: long, access: Access::Inherit },
             ClientMsg::RenameChannel { id: ch.id.clone(), name: bidi.into() },
             ClientMsg::RenameChannel { id: ch.id.clone(), name: "".into() },
         ];
@@ -5262,7 +5451,7 @@ pub(crate) mod tests {
         assert_eq!(code(&until(&mut w.m[0].0, |m| matches!(m, ServerMsg::Error { req: Some(r), .. } if *r == req)).await), ERR_NOT_FOUND);
         // A forum channel takes no messages yet.
         let cat = w.text.category_id.clone();
-        let req = w.o.send(ClientMsg::CreateChannel { category_id: cat, kind: ChannelKind::Forum, name: "Forum".into() }).await;
+        let req = w.o.send(ClientMsg::CreateChannel { category_id: cat, kind: ChannelKind::Forum, name: "Forum".into(), access: Access::Inherit }).await;
         ok(&mut w.o, req).await;
         let forum = match until(&mut w.o, |m| matches!(m, ServerMsg::ChannelUpserted { .. })).await {
             ServerMsg::ChannelUpserted { channel } => channel.id,
@@ -5555,5 +5744,618 @@ pub(crate) mod tests {
         let later = t0 + Duration::from_secs(3600);
         assert!((0..5).all(|_| b.take(later)));
         assert!(!b.take(later));
+    }
+
+    // ---------------------------------------------------------- visibility
+
+    /// Everything that arrives until the socket has been quiet for 200 ms.
+    async fn heard(c: &mut TestClient) -> Vec<ServerMsg> {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        let mut out = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(200), c.ws.next()).await {
+                Err(_) => return out,
+                Ok(Some(Ok(WsMsg::Text(t)))) => out.push(serde_json::from_str(&t).unwrap()),
+                Ok(Some(Ok(_))) => continue,
+                Ok(_) => panic!("socket closed"),
+            }
+        }
+    }
+
+    /// Sends `msg` and returns the answer to it, of whatever kind.
+    async fn answer(c: &mut TestClient, msg: ClientMsg) -> ServerMsg {
+        let req = c.send(msg).await;
+        until(c, |m| serde_json::to_value(m).unwrap().get("req").and_then(|r| r.as_u64()) == Some(u64::from(req))).await
+    }
+
+    fn only_users(users: &[&str]) -> Access {
+        Access::Only { roles: vec![], users: users.iter().map(|u| u.to_string()).collect() }
+    }
+
+    fn only_roles(roles: &[&str]) -> Access {
+        Access::Only { roles: roles.iter().map(|r| r.to_string()).collect(), users: vec![] }
+    }
+
+    fn of_channel(id: &str) -> AccessTarget {
+        AccessTarget::Channel { id: id.into() }
+    }
+
+    fn of_category(id: &str) -> AccessTarget {
+        AccessTarget::Category { id: id.into() }
+    }
+
+    async fn set_access(o: &mut TestClient, target: AccessTarget, access: Access) {
+        let r = answer(o, ClientMsg::SetAccess { target, access }).await;
+        assert!(is_ok(&r), "{r:?}");
+    }
+
+    /// The owner creates a channel with `access` and reads it back.
+    async fn channel_with(o: &mut TestClient, category: &str, kind: ChannelKind, name: &str, access: Access) -> Channel {
+        let r = answer(o, ClientMsg::CreateChannel { category_id: category.into(), kind, name: name.into(), access }).await;
+        assert!(is_ok(&r), "{r:?}");
+        match until(o, |m| matches!(m, ServerMsg::ChannelUpserted { channel } if channel.name == name)).await {
+            ServerMsg::ChannelUpserted { channel } => channel,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn category_named(o: &mut TestClient, name: &str) -> Category {
+        assert!(is_ok(&answer(o, ClientMsg::CreateCategory { name: name.into() }).await));
+        match until(o, |m| matches!(m, ServerMsg::CategoryUpserted { category } if category.name == name)).await {
+            ServerMsg::CategoryUpserted { category } => category,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn role_named(o: &mut TestClient, name: &str, perms: u64) -> String {
+        assert!(is_ok(&answer(o, ClientMsg::CreateRole { name: name.into(), perms, rank: 100 }).await));
+        match until(o, |m| matches!(m, ServerMsg::RoleUpserted { role } if role.name == name)).await {
+            ServerMsg::RoleUpserted { role } => role.id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn give_roles(o: &mut TestClient, user: &str, roles: &[&str]) {
+        let r = answer(o, ClientMsg::SetMemberRoles { user_id: user.into(), roles: roles.iter().map(|r| r.to_string()).collect() }).await;
+        assert!(is_ok(&r), "{r:?}");
+    }
+
+    /// What a member is told about the tree, in short: "+ch Name", "-ch id",
+    /// "+cat Name", "-cat id", "voice user channel|-", "ended reason".
+    fn tree(msgs: &[ServerMsg]) -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMsg::ChannelUpserted { channel } => Some(format!("+ch {}", channel.name)),
+                ServerMsg::ChannelDeleted { id } => Some(format!("-ch {id}")),
+                ServerMsg::CategoryUpserted { category } => Some(format!("+cat {}", category.name)),
+                ServerMsg::CategoryDeleted { id } => Some(format!("-cat {id}")),
+                ServerMsg::VoiceState { user_id, state } => Some(format!("voice {user_id} {}", state.as_ref().map_or("-", |s| s.channel_id.as_str()))),
+                ServerMsg::VoiceEnded { reason } => Some(format!("ended {reason}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Nothing in `msgs` is about a channel, a category or someone in voice,
+    /// and none of `secrets` (ids, names, texts) stands anywhere in them.
+    fn assert_knows_nothing(msgs: &[ServerMsg], secrets: &[&str]) {
+        for m in msgs {
+            assert!(crate::hub::for_everyone(m), "not for someone without access: {m:?}");
+            let text = serde_json::to_string(m).unwrap();
+            for secret in secrets {
+                assert!(!text.contains(secret), "{secret} leaked in {text}");
+            }
+        }
+    }
+
+    /// The snapshot `sign` gets at a fresh login.
+    async fn snapshot_of(run: &Running, sign: &SigningKey, user_id: &str) -> (TestClient, Snapshot) {
+        match login(run, sign, user_id).await {
+            (c, ServerMsg::Welcome { snapshot, .. }) => (c, snapshot),
+            (_, other) => panic!("{other:?}"),
+        }
+    }
+
+    fn names(s: &Snapshot) -> Vec<String> {
+        let mut v: Vec<String> = s.categories.iter().map(|k| k.name.clone()).chain(s.channels.iter().map(|c| c.name.clone())).collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn a_member_without_access_hears_nothing_of_a_hidden_channel() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, _b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let cat = w.text.category_id.clone();
+        // Created with their access: they were never open, not for a moment.
+        let stab = channel_with(&mut w.o, &cat, ChannelKind::Text, "Stabsraum", only_users(&[&a_id])).await;
+        let lage = channel_with(&mut w.o, &cat, ChannelKind::Voice, "Lagezentrum", only_users(&[&a_id])).await;
+        assert!(stab.restricted && lage.restricted && !w.text.restricted);
+        assert_eq!(tree(&heard(&mut a).await), ["+ch Stabsraum", "+ch Lagezentrum"]);
+        // Written in, edited, deleted.
+        let m = say(&mut a, &stab.id, 1, "streng geheim").await;
+        assert!(is_ok(&answer(&mut a, ClientMsg::MsgEdit { channel_id: stab.id.clone(), id: m.id.clone(), text: "noch geheimer".into() }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::MsgDelete { channel_id: stab.id.clone(), id: m.id.clone() }).await));
+        // Spoken in: joined, muted, commander, muted by a moderator, mode switched, left.
+        joined(voice_join(&mut a, &lage.id).await);
+        assert!(is_ok(&answer(&mut a, ClientMsg::VoiceSetState { muted: true, deafened: true }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::VoiceCommander { user_id: a_id.clone(), on: true }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::VoiceServerMute { user_id: a_id.clone(), on: true }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::VoiceServerMute { user_id: a_id.clone(), on: false }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::SetVoiceEncryption { channel_id: lage.id.clone(), on: true }).await));
+        assert!(is_ok(&answer(&mut a, ClientMsg::VoiceLeave).await));
+        joined(voice_join(&mut a, &lage.id).await);
+        // Renamed, moved to the top, moved again, deleted (with someone in it).
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::RenameChannel { id: stab.id.clone(), name: "Stabsraum 2".into() }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::MoveChannel { id: stab.id.clone(), category_id: cat.clone(), position: 0 }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::MoveChannel { id: lage.id.clone(), category_id: cat.clone(), position: 1 }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::DeleteChannel { id: lage.id.clone() }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::DeleteChannel { id: stab.id.clone() }).await));
+        // The one with access heard all of it ...
+        let a_heard = tree(&heard(&mut a).await);
+        assert!(a_heard.contains(&"+ch Stabsraum 2".to_string()) && a_heard.contains(&format!("-ch {}", stab.id)) && a_heard.contains(&"ended channel-deleted".to_string()), "{a_heard:?}");
+        // ... the one without: only that a moderator muted A, which is a
+        // matter of the member list. Not a channel, not a position, not a
+        // voice state, not a word.
+        let b_heard = heard(&mut b).await;
+        assert_knows_nothing(&b_heard, &[&stab.id, &lage.id, "Stabsraum", "Lagezentrum", "geheim"]);
+        assert_eq!(b_heard.len(), 2, "{b_heard:?}");
+        assert!(b_heard.iter().all(|m| matches!(m, ServerMsg::MemberUpserted { member } if member.user_id == a_id)));
+    }
+
+    #[tokio::test]
+    async fn every_command_on_a_hidden_channel_answers_like_on_none() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (mut c, c_id) = w.m.pop().unwrap();
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let cat = w.text.category_id.clone();
+        let stab = channel_with(&mut w.o, &cat, ChannelKind::Text, "Stabsraum", only_users(&[&a_id])).await;
+        let lage = channel_with(&mut w.o, &cat, ChannelKind::Voice, "Lagezentrum", only_users(&[&a_id])).await;
+        let m = say(&mut a, &stab.id, 1, "streng geheim").await;
+        joined(voice_join(&mut a, &lage.id).await);
+        settle(&mut a).await;
+        let unknown = "5f0c2a1e-0000-4000-8000-000000000000";
+        // Text and files: B asks for the hidden channel, C for one that
+        // does not exist (two connections, for the text rate).
+        for (who, id) in [(&mut b, stab.id.as_str()), (&mut c, unknown)] {
+            let channel_id = id.to_string();
+            for msg in [
+                ClientMsg::MsgSend { channel_id: channel_id.clone(), nonce: nonce(7), text: "x".into(), reply_to: None, files: vec![], gif: None },
+                ClientMsg::MsgEdit { channel_id: channel_id.clone(), id: m.id.clone(), text: "x".into() },
+                ClientMsg::MsgDelete { channel_id: channel_id.clone(), id: m.id.clone() },
+                ClientMsg::MsgHistory { channel_id: channel_id.clone(), before: None, limit: 10 },
+                ClientMsg::MsgSearch { query: "geheim".into(), channel_id: Some(channel_id.clone()) },
+                ClientMsg::FileBegin { channel_id: channel_id.clone(), name: "x.txt".into(), size: 1 },
+                ClientMsg::FileGet { channel_id: channel_id.clone(), file_id: m.id.clone() },
+            ] {
+                let shown = format!("{msg:?}");
+                assert_eq!(code(&answer(who, msg).await), ERR_NOT_FOUND, "{shown}");
+            }
+        }
+        // Voice.
+        for id in [lage.id.as_str(), unknown] {
+            assert_eq!(code(&voice_join(&mut b, id).await), ERR_NOT_FOUND);
+        }
+        // The search over everything finds nothing of it.
+        match answer(&mut c, ClientMsg::MsgSearch { query: "geheim".into(), channel_id: None }).await {
+            ServerMsg::MsgFound { messages, more, .. } => assert!(messages.is_empty() && !more),
+            other => panic!("{other:?}"),
+        }
+        // Without the right to manage channels, every structure command is
+        // refused the same way, whether the target exists or not.
+        for id in [stab.id.as_str(), unknown] {
+            let id = id.to_string();
+            for msg in [
+                ClientMsg::RenameChannel { id: id.clone(), name: "x".into() },
+                ClientMsg::MoveChannel { id: id.clone(), category_id: cat.clone(), position: 0 },
+                ClientMsg::DeleteChannel { id: id.clone() },
+                ClientMsg::SetAccess { target: of_channel(&id), access: Access::Everyone },
+                ClientMsg::GetAccess { target: of_channel(&id) },
+                ClientMsg::GetAccess { target: of_category(&id) },
+                ClientMsg::RenameCategory { id: id.clone(), name: "x".into() },
+                ClientMsg::DeleteCategory { id: id.clone() },
+            ] {
+                let shown = format!("{msg:?}");
+                assert_eq!(code(&answer(&mut b, msg).await), ERR_FORBIDDEN, "{shown}");
+            }
+        }
+        // Rights that do not come with managing channels: B may switch the
+        // voice mode, move members, appoint commanders and whisper into
+        // channels, and still learns nothing.
+        let helper = role_named(&mut w.o, "Helfer", perm::MEMBER_DEFAULT | perm::MANAGE_VOICE_ENCRYPTION | perm::MOVE_MEMBERS | perm::MANAGE_COMMANDERS | perm::WHISPER_CHANNEL).await;
+        give_roles(&mut w.o, &b_id, &[&helper]).await;
+        for id in [lage.id.as_str(), unknown] {
+            assert_eq!(code(&answer(&mut b, ClientMsg::SetVoiceEncryption { channel_id: id.into(), on: true }).await), ERR_NOT_FOUND);
+        }
+        joined(voice_join(&mut c, &w.v1.id).await);
+        for id in [lage.id.as_str(), unknown] {
+            assert_eq!(code(&answer(&mut b, ClientMsg::VoiceMove { user_id: c_id.clone(), channel_id: id.into() }).await), ERR_NOT_FOUND);
+        }
+        // A stands in the hidden channel: to B it is not in voice at all.
+        assert_eq!(code(&answer(&mut b, ClientMsg::VoiceMove { user_id: a_id.clone(), channel_id: w.v2.id.clone() }).await), ERR_NOT_IN_VOICE);
+        assert_eq!(code(&answer(&mut b, ClientMsg::VoiceCommander { user_id: a_id.clone(), on: true }).await), ERR_NOT_IN_VOICE);
+        // The owner sees the channel, but C does not: it is not moved there.
+        assert_eq!(code(&answer(&mut w.o, ClientMsg::VoiceMove { user_id: c_id.clone(), channel_id: lage.id.clone() }).await), ERR_FORBIDDEN);
+        // A whisper list that names the hidden channel reaches nobody in it.
+        joined(voice_join(&mut b, &w.v2.id).await);
+        settle(&mut a).await;
+        match answer(&mut b, ClientMsg::VoiceTargetSet { slot: 1, channels: vec![lage.id.clone(), unknown.into()], users: vec![] }).await {
+            ServerMsg::VoiceTarget { members, dropped, .. } => assert!(members.is_empty() && dropped.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        assert!(none_of(&mut a, is_target_msg).await, "the hidden channel's occupant hears of no whisper source");
+        // Nothing of all this told B anything, and a fresh login shows it nothing.
+        assert_knows_nothing(&heard(&mut b).await.into_iter().filter(|m| !matches!(m, ServerMsg::VoiceState { state: Some(s), .. } if s.channel_id == w.v1.id || s.channel_id == w.v2.id) && !is_target_msg(m)).collect::<Vec<_>>(), &[&stab.id, &lage.id, "Stabsraum", "Lagezentrum", "geheim"]);
+        let sign = b.sign.clone();
+        drop(b);
+        let (_b, snap) = snapshot_of(&run, &sign, &b_id).await;
+        assert_eq!(names(&snap), ["Brücke", "Einsatz", "Hangar", "Log"]);
+        assert!(snap.voice.iter().all(|v| v.user_id != a_id), "A is not in voice for B");
+        assert!(snap.text_heads.iter().all(|h| h.channel_id != stab.id));
+        let text = serde_json::to_string(&snap).unwrap();
+        assert!(!text.contains(&stab.id) && !text.contains(&lage.id));
+        // The owner's snapshot has it all.
+        let sign = w.o.sign.clone();
+        let (_o, snap) = snapshot_of(&run, &sign, &w.oid).await;
+        assert_eq!(names(&snap), ["Brücke", "Einsatz", "Hangar", "Lagezentrum", "Log", "Stabsraum"]);
+        assert!(snap.voice.iter().any(|v| v.user_id == a_id && v.channel_id == lage.id));
+        assert!(snap.text_heads.iter().any(|h| h.channel_id == stab.id));
+    }
+
+    #[tokio::test]
+    async fn giving_and_taking_access_shows_and_hides_at_once() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let (v1, v2, log, cat) = (w.v1.id.clone(), w.v2.id.clone(), w.text.id.clone(), w.text.category_id.clone());
+        joined(voice_join(&mut a, &v1).await);
+        joined(voice_join(&mut b, &v1).await);
+        say(&mut a, &log, 1, "hallo").await;
+        for c in [&mut a, &mut b, &mut w.o] {
+            settle(c).await;
+        }
+        // B loses the channel it stands in: out of voice, then the channel is gone.
+        set_access(&mut w.o, of_channel(&v1), only_users(&[&a_id])).await;
+        // (The channels below it move up for B, as after a deletion.)
+        assert_eq!(tree(&heard(&mut b).await), ["ended no-access".to_string(), format!("voice {b_id} -"), format!("-ch {v1}"), "+ch Hangar".into(), "+ch Log".into()]);
+        let a_heard = heard(&mut a).await;
+        assert!(a_heard.contains(&ServerMsg::VoicePeerLeft { user_id: b_id.clone() }), "{a_heard:?}");
+        assert_eq!(tree(&a_heard), [format!("voice {b_id} -"), "+ch Brücke".to_string()], "B left, and the channel carries a lock now");
+        assert!(a_heard.iter().any(|m| matches!(m, ServerMsg::ChannelUpserted { channel } if channel.restricted)));
+        assert_eq!(code(&voice_join(&mut b, &v1).await), ERR_NOT_FOUND);
+        // Access back: the channel appears, with who is in voice there.
+        set_access(&mut w.o, of_channel(&v1), only_users(&[&a_id, &b_id])).await;
+        assert_eq!(tree(&heard(&mut b).await), ["+ch Brücke".to_string(), "+ch Hangar".into(), "+ch Log".into(), format!("voice {a_id} {v1}")]);
+        assert!(heard(&mut a).await.is_empty(), "nothing changed for A");
+        joined(voice_join(&mut b, &v1).await);
+        // Open again: the lock comes off for those who see it.
+        set_access(&mut w.o, of_channel(&v1), Access::Inherit).await;
+        for c in [&mut a, &mut b] {
+            let got = heard(c).await;
+            assert!(got.iter().any(|m| matches!(m, ServerMsg::ChannelUpserted { channel } if channel.id == v1 && !channel.restricted)), "{got:?}");
+        }
+        // A role decides: the whole category for holders of "Stabsraum" only.
+        let stab = role_named(&mut w.o, "Stabsraum", perm::MEMBER_DEFAULT).await;
+        give_roles(&mut w.o, &a_id, &[&stab]).await;
+        for c in [&mut a, &mut b, &mut w.o] {
+            settle(c).await;
+        }
+        set_access(&mut w.o, of_category(&cat), only_roles(&[&stab])).await;
+        let mut gone = vec![format!("-ch {v1}"), format!("-ch {v2}"), format!("-ch {log}")];
+        gone.sort();
+        let b_heard = tree(&heard(&mut b).await);
+        assert_eq!(b_heard[..2], ["ended no-access".to_string(), format!("voice {b_id} -")]);
+        let mut hidden = b_heard[2..5].to_vec();
+        hidden.sort();
+        assert_eq!(hidden, gone);
+        assert_eq!(b_heard[5..], [format!("-cat {cat}")], "the channels go first, then their category");
+        // History, search and voice of what is hidden now: not found.
+        assert_eq!(code(&answer(&mut b, ClientMsg::MsgHistory { channel_id: log.clone(), before: None, limit: 10 }).await), ERR_NOT_FOUND);
+        assert_eq!(code(&answer(&mut b, ClientMsg::MsgSearch { query: "hallo".into(), channel_id: Some(log.clone()) }).await), ERR_NOT_FOUND);
+        // The role is given: everything appears; taken: everything goes.
+        give_roles(&mut w.o, &b_id, &[&stab]).await;
+        assert_eq!(tree(&heard(&mut b).await), ["+cat Einsatz".to_string(), "+ch Brücke".into(), "+ch Hangar".into(), "+ch Log".into(), format!("voice {a_id} {v1}")]);
+        assert_eq!(page(&mut b, &log, None, 10).await.0.len(), 1);
+        give_roles(&mut w.o, &b_id, &[]).await;
+        assert_eq!(tree(&heard(&mut b).await).len(), 4);
+        // The role is deleted: nobody but who manages channels sees the category.
+        give_roles(&mut w.o, &b_id, &[&stab]).await;
+        settle(&mut b).await;
+        settle(&mut a).await;
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::DeleteRole { id: stab.clone() }).await));
+        for c in [&mut a, &mut b] {
+            let got = tree(&heard(c).await);
+            assert!(got.contains(&format!("-cat {cat}")) && got.contains(&format!("-ch {log}")), "{got:?}");
+        }
+        assert!(a_heard_ended(&mut w.o, &a_id).await, "A stood in the channel and is out of voice for the owner too");
+        // What exists stays visible to who manages channels.
+        let sign = w.o.sign.clone();
+        let (_o, snap) = snapshot_of(&run, &sign, &w.oid).await;
+        assert_eq!(names(&snap), ["Brücke", "Einsatz", "Hangar", "Log"]);
+        assert!(snap.categories[0].restricted && snap.channels.iter().all(|c| c.restricted));
+    }
+
+    /// Whether `c` was told that `user` left voice (reads until quiet).
+    async fn a_heard_ended(c: &mut TestClient, user: &str) -> bool {
+        heard(c).await.contains(&gone(user))
+    }
+
+    #[tokio::test]
+    async fn warcrafter_and_citizen_see_their_game_and_both_see_both() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["W", "C", "B"]).await;
+        let (mut both, both_id) = w.m.pop().unwrap();
+        let (mut cit, cit_id) = w.m.pop().unwrap();
+        let (mut war, war_id) = w.m.pop().unwrap();
+        let warcrafter = role_named(&mut w.o, "Warcrafter", perm::MEMBER_DEFAULT).await;
+        let citizen = role_named(&mut w.o, "Citizen", perm::MEMBER_DEFAULT).await;
+        give_roles(&mut w.o, &war_id, &[&warcrafter]).await;
+        give_roles(&mut w.o, &cit_id, &[&citizen]).await;
+        give_roles(&mut w.o, &both_id, &[&warcrafter, &citizen]).await;
+        let wow = category_named(&mut w.o, "World of Warcraft").await;
+        let sc = category_named(&mut w.o, "Star Citizen").await;
+        set_access(&mut w.o, of_category(&wow.id), only_roles(&[&warcrafter])).await;
+        set_access(&mut w.o, of_category(&sc.id), only_roles(&[&citizen])).await;
+        for c in [&mut war, &mut cit, &mut both] {
+            settle(c).await;
+        }
+        // Channels made afterwards follow their category.
+        let raid = channel_with(&mut w.o, &wow.id, ChannelKind::Text, "Raid", Access::Inherit).await;
+        let hangar = channel_with(&mut w.o, &sc.id, ChannelKind::Voice, "Hangar 2", Access::Inherit).await;
+        assert!(raid.restricted && hangar.restricted);
+        assert_eq!(tree(&heard(&mut war).await), ["+ch Raid"]);
+        assert_eq!(tree(&heard(&mut cit).await), ["+ch Hangar 2"]);
+        assert_eq!(tree(&heard(&mut both).await), ["+ch Raid", "+ch Hangar 2"]);
+        // A message in the raid reaches the warcrafters, a voice state in the hangar the citizens.
+        say(&mut war, &raid.id, 1, "Pull in 5").await;
+        joined(voice_join(&mut cit, &hangar.id).await);
+        assert_eq!(posted(until(&mut both, |m| matches!(m, ServerMsg::MsgPosted { .. })).await).text.as_deref(), Some("Pull in 5"));
+        assert_eq!(tree(&heard(&mut both).await), [format!("voice {cit_id} {}", hangar.id)]);
+        assert!(heard(&mut cit).await.iter().all(|m| !matches!(m, ServerMsg::MsgPosted { .. })));
+        assert!(heard(&mut war).await.is_empty());
+        assert_eq!(code(&answer(&mut cit, ClientMsg::MsgHistory { channel_id: raid.id.clone(), before: None, limit: 5 }).await), ERR_NOT_FOUND);
+        assert_eq!(code(&voice_join(&mut war, &hangar.id).await), ERR_NOT_FOUND);
+        // And what each of them gets at login.
+        let base = ["Brücke", "Einsatz", "Hangar", "Log"];
+        let want = |extra: &[&str]| {
+            let mut v: Vec<String> = base.iter().chain(extra).map(|s| s.to_string()).collect();
+            v.sort();
+            v
+        };
+        for (c, id, extra) in [
+            (&war, &war_id, &["World of Warcraft", "Raid"][..]),
+            (&cit, &cit_id, &["Star Citizen", "Hangar 2"][..]),
+            (&both, &both_id, &["World of Warcraft", "Raid", "Star Citizen", "Hangar 2"][..]),
+        ] {
+            let (_c, snap) = snapshot_of(&run, &c.sign.clone(), id).await;
+            assert_eq!(names(&snap), want(extra));
+            // Everyone sees everyone and every role, whatever they see of the channels.
+            assert_eq!((snap.members.len(), snap.roles.len()), (4, 6));
+            // No holes where hidden things stand.
+            let mut positions: Vec<u32> = snap.categories.iter().map(|k| k.position).collect();
+            positions.sort();
+            assert_eq!(positions, (0..snap.categories.len() as u32).collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    async fn who_manages_channels_sees_everything() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C"]).await;
+        let (mut c, c_id) = w.m.pop().unwrap();
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let cat = w.text.category_id.clone();
+        let stab = channel_with(&mut w.o, &cat, ChannelKind::Text, "Stabsraum", only_users(&[])).await;
+        assert!(heard(&mut a).await.is_empty() && heard(&mut b).await.is_empty());
+        // The lists are for managers only.
+        match answer(&mut w.o, ClientMsg::GetAccess { target: of_channel(&stab.id) }).await {
+            ServerMsg::Access { target, access, .. } => assert_eq!((target, access), (of_channel(&stab.id), only_users(&[]))),
+            other => panic!("{other:?}"),
+        }
+        // A role with the right, given: the channel appears. The right taken from the role: it goes.
+        let manager = role_named(&mut w.o, "Verwalter", perm::MEMBER_DEFAULT | perm::MANAGE_CHANNELS).await;
+        give_roles(&mut w.o, &b_id, &[&manager]).await;
+        assert_eq!(tree(&heard(&mut b).await), ["+ch Stabsraum"]);
+        assert!(matches!(answer(&mut b, ClientMsg::GetAccess { target: of_channel(&stab.id) }).await, ServerMsg::Access { .. }));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::UpdateRole { id: manager.clone(), name: "Verwalter".into(), perms: perm::MEMBER_DEFAULT, rank: 100 }).await));
+        assert_eq!(tree(&heard(&mut b).await), [format!("-ch {}", stab.id)]);
+        assert_eq!(code(&answer(&mut b, ClientMsg::GetAccess { target: of_channel(&stab.id) }).await), ERR_FORBIDDEN);
+        // An admin sees it too.
+        give_roles(&mut w.o, &c_id, &[ROLE_ADMIN]).await;
+        assert_eq!(tree(&heard(&mut c).await), ["+ch Stabsraum"]);
+        // The owner hands over: the new owner sees everything, the old one stays admin.
+        assert!(heard(&mut a).await.iter().all(crate::hub::for_everyone));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::TransferOwner { user_id: a_id.clone() }).await));
+        assert_eq!(tree(&heard(&mut a).await), ["+ch Stabsraum"]);
+        assert!(tree(&heard(&mut w.o).await).is_empty());
+        // Nobody else learned anything on the way.
+        assert_knows_nothing(&heard(&mut b).await, &[&stab.id, "Stabsraum"]);
+    }
+
+    #[tokio::test]
+    async fn claiming_the_server_shows_everything() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (mut a, _a_id) = w.m.pop().unwrap();
+        let stab = channel_with(&mut w.o, &w.text.category_id.clone(), ChannelKind::Text, "Stabsraum", only_users(&[])).await;
+        assert!(heard(&mut a).await.is_empty());
+        let code = run.new_owner_code().await.unwrap();
+        assert!(is_ok(&answer(&mut a, ClientMsg::ClaimOwner { code }).await));
+        let got = heard(&mut a).await;
+        assert!(got.contains(&ServerMsg::ChannelUpserted { channel: stab }), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn going_into_a_hidden_voice_channel_looks_like_leaving_voice() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let lage = channel_with(&mut w.o, &w.text.category_id.clone(), ChannelKind::Voice, "Lagezentrum", only_users(&[&a_id])).await;
+        settle(&mut a).await;
+        joined(voice_join(&mut a, &w.v1.id).await);
+        assert_eq!(tree(&heard(&mut b).await), [format!("voice {a_id} {}", w.v1.id)]);
+        settle(&mut w.o).await;
+        // From the visible channel into the hidden one.
+        joined(voice_join(&mut a, &lage.id).await);
+        assert_eq!(heard(&mut b).await, [gone(&a_id)]);
+        assert_eq!(tree(&heard(&mut w.o).await), [format!("voice {a_id} {}", lage.id)], "who sees both sees the switch");
+        // Everything in there stays in there.
+        assert!(is_ok(&answer(&mut a, ClientMsg::VoiceSetState { muted: true, deafened: false }).await));
+        assert!(heard(&mut b).await.is_empty());
+        // A newcomer's snapshot agrees: nobody is in voice.
+        let (mut n, _n_id) = member(&run, "N").await;
+        let sign = b.sign.clone();
+        drop(b);
+        let (mut b, snap) = snapshot_of(&run, &sign, &b_id).await;
+        assert!(snap.voice.is_empty());
+        settle(&mut n).await;
+        // Back into the visible channel: there it is again; and out.
+        joined(voice_join(&mut a, &w.v1.id).await);
+        for c in [&mut b, &mut n] {
+            let got = tree(&heard(c).await);
+            assert_eq!(got, [format!("voice {a_id} {}", w.v1.id)]);
+        }
+        joined(voice_join(&mut a, &lage.id).await);
+        assert!(is_ok(&answer(&mut a, ClientMsg::VoiceLeave).await));
+        for c in [&mut b, &mut n] {
+            assert_eq!(heard(c).await, [gone(&a_id)], "told once, when it went out of sight; not again when it left");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_channel_moved_into_a_hidden_category_is_hidden_with_it() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let stab = category_named(&mut w.o, "Stabsraum").await;
+        set_access(&mut w.o, of_category(&stab.id), only_users(&[&a_id])).await;
+        // Both saw the category appear; then A saw its lock, and B saw it go.
+        assert_eq!(tree(&heard(&mut a).await), ["+cat Stabsraum", "+cat Stabsraum"]);
+        assert_eq!(tree(&heard(&mut b).await), ["+cat Stabsraum".to_string(), format!("-cat {}", stab.id)]);
+        joined(voice_join(&mut b, &w.v2.id).await);
+        settle(&mut a).await;
+        settle(&mut b).await;
+        // The voice channel B stands in follows its new category.
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::MoveChannel { id: w.v2.id.clone(), category_id: stab.id.clone(), position: 0 }).await));
+        assert_eq!(tree(&heard(&mut b).await), ["ended no-access".to_string(), format!("voice {b_id} -"), format!("-ch {}", w.v2.id), "+ch Log".to_string()]);
+        let got = tree(&heard(&mut a).await);
+        assert!(got.contains(&format!("voice {b_id} -")) && got.contains(&"+ch Hangar".to_string()), "{got:?}");
+        // With an access of its own it stays visible there, and the category with it.
+        set_access(&mut w.o, of_channel(&w.v2.id), Access::Everyone).await;
+        assert_eq!(tree(&heard(&mut b).await), ["+cat Stabsraum", "+ch Hangar"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_member_is_told_of_later_changes_like_everyone() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let stab = channel_with(&mut w.o, &w.text.category_id.clone(), ChannelKind::Text, "Stabsraum", only_users(&[])).await;
+        // Registers after the channel was hidden: not in its snapshot.
+        let code = invite(&run).await;
+        let (mut n, ch) = hello(&run).await;
+        let (n_id, snap) = match n.register(&ch, &code, None, "Neu").await {
+            ServerMsg::Welcome { user_id, snapshot } => (user_id, snapshot),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(names(&snap), ["Brücke", "Einsatz", "Hangar", "Log"]);
+        // The very next change of the tree reaches it: an open channel is hidden ...
+        set_access(&mut w.o, of_channel(&w.text.id), only_users(&[])).await;
+        assert_eq!(tree(&heard(&mut n).await), [format!("-ch {}", w.text.id)]);
+        // ... and a hidden one is opened for it by name.
+        set_access(&mut w.o, of_channel(&stab.id), only_users(&[&n_id])).await;
+        assert_eq!(tree(&heard(&mut n).await), ["+ch Stabsraum"]);
+        // It leaves: its entry leaves the list.
+        assert!(is_ok(&answer(&mut n, ClientMsg::Leave).await));
+        match answer(&mut w.o, ClientMsg::GetAccess { target: of_channel(&stab.id) }).await {
+            ServerMsg::Access { access, .. } => assert_eq!(access, only_users(&[])),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn commanders_form_a_circle_only_where_they_see_each_other() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let lage = channel_with(&mut w.o, &w.text.category_id.clone(), ChannelKind::Voice, "Lagezentrum", only_users(&[&a_id])).await;
+        joined(voice_join(&mut a, &lage.id).await);
+        joined(voice_join(&mut b, &w.v1.id).await);
+        joined(voice_join(&mut w.o, &w.v2.id).await);
+        for c in [&mut a, &mut b, &mut w.o] {
+            settle(c).await;
+        }
+        // The owner (sees everything) and B (does not see A's channel) and A, all commanders of one category.
+        for id in [&a_id, &b_id, &w.oid] {
+            let r = answer(&mut w.o, ClientMsg::VoiceCommander { user_id: id.clone(), on: true }).await;
+            assert!(is_ok(&r), "{r:?}");
+        }
+        let circle = |msgs: &[ServerMsg]| {
+            let mut v: Vec<String> = Vec::new();
+            for m in msgs {
+                match m {
+                    ServerMsg::VoiceTarget { slot: 9, members, .. } => v.extend(members.iter().map(|m| m.user_id.clone())),
+                    ServerMsg::VoiceTargetPeer { slot: 9, member, on: true } => v.push(member.user_id.clone()),
+                    _ => {}
+                }
+            }
+            v.sort();
+            v.dedup();
+            v
+        };
+        let (a_heard, b_heard) = (heard(&mut a).await, heard(&mut b).await);
+        assert_eq!(circle(&a_heard), vec![w.oid.clone()], "A reaches the owner, not B");
+        assert_eq!(circle(&b_heard), vec![w.oid.clone()], "B reaches the owner, not A");
+        let text = serde_json::to_string(&b_heard).unwrap();
+        assert!(!text.contains(&lage.id) && !text.contains(&a_id), "B learned nothing of A or its channel: {text}");
+        // B is let in: the circle closes.
+        set_access(&mut w.o, of_channel(&lage.id), only_users(&[&a_id, &b_id])).await;
+        assert_eq!(circle(&heard(&mut b).await), vec![a_id.clone()]);
+        assert_eq!(circle(&heard(&mut a).await), vec![b_id.clone()]);
+    }
+
+    /// Every way a category, a channel or a voice state leaves the server
+    /// goes through `resync` and `tell_voice_state`. Whoever adds another
+    /// sender has to come past this test (and past the hub, which refuses
+    /// to broadcast them).
+    #[test]
+    fn the_tree_and_voice_states_leave_through_one_door() {
+        let source = include_str!("ws.rs");
+        let code = &source[..source.find("#[cfg(test)]\npub(crate) mod tests").expect("the test module")];
+        // Lines of code that build one of these messages (comments aside).
+        let senders = |needle: &str| -> Vec<&str> { code.lines().map(str::trim).filter(|l| !l.starts_with("//") && l.contains(needle)).collect() };
+        for kind in ["CategoryUpserted", "CategoryDeleted", "ChannelUpserted", "ChannelDeleted"] {
+            assert!(senders(&format!("ServerMsg::{kind}")).is_empty(), "{kind} is built outside view::shift: {:?}", senders(&format!("ServerMsg::{kind}")));
+        }
+        let fn_body = |name: &str| -> &str {
+            let start = code.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name}"));
+            let end = code[start..].find("\n}\n").expect("end of fn") + start;
+            &code[start..end]
+        };
+        let allowed: usize = ["resync", "tell_voice_state"].iter().map(|f| fn_body(f).matches("ServerMsg::VoiceState {").count()).sum();
+        assert_eq!(senders("ServerMsg::VoiceState {").len(), allowed, "a VoiceState is sent outside resync and tell_voice_state");
+        assert_eq!(allowed, 4);
+        // `view::shift` results are sent in `resync` only.
+        assert_eq!(code.matches("view::shift(").count(), 1);
+        assert!(fn_body("resync").contains("view::shift("));
+        // Text events go to `store::text_readers`, three times: posted, changed, previews.
+        assert_eq!(code.matches("store::text_readers(").count(), 3);
+        assert_eq!(senders("ServerMsg::MsgPosted {").len() + senders("ServerMsg::MsgChanged {").len(), 3);
+        // What is still broadcast is for everyone (the hub checks each one again).
+        for line in senders(".broadcast(") {
+            assert!(
+                ["broadcast(&ServerMsg::RoleUpserted", "broadcast(&ServerMsg::RoleDeleted", "broadcast(&ServerMsg::ServerPasswordChanged", "broadcast(e)"].iter().any(|ok| line.contains(ok)),
+                "unexpected broadcast: {line}"
+            );
+        }
     }
 }

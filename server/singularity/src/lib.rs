@@ -10,6 +10,7 @@ pub mod preview;
 pub mod store;
 pub mod throttle;
 pub mod tls;
+pub mod view;
 pub mod voice;
 pub mod voice_send;
 pub mod voice_targets;
@@ -229,6 +230,10 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     voice.load_blocks(db.call(|c| Ok(store::all_whisper_blocks(c)?)).await?);
     // A moderator's mute outlives a restart.
     voice.load_server_mutes(db.call(|c| Ok(store::server_muted(c)?)).await?);
+    // Who sees which channel, from the first moment on: the voice plane
+    // and every event are addressed with it (`ws::view`).
+    let seen = Arc::new(db.call(|c| Ok(store::visibility(c)?)).await?);
+    let _ = voice.set_view(seen.clone());
     #[cfg(feature = "test-hooks")]
     let voice_hooks = voice.hooks().clone();
     #[cfg(test)]
@@ -248,6 +253,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         }),
         trusted_proxies: cfg.trusted_proxies.clone(),
         mutate: tokio::sync::Mutex::new(()),
+        view: std::sync::Mutex::new(seen),
         limits,
         command_burst: ws::command_burst(cfg.voice_channel_max),
         files: Arc::new(files::Files::new(&cfg.data_dir, cfg.data_key.clone(), cfg.file_max_bytes, cfg.files_max_bytes).context("creating the files directory")?),
