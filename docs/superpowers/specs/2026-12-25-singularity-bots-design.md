@@ -1,721 +1,831 @@
-# SubraumSingularity — Bots
+# SubraumSingularity: Bots
 
-Stand: 2026-12-25 · Status: **Entwurf, nichts entschieden, nichts gebaut.**
-Die offenen Fragen stehen am Ende unter „Entscheidungen für dich“. Gebaut
-wird erst aus einem eigenen Plan je Lieferung.
+Stand: 2026-12-25 · Status: **Modell entschieden (2026-12-25), Entwurf auf
+dieses Modell umgearbeitet, nichts gebaut.** Sieben Punkte, die die
+Entscheidungen offen lassen, stehen am Ende unter „Offene Punkte“. Ein Plan
+entsteht, wenn sie beantwortet sind (Eintrag B6 der Anforderungsliste).
 
-Dach-Entwurf: `2026-12-21-singularity-overview-design.md`. Was dort und in
-`2026-12-23-singularity-4-text-design.md` entschieden ist, gilt hier und
-wird nicht neu aufgemacht.
+Dach-Entwurf: `2026-12-21-singularity-overview-design.md`. Was dort, in
+`2026-12-23-singularity-4-text-design.md` und in
+`2026-12-25-singularity-sichtbarkeit-design.md` entschieden ist, gilt hier
+und wird nicht neu aufgemacht.
 
-Gelesen für diesen Entwurf (Stand Zweig `feat/singularity-fluestern`,
-Protokoll 10, Schema 9): `crates/singularity-protocol/src/lib.rs`,
-`server/singularity/src/ws.rs` (Handshake, Anmeldung, Grenzen, Textweg),
-`server/singularity/src/store.rs` (Mitglieder, Moderation, Textrechte),
-`apps/singularity-client/src/manager.rs` (Schnittstelle),
-`apps/singularity-client/src/bin/sg-smoke.rs`. Den Funk-Kern
-(`voice.rs`, `voice_udp.rs`, `voice/core.rs`) habe ich nur an den
-Schnittstellen gelesen; was unten zum Funk steht, stützt sich auf die
-Regeln in `CLAUDE.md` und ist vor dem Bauen im Code nachzuprüfen.
+Die erste Fassung dieses Entwurfs empfahl „Bot als Mitglied mit
+Schlüsselpaar über das vorhandene WebSocket-Protokoll“. Das ist verworfen
+(Entscheidung 1). Diese Fassung beschreibt nur noch das entschiedene
+Modell; die frühere steht in der Git-Geschichte dieser Datei.
+
+Gelesen für diese Fassung (Stand `main`, Protokoll 12, Schema 11):
+`crates/singularity-protocol/src/lib.rs`, in `server/singularity/src/`
+`ws.rs` (Router, `client_ip`, `Gate`, Handshake, die Grenzen je Verbindung,
+der Textweg, `view` und `resync`), `hub.rs` (`attach`, `broadcast`,
+`for_everyone`), `view.rs` ganz, `files.rs` (Tickets, die zwei HTTP-Wege),
+`throttle.rs`, `codes.rs`, in `store.rs` die Abschnitte „members“,
+„moderation“, „visibility“ und den Anfang von „messages“ (`may_text`,
+`text_readers`, `members_with`), die Migrationen 0001, 0004, 0009, 0010.
+Nicht gelesen: `voice.rs`, `voice_udp.rs`, `preview.rs` über die Regeln in
+`CLAUDE.md` hinaus. Wo eine Aussage darauf beruht, steht es dabei.
 
 ## Entschieden (Torsten, 2026-12-25, per Dialog)
 
-Diese Punkte gelten und gehen dem Rest dieses Entwurfs vor. **Punkt 1
-widerspricht der Empfehlung des Entwurfs; der Entwurf ist vor dem Plan auf
-Modell B umzuarbeiten.**
+Diese Punkte gelten und gehen dem Rest dieses Entwurfs vor.
 
-1. **Modell B: eigene HTTP-Schnittstelle mit Token**, nicht „Bot als Mitglied
-   mit Schlüsselpaar“.
-2. **Ereignisse:** Der Bot hält selbst eine dauerhafte Verbindung zum Server
-   und bekommt Ereignisse darüber. Der Server ruft keine fremden Adressen
-   auf (keine Webhooks).
-3. **Funk:** Bots kommen jetzt gar nicht in Funkkanäle; mithörende Bots sind
-   ausgeschlossen.
-4. **Hinzufügen** dürfen Besitzer und Admin, über ein neues Recht „Bots
-   verwalten“.
-5. **Sicht:** Ein neuer Bot sieht nichts, bis ihm Kanäle oder Kategorien
-   freigegeben werden (Sichtbarkeit, B1).
-6. **Lesen:** Verlauf **und** Suche (abweichend von der Empfehlung „Suche
-   nein“), in den freigegebenen Kanälen.
-7. **Befehle:** zuerst Präfix-Nachrichten, danach angemeldete `/`-Befehle als
-   eigene Lieferung.
-8. **Grenzen:** wie Mitglieder, höchstens 25 Bots je Server.
+| # | Frage | Entschieden am 2026-12-25 |
+| --- | --- | --- |
+| 1 | Bot als Mitglied (A) oder eigene HTTP-Schnittstelle mit Token (B)? | **B: eigene HTTP-Schnittstelle mit Token.** Gegen die Empfehlung der ersten Fassung. |
+| 2 | Wie kommen Ereignisse zum Bot? | **Der Bot hält selbst eine dauerhafte Verbindung** zum Server und bekommt Ereignisse darüber. Der Server ruft keine fremden Adressen auf, keine Webhooks. |
+| 3 | Bots im Funk? | **Gar nicht.** Bots kommen in keinen Funkkanal; mithörende Bots sind ausgeschlossen. |
+| 4 | Wer fügt Bots hinzu? | **Besitzer und Admin**, über ein neues Recht „Bots verwalten“. |
+| 5 | Was sieht ein neuer Bot? | **Nichts, bis ihm Kanäle oder Kategorien freigegeben werden.** |
+| 6 | Verlauf und Suche? | **Beides**, in den freigegebenen Kanälen. Abweichend von der Empfehlung „Suche nein“. |
+| 7 | Befehle? | **Zuerst Präfix-Nachrichten, danach angemeldete `/`-Befehle** als eigene Lieferung. |
+| 8 | Grenzen? | **Wie Mitglieder**, höchstens **25 Bots** je Server. |
+| 9 | Eigenes Node-Paket oder Brücke `sg-bot`? | **Entfällt** mit Entscheidung 1: Eine HTTP-Schnittstelle ist aus jeder Sprache nutzbar. |
 
-Frage 7 des Entwurfs (Node-Paket oder Brücke) entfällt mit Modell B: Eine
-HTTP-Schnittstelle ist aus jeder Sprache nutzbar. Was Modell B neu aufwirft
-und der umgearbeitete Entwurf beantworten muss: wie ein Token ausgestellt,
-gespeichert (nur als Hash), gedreht und widerrufen wird; dass die Marke
-„BOT“ und die Regeln zu Sichtbarkeit, Rang und Flüstern für einen
-Token-Zugang genauso gelten; und wie die zweite Schnittstelle dieselben
-Grenzen pro Adresse bekommt wie die erste.
+Die Frage nach der Reihenfolge der Lieferungen ist mit der Sichtbarkeit
+(B1, fertig) erledigt: Die Freigabe je Kanal ist Teil der ersten Lieferung
+und keine spätere Stufe mehr.
 
 ## Absicht
 
 Ein Singularity-Server kennt heute nur Mitglieder, hinter denen ein Mensch
 mit der App sitzt. Communities wollen Programme, die mitlesen und
-antworten: Würfel, Einsatzplanung, Begrüßung, Moderationshilfe, eine
-Brücke zu einem anderen Dienst. Dieser Entwurf legt fest, was ein Bot in
+antworten: Würfel, Einsatzplanung, Begrüßung, eine Brücke zu einem anderen
+Dienst, eine Meldung aus der CI. Dieser Entwurf legt fest, was ein Bot in
 Singularity ist, wie er auf einen Server kommt, was er darf und was jedes
 Mitglied darüber zu sehen bekommt.
 
-## Was heute schon geht, und warum das ein Problem ist
+## Was heute schon geht, und warum das ein Problem bleibt
 
-Ein Bot lässt sich heute schon betreiben, ohne dass der Server es merkt:
-`sg-smoke` (`apps/singularity-client/src/bin/sg-smoke.rs`) ist ein
-Mitglied ohne Bildschirm. Es tritt mit einer normalen Einladung bei
-(`join`), schreibt (`say`), liest den Verlauf (`history`), sucht, lädt
-Dateien und sitzt mit dem echten Sprachkern in einem Funkkanal (`voice`).
-Wer eine Einladung hat, kann also ein Programm als gewöhnliches Mitglied
-anmelden. Es sieht aus wie ein Mensch.
+Ein Programm lässt sich heute schon als gewöhnliches Mitglied anmelden:
+`sg-smoke` (`apps/singularity-client/src/bin/sg-smoke.rs`) tritt mit einer
+normalen Einladung bei, schreibt, liest den Verlauf, sucht, lädt Dateien
+und sitzt mit dem echten Sprachkern in einem Funkkanal. Es sieht aus wie
+ein Mensch.
 
-Daraus folgt der Kern dieses Entwurfs: **Bot-Unterstützung heißt hier
-nicht zuerst „Programme dürfen mitmachen“, sondern „Programme sind als
-solche sichtbar und haben eigene Grenzen“.** Was technisch ohnehin geht,
-wird ein benannter, begrenzter und angezeigter Weg.
-
-Was sich nicht verhindern lässt: dass jemand trotzdem ein Programm über
-eine normale Einladung anmeldet. Die Marke `BOT` beweist, dass ein
-Mitglied ein Bot ist; ihr Fehlen beweist nicht, dass ein Mensch dahinter
-sitzt. Das steht unten bei den bekannten Grenzen.
+Daran ändert dieser Entwurf nichts, und er kann es nicht. Er schafft einen
+zweiten, benannten Weg: Ein Programm, das über die Bot-Schnittstelle
+kommt, ist als Bot markiert, sieht nur, was ihm freigegeben wurde, und
+kommt nicht in den Funk. Die Marke `BOT` beweist, dass ein Absender ein
+Bot ist; ihr Fehlen beweist nicht, dass ein Mensch dahinter sitzt.
 
 ## Ziele
 
 1. Ein Bot ist für jedes Mitglied **überall als Bot erkennbar**. Die Marke
-   setzt der Server; kein Mitglied kann sie sich geben oder ablegen.
+   setzt der Server.
 2. Ein Bot kommt nur auf den Server, wenn ein Mitglied mit dem Recht dazu
-   ihn hinzufügt, und er ist mit den vorhandenen Mitteln wieder entfernbar
-   (Kick, Bann nach Schlüssel).
-3. Ein Bot kann Text lesen und schreiben, Dateien anhängen und, mit einer
-   Rolle, moderieren. Dafür gelten dieselben Rechte- und Rangregeln wie
-   für Mitglieder.
-4. Jedes Mitglied sieht, welche Bots auf dem Server sind, wer sie
-   hinzugefügt hat und was sie lesen können.
-5. Ein Entwickler schreibt den kleinsten nützlichen Bot in unter 30
-   Zeilen.
+   ihn anlegt, und er ist mit einem Handgriff wieder weg.
+3. Ein Bot liest und schreibt Text in den Kanälen, die ihm freigegeben
+   sind, und nirgends sonst. Dieselben zwei Funktionen, die für Mitglieder
+   über die Sicht entscheiden, entscheiden für Bots.
+4. Jedes Mitglied sieht, welche Bots auf dem Server sind, wer sie angelegt
+   hat und welche Bots in dem Kanal mitlesen, den es gerade vor sich hat.
+5. Der kleinste nützliche Bot ist ein `curl`-Aufruf. Ein Bot, der
+   antwortet, sind unter 30 Zeilen in jeder Sprache mit einem
+   HTTP-Client.
 
 ## Nicht-Ziele
 
 - Kein Bot-Verzeichnis, kein „Bot zu meinem Server hinzufügen“-Link eines
-  fremden Anbieters, keine Anmeldung von Bots bei subraum. Es gibt keine
-  zentrale Stelle; jeder Server kennt nur seine eigenen Bots.
-- Keine zweite Schnittstelle neben dem WebSocket (kein HTTP-API, keine
-  eingehenden Webhooks im Server). Siehe Modell B unten.
-- Keine Knöpfe, Auswahllisten, Formulare oder eingebetteten Karten in
-  Nachrichten. Ein Bot schreibt Markdown wie jeder andere.
-- Keine Direktnachrichten an Bots (es gibt keine Direktnachrichten, Teil 4).
-- Keine Reaktionen und keine Erwähnungen mit Benachrichtigung; die fehlen
-  in Teil 4 für alle.
+  fremden Anbieters, keine Anmeldung von Bots bei subraum. Jeder Server
+  kennt nur seine eigenen Bots.
+- Keine Webhooks, in keiner Richtung: Der Server ruft keinen Bot an
+  (Entscheidung 2), und es gibt keine Adresse mit eingebautem Geheimnis,
+  an die jeder schreiben kann.
+- Kein Funk für Bots (Entscheidung 3): kein Betreten, kein Senden, kein
+  Hören, kein Flüstern, kein Commander.
+- Keine Knöpfe, Auswahllisten, Formulare oder eingebetteten Karten. Ein
+  Bot schreibt Markdown wie jeder andere.
+- Keine Bot-Bibliothek und kein Brückenprogramm von uns in der ersten
+  Lieferung. Die Schnittstelle ist die Bibliothek; Beispiele liegen der
+  Doku bei.
+- Keine GIF-Verweise von Bots in der ersten Lieferung (die Suche bei KLIPY
+  ist Sache der App).
 - Keine Bots im Mesh-Modus.
 
 ## Anti-Ziele
 
-- Ein Bot, der im Client nicht von einem Menschen zu unterscheiden ist.
-- Ein Bot, der in einem Funkkanal mithört, ohne dass der Besitzer das als
-  Produktentscheidung getroffen hat (siehe „Funk“).
-- Ein Bot als Ziel einer Flüsterliste, ohne dass der Flüsternde sieht,
-  dass es ein Bot ist.
-- Ein Zugangsgeheimnis, das der Server im Klartext kennt oder das in
-  einer Adresse steht (Token in URLs, wie bei Discords Webhooks).
-- Ein Bot, der Besitzer wird, andere Bots hinzufügt oder die
-  Verschlüsselung eines Funkkanals abschaltet.
+- Ein Bot, der in der App nicht von einem Menschen zu unterscheiden ist.
+- Ein Bot, der einen Kanal sieht, den ihm niemand freigegeben hat, oder
+  der aus einer Antwort erfährt, dass es einen solchen Kanal gibt.
+- Ein Token in einer Adresse, in einem Log des Servers oder im Klartext in
+  der Datenbank.
+- Ein Bot, der Besitzer wird, andere Bots anlegt, sich selbst einen Kanal
+  freigibt oder die Verschlüsselung eines Funkkanals schaltet.
+- Ein zweiter Satz von Prüfungen für die zweite Schnittstelle. Die
+  HTTP-Wege rufen dieselben Speicherfunktionen wie `ws.rs`; geprüft wird
+  dort.
 
-## Zwei Modelle
+## Das Modell in Kürze
 
-### Modell A: Ein Bot ist ein Mitglied mit Marke
+- **Ein Bot ist kein Mitglied.** Er hat kein Schlüsselpaar, keine
+  Einladung, keinen Fingerabdruck, keine Funksitzung. Er steht in einer
+  eigenen Tabelle und in einer eigenen Liste des Schnappschusses
+  (`Snapshot.bots`), nicht in `Snapshot.members`. Folge: Alles, was heute
+  über die Mitgliederliste läuft (Empfänger von E2E-Schlüsseln,
+  Flüsterlisten, die Aufnahme neuer Mitglieder nach B9), trifft nie auf
+  einen Bot, ohne dass dort eine Ausnahme stehen muss.
+- **Ein Bot ist ein Absender.** Eine Nachricht trägt als Absender eine
+  Kennung (`Message.author`); die Tabelle `messages` verweist schon heute
+  nicht auf die Mitgliedertabelle (Migration 0004, „a member that left
+  keeps its messages“). Die Kennung eines Bots stammt aus demselben
+  Vorrat wie die der Mitglieder (`store.rs::new_id`), damit sie nie
+  zusammenfallen.
+- **Mitglieder verwalten Bots über die vorhandene Verbindung** (WebSocket,
+  neue Befehle, also eine Protokolländerung). **Bots sprechen HTTP**, und
+  nur HTTP: Aktionen sind einzelne Anfragen, Ereignisse kommen über eine
+  Verbindung, die der Bot offen hält.
+- **Der Bot weist sich mit einem Token aus**, das der Server einmal zeigt
+  und nur als Hash aufbewahrt.
 
-Ein Bot hat wie jedes Mitglied ein eigenes Schlüsselpaar (Ed25519 zum
-Anmelden, dazu der ML-KEM-Schlüssel, den `Register` verlangt), eine UUID
-vom Server und Rollen. Er spricht dasselbe WebSocket-Protokoll
-(`ClientMsg`/`ServerMsg`). Neu sind nur: ein Feld „ist Bot“ am Mitglied,
-ein eigener Weg auf den Server, und eine Liste von Dingen, die ein Bot nie
-darf.
+## Die HTTP-Schnittstelle
 
-Was dafür spricht:
+### Adresse und Fassung
 
-- **Fast alles ist schon da.** Anmeldung (`ws.rs::login`: Signatur über
-  die Zufallszahl des Servers), Rechte (`store.rs::perms_of`), Rang
-  (`store.rs::above`), Text (`msg_send`), Dateien, Bann nach Schlüssel
-  (`register_user` prüft `bans.sign_pub`), Grenzen je Verbindung
-  (`CommandBucket`, `TextBucket`). Jede Regel, die für Mitglieder
-  geprüft und getestet ist, gilt ohne neuen Code auch für Bots.
-- **Eine Schnittstelle, eine Prüfung.** Jede zweite Schnittstelle müsste
-  dieselben Rechte-, Rang- und Sichtbarkeitsregeln ein zweites Mal
-  durchsetzen. Dort entstehen die Lücken.
-- **Kein Geheimnis auf dem Server.** Der Server speichert nur den
-  öffentlichen Schlüssel. Eine gestohlene Datenbank oder ein Log enthält
-  nichts, womit man sich als Bot anmelden kann.
-- **Passt zur Föderation (Teil 7).** Eine Nachricht hat einen Absender,
-  und der ist ein Mitglied eines Servers. Ein Bot ist dann schlicht ein
-  Mitglied mit einem Merkmal mehr, kein zweiter Absendertyp.
-- **`sg-smoke` zeigt, dass es trägt.** Der Client-Kern
-  (`apps/singularity-client`, `Manager`) läuft ohne Oberfläche.
+Alle Wege liegen unter `/bot/v1/` auf demselben Port wie `/ws` und die
+Dateiwege, im selben Router (`ws.rs::router`). Die Fassung steht im Pfad
+und ist **unabhängig von `SINGULARITY_PROTOCOL_VERSION`**: Eine neue
+Protokollversion der Apps sperrt keinen Bot aus. Dafür gilt innerhalb von
+`v1`: Felder kommen hinzu, keines ändert seine Bedeutung; ein Bot muss
+unbekannte Felder und unbekannte Ereignisarten übergehen. Was daraus für
+spätere Brüche folgt, ist offener Punkt 7.
 
-Was dagegen spricht:
+Inhalte sind JSON (`Content-Type: application/json`), Zeiten sind
+Unix-Millisekunden wie in `Message.at`, Kennungen sind die des Protokolls.
 
-- Ein Bot muss eine dauerhafte Verbindung halten. Ein Skript, das einmal
-  am Tag eine Zeile schreibt, muss sich jedes Mal verbinden, anmelden und
-  den Schnappschuss entgegennehmen.
-- Ohne Bibliothek ist der Einstieg schwerer als ein `curl`: Signatur,
-  gepinntes Zertifikat, Schlüsselpaar. Das fängt die Bot-Bibliothek ab
-  (siehe „Sicht des Entwicklers“).
-- Das Protokoll kennt keine Abwärtskompatibilität (`Hello { proto }`
-  muss genau passen). Jede neue Protokollversion des Servers sperrt alle
-  Bots aus, bis sie neu gebaut sind. Das ist bei den Apps genauso und so
-  entschieden; für Bots fremder Entwickler wiegt es schwerer.
+### Anmeldung
 
-### Modell B: Eigene HTTP-Schnittstelle mit Token (wie Discord)
+Jede Anfrage trägt `Authorization: Bearer <token>`. Das Token steht nie in
+der Adresse, auch nicht für den Ereignisstrom. Ohne gültiges Token ist die
+Antwort `401`, gleich ob das Token fehlt, falsch ist oder der Bot entfernt
+wurde.
 
-Discord hat drei Dinge nebeneinander: ein „Gateway“ (WebSocket für
-Ereignisse), ein HTTP-API für Aktionen und Webhooks (eine Adresse mit
-eingebautem Geheimnis, an die jeder per HTTP eine Nachricht in einen Kanal
-schicken kann). Ein Bot weist sich mit einem Token aus, das der Server
-kennt.
+Der Bot prüft das Zertifikat des Servers wie die App: Bei einem selbst
+signierten Server bekommt der Betreiber des Bots den Fingerabdruck (oder
+das Zertifikat) zusammen mit dem Token und trägt ihn in seinen HTTP-Client
+ein. Ein Bot, der die Prüfung abschaltet, gibt sein Token jedem, der sich
+dazwischensetzt.
 
-Was dafür spricht:
+### Endpunkte der ersten Lieferung
 
-- Der einfachste Bot ist ein einziger HTTP-Aufruf. Eine CI-Meldung oder
-  ein Monitoring-Alarm braucht kein Programm, das dauerhaft läuft.
-- Entwickler kennen das Muster.
-
-Was es hier kosten würde:
-
-- **Eine zweite Angriffsfläche am Server.** Neue HTTP-Wege mit eigener
-  Anmeldung, eigener Drosselung und eigenen Prüfungen für Rechte, Rang
-  und (bald) Sichtbarkeit je Kanal. Heute liegt am HTTP-Teil nur der
-  Dateiweg mit Einmal-Tickets aus dem WebSocket
-  (`server/singularity/src/files.rs`); der bekäme ein zweites
-  Anmeldeverfahren daneben.
-- **Ein Inhabergeheimnis.** Ein Token ist ein Passwort: Wer es hat, ist
-  der Bot. Es steht in Konfigurationsdateien, Logs und versehentlich in
-  Git-Repositories. Der Server muss es prüfen können, also mindestens
-  einen Hash halten. Der Dach-Entwurf hat Passwörter je Nutzer bewusst
-  nicht („Konten mit E-Mail/Passwort“ ist dort Anti-Ziel); ein Token je
-  Bot ist dasselbe in klein.
-- **Ereignisse zum Bot brauchen trotzdem einen Rückweg.** Entweder doch
-  einen WebSocket (dann hat man beide Modelle), oder der Server ruft den
-  Bot per HTTP an. Ein Server, der fremde Adressen anruft, braucht wieder
-  die Schutzregeln der Linkvorschau (`server/singularity/src/preview.rs`)
-  und meldet jedem Bot-Betreiber seine Adresse.
-- Für die Föderation ein zweiter Absendertyp („Webhook“ ohne Mitglied).
-- Grob geschätzt das Doppelte an Server-Arbeit gegenüber Modell A, und
-  dauerhaft zwei Wege, die bei jeder neuen Regel beide angefasst werden
-  müssen.
-
-### Empfehlung: Modell A
-
-Ein Bot ist ein Mitglied mit Schlüsselpaar und der Marke `BOT`, über das
-bestehende Protokoll. Der eine echte Vorteil von Modell B, die Meldung per
-einzelnem HTTP-Aufruf, lässt sich außerhalb des Servers lösen: ein kleiner
-Bot, der selbst einen HTTP-Eingang hat und weiterreicht, was dort
-ankommt. Der läuft beim Bot-Betreiber, nicht im Server, und kann als
-Beispiel der Bot-Bibliothek beiliegen.
-
-Der Rest dieses Dokuments beschreibt Modell A.
-
-## Entwurf
-
-### Was der Nutzer sieht
-
-- Neben dem Namen eines Bots steht überall das Schild `BOT`, in der Art
-  der Schilder `FUNK`/`TEXT`: in der Mitgliederliste, über jeder seiner
-  Nachrichten, im Zitat einer Antwort, in Suchtreffern, im
-  Moderationslog, in der Rollenverwaltung.
-- In den Servereinstellungen gibt es die Seite „Bots“, lesbar für jedes
-  Mitglied: je Bot Name, Fingerabdruck, hinzugefügt von wem und wann,
-  online oder nicht, seine Rollen, und in Klartext, was er kann („liest
-  und schreibt in allen Kanälen, die er sieht“, „kann Mitglieder
-  entfernen“).
-- Über dem Verlauf eines Kanals, den mindestens ein Bot lesen kann, steht
-  unter der Betreiber-Zeile eine zweite feste Zeile (Wortlaut unten).
-- Mitglieder mit dem Recht „Bots verwalten“ sehen auf der Seite „Bot
-  hinzufügen“ und je Bot „Umbenennen“ und „Entfernen“.
-- Kommt ein Bot neu auf den Server, zeigt der Client das einmal an („Neu
-  auf diesem Server: Bot ‚Würfel‘, hinzugefügt von Kira“), nicht nur
-  still in der Liste.
-
-### Wie ein Bot auf den Server kommt
-
-1. Ein Mitglied mit dem neuen Recht `MANAGE_BOTS` wählt „Bot
-   hinzufügen“, gibt dem Bot einen Namen und bekommt einen
-   **Bot-Zugang**: einen Einmal-Code, gültig 15 Minuten, genau einmal
-   benutzbar. Technisch eine Einladung einer zweiten Art in derselben
-   Tabelle, mit dem Namen und dem Hinzufügenden daran.
-2. Das Mitglied gibt Serveradresse, Zertifikats-Fingerabdruck und Code an
-   den Bot-Betreiber (oder trägt sie in den eigenen Bot ein).
-3. Das Bot-Programm erzeugt beim ersten Start sein Schlüsselpaar selbst
-   und meldet sich mit dem Code an (`Register`, wie ein Mitglied). Der
-   private Schlüssel verlässt den Rechner des Bots nie.
-4. Der Server legt das Mitglied mit der Marke Bot an, mit dem Namen aus
-   dem Bot-Zugang (nicht mit dem, den das Programm schickt), mit der
-   eingebauten Rolle „Bot“ statt „Mitglied“, und merkt sich, wer ihn
-   hinzugefügt hat. Ein Server-Passwort wird für einen Bot-Zugang nicht
-   verlangt: Der Code ist kurzlebig, einmalig und von einem Berechtigten
-   ausgestellt.
-5. Danach meldet sich der Bot wie jedes Mitglied an: `Login` mit Signatur
-   über die Zufallszahl des Servers.
-
-Regeln dazu:
-
-- **Wer darf:** nur, wer `MANAGE_BOTS` hält. Ab Werk hat das nur der
-  Besitzer (und „Admin“, falls du das willst; Entscheidung 3). Das Recht
-  folgt der vorhandenen Regel `may_shape_role`: Wer Rollen verwaltet,
-  kann es nur weitergeben, wenn er es selbst hält.
-- **Rang:** Ein Bot hat den Rang seiner Rollen wie jedes Mitglied; die
-  Rolle „Bot“ hat Rang 0. Rollen bekommt er über das vorhandene
-  `SetMemberRoles`, also nur von jemandem, der über dem Bot und über jeder
-  vergebenen Rolle steht (`store.rs::set_member_roles`). Niemand kann
-  einem Bot mehr geben, als er selbst vergeben dürfte.
-- **Anmeldung:** das vorhandene Schlüsselpaar-Verfahren, kein Token.
-  Begründung oben bei Modell A.
-- **Die Marke** ist ein Feld am Mitglied (`Member.bot`), das nur der
-  Server beim Anlegen setzt und das sich nie ändert. Es gibt keinen
-  Befehl, der es setzt. Die Marke ist ein eigenes Element der Anzeige,
-  kein Teil des Namens: Ein Mensch kann sich „BOT Würfel“ nennen, aber
-  er bekommt kein Schild.
-- **Name:** Den Namen eines Bots legt fest, wer ihn hinzufügt.
-  `SetName` wird für Bots abgelehnt; umbenennen kann, wer `MANAGE_BOTS`
-  hält und über dem Bot steht. So kann sich ein Bot nicht nachträglich
-  wie ein Mitglied nennen.
-- **Entfernen:** mit dem, was es gibt. `Kick` und `Ban`
-  (`store.rs::remove_member`) wirken auf Bots wie auf Mitglieder, mit
-  der Rangregel; der Bann sperrt den Schlüssel. Ein gebannter Bot braucht
-  für einen neuen Schlüssel einen neuen Bot-Zugang, also wieder
-  jemanden mit `MANAGE_BOTS`; das ist strenger als bei Menschen, die nur
-  eine Einladung brauchen. Der Bot kann auch selbst gehen (`Leave`).
-- **Tritt der Hinzufügende aus**, bleibt der Bot. Die Seite „Bots“ zeigt
-  dann „hinzugefügt von Kira (nicht mehr auf dem Server)“.
-- **Obergrenze:** 25 Bots je Server (Vorschlag), damit die Seite „Bots“
-  lesbar bleibt und ein gekapertes Konto mit `MANAGE_BOTS` den Server
-  nicht fluten kann.
-
-### Was ein Bot darf
-
-Alles Folgende steht unter „mit dem passenden Recht aus seinen Rollen“.
-
-- **Text lesen und schreiben** in den Kanälen, die er sieht: neue
-  Nachrichten empfangen (`MsgPosted`, `MsgChanged`), schreiben
-  (`MsgSend`), antworten (`reply_to`), eigene Nachrichten bearbeiten und
-  löschen. Die Rolle „Bot“ hält ab Werk `SEE_CHANNEL`, `WRITE`, `ATTACH`.
-- **Verlauf lesen** (`MsgHistory`): ja. Ein Bot, der kurz weg war, muss
-  nachholen können, was er verpasst hat. Folge: Ein heute hinzugefügter
-  Bot kann lesen, was vor einem Jahr geschrieben wurde. Das steht in der
-  Hinweiszeile (Entscheidung 5).
-- **Suche** (`MsgSearch`): nein. Sie ist eine Bequemlichkeit für Menschen
-  und auf dem Server teuer (`store.rs::SEARCH_SCAN`).
-- **Dateien:** hochladen und abrufen über die vorhandenen Einmal-Tickets
-  (`FileBegin`, `FileGet`), mit denselben Grenzen.
-- **Linkvorschau:** Die Nachricht eines Bots bekommt eine Vorschau wie
-  jede andere; es ruft weiterhin nur der Server ab. Zu prüfen beim Bauen:
-  ob die Zahl der Abrufe je Mitglied begrenzt ist, wie der Text-Entwurf es
-  vorsieht. Ich habe diese Grenze im Code nicht gefunden; ein Bot, der
-  schnell Links schreibt, macht sie nötig.
-- **GIFs:** Ein Bot darf einen GIF-Verweis senden, wenn er `gif_ok`
-  besteht. Die Suche bei KLIPY ist Sache des Bot-Betreibers.
-- **Moderation:** über Rollen und die vorhandene Rangregel. Ein Bot mit
-  einer Rolle, die `KICK_MEMBERS`, `BAN_MEMBERS`, `MANAGE_MESSAGES` oder
-  `MOVE_MEMBERS` hält, kann das gegenüber allen, die im Rang unter ihm
-  stehen (`store.rs::above`), und gegenüber niemandem sonst. Jede Aktion
-  steht im Moderationslog, mit der Marke `BOT` am Handelnden.
-- **Rollen vergeben** (`MANAGE_ROLES`): erlaubt, weil die Rangregel es
-  begrenzt und „Rolle auf Befehl“ ein häufiger Bot-Zweck ist.
-- **Struktur, Einladungen** (`MANAGE_CHANNELS`, `MANAGE_INVITES`):
-  erlaubt, wenn eine Rolle es gibt.
-
-### Was ein Bot nie darf
-
-Unabhängig von seinen Rollen, auf dem Server durchgesetzt (eine Maske
-über den Rechten eines Bot-Mitglieds, an der einen Stelle, an der Rechte
-gelesen werden):
-
-- Besitzer werden: `ClaimOwner` wird abgelehnt, die Besitzer-Rolle ist
-  für Bots nicht vergebbar.
-- Bots hinzufügen, umbenennen oder entfernen (`MANAGE_BOTS`).
-- Servername und Server-Passwort ändern (`MANAGE_SERVER`).
-- Die Verschlüsselung eines Funkkanals umschalten
-  (`MANAGE_VOICE_ENCRYPTION`).
-- Sich selbst umbenennen.
-- Einen Funkkanal betreten, flüstern, Commander sein: siehe nächster
-  Abschnitt. In der ersten Lieferung ausnahmslos nein.
-
-### Funk: eine Entscheidung, kein Detail
-
-Was aus den Funk-Regeln folgt (`CLAUDE.md`, „Singularity voice (Funk)
-rules“, und der Dach-Entwurf):
-
-- Wer in einem Funkkanal sitzt, hört alles, was dort gesprochen wird. Im
-  Standardmodus gibt der Server den Schlüssel an jeden im Kanal. Im
-  E2E-Modus schickt jeder Sender seinen Schlüssel an jeden, den sein
-  Client als im Kanal führt. Ein Bot im Kanal ist ein solcher Empfänger.
-  **Ein Bot in einem Funkkanal kann alles hören und damit aufnehmen, auch
-  im E2E-Modus.** Die Ende-zu-Ende-Verschlüsselung schützt vor dem
-  Server, nicht vor einem Teilnehmer.
-- Das gilt heute schon für ein Programm, das über eine normale Einladung
-  beitritt (`sg-smoke voice --echo` spielt Gehörtes zurück). Neu wäre,
-  dass subraum es als Funktion anbietet.
-- „No recording“ steht im ersten Absatz von `CLAUDE.md` als
-  Produktversprechen. Es meint: subraum selbst nimmt nichts auf. Ein
-  Aufnahme-, Transkriptions- oder KI-Bot im Funk wäre eine angebotene
-  Aufnahmefunktion durch Dritte. Technisch ist das nicht aufwendiger als
-  ein Musik-Bot; es ist eine Frage, wofür das Produkt steht.
-- Funk ist nur Sprechtaste, „wer schweigt, sendet nichts“. Ein Musik-Bot
-  ist ein Dauersender. Die Regel verbietet das nicht (der Server prüft
-  `SPEAK`, die Sprechtaste ist eine Regel des Clients), und die Last ist
-  die eines einzelnen Sprechers. Aber es ist das Gegenteil dessen, wofür
-  der Funk gebaut ist.
-
-Drei Stufen, zwischen denen du wählst (Entscheidung 2):
-
-| Stufe | Was geht | Was es bedeutet |
+| Methode und Weg | Zweck | Stützt sich auf |
 | --- | --- | --- |
-| F0 | Bots betreten keinen Funkkanal. Der Server lehnt `VoiceJoin` eines Bots ab. | Kein Musik-Bot, kein Aufnahme-Bot. Die Flüster-Frage stellt sich nicht (wer nicht im Funk ist, ist nie Empfänger). Nichts am Funk-Kern wird angefasst. |
-| F1 | Bots dürfen **senden, aber nicht hören** (Musik, Soundboard, Ansagen). | Der Server leitet einem Bot keine Stimme weiter; im E2E-Modus gibt zusätzlich kein Client einem Bot seinen Sendeschlüssel. Eigenes Recht je Kanal, der Bot steht mit `BOT` in der Kanalbesetzung. Eingriff in `voice.rs`, `voice_udp.rs` und den Sprachkern des Clients; braucht einen eigenen Entwurf. |
-| F2 | Bots dürfen hören. | Aufnahme und Transkription durch Dritte werden eine Funktion. Widerspricht „no recording“, solange das nicht ausdrücklich umformuliert wird. |
+| `GET /bot/v1/me` | Wer bin ich: Kennung, Name, Server-Kennung und -Name, die Grenzen in Zahlen | |
+| `GET /bot/v1/events` | Der Ereignisstrom (siehe unten). Bleibt offen | `Hub`, `resync`, `text_readers` |
+| `GET /bot/v1/channels` | Die Kategorien und Kanäle, die der Bot sieht, mit dem letzten Stand je Textkanal (`last_seq`) | `Visibility::visible`, `store::text_heads` |
+| `GET /bot/v1/channels/{id}/messages?before=<seq>&limit=<n>` | Verlauf, aufsteigend, höchstens 50 je Seite, mit `more` | `store::history` |
+| `POST /bot/v1/channels/{id}/messages` | Schreiben: `{"nonce","text","reply_to"}`. Dieselbe `nonce` noch einmal liefert die gespeicherte Nachricht statt einer zweiten | `store::post_message_with` |
+| `PATCH /bot/v1/channels/{id}/messages/{mid}` | Eigene Nachricht ändern: `{"text"}` | `store::edit_message` |
+| `DELETE /bot/v1/channels/{id}/messages/{mid}` | Eigene Nachricht löschen | `store::delete_message` |
+| `GET /bot/v1/search?q=<text>&channel=<id>` | Suche in einem freigegebenen Kanal oder, ohne `channel`, in allen freigegebenen. Höchstens 50 Treffer, mit `more` | `store::search` |
 
-Empfehlung: **F0 für alles, was jetzt gebaut wird.** F1 als eigener,
-späterer Entwurf, wenn Musik-Bots gewünscht sind. F2 nicht; als Anti-Ziel
-festhalten, damit es nicht über eine Hintertür wiederkommt.
+Eine Nachricht hat in jeder Antwort und in jedem Ereignis dieselbe Form
+wie `Message` im Protokoll, dazu zwei Felder, die ein Bot sonst nicht
+hätte: `author_name` (der Name im Augenblick) und `author_bot`. Was ein
+Bot darüber hinaus über Mitglieder erfährt, ist offener Punkt 1.
 
-Der Chat eines Funkkanals ist davon getrennt: Er ist Text. Ein Bot, der
-den Funkkanal „betreten dürfte“ (`JOIN`), dürfte nach
-`store.rs::text_rights` dessen Chat lesen. Die Rolle „Bot“ hält `JOIN`
-ab Werk nicht; wer einem Bot den Chat eines Funkkanals öffnen will, gibt
-ihm `JOIN` über eine Rolle. `VoiceJoin` bleibt für Bots unabhängig davon
-gesperrt.
+Dateien und die Wege dafür sind offener Punkt 4, die Befehlsanmeldung
+kommt mit der zweiten Lieferung (Abschnitt „Befehle“).
 
-### Flüstern
+### Der Ereignisstrom: Server-Sent Events
 
-- Bei F0 hat ein Bot nie eine Funk-Sitzung und ist damit nie Empfänger
-  eines Flüsterns, einer Durchsage oder des Führungskreises.
-- Zusätzlich, damit es bei einer späteren Stufe F1 nicht vergessen wird,
-  als feste Regel: **Ein Bot bekommt nie einen Flüsterschlüssel.** Das
-  entscheidet der Sprachkern des Clients (`voice/core.rs`), nicht die
-  Oberfläche, wie bei den übrigen Sendefreigaben; ein Bot als Empfänger
-  wird zurückgehalten, mit eigenem Grund, und die Oberfläche zeigt ihn
-  als zurückgehalten an. Im Editor einer Flüsterliste trägt ein Bot das
-  Schild `BOT` und ist nicht auswählbar.
-- Ein Bot flüstert nicht und ist nie Commander: `VoiceTargetSet` und
-  `VoiceCommander` werden für Bots abgelehnt.
+„Der Bot hält die Verbindung“ heißt hier: Der Bot stellt eine
+HTTP-Anfrage `GET /bot/v1/events`, der Server antwortet mit
+`Content-Type: text/event-stream` und schließt die Antwort nicht. Jedes
+Ereignis ist ein Textblock aus `event:` (die Art) und `data:` (eine Zeile
+JSON). Das ist das Verfahren, das Browser „Server-Sent Events“ nennen.
 
-### Datenschutz und Vertrauen
+Warum dieses Verfahren und kein zweiter WebSocket:
 
-Ein Bot wird von jemandem betrieben, der nicht der Betreiber des Servers
-sein muss. Was der Bot liest, liest dessen Betreiber, und es verlässt den
-Server.
+- **Es ist HTTP und nichts sonst.** Entschieden ist eine
+  HTTP-Schnittstelle. Der Strom braucht dasselbe Token im selben Kopf wie
+  jede andere Anfrage, läuft durch denselben Router und dieselbe Bremse
+  und ist mit `curl -N` lesbar.
+- **Er geht nur in eine Richtung.** Ereignisse kommen über den Strom,
+  Aktionen gehen über Anfragen. Ein WebSocket hätte einen Rückkanal, und
+  mit ihm entstünde ein zweiter Befehlsweg neben den Anfragen, mit eigenem
+  Rahmenformat und eigenen Grenzen.
+- **Kein Abfragen im Takt.** Wiederholtes Abholen (auch als lang
+  gehaltene Anfrage) kostet je Bot laufend Anfragen und macht die Grenzen
+  schwerer zu rechnen.
+- Es gibt dafür in jeder Sprache fertige Leser, und das Format ist so
+  einfach, dass zehn Zeilen genügen.
 
-**Was ein Bot sieht**, sobald er angemeldet ist, unabhängig von
-Kanalrechten: den Schnappschuss. Der enthält heute für jedes Mitglied die
-ganze Struktur, alle Mitglieder mit Namen und öffentlichen Schlüsseln,
-wer online ist und wer in welchem Funkkanal sitzt
-(`store.rs::snapshot`, die Kanalliste ist dort nicht nach Rechten
-gefiltert). Dazu den Text aller Kanäle, die seine Rechte öffnen.
+Der Preis: Ein Reverse-Proxy darf die Antwort nicht puffern. Der Server
+setzt `Cache-Control: no-store` und `X-Accel-Buffering: no` und schickt
+alle 25 Sekunden eine Kommentarzeile, damit eine stille Verbindung nicht
+als tot gilt; die Anleitung für Betreiber (`deploy/singularity/README.md`)
+bekommt den Hinweis für Caddy und nginx.
 
-**Feste Wortlaute** (im Stil der Betreiber-Zeile aus Teil 4):
+**Ereignisse der ersten Lieferung:**
+
+| `event:` | `data:` | Wann |
+| --- | --- | --- |
+| `ready` | Kennung des Bots, die sichtbaren Kategorien und Kanäle, `last_seq` je Kanal | einmal, als erstes Ereignis jeder Verbindung |
+| `message` | die Nachricht | eine neue Nachricht in einem freigegebenen Kanal, auch die eigene |
+| `message_changed` | die Nachricht (`text: null` = gelöscht) | geändert oder gelöscht |
+| `channel`, `category` | Kanal oder Kategorie | freigegeben, umbenannt oder verschoben |
+| `channel_gone`, `category_gone` | die Kennung | Freigabe entzogen oder gelöscht. Beides sieht für den Bot gleich aus |
+| `closing` | `{"reason": "superseded" \| "revoked" \| "shutdown" \| "overflow"}` | letzte Zeile, bevor der Server die Verbindung schließt |
+
+**Nachholen nach einer Unterbrechung:** Der Server hebt keine Ereignisse
+für einen Bot auf, der nicht verbunden ist. Wer neu verbindet, bekommt
+`ready` mit dem letzten Stand je Kanal und holt, was er verpasst hat, über
+den Verlauf. Das ist dasselbe, was die App nach einer Unterbrechung tut
+(Schnappschuss, dann `MsgHistory`). `Last-Event-ID` wird in der ersten
+Lieferung nicht ausgewertet.
+
+**Eine Verbindung je Bot.** Eine zweite `GET /bot/v1/events` desselben
+Bots verdrängt die erste, wie eine zweite Anmeldung eines Mitglieds
+(`hub.rs::attach`); die erste bekommt `closing` mit `superseded`. Ein Bot
+ist „online“, solange sein Strom steht; das zeigt die App an.
+
+**Reihenfolge:** Ereignisse eines Kanals kommen in der Reihenfolge ihrer
+`seq`, weil sie wie für Mitglieder unter `st.mutate` entstehen.
+
+### Fehlerantworten
+
+Jede Fehlerantwort ist JSON: `{"code": "<code>", "text": "<englischer
+Satz>"}`. Die Codes sind die des Protokolls (`ERR_*` in
+`crates/singularity-protocol`), damit eine Regel auf beiden Wegen
+denselben Namen hat.
+
+| HTTP | `code` | Bedeutung |
+| --- | --- | --- |
+| 400 | `invalid` | Form stimmt nicht: kein JSON, Text leer oder über 4000 Zeichen, `nonce` nicht 32 Hex-Zeichen, Kanal ist ein Forum |
+| 401 | `unauthorized` (neu) | kein oder kein gültiges Token |
+| 403 | `forbidden` | der Bot sieht den Kanal, darf dort aber nicht, was er will (zum Beispiel die Nachricht eines anderen ändern) |
+| 404 | `not-found` | Kanal, Nachricht oder Weg gibt es nicht, **oder der Bot sieht den Kanal nicht**. Beides ist für den Bot nicht zu unterscheiden, auf jedem Weg, auch bei der Suche mit `channel` |
+| 409 | `invalid` | nur bei der Befehlsanmeldung (zweite Lieferung): ein Befehlsname ist schon vergeben |
+| 413 | `invalid` | Anfragekörper über 64 KiB |
+| 429 | `limit` oder `too-many-attempts` | Grenze überschritten, mit `Retry-After` in Sekunden |
+| 503 | `invalid` | Server fährt herunter oder die Datenbank antwortet nicht |
+
+Ein unbekannter Weg unter `/bot/v1/` ist `404` mit demselben Körper wie
+ein unsichtbarer Kanal. Eine Antwort verrät nie, ob eine Kennung einem
+Kanal gehört, den der Bot nicht sieht.
+
+### Grenzen
+
+„Wie Mitglieder“ (Entscheidung 8) heißt: dieselben Zahlen und dieselben
+Eimer wie in `ws.rs`, nur je Bot gezählt statt je Verbindung, weil ein Bot
+viele kurze HTTP-Verbindungen hat.
+
+| Was | Grenze | Vorbild |
+| --- | --- | --- |
+| Anfragen je Bot | 20 je Sekunde, Vorrat 100 | `COMMANDS_PER_SEC`, `CommandBucket` (der größere Vorrat der Mitglieder ist für den Funk bemessen, den ein Bot nicht hat) |
+| Schreiben, Ändern, Suchen | Vorrat 5, dann eine je Sekunde | `TEXT_BURST`, `TEXT_EVERY`, `TextBucket` |
+| Text einer Nachricht | 4000 Zeichen | `MAX_TEXT_CHARS` |
+| Verlauf je Seite | 50 Nachrichten, 48 KiB | `MAX_PAGE_MESSAGES`, `MAX_PAGE_BYTES` |
+| Suchanfrage | 100 Zeichen, 50 Treffer | `MAX_QUERY_CHARS`, `MAX_SEARCH_RESULTS` |
+| Anfragekörper | 64 KiB, in 10 Sekunden vollständig | `MAX_FRAME_BYTES`, `SEND_TIMEOUT` |
+| Ereignisstrom | einer je Bot; wer nicht liest, wird getrennt, wenn 8192 Ereignisse warten | `Hub::attach`, `CONN_QUEUE_MAX` |
+| Bots je Server | 25 | Entscheidung 8 |
+| Fehlversuche je Adresse | 10 in 10 Minuten, dann `429` für diese Adresse | `throttle.rs` (`IP_MAX_FAILURES`, `IP_WINDOW`) |
+| Anfragen ohne gültiges Token | höchstens 8 zugleich je Adresse | `Gate`, `MAX_UNAUTH_CONNS_PER_IP` |
+
+Zu den zwei letzten Zeilen:
+
+- Die Adresse ist die, die `ws.rs::client_ip` liefert: Hinter einem
+  Reverse-Proxy zählt `X-Forwarded-For` nur, wenn der Proxy Loopback ist
+  oder in `TRUSTED_PROXIES` steht. Ohne diese Einstellung teilen sich alle
+  Bots die Adresse des Proxys, wie heute alle Mitglieder.
+- Die Bremse für die Bot-Schnittstelle ist **ein eigenes `Throttle`** mit
+  denselben Zahlen, nicht das der Einladungen und des Serverpassworts.
+  Sonst sperrt ein falsch eingestellter Bot für zehn Minuten jede
+  Registrierung von seiner Adresse.
+- Ein Fehlversuch ist eine Anfrage mit einem Token, das nicht gilt. Eine
+  gesperrte Adresse bekommt `429`, bevor ihr Token angesehen wird. Raten
+  lohnt bei einem Token mit 256 Bit ohnehin nicht; die Bremse hält die
+  Last klein.
+- Bann nach Adresse (`bans.addr`) gilt für die Bot-Schnittstelle nicht: Er
+  hängt an `Register` und `Login`. Einen Bot hält man auf, indem man ihn
+  entfernt.
+
+## Das Token
+
+### Ausstellen
+
+1. Ein Mitglied mit dem Recht „Bots verwalten“ wählt in der App „Bot
+   anlegen“ und gibt dem Bot einen Namen.
+2. Der Server legt den Bot an und erzeugt das Token: 32 Bytes aus dem
+   Zufallsgenerator des Betriebssystems (wie `codes.rs` für Einladungen),
+   in der Form `sgb1.<Bot-Kennung>.<43 Zeichen base64url>`. Die Kennung im
+   Token lässt den Server die Zeile direkt finden und den Hash in
+   konstanter Zeit vergleichen (`codes::password_matches`); die feste
+   Vorsilbe lässt Geheimnis-Scanner ein Token in einem Repository
+   erkennen.
+3. Die Antwort auf den Befehl trägt das Token **einmal**. Die App zeigt es
+   mit Serveradresse und Zertifikats-Fingerabdruck in einem Dialog zum
+   Kopieren und hält es danach nirgends fest. Wer den Dialog schließt,
+   ohne zu kopieren, erneuert das Token.
+
+Das Token geht nur an das eine Mitglied, das den Bot angelegt oder das
+Token erneuert hat (eine Antwort mit `req`, kein Ereignis), und es steht
+in keiner Logzeile, weder im Server noch in der App.
+
+### Speichern
+
+Der Server speichert `SHA-256(Token)` und sonst nichts vom Token. Ein
+schneller Hash genügt hier, anders als beim Serverpasswort: Das Token hat
+256 Bit Zufall und lässt sich nicht erraten, auch nicht aus dem Hash. Wer
+die Datenbank liest, kann sich damit nicht als Bot ausgeben. (Wer die
+Datenbank schreiben kann, also der Betreiber, kann es ohnehin.)
+
+Gespeichert wird außerdem, wann das Token zuletzt benutzt wurde, auf die
+Minute, damit die Seite „Bots“ einen vergessenen Bot zeigt. **Die Adresse,
+von der es benutzt wurde, wird nicht gespeichert**: Der Server hält heute
+für niemanden eine Adresse fest, der nicht gerade gebannt wird, und das
+bleibt so.
+
+### Erneuern und Widerrufen
+
+- **„Token erneuern“:** Der Server ersetzt den Hash. Das alte Token gilt
+  ab diesem Augenblick nicht mehr, ein offener Ereignisstrom endet mit
+  `closing` und `revoked`, und das neue Token wird einmal gezeigt. Das ist
+  der Handgriff nach einem Leck.
+- **„Bot entfernen“:** Hash gelöscht, Strom geschlossen, alle Freigaben
+  gelöscht, der Bot aus der Liste. Seine Nachrichten bleiben wie die eines
+  ausgetretenen Mitglieds; die App zeigt als Absender „früherer Bot“.
+- Ein Token läuft in dieser Fassung nicht von selbst ab. Ob es das soll,
+  ist offener Punkt 5.
+- Ein Bot kann sein eigenes Token nicht erneuern und sich nicht selbst
+  entfernen. Beides braucht ein Mitglied.
+
+## Sichtbarkeit: Freigabe je Kategorie und Kanal
+
+Die Sichtbarkeit (B1) kennt nur Erlaubnisse: „für alle“ oder „nur für
+diese Rollen und Mitglieder“, am Kanal oder geerbt von der Kategorie.
+„Für alle“ heißt dort: für jedes Mitglied. Für einen Bot heißt es nichts
+(Entscheidung 5). Ein Bot braucht deshalb eine eigene Erlaubnis, und die
+kann nicht die Liste `Only { roles, users }` sein: Wer einen öffentlichen
+Kanal für einen Bot öffnen will, dürfte ihn dafür nicht für die Mitglieder
+schließen müssen.
+
+**Die Regel:** Jede Kategorie und jeder Kanal hat neben seinem Zugang eine
+**Bot-Liste**. Ein Bot sieht einen Kanal genau dann, wenn er in der
+Bot-Liste steht, die für diesen Kanal gilt. Welche gilt, bestimmt dieselbe
+Regel wie beim Zugang (`access_in_force`): die des Kanals, wenn der Kanal
+einen eigenen Zugang hat, sonst die der Kategorie. Eine Kategorie sieht
+ein Bot, wenn er in ihrer Liste steht oder einen Kanal darin sieht.
+
+Folgen, alle gewollt:
+
+- Ein neuer Bot steht in keiner Liste und sieht nichts.
+- Eine Freigabe an der Kategorie öffnet die Kanäle, die ihren Zugang von
+  der Kategorie erben. Ein privater Kanal in einer freigegebenen Kategorie
+  bleibt dem Bot verschlossen, bis er dort eigens freigegeben wird.
+- Es gibt für Bots keinen Generalschlüssel. Die Ausnahme „wer Kanäle
+  verwaltet, sieht alles“ gilt für Bots nicht; ein Bot kann das Recht dazu
+  nie halten.
+- Die Rollen- und Mitgliederlisten eines Kanals lassen keinen Bot ein. Es
+  gibt genau einen Weg zu einem Kanal: die Bot-Liste.
+
+**Dieselben zwei Funktionen entscheiden.** Die Bots stehen mit in
+`view.rs::Visibility` (ein Eintrag je Bot neben den Mitgliedern, mit dem
+Merkmal „Bot“); die reine Regel `singularity_protocol::sees` bekommt den
+Zweig für Bots. Damit gilt ohne weiteren Code:
+
+- `Visibility::sees_channel` beantwortet jede Anfrage eines Bots, und
+  `store::seen_channel` macht aus einem nicht gesehenen Kanal `not-found`.
+- `Visibility::viewers_of_channel` enthält die Bots, die den Kanal sehen.
+  Textereignisse gehen an `store::text_readers`, also an genau diese Bots.
+- Wird eine Freigabe erteilt oder entzogen, ist das eine Änderung der
+  Sicht: `ws::view` und `resync` schicken dem verbundenen Bot den
+  Unterschied (`view::shift`), wie jedem Mitglied. Kein Befehl schickt
+  einem Bot selbst einen Kanal.
+- Der Test `the_tree_and_voice_states_leave_through_one_door` bleibt
+  gültig; die HTTP-Wege bauen kein Baum-Ereignis.
+
+**Was ein Mitglied davon sieht:** `Channel` und `Category` bekommen die
+Liste der Bots, die dort mitlesen (aus der `Visibility` berechnet, wie
+heute `restricted`). Sie geht an alle, die den Kanal sehen. Daraus baut
+die App die Hinweiszeile; sie rechnet nichts selbst.
+
+Wer eine Freigabe erteilen darf, ist offener Punkt 3.
+
+## Rechte und Rang
+
+- **Neues Recht `MANAGE_BOTS`** („Bots verwalten“): Bots anlegen,
+  umbenennen, Token erneuern, entfernen. Die Migration gibt es den
+  eingebauten Rollen Besitzer und Admin (Entscheidung 4), Moderator und
+  Mitglied nicht. Weitergeben kann es nur, wer es selbst hält und im Rang
+  über der Rolle steht (`may_shape_role`, unverändert).
+- **Ein Bot steht auf Rang 0.** Wer einen Bot verwaltet, braucht
+  `MANAGE_BOTS` und einen Rang über 0. Das ist die Rangregel, wie
+  `store.rs::above` sie für Mitglieder prüft, angewandt auf ein Ziel ohne
+  Rollen. Geprüft wird in der Speicherfunktion, in der Transaktion, die
+  die Änderung macht, wie bei jeder Moderationsregel.
+- **Die Nachricht eines Bots** löscht, wer `MANAGE_MESSAGES` hält und im
+  Rang über dem Absender steht (`delete_message`); der Bot steht dabei auf
+  Rang 0, wie ein ausgetretenes Mitglied.
+- **Was ein Bot selbst darf**, ist in der ersten Lieferung fest: in
+  freigegebenen Kanälen lesen (Verlauf, Suche, Ereignisse), schreiben,
+  eigene Nachrichten ändern und löschen. Der Chat eines freigegebenen
+  Funkkanals gehört dazu; den Funk selbst betritt er nie, die
+  Schnittstelle hat dafür keinen Weg. Die Rechte kommen nicht aus Rollen,
+  sondern aus einer festen Maske an der einen Stelle, an der der Server
+  Rechte liest (`store.rs::perms_of`), damit `may_text` und die übrigen
+  Speicherfunktionen für einen Bot dieselbe Prüfung laufen wie für ein
+  Mitglied. Ob Bots später Rollen bekommen und moderieren dürfen, ist
+  offener Punkt 2.
+- **Was ein Bot nie darf**, gleich was später dazukommt: Besitzer werden,
+  `MANAGE_BOTS`, `MANAGE_SERVER`, `MANAGE_ROLES`, `MANAGE_CHANNELS`,
+  `MANAGE_VOICE_ENCRYPTION` halten, einen Funkkanal betreten, flüstern.
+  Ein Test je Verbot.
+
+## Was Mitglieder sehen
+
+- **Das Schild `BOT`** steht neben dem Namen eines Bots über jeder seiner
+  Nachrichten, im Zitat einer Antwort, in Suchtreffern und im
+  Moderationsprotokoll. Es ist ein eigenes Element der Anzeige, kein Teil
+  des Namens: Ein Mensch kann sich „BOT Würfel“ nennen, aber er bekommt
+  kein Schild. Den Namen eines Bots legt fest, wer ihn anlegt oder
+  umbenennt; der Bot selbst kann ihn nicht ändern.
+- **Die Seite „Bots“** im Servermenü, lesbar für jedes Mitglied: je Bot
+  Name, angelegt von wem und wann, verbunden oder nicht, zuletzt benutzt.
+  Wer `MANAGE_BOTS` hält, sieht dort „Bot anlegen“ und je Bot
+  „Umbenennen“, „Token erneuern“, „Entfernen“. Welche Kanäle ein Bot
+  liest, zeigt die Seite jedem für die Kanäle, die er selbst sieht.
+- **Die Mitgliederliste** führt Bots in einer eigenen Gruppe am Ende, mit
+  Schild. Sie sind dort nicht für Flüsterlisten, Rollen, Kick oder Bann
+  auswählbar.
+- **Ein neuer Bot** wird einmal angezeigt („Neu auf diesem Server: Bot
+  ‚Würfel‘, angelegt von Kira“), nicht nur still in der Liste.
+
+**Feste Wortlaute** (im Stil der Betreiber-Zeile aus Teil 4; keine ist
+abschaltbar):
 
 - Über dem Verlauf, unter „Text und Dateien kann der Betreiber dieses
-  Servers lesen.“, sobald mindestens ein Bot den Kanal lesen kann:
+  Servers lesen.“, sobald mindestens ein Bot den Kanal liest:
   **„In diesem Kanal lesen Bots mit. Wer einen Bot betreibt, kann alles
-  lesen, was hier steht.“** Ein Klick öffnet die Liste der Bots, die
-  diesen Kanal lesen.
+  lesen, was hier steht, auch das Ältere.“** Ein Klick zeigt die Bots.
 - Auf der Seite „Bots“, als Kopfzeile:
-  **„Ein Bot ist ein Programm, das jemand anderes betreibt. Er sieht die
-  Mitgliederliste, wer online ist und wer in welchem Funkkanal sitzt, und
-  liest den Text der Kanäle, die er sehen darf, auch den älteren.“**
-- Im Dialog „Bot hinzufügen“, vor dem Ausstellen des Codes:
-  **„Der Betreiber dieses Bots kann danach mitlesen. Füge nur Bots hinzu,
-  deren Betreiber du kennst.“**
-- In einem E2E-Funkkanal bleibt die Zeile aus Teil 4 („Der Funk in
-  diesem Kanal ist Ende-zu-Ende verschlüsselt, dieser Chat nicht.“)
-  unverändert; die Bot-Zeile steht darunter, wenn sie zutrifft.
+  **„Ein Bot ist ein Programm, das jemand anderes betreibt. Er liest und
+  schreibt nur in den Kanälen, die ihm freigegeben sind.“**
+- Im Dialog „Bot anlegen“ und im Dialog der Freigabe:
+  **„Der Betreiber dieses Bots kann in freigegebenen Kanälen alles lesen,
+  auch das Ältere. Gib nur Bots frei, deren Betreiber du kennst.“**
+- Im Dialog mit dem Token:
+  **„Dieses Token ist wie ein Passwort. Wer es hat, ist der Bot. Es wird
+  nur jetzt angezeigt.“**
+- In einem E2E-Funkkanal bleibt die Zeile aus Teil 4 („Der Funk in diesem
+  Kanal ist Ende-zu-Ende verschlüsselt, dieser Chat nicht.“) unverändert;
+  die Bot-Zeile steht darunter, wenn sie zutrifft.
 
-Keine dieser Zeilen ist abschaltbar, auch nicht durch den Betreiber.
+## Befehle
 
-**Grenzen für Bots:**
+**Erste Lieferung: Präfix-Nachrichten (Entscheidung 7).** Es gibt kein
+Befehlssystem. Ein Bot liest die Nachrichten der freigegebenen Kanäle und
+entscheidet selbst, worauf er antwortet; üblich ist ein Präfix (`!würfel
+2w6`). Das kostet am Server nichts. Die Doku empfiehlt, auf Nachrichten
+mit `author_bot: true` nicht zu antworten; zwei Bots, die sich gegenseitig
+antworten, bremst sonst nur die Textgrenze.
 
-- Dieselben wie für Mitglieder, nicht höhere: 20 Befehle je Sekunde je
-  Verbindung (`COMMANDS_PER_SEC`), 5 Nachrichten Vorrat und dann eine je
-  Sekunde (`TEXT_BURST`, `TEXT_EVERY`), 4.000 Zeichen, 10 Dateien je
-  Nachricht. Ein Bot, der mehr braucht, ist für einen Chat zu laut.
-- Eine Verbindung je Bot. Das ist heute schon so: Eine zweite Anmeldung
-  desselben Mitglieds verdrängt die erste (`hub.rs::attach`).
-- Bots reagieren ab Werk nicht auf Nachrichten anderer Bots (in der
-  Bibliothek, nicht im Server). Zwei Bots, die sich gegenseitig
-  antworten, bremst sonst nur die Textgrenze.
-- 25 Bots je Server (oben).
+**Eigene Lieferung danach: angemeldete Befehle mit `/`.**
 
-### Befehle
+- Der Bot meldet seine Befehle an: `PUT /bot/v1/commands` mit einer Liste
+  aus Name und kurzer Beschreibung, höchstens 25. Die Liste ersetzt die
+  vorige und wird gespeichert, damit die App sie auch zeigt, wenn der Bot
+  gerade nicht verbunden ist (dann als „nicht verbunden“).
+- Der Server verteilt die Befehle im Schnappschuss und als Ereignis an die
+  Mitglieder. Die App bietet beim Tippen von `/` nur die Befehle der Bots
+  an, die den offenen Kanal lesen, mit Namen des Bots und Schild.
+- **Gesendet wird eine gewöhnliche, für alle sichtbare Nachricht**
+  (`/würfel 2w6`), die der Bot wie jede andere liest. Es gibt kein
+  verstecktes Ereignis nur an den Bot. So stand es in der Empfehlung der
+  ersten Fassung, und Entscheidung 7 hat daran nichts geändert. Gründe:
+  ein Zustellweg und ein Nachrichtentyp (auch für Teil 7), jeder im Kanal
+  sieht, wer den Bot was gefragt hat, der Server leitet nichts weiter und
+  wartet auf keine Antwort. Preis: keine Antworten, die nur der Fragende
+  sieht.
+- Befehlsnamen sind je Server eindeutig; meldet ein zweiter Bot einen
+  vergebenen Namen an, wird die ganze Anmeldung mit `409` abgelehnt.
 
-Discord hat zwei Arten: frei vereinbarte Präfixe (`!würfel`) und
-angemeldete „Slash-Befehle“, die der Client beim Tippen von `/` anbietet
-und die als eigenes Ereignis nur an den Bot gehen.
+## Einpassung in das, was es gibt
 
-Vorschlag in zwei Stufen:
-
-1. **Zuerst gar kein Befehlssystem.** Ein Bot liest Nachrichten und
-   entscheidet selbst, worauf er reagiert. Üblich ist ein Präfix; die
-   Bibliothek bietet `!` als Vorgabe an. Kostet am Server nichts.
-2. **Danach angemeldete Befehle mit `/`:** Der Bot meldet nach dem
-   Anmelden seine Befehle an (Name, kurze Beschreibung, höchstens 25).
-   Der Server verteilt sie im Schnappschuss; der Client bietet sie beim
-   Tippen von `/` an, mit Namen des Bots und Schild `BOT`. **Gesendet
-   wird eine gewöhnliche, für alle sichtbare Nachricht** (`/würfel 2w6`),
-   die der Bot wie jede andere liest. Es gibt kein verstecktes Ereignis
-   nur an den Bot.
-
-Warum sichtbar statt versteckt wie bei Discord: Es bleibt bei einem
-Zustellweg und einem Nachrichtentyp (auch für Teil 7), jeder im Kanal
-sieht, wer den Bot was gefragt hat, und der Server muss nichts
-weiterleiten oder auf Antworten warten. Der Preis: keine Antworten, die
-nur der Fragende sieht.
-
-Befehlsnamen sind je Server eindeutig; meldet ein zweiter Bot einen
-vergebenen Namen an, wird der abgelehnt. Ist ein Bot offline, bietet der
-Client seine Befehle nicht an.
-
-### Zusammenspiel mit dem, was es gibt oder gerade entsteht
-
-- **Rollen mit Rang** (Protokoll 9, `store.rs` Abschnitt „moderation“):
-  gelten unverändert. Ein Bot ist ein Mitglied mit Rang. Neu ist nur die
-  eingebaute Rolle „Bot“ (Rang 0, `SEE_CHANNEL | WRITE | ATTACH`), die an
-  die Stelle von „Mitglied“ tritt, und die Maske „was ein Bot nie darf“.
-  Ein Moderator (Rang 500) kann jeden Bot ohne Zusatzrolle entfernen.
-- **Sichtbarkeit je Kategorie und Kanal** (laut Auftrag gerade in Arbeit;
-  ich habe dazu im Code noch nichts gefunden und beschreibe deshalb nur
-  die Absicht): Ein Bot bekommt Zugang auf demselben Weg wie ein
-  Mitglied, über eine Rolle oder als einzelnes Mitglied. Vorschlag
-  (Entscheidung 4): Sobald es die Sichtbarkeit gibt, sieht ein neuer Bot
-  **ab Werk keinen Kanal** und wird je Kategorie oder Kanal
-  freigeschaltet. Dann stimmt auch die Hinweiszeile je Kanal genau. Bis
-  dahin sieht ein Bot, was die Rolle „Bot“ serverweit öffnet. Die
-  Hinweiszeile muss dieselbe Funktion benutzen, die über die Zustellung
-  entscheidet (heute `store.rs::members_with` mit `text_rights`), nicht
-  eine eigene Rechnung im Client.
-- **Moderationslog** (`AuditEntry`): zwei neue Aktionen, „bot-add“ und
-  „bot-remove“ (Ziel: Name des Bots, Detail: Fingerabdruck), dazu
-  „bot-rename“. Aktionen eines Bots tragen die Marke am Handelnden; dafür
-  bekommt der Eintrag ein Feld mehr, weil er heute nur den Namen des
-  Augenblicks speichert.
-- **Bann nach Schlüssel:** unverändert. `Ban.fingerprint` benennt auch
-  einen Bot eindeutig. Die Bannliste zeigt das Schild `BOT`.
-- **Einladungen:** Ein Bot-Zugang ist eine Einladung zweiter Art. Eine
-  normale Einladung legt nie einen Bot an, ein Bot-Zugang nie ein
-  Mitglied. `ListInvites` zeigt offene Bot-Zugänge mit Kennzeichnung.
-- **Föderation (Teil 7):** Nachrichten heißen `(Ursprungsserver, ID)` und
-  haben ein Mitglied des Ursprungsservers als Absender. Zwei Dinge sind
-  dort zu klären und hier nur vorzumerken: Erstens muss die Marke `BOT`
-  mit dem Absender über Servergrenzen reisen (als Teil dessen, was ein
-  Server über sein Mitglied bezeugt), sonst erscheint der Bot von Server
-  A auf Server B als Mensch. Zweitens liest ein Bot von Server A in einem
-  geteilten Kanal auch, was Mitglieder von Server B schreiben; die
-  Hinweiszeile auf B muss die Bots aller beteiligten Server zählen. Dass
-  ein Bot ein Mitglied ist und kein eigener Absendertyp, hält beides
-  einfach.
-
-### Sicht des Entwicklers
-
-Der Client-Kern kann schon alles, was ein Text-Bot braucht
-(`Manager::prepare_join`, `join`, `text_send`, `text_history`,
-`file_upload`, Ereignisse als `ClientEvent::Delta` mit dem `ServerMsg`
-darin). Er ist aber für die App gebaut: Tresor mit Passphrase, mehrere
-Server, Ereignisse über einen Rückruf. `sg-smoke` zeigt, wie viel
-Drumherum das für ein kleines Programm ist.
-
-Vorschlag: eine **kleine Bot-Bibliothek als Rust-Crate** über dem
-Client-Kern (`apps/singularity-bot`, Mitglied des Workspace), die genau
-einen Server, eine Identitätsdatei und einen Strom von Ereignissen
-anbietet. Der kleinste nützliche Bot sähe so aus (vorgeschlagene
-Schnittstelle, nichts davon existiert):
-
-```rust
-use singularity_bot::{Bot, Event};
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    // First start: SG_BOT_CODE registers the bot and writes bot.key.
-    // Later starts: bot.key is enough.
-    let mut bot = Bot::connect("wss://funk.example.org:8443/ws")
-        .cert_sha256(std::env::var("SG_CERT")?)
-        .identity_file("bot.key")
-        .access_code(std::env::var("SG_BOT_CODE").ok())
-        .await?;
-
-    while let Some(ev) = bot.next().await {
-        // Messages of other bots are not delivered unless asked for.
-        if let Event::Message(m) = ev {
-            if m.text.as_deref() == Some("!ping") {
-                bot.reply(&m, "pong").await?;
-            }
-        }
-    }
-    Ok(())
-}
-```
-
-Was die Bibliothek abnimmt: Schlüsselpaar erzeugen und speichern,
-gepinntes Zertifikat, Anmelden, Wiederverbinden mit Wartezeit, Nachholen
-verpasster Nachrichten nach einer Unterbrechung (über `MsgHistory` ab der
-letzten gesehenen Nummer), die Zufallszahl je Nachricht gegen doppeltes
-Senden, die Textgrenze (wartet, statt `limit` zu kassieren).
-
-Die Identitätsdatei eines Bots liegt ohne Passphrase auf der Platte, mit
-engen Dateirechten; ein Dienst kann beim Start niemanden nach einer
-Passphrase fragen. Das ist eine bewusste Abweichung vom Tresor der App
-und gehört in die Doku der Bibliothek.
-
-**Andere Sprachen:** kein eigenes Node-Paket. Ein zweiter
-Protokoll-Client in TypeScript müsste Signatur, Schlüsselerzeugung
-(`Register` verlangt auch den ML-KEM-Schlüssel in voller Länge) und
-Zertifikatsprüfung nachbauen und bei jeder Protokollversion mitziehen.
-Stattdessen ein Programm **`sg-bot`** aus derselben Crate, das die
-Verbindung hält und mit dem eigentlichen Bot über Standard-Ein- und
--Ausgabe spricht, eine JSON-Zeile je Ereignis und je Befehl:
-
-```
-← {"t":"message","channel":"…","id":"…","author":"…","bot":false,"text":"!ping"}
-→ {"t":"send","channel":"…","reply_to":"…","text":"pong"}
-```
-
-Damit ist ein Bot in jeder Sprache ein Skript, das Zeilen liest und
-schreibt. Ein Node-Paket wäre dann eine dünne Hülle um `sg-bot` und kann
-später kommen oder von jemand anderem.
-
-Weil das Protokoll genau passen muss, wird `sg-bot` mit jeder
-Server-Version gebaut und liegt dem Server-Image bei (oder als Download
-daneben). Ein Bot-Betreiber tauscht dann eine Datei, nicht seinen Code.
-
-Als Beispiele in der Crate: der Ping-Bot, ein Würfel-Bot mit
-angemeldetem Befehl, und der HTTP-Eingang aus der Empfehlung oben
-(nimmt `POST` auf einem lokalen Port an und schreibt in einen Kanal).
+- **Router.** `ws.rs::router` hat heute `/ws`, `/healthz` und die zwei
+  Dateiwege. Die Bot-Wege kommen als eigener Unter-Router dazu, mit einer
+  Schicht davor, die Adresse, Bremse und Token prüft und dem Weg die
+  Kennung des Bots mitgibt. Kein Weg unter `/bot/v1/` läuft ohne diese
+  Schicht; ein Test geht alle Wege ohne Token durch.
+- **Eine Prüfung, zwei Schnittstellen.** Jeder Bot-Weg ruft die
+  Speicherfunktion, die `ws.rs` für denselben Zweck ruft, mit der Kennung
+  des Bots an der Stelle des Mitglieds. Die Prüfungen (Sicht, Rechte,
+  Grenzen der Form) stehen in `store.rs`; die HTTP-Schicht übersetzt nur
+  Ergebnis und Fehler. Was sich dafür in `store.rs` ändert: `perms_of` und
+  `require_live` kennen Bots, `load_view` lädt sie in die `Visibility`.
+- **Schreiben unter `st.mutate`.** Die schreibenden Wege halten dieselbe
+  Sperre wie `msg_send`, damit Nachrichten in der Reihenfolge ihrer `seq`
+  bei allen ankommen, und schicken danach wie dort `MsgPosted` an
+  `store::text_readers`. Die Linkvorschau läuft für die Nachricht eines
+  Bots wie für jede andere; es ruft weiterhin nur der Server ab
+  (`preview.rs`, nicht gelesen: ob es dort eine Grenze je Absender gibt,
+  ist beim Bauen zu prüfen, denn ein Bot schreibt schneller Links als ein
+  Mensch).
+- **Der Ereignisstrom hängt am `Hub`.** Die Verbindung eines Bots wird
+  unter seiner Kennung angemeldet (`Hub::attach`), mit einem Merkmal
+  „Bot“. Was über `send_to` und `send_to_many` an ihn adressiert ist,
+  erreicht ihn. **`Hub::broadcast` lässt Bot-Verbindungen aus:** Was
+  `hub::for_everyone` „für alle“ nennt (Mitglieder, Rollen, Anwesenheit,
+  Servername), ist für alle Mitglieder, nicht für Bots. Der Plan für die
+  Aufnahme (B9) braucht dieselbe Ausnahme für wartende Mitglieder; beides
+  sollte ein Merkmal an derselben Stelle sein.
+- **Ein Übersetzer als Zaun.** Zwischen `Hub` und Strom steht eine
+  Funktion, die aus einem `ServerMsg` ein Bot-Ereignis macht oder nichts,
+  als `match` ohne Auffangzweig wie `for_everyone`: Ein neues `ServerMsg`
+  lässt sich nicht bauen, bis jemand entschieden hat, ob ein Bot es
+  bekommt. Durchgelassen werden `MsgPosted`, `MsgChanged` und die vier
+  Baum-Ereignisse. Alles zum Funk fällt hier weg, auch `VoiceState` für
+  einen freigegebenen Funkkanal: Ein Bot erfährt nicht, wer im Funk sitzt.
+- **Dateitickets.** Die Tickets aus `files.rs` (`Files::mint`,
+  `PUT /files/up/<token>`, `GET /files/dl/<token>`) sind schon
+  Einmal-Geheimnisse in einer Adresse, für wenige Minuten und eine Datei.
+  Das Bot-Token ist etwas anderes und geht nie diesen Weg. Sollen Bots
+  Dateien bekommen (offener Punkt 4), stellt ein Bot-Weg ein solches
+  Ticket aus und der Bot benutzt die vorhandenen zwei Wege.
+- **Verwaltung über das Protokoll.** Neue Befehle für Mitglieder (Bot
+  anlegen, umbenennen, Token erneuern, entfernen, Bot-Liste eines Kanals
+  oder einer Kategorie setzen), neue Ereignisse (Bot geändert, Bot
+  entfernt), `Snapshot.bots`, die Bot-Liste an `Channel` und `Category`,
+  das neue Recht. Das ist **eine Protokolländerung**: Sie nimmt die
+  nächste freie Protokoll- und Schemanummer, wenn sie gebaut wird.
+  Protokoll 13 wird getrennt geplant (Erwähnungen Stufe 2, Reaktionen),
+  die Aufnahme (B9) braucht ebenfalls Schritte, und es wird immer nur eine
+  Protokolländerung zugleich gebaut. Dasselbe gilt für das Bit des neuen
+  Rechts: Bit 20 ist heute frei, der Plan der Aufnahme rechnet für
+  „Einstieg verwalten“ mit demselben Bit; wer zuerst gebaut wird, bekommt
+  es. `hub::for_everyone` bekommt die neuen Ereignisse als „für alle“
+  (die Liste der Bots ist für jedes Mitglied gleich), die Antwort mit dem
+  Token als „an einen“.
+- **Moderationsprotokoll.** Neue Zeilen: Bot angelegt, umbenannt,
+  entfernt, Token erneuert, Freigabe geändert (mit Namen des Bots und des
+  Kanals; das Protokoll nennt Kanäle auch heute dem, der es lesen darf).
+  Das Token steht nie darin.
+- **Aufnahme (B9).** Ein Bot ist kein Mitglied und deshalb nie wartend. Er
+  bekommt keine Fragen und stimmt keinen Regeln zu. `MANAGE_BOTS` steht
+  nicht in der Erlaubt-Liste frei wählbarer Rollen.
+- **Erwähnungen.** `<@Kennung>` kann die Kennung eines Bots tragen; die
+  App löst sie aus `Snapshot.bots` auf und zeigt das Schild. Eine
+  Benachrichtigung an den Bot gibt es nicht, er liest die Nachricht
+  ohnehin.
+- **Föderation (Teil 7).** Nachrichten heißen `(Ursprungsserver, ID)`. Mit
+  Bots gibt es zwei Arten von Absendern. Vorzumerken für den Entwurf von
+  Teil 7: Der Ursprungsserver muss mit dem Absender bezeugen, dass er ein
+  Bot ist, sonst erscheint der Bot von Server A auf Server B als Mensch;
+  und die Hinweiszeile auf B muss die Bots aller beteiligten Server
+  nennen.
 
 ### Aufbau im Code
 
-- `crates/singularity-protocol`: `Member.bot`, `Member.added_by`
-  (nur bei Bots gesetzt), `perm::MANAGE_BOTS` (Bit 20; `perm::ALL`
-  wächst), `perm::BOT_NEVER` (die Maske), `ROLE_BOT`, `MAX_BOTS`,
-  neue Befehle zum Ausstellen eines Bot-Zugangs und zum Umbenennen,
-  neues Feld an `AuditEntry`. Später die Befehlsanmeldung. Keine
-  `#[serde(default)]`, wie überall.
-- `server/singularity`: `db.rs` (Schema 10: Spalten an `users` und
-  `invites`, Rolle „Bot“, Feld am Log), `store.rs` (Anlegen als Bot,
-  Maske in `perms_of`, Namensregel, Obergrenze, Logzeilen),
-  `ws.rs` (`register` unterscheidet die Einladungsart; Ablehnen von
-  `ClaimOwner`, `SetName`, `VoiceJoin`, `VoiceTargetSet`,
-  `VoiceCommander`, `MsgSearch` für Bots).
-- `apps/singularity-client`: nichts außer dem neuen Feld; in
-  `voice/core.rs` die Regel „kein Flüsterschlüssel an einen Bot“.
-- `apps/singularity-bot` (neu): Bibliothek, `sg-bot`, Beispiele.
-- `apps/companion/src-tauri`: `sg_bot_*`-Befehle (Zugang ausstellen,
-  umbenennen) mit Prüfung an der IPC-Grenze.
-- `apps/companion/src/singularity`: Schild `BOT`, Seite „Bots“, Dialog
-  „Bot hinzufügen“, Hinweiszeile, später die Befehlsvorschläge. Reine
-  Logik (wer liest diesen Kanal mit, Klartext der Rechte) nach
-  `src/lib/`.
+- `crates/singularity-protocol`: `Bot`, `Snapshot.bots`, die Bot-Liste an
+  `Channel` und `Category`, `perm::MANAGE_BOTS`, `MAX_BOTS = 25`, die
+  neuen Befehle und Ereignisse, der Zweig für Bots in `sees`, der Code
+  `unauthorized`. Keine `#[serde(default)]`.
+- `server/singularity`: neue Migration (Tabelle der Bots mit Hash und
+  „zuletzt benutzt“, Bot-Listen je Ziel mit Löschung über Trigger wie bei
+  `access_roles`, das neue Recht für Besitzer und Admin); `store.rs`
+  (Abschnitt „bots“: anlegen mit Obergrenze, umbenennen, Hash ersetzen,
+  entfernen, Token prüfen, Bot-Liste setzen; `perms_of`, `load_view`);
+  `view.rs` (Bots in der `Visibility`); neue Datei `bots.rs` (die
+  HTTP-Wege, die Schicht für Token und Bremse, der Ereignisstrom, der
+  Übersetzer); `hub.rs` (Merkmal „Bot“); `ws.rs` (die Verwaltungsbefehle,
+  der Router); `config.rs` nur, wenn offener Punkt 6 einen Schalter
+  ergibt.
+- `apps/singularity-client`: `reply_req` kennt die neuen Antworten.
+  `sg-smoke` bekommt die Verwaltungsbefehle, damit ein e2e-Lauf einen Bot
+  anlegen kann.
+- `apps/companion/src-tauri`: `valid_request` für die neuen Befehle. Das
+  Token läuft als Antwort durch `sg_request` in die Oberfläche und wird
+  dort nur angezeigt; es wird nirgends gespeichert und nicht geloggt.
+- `apps/companion/src`: Schild `BOT`, Seite „Bots“, Dialoge „Bot anlegen“
+  und „Token“, die Bot-Liste im Sichtbarkeits-Dialog (`AccessDialog.tsx`),
+  die Hinweiszeile in `TextView.tsx`; reine Logik nach `src/lib/bots.ts`.
+  Die App ruft die Bot-Schnittstelle nie auf; die CSP bleibt, wie sie ist.
+- `docs/BOTS.md` (neu, für Entwickler): die Wege, die Ereignisse, die
+  Fehler, die Grenzen, und drei Beispiele: eine Meldung mit `curl`, ein
+  Ping-Bot in etwa 25 Zeilen, das Nachholen nach einer Unterbrechung.
 
-### Tests
+So sieht der kleinste Bot aus (nichts davon existiert):
 
-- Server gegen echten Client im Prozess, wie bisher: Bot-Zugang legt
-  einen Bot an und nur einmal; normale Einladung legt nie einen Bot an;
-  jede Zeile aus „Was ein Bot nie darf“ als eigener Test, auch mit einer
-  Rolle, die das Recht hält; Rangregel für Bot als Handelnden und als
-  Ziel; Bann eines Bots sperrt seinen Schlüssel auch für einen neuen
-  Bot-Zugang.
-- Sprachkern: Ein Bot in einer Flüsterliste wird zurückgehalten.
-- `e2e/bots.sh`: Server, ein kopfloses Mitglied und der Ping-Bot in
-  eigenen Containern; Mitglied schreibt `!ping`, liest `pong`; Server
-  startet neu, der Bot ist wieder da und holt nach; der Bot wird
-  gebannt und kommt nicht mehr hinein.
+```sh
+# One message into a released channel.
+curl --cacert server.pem -H "Authorization: Bearer $SG_BOT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"nonce":"'"$(openssl rand -hex 16)"'","text":"Build 412 ist durch."}' \
+  https://funk.example.org:8443/bot/v1/channels/$CHANNEL/messages
+
+# Everything the bot may read, as it happens.
+curl -N --cacert server.pem -H "Authorization: Bearer $SG_BOT_TOKEN" \
+  https://funk.example.org:8443/bot/v1/events
+```
+
+## Sicherheit, ohne Beschönigung
+
+- **Das Token ist ein Inhabergeheimnis.** Wer es hat, ist der Bot. Es gibt
+  keinen zweiten Faktor und keine Bindung an ein Gerät. Der Dach-Entwurf
+  nennt „Konten mit Passwort“ ein Anti-Ziel; ein Token je Bot ist dasselbe
+  in klein, und das ist mit Entscheidung 1 hingenommen. Mitglieder melden
+  sich weiter nur mit ihrem Schlüssel an.
+- **Was ein durchgesickertes Token erlaubt:** alles lesen, was in den
+  freigegebenen Kanälen steht und je stand (Verlauf und Suche,
+  Entscheidung 6), dort als der Bot schreiben, dessen Nachrichten ändern
+  und löschen, und mitlesen, bis jemand das Token erneuert. Je nach den
+  offenen Punkten 1, 2 und 4 kommt hinzu: Namen von Mitgliedern, Dateien,
+  Moderation.
+- **Was es nicht erlaubt:** einen Kanal sehen, der nicht freigegeben ist;
+  Mitglieder, Rollen, Einladungen oder Bots verwalten; in den Funk kommen;
+  sich als Mitglied ausgeben; das Token eines anderen Bots erfahren.
+- **Ein Leck bemerkt der Server nicht von selbst.** Zwei Stellen, die
+  dasselbe Token benutzen, sehen aus wie ein Bot. Einziges Zeichen: Der
+  Ereignisstrom des echten Bots wird verdrängt (`superseded`). Die Seite
+  „Bots“ zeigt „zuletzt benutzt“, mehr nicht.
+- **Wo Token durchsickern:** in Konfigurationsdateien, Umgebungsvariablen,
+  Shell-Verläufen, CI-Logs und Git-Repositories des Bot-Betreibers; in
+  den Logs eines Reverse-Proxys, falls der Betreiber dort Anfrageköpfe
+  mitschreibt; über einen Bot, der das Zertifikat nicht prüft. Dagegen
+  hilft die Schnittstelle nur mit dem, was sie selbst tut: Token nie in
+  der Adresse, nie im Log des Servers, erkennbare Vorsilbe, Erneuern mit
+  einem Handgriff.
+- **Der Betreiber des Servers liest ohnehin mit.** Text und Dateien sind
+  nicht Ende-zu-Ende verschlüsselt; das sagt die feste Zeile über jedem
+  Verlauf. Ein Bot fügt dem einen zweiten Mitleser hinzu, der nicht der
+  Betreiber sein muss und dessen Rechner außerhalb des Servers steht. Was
+  ein Bot abgeholt hat, holt kein Löschen zurück.
+- **Eine zweite Angriffsfläche.** Bisher nimmt der HTTP-Teil nur Anfragen
+  an, die ein Einmal-Ticket aus dem WebSocket tragen. Die Bot-Wege nehmen
+  Anfragen von jedem an und prüfen dann. Die Fläche ist damit: das Lesen
+  von Kopf und Körper vor der Prüfung (begrenzt auf 64 KiB und 10
+  Sekunden), die Prüfung selbst (Vergleich in konstanter Zeit, Bremse je
+  Adresse), und jeder einzelne Weg, der die Sicht prüfen muss. Dass jeder
+  Weg es tut, sichert der Aufbau (jeder Weg beginnt mit
+  `store::seen_channel` oder einer Funktion, die damit beginnt) und ein
+  Test, der jeden Weg mit einem nicht freigegebenen Kanal aufruft und
+  `404` verlangt.
+- **Kein Verstärker, kein Abruf fremder Adressen.** Der Server schickt nur
+  über Verbindungen, die der Bot selbst geöffnet hat (Entscheidung 2).
+  Die Schutzregeln der Linkvorschau werden für Bots nicht gebraucht und
+  nicht angefasst.
+- **Browser.** Die Wege setzen keine Cookies und keine CORS-Erlaubnis.
+  Eine Webseite kann sie aus einem Browser nicht mit dem Token eines
+  Besuchers aufrufen, weil es kein gespeichertes Token gibt, das der
+  Browser von selbst mitschickt.
+- **Die Marke kommt vom Server.** Ein böswilliger Betreiber kann einen Bot
+  ohne Marke schreiben lassen, so wie er schon ein Geistmitglied
+  einschleusen kann (Dach-Entwurf, „Bekannte Grenze“).
+
+## Tests
+
+- **Reine Regel:** `sees` für Bots: neuer Bot sieht nichts; Freigabe am
+  Kanal; Freigabe an der Kategorie öffnet nur erbende Kanäle; ein Bot in
+  `Only.users` sieht nichts; kein Generalschlüssel.
+- **Speicher:** Obergrenze 25; Hash statt Token in der Datenbank (ein Test
+  sucht das Token in der Datei); Erneuern macht das alte ungültig;
+  Entfernen löscht die Freigaben und lässt die Nachrichten; die
+  Verwaltung verlangt `MANAGE_BOTS` und einen Rang über 0.
+- **HTTP über echte Verbindungen** (im Prozess, mit den Helfern aus
+  `ws.rs` für die Mitgliederseite): jeder Weg ohne Token, mit falschem
+  Token, mit dem Token eines entfernten Bots ist `401`; **jeder Weg mit
+  einem nicht freigegebenen Kanal ist `404` und sieht aus wie bei einem
+  Kanal, den es nicht gibt**; schreiben, ändern, löschen, Verlauf, Suche
+  im freigegebenen Kanal; die Suche ohne `channel` findet nichts aus
+  einem nicht freigegebenen; die Grenzen (`429` mit `Retry-After`); die
+  Bremse je Adresse hinter einem Proxy aus `TRUSTED_PROXIES` und ohne.
+- **Ereignisstrom:** `ready` zuerst; ein Mitglied schreibt, der Bot
+  bekommt `message`; Freigabe entzogen, der Bot bekommt `channel_gone`
+  und danach nichts mehr aus dem Kanal; ein Mitglied tritt bei, ändert
+  seinen Namen, geht in den Funk: **der Strom bleibt still**; zweiter
+  Strom verdrängt den ersten; Erneuern schließt mit `revoked`.
+- **Kein Token im Log:** ein Test fängt die Logzeilen einer Anfrage mit
+  falschem und mit richtigem Token und sucht das Token darin.
+- **Die eine Tür:** `the_tree_and_voice_states_leave_through_one_door`
+  liest zusätzlich `bots.rs`.
+- **`e2e/bots.sh`:** Server und ein kopfloses Mitglied in Containern, der
+  Bot ist `curl`: anlegen, freigeben, schreiben, lesen, Neustart des
+  Servers, das Token gilt weiter, Token erneuern, das alte ist `401`.
 
 ## Lieferungen
 
-Kleinste zuerst. „Größe“ im Vergleich zu dem, was schon gebaut ist.
+| # | Lieferung | Protokoll | Schema | Größe |
+| --- | --- | --- | --- | --- |
+| L1 | **Bots mit Token:** anlegen, Token, Freigabe je Kategorie und Kanal, die Wege der Tabelle oben, der Ereignisstrom, Schild, Seite „Bots“, Hinweiszeilen, `docs/BOTS.md`, `e2e/bots.sh` | die nächste freie Version | die nächste freie Nummer | groß: etwa wie die Sichtbarkeit, dazu die erste HTTP-Fläche mit eigener Anmeldung |
+| L2 | **Befehle mit `/`** (Entscheidung 7): Anmeldung, Verteilung, Vorschläge beim Tippen | ein weiterer Schritt | klein | klein |
+| L3 | **Was die offenen Punkte ergeben:** Dateien (Punkt 4), Rollen und Moderation für Bots (Punkt 2), mehr über Mitglieder (Punkt 1) | je nach Antwort | je nach Antwort | je Punkt klein bis mittel |
 
-| # | Lieferung | Protokoll | Schema | Server | Client-Kern | UI | Größe |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| B1 | **Bot als markiertes Mitglied:** Bot-Zugang, Marke, Rolle „Bot“, Recht `MANAGE_BOTS`, die Nie-Liste (Funk gesperrt, Stufe F0), Logzeilen, Seite „Bots“, Schild überall, Hinweiszeilen | 11 | 10 | Anmeldeweg, Maske, Ablehnungen | neues Feld, Flüster-Regel im Sprachkern | Schild, Seite, Dialog, Hinweiszeilen | mittel, etwa wie „Rollen und Moderation“ ohne Verschieben im Funk |
-| B2 | **Bot-Bibliothek:** Crate `apps/singularity-bot`, `sg-bot`, drei Beispiele, `e2e/bots.sh`, Entwickler-Doku | – | – | – | neue Crate über `Manager` | – | klein bis mittel; `sg-smoke` ist die Vorlage |
-| B3 | **Befehle mit `/`:** Anmeldung, Verteilung im Schnappschuss, Vorschläge beim Tippen | 12 | – (Befehle leben mit der Verbindung) | Annahme, Eindeutigkeit, Verteilung | Bibliothek meldet an | Vorschlagsliste | klein |
-| B4 | **Bots je Kanal freischalten:** neuer Bot sieht ab Werk nichts; Hinweiszeile je Kanal genau | folgt der Sichtbarkeit | folgt der Sichtbarkeit | Vorgabe für Bots | – | Auswahl im Dialog „Bot hinzufügen“ | klein, **setzt die Sichtbarkeit je Kanal voraus** |
-| B5 | **Funk, nur senden (F1):** nur nach eigener Entscheidung und eigenem Entwurf | eigene | – | `voice.rs`, `voice_udp.rs` | Sprachkern, Bibliothek mit Opus-Eingang | Besetzung mit `BOT` | groß |
+L1 lässt sich nicht sinnvoll kleiner schneiden: Ohne Freigabe sieht ein
+Bot nichts (Entscheidung 5), und ohne Schild und Hinweiszeile läse ein Bot
+mit, ohne dass es jemand sieht.
 
-B1 ist für sich sinnvoll: Danach sind Bots sichtbar und begrenzt, und
-wer will, schreibt einen gegen den Client-Kern wie `sg-smoke`. B2 macht
-es bequem. B1 vor B2, damit es nie eine veröffentlichte Bibliothek gibt,
-die unmarkierte Bots baut.
-
-Wie bei jeder Protokollversion verbindet sich nach B1 kein älterer Client
+Wie bei jeder Protokollversion verbindet sich nach L1 keine ältere App
 mehr; der Testserver und die App-Builds in `test-build/` gehen zusammen
-hoch.
+hoch. Bots trifft das nicht, sie hängen an `/bot/v1/`.
 
 ## Bekannte Grenzen
 
 - **Ein Programm ohne Marke ist nicht zu verhindern.** Wer eine normale
-  Einladung hat, kann ein Programm als Mitglied anmelden. Dagegen gibt es
-  nur die Regeln des Servers und einen Kick. Die Hinweiszeile sagt
-  deshalb „lesen Bots mit“ und nie „hier liest kein Bot mit“.
-- Ein Bot kann alles weitergeben, was er liest. Löschen auf dem Server
-  holt nichts zurück, was ein Bot schon abgeholt hat.
-- Ein Bot sieht Mitgliederliste, Online-Status und Funkbesetzung des
-  ganzen Servers, auch wenn er nur einen Kanal lesen darf. Das zu
-  ändern hieße, den Schnappschuss je Empfänger zu filtern; das gehört zur
-  Sichtbarkeits-Arbeit, nicht hierher.
-- Die Marke `BOT` kommt vom Server. Ein böswilliger Betreiber kann sie
-  weglassen oder falsch setzen, so wie er schon ein Geistmitglied
-  einschleusen kann (Dach-Entwurf, „Bekannte Grenze“).
-- Jede neue Protokollversion sperrt Bots aus, bis ihr `sg-bot` oder ihre
-  Crate neu gebaut ist.
-- Die Identitätsdatei eines Bots liegt unverschlüsselt auf dessen
-  Rechner. Wer sie kopiert, ist der Bot, bis er gebannt wird.
+  Einladung hat, kann ein Programm als Mitglied anmelden, mit allem, was
+  ein Mitglied sieht, auch im Funk. Die Hinweiszeile sagt deshalb „lesen
+  Bots mit“ und nie „hier liest kein Bot mit“.
+- Ein Bot kann alles weitergeben, was er liest.
+- Ein durchgesickertes Token gilt, bis ein Mitglied es erneuert.
+- Kein Nachholen von Ereignissen über den Strom; wer getrennt war, liest
+  den Verlauf.
 - Keine Antworten, die nur der Fragende sieht; keine Knöpfe.
+- Ein Reverse-Proxy, der Antworten puffert, hält den Ereignisstrom auf.
 
-## Entscheidungen für dich
+## Offene Punkte
 
-Nur die Fragen, die den Bau ändern. Jede mit Empfehlung.
+Die Entscheidungen vom 2026-12-25 lassen diese Punkte offen. Jeder ändert
+den Bau. Entschieden ist keiner; die Empfehlung ist ein Vorschlag.
 
-1. **Modell: Bot als Mitglied (A) oder eigene HTTP-Schnittstelle mit
-   Token (B)?** Empfehlung: **A.** Alle Rechte-, Rang- und Bannregeln
-   gelten ohne zweite Umsetzung, und der Server hält kein Geheimnis.
-2. **Bots im Funk: F0 (gar nicht), F1 (nur senden) oder F2 (auch
-   hören)?** Empfehlung: **F0 jetzt, F1 später als eigener Entwurf, F2
-   nie.** Ein hörender Bot ist eine Aufnahmefunktion durch Dritte, und
-   das Produkt verspricht „no recording“.
-3. **Wer darf Bots hinzufügen: nur der Besitzer, oder ab Werk auch
-   „Admin“?** Empfehlung: **Besitzer und Admin**, als eigenes Recht
-   `MANAGE_BOTS`, das Moderatoren nicht haben. Einen Bot hinzufügen heißt
-   einem Dritten Lesezugriff geben; das wiegt schwerer als ein Kick.
-4. **Was sieht ein neuer Bot ab Werk: alles, was Mitglieder sehen, oder
-   nichts, bis er je Kanal freigeschaltet wird?** Empfehlung: **nichts,
-   sobald es die Sichtbarkeit je Kanal gibt** (B4); bis dahin, was die
-   Rolle „Bot“ öffnet. So ist „welcher Bot liest hier mit“ eine bewusste
-   Auswahl statt einer Nebenwirkung.
-5. **Darf ein Bot älteren Verlauf lesen, oder nur, was nach seinem
-   Beitritt geschrieben wird?** Empfehlung: **Verlauf ja, Suche nein.**
-   Ohne Verlauf kann ein Bot nach einer Unterbrechung nichts nachholen;
-   eine Grenze „ab Beitritt“ wäre zusätzlicher Zustand je Bot und Kanal.
-   Der Hinweis sagt es ausdrücklich („auch den älteren“).
-6. **Befehle: nur Präfix nach Absprache, oder angemeldete `/`-Befehle mit
-   Vorschlägen im Client?** Empfehlung: **beides nacheinander (B3 nach
-   B2), und `/`-Befehle als sichtbare, gewöhnliche Nachrichten.** Ein
-   Zustellweg, nichts Verstecktes im Kanal.
-7. **Andere Sprachen: eigenes Node-Paket oder `sg-bot` mit JSON-Zeilen?**
-   Empfehlung: **`sg-bot`.** Ein zweiter Protokoll-Client müsste bei
-   jeder Protokollversion nachgebaut werden; `sg-bot` wird mit dem Server
-   gebaut.
-8. **Grenzen für Bots: wie Mitglieder, oder höher?** Empfehlung: **wie
-   Mitglieder**, dazu höchstens 25 Bots je Server. Höhere Grenzen lassen
-   sich später je Bot vergeben, niedrigere nach einem Missbrauch nicht
-   mehr ohne Ärger.
-9. **Reihenfolge:** Empfehlung: **B1, B2, B3; B4 sobald die Sichtbarkeit
-   je Kanal fertig ist; B5 nur nach Entscheidung 2.** Falls die
-   Sichtbarkeit ohnehin in den nächsten Tagen kommt, B1 erst danach
-   bauen und B4 hineinziehen; das spart eine Protokollversion.
+1. **Was erfährt ein Bot über Mitglieder?**
+   - (a) Nur, was an einer Nachricht hängt: Kennung und Name des
+     Absenders in jeder Nachricht, die er lesen darf. Keine Liste, keine
+     Anwesenheit.
+   - (b) Zusätzlich die Liste derer, die einen ihm freigegebenen Kanal
+     sehen (Kennung, Name, Rollen), auf Anfrage.
+   - (c) Die ganze Mitgliederliste mit Anwesenheit, wie ein Mitglied.
+   - Empfehlung: **(a)** für L1. Es lässt sich später erweitern, aber
+     nicht zurücknehmen, und Entscheidung 5 („sieht nichts, bis
+     freigegeben“) spricht gegen (c). Für Erwähnungen (`<@Kennung>`)
+     reicht (a), solange der Bot nur Leuten antwortet, die geschrieben
+     haben.
+
+2. **Dürfen Bots moderieren?**
+   - (a) Nein. Ein Bot hat feste Rechte (lesen, schreiben, Eigenes ändern)
+     und keine Rollen.
+   - (b) Nur Nachrichten anderer löschen, in freigegebenen Kanälen, als
+     Schalter je Bot.
+   - (c) Bots bekommen Rollen wie Mitglieder, mit Rang und der Rangregel,
+     und die Schnittstelle bekommt Wege für Kick, Bann, Rollen vergeben.
+     Dann braucht sie auch (b) oder (c) aus Punkt 1.
+   - Empfehlung: **(a)** für L1, **(c)** als eigene spätere Lieferung,
+     wenn ein Moderations-Bot gewünscht ist. (c) verdoppelt die Fläche der
+     Schnittstelle und macht ein durchgesickertes Token zu einem
+     Moderatorkonto.
+
+3. **Wer gibt einem Bot einen Kanal oder eine Kategorie frei?**
+   - (a) Wer **beide** Rechte hält: „Bots verwalten“ und „Kanäle
+     verwalten“.
+   - (b) Wer „Bots verwalten“ hält, für Kanäle, die er selbst sieht.
+   - (c) Wer „Kanäle verwalten“ hält, für jeden vorhandenen Bot.
+   - Empfehlung: **(a)**. Eine Freigabe ändert, wer einen Kanal liest (das
+     ist „Kanäle verwalten“), und sie gibt einem Dritten Lesezugriff (das
+     ist „Bots verwalten“). Ab Werk halten Besitzer und Admin beides.
+
+4. **Dateien für Bots?**
+   - (a) Nein. Ein Bot sieht an einer Nachricht nur Namen und Größe der
+     Anhänge.
+   - (b) Abrufen und hochladen, über die vorhandenen Einmal-Tickets, mit
+     den Grenzen der Mitglieder (10 Dateien je Nachricht, `FILE_MAX_MB`).
+   - (c) Nur abrufen.
+   - Empfehlung: **(a)** in L1, **(b)** als L3. Die Tickets und die zwei
+     Dateiwege gibt es schon; neu wäre nur das Ausstellen über einen
+     Bot-Weg. Mit (b) oder (c) gibt ein durchgesickertes Token auch jede
+     Datei der freigegebenen Kanäle heraus.
+
+5. **Läuft ein Token ab?**
+   - (a) Nein. Es gilt, bis ein Mitglied es erneuert oder den Bot
+     entfernt.
+   - (b) Ja, nach fester Zeit (zum Beispiel 90 Tage); die Seite „Bots“
+     warnt vorher, ein Mitglied erneuert von Hand.
+   - (c) Wie (a), dazu je Bot eine optionale Liste erlaubter Adressen.
+   - Empfehlung: **(a)**, mit der Anzeige „zuletzt benutzt“. Ein Ablauf
+     schützt nur, wenn jemand ihn pflegt, und legt sonst nützliche Bots
+     still. (c) hilft gegen ein Leck wirklich, kostet aber eine Einstellung
+     mehr und versagt hinter wechselnden Adressen.
+
+6. **Kann der Betreiber die Bot-Schnittstelle abschalten?**
+   - (a) Nein, sie ist immer da. Ohne Bots antwortet sie auf alles mit
+     `401`.
+   - (b) Ja, eine Umgebungsvariable, ab Werk **an**.
+   - (c) Ja, ab Werk **aus**; wer Bots will, schaltet sie ein.
+   - Empfehlung: **(b)**. Ein Betreiber, der keine Bots will, soll die
+     zweite Fläche schließen können; ab Werk an, weil sonst „Bot anlegen“
+     in der App einen Bot erzeugt, der nicht hineinkommt. Ist sie aus,
+     bietet die App „Bot anlegen“ nicht an (der Schnappschuss sagt es).
+
+7. **Was geschieht mit `/bot/v1/`, wenn sich die Schnittstelle einmal
+   unverträglich ändern muss?**
+   - (a) Dann gibt es `/bot/v2/`, und `v1` entfällt mit derselben
+     Server-Version. Wie bei den Apps: kein Parallelbetrieb.
+   - (b) `v1` bleibt für eine angekündigte Zeit neben `v2` bestehen.
+   - (c) Die Schnittstelle folgt der Protokollnummer und bricht mit jeder.
+   - Empfehlung: **(a)**. Die Regel „keine Abwärtskompatibilität“ gilt im
+     Projekt überall; anders als die App-Protokollnummer ändert sich
+     `v1` aber nur, wenn es nicht anders geht, und Felder dürfen
+     hinzukommen. (c) träfe jeden fremden Bot bei jeder App-Version.
 
 ## Dem Erbauer überlassen
 
-- Die genaue Form des Bot-Zugangs (eigene Spalte an `invites` oder
-  eigene Tabelle) und ob der Hinzufügende vorab einen erwarteten
-  Fingerabdruck angeben kann.
-- Ob die Maske `BOT_NEVER` in `store.rs::perms_of` sitzt oder beim
-  Vergeben von Rollen greift (oder beides); entscheidend ist, dass ein
-  Test je Verbot besteht.
-- Wo `sg-bot` ausgeliefert wird (im Server-Image, als Release-Anhang).
-- Das Format der Identitätsdatei eines Bots.
-- Wie der Client „neuer Bot auf diesem Server“ einmalig anzeigt.
+- Ob die Bots in der `Visibility` in derselben Abbildung stehen wie die
+  Mitglieder (`members`) oder in einer zweiten daneben; entscheidend ist,
+  dass `sees_channel` und `viewers_of_channel` für beide antworten.
+- Die genaue Form der Verwaltungsbefehle und ob die Bot-Liste eines Ziels
+  mit `SetAccess` reist oder einen eigenen Befehl bekommt (das hängt an
+  offenem Punkt 3).
+- Die Zählung der Fehlversuche (je Anfrage oder je Verbindung) und der
+  Wert von `Retry-After`.
+- Ob der Verlauf zusätzlich `after=<seq>` bekommt, damit das Nachholen
+  vorwärts lesen kann.
+- Wie die App „neuer Bot auf diesem Server“ einmalig anzeigt.
