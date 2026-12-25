@@ -61,6 +61,8 @@ eine Marke am Mitglied, keine Rolle „Neu“.
 
 ### Im Plan gesetzt (nicht von Torsten entschieden)
 
+**Stand 2026-12-25 abends (Torsten, per Dialog):** Wartende sehen wirklich nichts, auch keine Mitgliederliste. „Frei wählbar“ braucht das neue Recht und höheren Rang, nicht „Rollen verwalten“. Der Nachweis der Zustimmung wird **ein Jahr nach dem Austritt gelöscht** (nicht dauerhaft aufbewahrt); sichtbar für das Mitglied selbst und für wer das Moderationsprotokoll lesen darf. Der feste Satz lautet deshalb: „Der Server merkt sich, dass und wann du zugestimmt hast, und bewahrt das noch ein Jahr auf, nachdem du ihn verlassen hast.“ Wo dieser Entwurf noch „ohne Ablauf“ sagt, gilt das nicht mehr.
+
 Die Entscheidungen 2, 6 und 8 lassen Dinge offen, ohne die sich kein Plan
 schreiben lässt. Der Plan setzt sie so; jede Zeile lässt sich ändern, bevor
 die betreffende Aufgabe gebaut wird.

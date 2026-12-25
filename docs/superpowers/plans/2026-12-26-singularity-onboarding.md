@@ -18,6 +18,16 @@ Nothing of this is built. Tick the boxes and add a "Done" note per task with wha
 
 ## Set in this plan, not decided by the owner
 
+**Decided by Torsten on 2026-12-25 (evening, by dialog); these override the list below:**
+
+- Point 1: confirmed. A waiting member gets nothing: no member list, no roles, no presence.
+- Point 2: confirmed. The mark "frei wählbar" needs the new right and a higher rank, not `MANAGE_ROLES`. The consequence (a holder can mark a harmless role, take it and reach what it opens) stays a documented known limit.
+- Point 3: **changed.** The proof of consent is seen by the member itself and by holders of `VIEW_AUDIT`, stored by signing key and fingerprint, and is **deleted one year after the member left the server** (not kept without expiry). Tasks 6 and 10 need a sweep for it next to `sweep_pending`, with a test over a moved clock; a member that never left keeps its proof.
+- Point 4 follows from that: the fixed sentence becomes "Der Server merkt sich, dass und wann du zugestimmt hast, und bewahrt das noch ein Jahr auf, nachdem du ihn verlassen hast." The deploy README and `docs/PRIVACY-POLICY.md` (Task 12) name the one year.
+- Point 5 was not asked and stays as set.
+- The right's bit: protocol 13 takes bit 20 (`MENTION_ROLES`); this plan takes the next free bit when it is built.
+
+
 The decisions leave these open; the plan needs an answer to be buildable. Each can be changed before its task is built. They are listed in the spec too ("Im Plan gesetzt").
 
 1. **A waiting member gets no member list, no roles and no presence** (decision 2 taken literally: "nichts außer den Regeln"). The spec's earlier text let it see the member list. This costs Task 7. If the lenient reading was meant, Task 7 shrinks to the command list and the snapshot stays whole.

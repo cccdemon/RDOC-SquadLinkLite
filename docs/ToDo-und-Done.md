@@ -1,6 +1,6 @@
 # subraum: Erledigt und offen
 
-Stand: 2026-12-25, 18:30 UTC. Diese Seite ist der Überblick. Einzelheiten
+Stand: 2026-12-25, 19:15 UTC. Diese Seite ist der Überblick. Einzelheiten
 stehen in der Anforderungsliste
 ([`superpowers/plans/2026-12-25-anforderungen.md`](superpowers/plans/2026-12-25-anforderungen.md),
 Nummern A1 bis B18) und in den einzelnen Plänen unter `superpowers/plans/`.
@@ -78,7 +78,7 @@ Anforderungsliste, dann hierher.
 
 ## 3. In Arbeit
 
-Nichts. Die am 2026-12-25 verteilten Arbeiten sind geprüft und auf `main`.
+- [~] **Protokoll 13, Serverseite** (Aufgaben 1 bis 5 des Plans): wird in einer eigenen Arbeitskopie gebaut; noch nichts auf `main`. Bit 20 gehört damit dem Recht „Rollen und alle erwähnen“; Bots, Bildschirm und Einstieg nehmen das jeweils nächste freie.
 
 ## 4. Offen
 
@@ -96,10 +96,10 @@ Nichts. Die am 2026-12-25 verteilten Arbeiten sind geprüft und auf `main`.
 
 ### 4.3 Geplant oder entschieden, noch nicht gebaut
 - [ ] **Protokoll 13:** B3 Stufe 2 (Erwähnungen mit Hinweis in der App, Systemmeldung und Ton; Rollen und @alle), Reaktionen, Mitgliederspalte. Plan liegt vor (`superpowers/plans/2026-12-26-singularity-protokoll-13.md`, 13 Aufgaben), **alle acht Fragen am 2026-12-25 entschieden**, nichts gebaut. Das ist der nächste Bauschritt.
-- [ ] **B4 Forum** (Teil 5): Entwurf ist umgearbeitet; sechs offene Punkte entscheiden, dann Plan. Beginnt bei Protokoll 14.
-- [ ] **B5 Bildschirmübertragung** (Teil 8): Entwurf ist umgearbeitet; sechs offene Punkte entscheiden, dann vier Vorversuche (Codec, Webview), dann Plan
-- [ ] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): Plan liegt vor (12 Aufgaben), nichts gebaut; fünf Festlegungen des Plans brauchen dein Ja
-- [ ] **A2 und B6 Bots:** Entwurf ist umgearbeitet; sieben offene Punkte entscheiden, dann Plan, dann Bau
+- [ ] **B4 Forum** (Teil 5): Entwurf ist umgearbeitet, alle Punkte entschieden (Moderation bearbeitet überall). Nächster Schritt: Plan. Beginnt bei Protokoll 14.
+- [ ] **B5 Bildschirmübertragung** (Teil 8): Entwurf ist umgearbeitet; drei Punkte entschieden, drei (Pflicht-Codec, Webview ohne Decoder, C-Bibliothek im Paket) warten auf vier Vorversuche. Nächster Schritt: die Vorversuche, dann Plan
+- [ ] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): Plan liegt vor (12 Aufgaben), Festlegungen entschieden (Nachweis ein Jahr nach Austritt gelöscht), nichts gebaut
+- [ ] **A2 und B6 Bots:** Entwurf ist umgearbeitet, alle Punkte entschieden (volle Moderation als zweite Lieferung, Übergangszeit bei neuer Schnittstellen-Version). Nächster Schritt: Entwurf an die Entscheidungen angleichen, dann Plan
 - [ ] **B11, B15:** die weiteren Schritte nach Schritt 1
 - [ ] **B16 Personalisierbare Einladungslinks:** Entwurf fehlt
 - [ ] **Fehler im Discord melden** (Entwurf vom 2026-11-23): kein Plan, kein Code, steht nicht in der Anforderungsliste
@@ -112,8 +112,7 @@ Nichts. Die am 2026-12-25 verteilten Arbeiten sind geprüft und auf `main`.
 - [ ] B18: React 19, TypeScript 7, Vite 8
 
 ### 4.5 Entscheidungen, die bei Torsten liegen
-- [ ] Die offenen Punkte aus Forum (6), Bildschirmübertragung (6), Bots (7) und Community-Einstieg (5); jeweils im Dokument unter „Offene Punkte“ oder „Open decisions“
-- [ ] Das Recht mit Bit 20 ist viermal versprochen (Erwähnungen, Bots, Bildschirm, Einstieg): wer zuerst gebaut wird, bekommt es; die anderen Dokumente müssen dann nachziehen
+- [ ] Bildschirmübertragung: Pflicht-Codec, Webview ohne Decoder, C-Bibliothek im Paket (erst nach den Vorversuchen)
 - [ ] SUB-07 und SUB-02 aus der Sicherheitsprüfung
 - [ ] Build-Bescheinigungen (attestations) in den Workflows
 - [ ] e2e-Skripte in der CI laufen lassen
