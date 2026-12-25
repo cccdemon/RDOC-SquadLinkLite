@@ -1379,6 +1379,16 @@ export function sendingLabel(target: number, lists: Pick<WhisperList, "slot" | "
   return l ? `SENDET an ${l.name}` : "SENDET";
 }
 
+export const TALK_MUTED_BY_MOD = "Stumm (Moderation)";
+
+/** What the talk button of the Funk bar says. A member a moderator muted
+ *  is heard by nobody, whatever its key does: the button says so and never
+ *  claims to send. */
+export function talkLabel(s: { serverMuted: boolean; latched: boolean; live: boolean }): string {
+  if (s.serverMuted) return TALK_MUTED_BY_MOD;
+  return s.latched ? "DAUERSENDEN" : s.live ? "SENDET" : "Sprechen";
+}
+
 export function droppedNotice(channelName: string): string {
   return `Kanal ${channelName} zu groß, nicht erreicht`;
 }

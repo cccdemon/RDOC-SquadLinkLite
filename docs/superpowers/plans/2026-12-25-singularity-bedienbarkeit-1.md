@@ -48,7 +48,9 @@ Source: `docs/superpowers/specs/2026-12-25-bedienbarkeit-review.md` (German; the
 
 ## Task 7: a moderator's mute is shown honestly (J5-8)
 
-- [ ] While `server_muted` is set for me, the talk control is locked and says "Von der Moderation stummgeschaltet" instead of showing SENDET; the same for the whisper buttons. Pure: the transmit state in `src/lib/transmit.ts` gets the case, tested.
+- [x] While `server_muted` is set for me, the talk control is locked and says "Von der Moderation stummgeschaltet" instead of showing SENDET; the same for the whisper buttons. Pure: the transmit state in `src/lib/transmit.ts` gets the case, tested.
+
+**Done.** The wording is `talkLabel` in `src/lib/singularity.ts` ("Stumm (Moderation)"), not a case in `transmit.ts`: the transmit intent is unchanged, only what the bar shows and offers. The talk button and the whisper buttons are locked while muted. A bound key still makes the client send; the server drops it, as before.
 
 ## Task 8: docs, checks, build
 

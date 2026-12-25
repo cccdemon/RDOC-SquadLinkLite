@@ -33,6 +33,7 @@ import {
   listsForShell,
   loadWhisperLists,
   sendingLabel,
+  talkLabel,
   talkIdSlot,
   targetCount,
   unexpectedRecipients,
@@ -1114,6 +1115,11 @@ describe("whisper texts and menus", () => {
   it("sending label names the target", () => {
     const lists = [wl(2, "Alle Staffeln")];
     expect(sendingLabel(0, lists)).toBe("SENDET");
+    // The talk button never claims to send for a member a moderator muted.
+    expect(talkLabel({ serverMuted: false, latched: false, live: false })).toBe("Sprechen");
+    expect(talkLabel({ serverMuted: false, latched: false, live: true })).toBe("SENDET");
+    expect(talkLabel({ serverMuted: false, latched: true, live: true })).toBe("DAUERSENDEN");
+    expect(talkLabel({ serverMuted: true, latched: true, live: true })).toBe("Stumm (Moderation)");
     expect(sendingLabel(2, lists)).toBe("SENDET an Alle Staffeln");
     expect(sendingLabel(9, lists)).toBe("SENDET an Führungskreis");
     expect(sendingLabel(5, lists)).toBe("SENDET");

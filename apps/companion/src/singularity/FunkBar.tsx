@@ -23,6 +23,7 @@ import {
   parsePeerVol,
   peerVolKey,
   sendingLabel,
+  talkLabel,
   targetCount,
   unlistedNotice,
   whisperLine,
@@ -134,8 +135,10 @@ export function FunkBar(props: {
   // commander key is held the voice goes to that target and not here.
   const live = !audio.micMuted && audio.transmitting && (audio.target === 0 || audio.target === null);
   const unlisted = unlistedNotice(props.unlistedCount, funk.e2e);
-  const holdOff = audio.micMuted || funk.state !== "in" || props.whisperOff;
-  const sendingTo = (slot: number) => (audio.target === slot ? sendingLabel(slot, props.lists) : null);
+  // Muted by a moderator: the server drops channel talk and every whisper,
+  // so no control here pretends to send.
+  const holdOff = audio.micMuted || funk.state !== "in" || props.whisperOff || props.serverMuted;
+  const sendingTo = (slot: number) => (audio.target === slot && !props.serverMuted ? sendingLabel(slot, props.lists) : null);
 
   return (
     <section className="sg-funkbar" aria-label="Funk">
@@ -154,17 +157,23 @@ export function FunkBar(props: {
           </button>
           <button
             type="button"
-            className={`btn sm sg-talk${live ? " live" : ""}${latched ? " latched" : ""}`}
-            aria-pressed={live}
-            title={latched ? "Klicken oder Taste drücken zum Beenden" : "Halten zum Sprechen · lang drücken = Dauersenden"}
-            disabled={audio.micMuted || funk.state !== "in" || props.channelBlocked}
+            className={`btn sm sg-talk${live && !props.serverMuted ? " live" : ""}${latched && !props.serverMuted ? " latched" : ""}`}
+            aria-pressed={live && !props.serverMuted}
+            title={
+              props.serverMuted
+                ? "Ein Moderator hat dich stummgeschaltet. Niemand hört dich, bis das aufgehoben wird."
+                : latched
+                  ? "Klicken oder Taste drücken zum Beenden"
+                  : "Halten zum Sprechen · lang drücken = Dauersenden"
+            }
+            disabled={audio.micMuted || funk.state !== "in" || props.channelBlocked || props.serverMuted}
             onPointerDown={audio.pttDown}
             onPointerUp={audio.pttUp}
             onPointerCancel={audio.pttUp}
             onPointerLeave={audio.pttUp}
             onContextMenu={(e) => e.preventDefault()}
           >
-            {latched ? "DAUERSENDEN" : live ? "SENDET" : "Sprechen"}
+            {talkLabel({ serverMuted: props.serverMuted, latched, live })}
           </button>
           <button
             type="button"
