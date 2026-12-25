@@ -95,6 +95,7 @@ export function MemberList({
         <div
           key={m.user_id}
           className={`peer sg-member${m.online ? "" : " off"}`}
+          title={m.user_id === me ? undefined : "Rechtsklick: Fingerabdruck bestätigen, Flüstern blockieren und, mit den Rechten dazu, moderieren"}
           onContextMenu={(e) => {
             if (m.user_id === me) return;
             const fp = fps.get(keyOf(m)) || null;

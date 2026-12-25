@@ -22,6 +22,8 @@ import {
   modeMismatchText,
   parsePeerVol,
   peerVolKey,
+  E2E_MARK_TIP,
+  STANDARD_MARK_TIP,
   sendingLabel,
   talkLabel,
   targetCount,
@@ -145,7 +147,17 @@ export function FunkBar(props: {
       <div className="sg-funkrow">
         <div className="sg-funkwhere">
           Im Funk: <b><bdi>{props.channelName}</bdi></b>
-          {funk.e2e === true && <span className="sg-kind sg-e2e sg-funke2e">E2E</span>} · <bdi>{props.serverName}</bdi> ·{" "}
+          {funk.e2e === true && (
+            <span className="sg-kind sg-e2e sg-funke2e" title={E2E_MARK_TIP}>
+              E2E
+            </span>
+          )}
+          {funk.e2e === false && (
+            <span className="sg-kind sg-std sg-funke2e" title={STANDARD_MARK_TIP}>
+              STANDARD
+            </span>
+          )}{" "}
+          · <bdi>{props.serverName}</bdi> ·{" "}
           <span className={`sg-mono sg-funkpath${status === "Unterbrochen" ? " bad" : status === "Rückfall" ? " warn" : ""}`}>{status}</span>
         </div>
         <div className="sg-btnrow">

@@ -1379,6 +1379,11 @@ export function sendingLabel(target: number, lists: Pick<WhisperList, "slot" | "
   return l ? `SENDET an ${l.name}` : "SENDET";
 }
 
+/** Tooltips of the mode marks of a voice channel. They speak of this
+ *  channel's voice only; whispering and text have their own sentences. */
+export const E2E_MARK_TIP = "Verschlüsselter Modus: Der Server kann die Sprache in diesem Kanal nicht mithören. Er sieht, wer im Kanal ist und wer wann sendet.";
+export const STANDARD_MARK_TIP = "Standard-Modus: Der Server kann die Sprache in diesem Kanal mithören.";
+
 export const TALK_MUTED_BY_MOD = "Stumm (Moderation)";
 
 /** What the talk button of the Funk bar says. A member a moderator muted

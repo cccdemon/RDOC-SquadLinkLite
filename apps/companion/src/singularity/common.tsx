@@ -216,10 +216,12 @@ export function Menu(props: {
   );
 }
 
-const KINDS: { kind: ChannelKind; label: string }[] = [
+/** `soon`: offered in the list but not to be chosen yet. The forum comes
+ *  with part 5; until then a forum channel would be an empty page. */
+const KINDS: { kind: ChannelKind; label: string; soon?: string }[] = [
   { kind: "voice", label: "Funk" },
   { kind: "text", label: "Text" },
-  { kind: "forum", label: "Forum" },
+  { kind: "forum", label: "Forum", soon: "Das Forum folgt in einem späteren Ausbauschritt." },
 ];
 
 /** One name (1..=64, `cleanName`) and, for a new channel, its kind. The name
@@ -285,8 +287,10 @@ export function NameDialog(props: {
           <fieldset className="sg-kinds">
             <legend>Art</legend>
             {KINDS.map((k) => (
-              <label key={k.kind} className="sg-ck">
-                <input type="radio" name="sg-kind" checked={kind === k.kind} onChange={() => setKind(k.kind)} /> <ChannelIcon kind={k.kind} /> {k.label}
+              <label key={k.kind} className={`sg-ck${k.soon ? " sg-soon" : ""}`} title={k.soon}>
+                <input type="radio" name="sg-kind" checked={kind === k.kind} disabled={k.soon !== undefined} onChange={() => setKind(k.kind)} /> <ChannelIcon kind={k.kind} />{" "}
+                {k.label}
+                {k.soon && <span className="sg-opt"> folgt</span>}
               </label>
             ))}
           </fieldset>

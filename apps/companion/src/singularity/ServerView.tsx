@@ -22,6 +22,7 @@ import {
   type VaultStatus,
   type Confirmed,
 } from "../lib/singularity";
+import { topRole } from "../lib/moderation";
 import { lastReadKey, loadLastRead, markRead, unreadChannels, unreadMark, type TextAction, type TextState } from "../lib/sgtext";
 import { ChannelTree } from "./ChannelTree";
 import { TextView } from "./TextView";
@@ -211,7 +212,12 @@ export function ServerView({
         <span>
           {/* No role is guessed until the own member row is known. */}
           Ich <b>{me ? <bdi>{me.name}</bdi> : "…"}</b>
-          {me && <> · {me.roles.includes("owner") ? "Besitzer" : "Mitglied"}</>}
+          {me && snap && (
+            <>
+              {" "}
+              · <bdi>{topRole(snap, me)?.name ?? "Mitglied"}</bdi>
+            </>
+          )}
         </span>
         <span className="sg-statusend">
           <ServerMenu view={view} vault={vault} perms={perms} call={call} request={request} onError={setMenuErr} onSettings={onSettings} />

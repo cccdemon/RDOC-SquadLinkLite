@@ -40,11 +40,13 @@ Source: `docs/superpowers/specs/2026-12-25-bedienbarkeit-review.md` (German; the
 
 ## Task 6: small corrections (J4-7, J4-4, J3-11, J3-7, Q1)
 
-- [ ] "Forum" in "Kanal anlegen" is greyed with "kommt mit Teil 5" until the forum exists.
-- [ ] The status line shows the member's highest role (`topRole`), not "Mitglied" for everyone.
-- [ ] A mark STANDARD on a voice channel that is not in E2E mode, beside the existing E2E mark, with a tooltip that says what the server can do there.
-- [ ] "Liste löschen" in the whisper editor asks before it deletes.
-- [ ] Tooltips where the review found bare buttons (list in Q1).
+- [x] "Forum" in "Kanal anlegen" is greyed with "kommt mit Teil 5" until the forum exists.
+- [x] The status line shows the member's highest role (`topRole`), not "Mitglied" for everyone.
+- [x] A mark STANDARD on a voice channel that is not in E2E mode, beside the existing E2E mark, with a tooltip that says what the server can do there.
+- [x] "Liste löschen" in the whisper editor asks before it deletes.
+- [x] Tooltips where the review found bare buttons (list in Q1).
+
+**Done.** The mark STANDARD stands in the Funk bar (where one is in the channel); in the tree the E2E mark got its tooltip and channels without it stay bare, as the review proposed. The one tooltip added from Q1 is on the member rows (what the right click offers); no "⋯" button, by the user's decision.
 
 ## Task 7: a moderator's mute is shown honestly (J5-8)
 

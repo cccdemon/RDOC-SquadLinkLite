@@ -19,6 +19,7 @@
 import { memberActions, moveTargets } from "../lib/moderation";
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
+  E2E_MARK_TIP,
   SERVER_MUTED_TAG,
   UNLISTED_TAG,
   blockItem,
@@ -457,7 +458,11 @@ export function ChannelTree(props: {
                   onClick={() => (voice ? props.onVoice(ch.id) : props.onSelect(ch.id))}
                 >
                   <ChannelIcon kind={ch.kind} />
-                  {voice && ch.e2e && <span className="sg-kind sg-e2e">E2E</span>}
+                  {voice && ch.e2e && (
+                    <span className="sg-kind sg-e2e" title={E2E_MARK_TIP}>
+                      E2E
+                    </span>
+                  )}
                   <bdi className="sg-chname">{ch.name}</bdi>
                   {ch.restricted && <Lock />}
                   {!voice && props.unread.has(ch.id) && (

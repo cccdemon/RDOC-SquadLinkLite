@@ -72,6 +72,7 @@ export function WhisperEditor(props: {
 }) {
   const { snapshot } = props;
   const [name, setName] = useState(props.list.name);
+  const [deleteAsk, setDeleteAsk] = useState(false);
   const [channels, setChannels] = useState<string[]>(props.list.channels);
   const [users, setUsers] = useState<string[]>(props.list.users);
   // Unchecking a person drops its pin: choosing it again accepts the
@@ -265,11 +266,21 @@ export function WhisperEditor(props: {
           <button type="button" className="btn sm" onClick={save}>
             Speichern
           </button>
-          {!props.isNew && (
-            <button type="button" className="sg-link" onClick={() => props.onDelete(props.list.slot)}>
-              Liste löschen
-            </button>
-          )}
+          {!props.isNew &&
+            (deleteAsk ? (
+              <>
+                <button type="button" className="sg-link" onClick={() => props.onDelete(props.list.slot)}>
+                  Wirklich löschen?
+                </button>
+                <button type="button" className="sg-link" onClick={() => setDeleteAsk(false)}>
+                  Abbrechen
+                </button>
+              </>
+            ) : (
+              <button type="button" className="sg-link" onClick={() => setDeleteAsk(true)}>
+                Liste löschen
+              </button>
+            ))}
         </span>
         <button type="button" className="sg-link" onClick={props.onClose}>
           Abbrechen

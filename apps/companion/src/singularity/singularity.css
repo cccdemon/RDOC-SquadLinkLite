@@ -228,6 +228,8 @@
 .sg-ch.sg-voice { flex-wrap: wrap; }
 .sg-ch.in { border-color: var(--patina); }
 .sg-kind.sg-e2e { color: var(--patina); border-color: var(--patina); width: auto; }
+.sg-kind.sg-std { color: var(--warn); border-color: var(--warn); width: auto; }
+.sg-ck.sg-soon { color: var(--dim); cursor: default; }
 .sg-count { margin-left: auto; padding-right: 4px; font-family: var(--mono); font-size: 11px; color: var(--dim); flex: none; }
 .sg-occs { flex-basis: 100%; min-width: 0; list-style: none; margin: 0; padding: 0 9px 6px 14px; display: flex; flex-direction: column; gap: 2px; }
 .sg-occ { display: flex; align-items: baseline; gap: 6px; font-size: 12px; min-width: 0; overflow: hidden; }
