@@ -366,6 +366,11 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   Wer 0 % selbst eingestellt hat, behält 0 %.
 - **Fußzeile zur Verschlüsselung:** Vor „· Schlüssel-Generation“ fehlte das
   Leerzeichen („by session· Schlüssel-Generation“).
+- **Server-Modus: Mehr Platz für den Kanalnamen im Kanalbaum.** In einem
+  Funkkanal mit E2E-Marke und Schloss blieb für den Namen so wenig Breite,
+  dass er ab etwa 12 Zeichen abgeschnitten wurde. Die Abstände in der Zeile
+  sind enger, der Name bekommt rund ein Drittel mehr Platz. Wird er trotzdem
+  gekürzt, zeigt der Tooltip den vollen Namen.
 
 ### Sicherheit
 - **Abhängigkeiten mit bekannten Lücken aktualisiert.** Singularity-Server:

@@ -463,7 +463,7 @@ export function ChannelTree(props: {
                       E2E
                     </span>
                   )}
-                  <bdi className="sg-chname">{ch.name}</bdi>
+                  <bdi className="sg-chname" title={ch.name}>{ch.name}</bdi>
                   {ch.restricted && <Lock />}
                   {!voice && props.unread.has(ch.id) && (
                     <span className="sg-kind sg-new" aria-label="Ungelesene Nachrichten">
