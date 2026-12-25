@@ -5129,17 +5129,26 @@ mod tests {
         f.run.shutdown().await;
     }
 
-    /// Ten frames of `from` on `slot` (0: the channel), and `to` plays none.
+    /// Ten frames of `from` on `slot` (0: the channel), and `to` plays none
+    /// of them. The frames carry a mark of this call: a frame of an earlier
+    /// phase in which `to` was a rightful listener may still be on its way
+    /// (the server's tick, the reorder buffer) and is no leak, while a frame
+    /// made here that gets played is one, whenever it arrives.
     async fn silent(from: &Audio, slot: u8, to: &mut Audio, from_id: &str) {
-        while to.played.try_recv().is_ok() {}
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let mut payload = CALLS.fetch_add(1, Ordering::Relaxed).to_be_bytes().to_vec();
+        payload.extend_from_slice(&[9u8; 56]);
+        let mut frame = vec![slot];
+        frame.extend_from_slice(&payload);
+        let frame = Bytes::from(frame);
         for _ in 0..10 {
-            from.opus_tx.send(if slot == 0 { opus() } else { opus_to(slot) }).unwrap();
+            from.opus_tx.send(frame.clone()).unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
         while let Ok(p) = tokio::time::timeout_at(deadline, to.played.recv()).await {
             let (u, o) = p.unwrap();
-            assert!(u != from_id || o.is_empty(), "a frame of {from_id} was played");
+            assert!(u != from_id || o[..] != payload[..], "a frame of {from_id} sent while it had to stay silent was played");
         }
     }
 
