@@ -1099,6 +1099,13 @@ stammen vom 2026-06-08, aus der Mesh-Zeit, ohne Code dahinter.
 
 ## Offene Punkte
 
+**Stand 2026-12-25 abends: zwei der sechs Punkte sind entschieden (Torsten, per Dialog).**
+
+- Punkt 5, Stummschalten durch einen Moderator: **beendet und sperrt auch die Bildübertragung** (a).
+- Punkt 6, Vorgaben: **4 Übertragungen je Kanal, 8 je Server; die Rolle „Mitglied“ darf bis 720p teilen** (großzügig, gegen die Empfehlung). Die Obergrenzen der Konfiguration und der Rechenhelfer müssen mit diesen Werten rechnen.
+
+Die Punkte 1 bis 3 (Pflicht-Codec, Webview ohne Decoder, C-Bibliothek im Paket) warten auf die Vorversuche aus Schritt 0. Punkt 4 ist noch zu fragen.
+
 Hier stößt das Entschiedene an vorhandenen Code, an eine Regel oder an eine
 andere Entscheidung, oder es lässt eine Einzelheit offen, die den Bau
 ändert. Punkt 1 bis 3 beantwortet Schritt 0 mit; Punkt 4 bis 6 brauchen ein

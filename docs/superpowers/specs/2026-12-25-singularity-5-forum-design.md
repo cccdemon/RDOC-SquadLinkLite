@@ -795,6 +795,15 @@ gehört.
 
 ## Offene Punkte
 
+**Stand 2026-12-25 abends: alle sechs Punkte sind entschieden (Torsten, per Dialog).** Die Punkte unten bleiben zur Nachvollziehbarkeit stehen; es gilt:
+
+1. Seitengröße: die Antwort auf `TopicRead` wird **nicht gekürzt** (a).
+2. Bearbeiten durch die Moderation: **überall**, also auch in Textkanälen und im Chat eines Funkkanals (b, gegen die Empfehlung). Es gilt dieselbe Regel wie beim Löschen: `MANAGE_MESSAGES` und höherer Rang, Kennzeichnung „bearbeitet von <Name> am <Zeit>“, Eintrag im Moderationsprotokoll. Das betrifft `edit_message` für alle Kanalarten und muss im Plan als eigene Aufgabe stehen.
+3. Titel im Moderationsprotokoll: **zwei neue Spalten** (Verweis auf das Thema, Titel) (a).
+4. Wiederöffnen: der Ersteller öffnet **nur, was er selbst geschlossen hat** (a).
+5. Gelöschtes Thema: Zeile **mit Ersteller, Zeit und „vom Ersteller“ oder „von der Moderation“, dauerhaft** (a).
+6. Reihenfolge: **erst Protokoll 13**, das Forum beginnt bei Protokoll 14 (a).
+
 Hier stößt das Entschiedene an vorhandenen Code oder an eine Regel, oder die
 Entscheidung lässt eine Einzelheit offen, die den Bau ändert. Jeder Punkt
 braucht ein Wort von Torsten, bevor der Plan für die genannte Lieferung
