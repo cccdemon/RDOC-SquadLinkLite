@@ -186,8 +186,9 @@ Rollen, Kanalstruktur und Einladungen einer Gruppe. In der App ist das der
 dort: Kanäle betreten, mit PTT sprechen, kein Sprecher-Limit. Im Standard
 kann der Serverbetreiber mithören (wie bei TeamSpeak oder Mumble); pro Kanal
 lässt sich ein verschlüsselter Modus einschalten, in dem der Server nicht
-mithören kann. Text gibt es noch nicht und wird für den Serverbetreiber
-lesbar sein. Funk braucht einen direkt erreichbaren UDP-Port unter demselben
+mithören kann. Textkanäle, der Chat eines Funkkanals und angehängte Dateien
+sind nicht Ende-zu-Ende verschlüsselt: Text und Dateien kann der Betreiber
+des Servers lesen. Funk braucht einen direkt erreichbaren UDP-Port unter demselben
 Hostnamen wie die Serveradresse (ein Name hinter einem CDN-Proxy trägt kein
 UDP), mit Rückfall über die normale Verbindung, wenn UDP gesperrt ist. Unter
 dem eigenen Kanal zeigt die App jeden, mit dem ihr Client im Kanal spricht,

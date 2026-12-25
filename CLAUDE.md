@@ -80,7 +80,7 @@ no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-25): init 145,
-singularity-protocol 68, subraum-singularity 375 + 4 (with `test-hooks`, as
+singularity-protocol 68, subraum-singularity 379 + 4 (with `test-hooks`, as
 `test-all.sh` runs it), singularity-client 283 + 30 (sg-load),
 src-tauri 130; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
@@ -535,6 +535,10 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   everything else is download-only and never opened. On the server a file
   is sealed with a key derived from `DATA_KEY` and held in memory whole
   while it is transferred (`FILE_MAX_MB` ≤ 512, four transfers at a time).
+  A transfer keeps its place until its last byte is handed over
+  (`files::pieces`) and loses it when the reader stalls for `SEND_STALL`
+  or `transfer_time(size)` is over; do not hand a download's bytes to the
+  response in one piece again, that frees the place before they are sent.
   A file dropped onto the text view or pasted into the composer is the
   one case where content passes the webview (HTML5 `drop`/`paste`; the
   window keeps `dragDropEnabled: false`, the channel tree's drags need

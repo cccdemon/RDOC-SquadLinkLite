@@ -13,9 +13,13 @@
 //! the bytes are stored as they are. The operator holds `DATA_KEY`: this
 //! protects a stolen volume, not the content from the operator.
 //!
-//! A whole file is held in memory while it is sealed or opened; at most
-//! [`TRANSFERS`] transfers run at a time, so the bound is `TRANSFERS` times
-//! the configured file size.
+//! A whole file is held in memory while it is transferred. At most
+//! [`TRANSFERS`] transfers run at a time, and a transfer keeps its place
+//! until its last byte is handed over or it is given up (a download that
+//! the reader does not take, an upload that does not arrive: see
+//! [`transfer_time`] and [`SEND_STALL`]). An upload holds the received
+//! bytes and their sealed copy, a download one copy: the bound is
+//! `TRANSFERS` times twice the configured file size.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,13 +30,15 @@ use axum::body::Body;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use bytes::Bytes;
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
+use futures::Stream;
 use hkdf::Hkdf;
 use rand::RngCore;
 use sha2::Sha256;
 use singularity_protocol::sniff_image;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::store;
 use crate::ws::AppState;
@@ -48,6 +54,21 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// Tickets kept at most; beyond that the oldest are dropped.
 const MAX_TICKETS: usize = 4096;
 const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+/// A download goes out in pieces of this size.
+const SEND_PIECE: usize = 64 * 1024;
+/// A reader that takes no piece for this long is given up.
+pub const SEND_STALL: Duration = Duration::from_secs(20);
+/// What every transfer gets, whatever its size.
+const TRANSFER_GRACE: Duration = Duration::from_secs(30);
+/// The slowest line a transfer is waited for (bytes per second).
+const TRANSFER_MIN_RATE: u64 = 32 * 1024;
+
+/// How long a transfer of `size` bytes may take before it loses its place:
+/// a place held without end would lock everybody else out.
+pub fn transfer_time(size: u64) -> Duration {
+    TRANSFER_GRACE + Duration::from_secs(size / TRANSFER_MIN_RATE)
+}
 const KDF_SALT: &[u8] = b"subraum-singularity-files-v1";
 
 /// What a ticket allows.
@@ -64,7 +85,7 @@ pub struct Files {
     /// `DATA_KEY` as given; `None`: stored unsealed (dev mode).
     data_key: Option<String>,
     tickets: Mutex<HashMap<String, (Ticket, Instant)>>,
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
     /// Bytes one file may have, and all files together.
     pub max_file: u64,
     pub max_total: u64,
@@ -76,7 +97,7 @@ impl Files {
     pub fn new(data_dir: &std::path::Path, data_key: Option<String>, max_file: u64, max_total: u64) -> std::io::Result<Files> {
         let dir = data_dir.join("files");
         std::fs::create_dir_all(&dir)?;
-        Ok(Files { dir, data_key, tickets: Mutex::default(), slots: Semaphore::new(TRANSFERS), max_file, max_total, sweep_now: Notify::new() })
+        Ok(Files { dir, data_key, tickets: Mutex::default(), slots: Arc::new(Semaphore::new(TRANSFERS)), max_file, max_total, sweep_now: Notify::new() })
     }
 
     /// A fresh one-time token for `ticket`.
@@ -115,24 +136,33 @@ impl Files {
         Some(ChaCha20Poly1305::new(Key::from_slice(&out)))
     }
 
-    /// The bytes as they go to disk.
+    /// The bytes as they go to disk: one buffer, sealed in place.
     fn seal(&self, file_id: &str, plain: &[u8]) -> Vec<u8> {
         let Some(cipher) = self.cipher(file_id) else { return plain.to_vec() };
         let mut nonce = [0u8; NONCE_LEN];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let sealed = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: file_id.as_bytes() }).expect("sealing in memory cannot fail");
-        [&nonce[..], &sealed].concat()
+        let mut out = Vec::with_capacity(NONCE_LEN + plain.len() + TAG_LEN);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(plain);
+        let tag = cipher.encrypt_in_place_detached(Nonce::from_slice(&nonce), file_id.as_bytes(), &mut out[NONCE_LEN..]).expect("sealing in memory cannot fail");
+        out.extend_from_slice(&tag);
+        out
     }
 
-    /// The content of what is on disk; `None` if it does not open (wrong
-    /// key, another file's bytes, damaged).
-    fn open(&self, file_id: &str, stored: &[u8]) -> Option<Vec<u8>> {
-        let Some(cipher) = self.cipher(file_id) else { return Some(stored.to_vec()) };
-        if stored.len() < NONCE_LEN {
+    /// The content of what is on disk, opened in place; `None` if it does
+    /// not open (wrong key, another file's bytes, damaged).
+    fn open(&self, file_id: &str, mut stored: Vec<u8>) -> Option<Vec<u8>> {
+        let Some(cipher) = self.cipher(file_id) else { return Some(stored) };
+        if stored.len() < NONCE_LEN + TAG_LEN {
             return None;
         }
-        let (nonce, sealed) = stored.split_at(NONCE_LEN);
-        cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: sealed, aad: file_id.as_bytes() }).ok()
+        let end = stored.len() - TAG_LEN;
+        let (head, tag) = stored.split_at_mut(end);
+        let (nonce, content) = head.split_at_mut(NONCE_LEN);
+        cipher.decrypt_in_place_detached(Nonce::from_slice(nonce), file_id.as_bytes(), content, Tag::from_slice(tag)).ok()?;
+        stored.truncate(end);
+        stored.drain(..NONCE_LEN);
+        Some(stored)
     }
 
     /// Stores `plain` as `file_id` (written beside and renamed, so a file
@@ -146,7 +176,7 @@ impl Files {
 
     pub async fn read(&self, file_id: &str) -> Option<Vec<u8>> {
         let stored = tokio::fs::read(self.path(file_id)?).await.ok()?;
-        self.open(file_id, &stored)
+        self.open(file_id, stored)
     }
 
     /// Removes every file on disk that `keep` does not name (also
@@ -195,6 +225,31 @@ pub(crate) async fn sweep_loop(st: Arc<AppState>) {
     }
 }
 
+/// `content` in pieces, for the body of a download. The place `slot` and
+/// the content are held by a task of their own and go when the reader took
+/// the last piece, went away, took no piece for `stall`, or `total` is
+/// over. A piece is a copy, so what is still on its way to the socket
+/// keeps no more than itself alive. Given up early, the stream ends short
+/// of the announced length and the connection fails for the reader.
+fn pieces(content: Vec<u8>, slot: OwnedSemaphorePermit, stall: Duration, total: Duration) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static {
+    let (tx, rx) = mpsc::channel::<Bytes>(1);
+    tokio::spawn(async move {
+        let _slot = slot;
+        let end = tokio::time::Instant::now() + total;
+        for piece in content.chunks(SEND_PIECE) {
+            let until = end.min(tokio::time::Instant::now() + stall);
+            if !matches!(tokio::time::timeout_at(until, tx.send(Bytes::copy_from_slice(piece))).await, Ok(Ok(()))) {
+                return;
+            }
+        }
+        // The last piece lies in the channel, which holds one: room in it
+        // means the reader took the piece. The place is kept until then
+        // (or until the reader went away), and the body ends after it.
+        let _ = tokio::time::timeout_at(end.min(tokio::time::Instant::now() + stall), tx.reserve()).await;
+    });
+    futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|piece| (Ok(piece), rx)) })
+}
+
 fn plain(status: StatusCode) -> Response {
     status.into_response()
 }
@@ -204,10 +259,12 @@ fn plain(status: StatusCode) -> Response {
 pub(crate) async fn upload(State(st): State<Arc<AppState>>, UrlPath(token): UrlPath<String>, body: Body) -> Response {
     let Some(Ticket::Up { file_id, size }) = st.files.take(&token, Instant::now()) else { return plain(StatusCode::NOT_FOUND) };
     let Ok(_slot) = st.files.slots.acquire().await else { return plain(StatusCode::SERVICE_UNAVAILABLE) };
-    // One byte more than announced is already too much.
-    let bytes = match axum::body::to_bytes(body, size as usize).await {
-        Ok(b) => b,
-        Err(_) => return plain(StatusCode::PAYLOAD_TOO_LARGE),
+    // One byte more than announced is already too much, and an upload
+    // that does not arrive in its time gives its place back.
+    let bytes = match tokio::time::timeout(transfer_time(size), axum::body::to_bytes(body, size as usize)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return plain(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => return plain(StatusCode::REQUEST_TIMEOUT),
     };
     if bytes.len() as u64 != size {
         return plain(StatusCode::BAD_REQUEST);
@@ -233,10 +290,13 @@ pub(crate) async fn upload(State(st): State<Arc<AppState>>, UrlPath(token): UrlP
 /// that got hold of the address would only ever download it.
 pub(crate) async fn download(State(st): State<Arc<AppState>>, UrlPath(token): UrlPath<String>) -> Response {
     let Some(Ticket::Down { file_id }) = st.files.take(&token, Instant::now()) else { return plain(StatusCode::NOT_FOUND) };
-    let Ok(_slot) = st.files.slots.acquire().await else { return plain(StatusCode::SERVICE_UNAVAILABLE) };
+    let Ok(slot) = st.files.slots.clone().acquire_owned().await else { return plain(StatusCode::SERVICE_UNAVAILABLE) };
     let Some(bytes) = st.files.read(&file_id).await else { return plain(StatusCode::NOT_FOUND) };
-    let mut res = Response::new(Body::from(bytes));
+    let len = bytes.len() as u64;
+    // The place is kept until the content is out, not until this returns.
+    let mut res = Response::new(Body::from_stream(pieces(bytes, slot, SEND_STALL, transfer_time(len))));
     let h = res.headers_mut();
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -288,8 +348,9 @@ mod tests {
         assert_eq!(f.read("0f3a-bb").await, None);
         let mut bad = on_disk.clone();
         *bad.last_mut().unwrap() ^= 1;
-        assert_eq!(f.open(id, &bad), None);
-        assert_eq!(f.open(id, &on_disk[..5]), None);
+        assert_eq!(f.open(id, bad), None);
+        assert_eq!(f.open(id, on_disk[..5].to_vec()), None);
+        assert_eq!(f.open(id, on_disk[..NONCE_LEN + TAG_LEN - 1].to_vec()), None);
         let other = Files::new(d.path(), Some("fedcba9876543210".into()), 1, 1).unwrap();
         assert_eq!(other.read(id).await, None);
         // Two writes of the same content differ on disk (fresh nonce).
@@ -319,5 +380,105 @@ mod tests {
         assert_eq!(f.read("aa").await.as_deref(), Some(&b"1"[..]));
         assert_eq!(f.read("bb").await, None);
         assert!(!d.path().join("files/cc.part").exists());
+    }
+
+    fn slots(n: usize) -> (Arc<Semaphore>, OwnedSemaphorePermit) {
+        let s = Arc::new(Semaphore::new(n));
+        let p = s.clone().try_acquire_owned().unwrap();
+        (s, p)
+    }
+
+    async fn freed(s: &Semaphore, n: usize) {
+        let t0 = Instant::now();
+        while s.available_permits() != n {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the place was not given back");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_keeps_its_place_until_the_reader_has_everything() {
+        use futures::StreamExt;
+        let content: Vec<u8> = (0..SEND_PIECE * 3 + 7).map(|i| i as u8).collect();
+        let (s, p) = slots(1);
+        let mut body = Box::pin(pieces(content.clone(), p, Duration::from_secs(5), Duration::from_secs(5)));
+        let mut got = Vec::new();
+        let mut n = 0;
+        while let Some(piece) = body.next().await {
+            let piece = piece.unwrap();
+            assert!(piece.len() <= SEND_PIECE);
+            got.extend_from_slice(&piece);
+            n += 1;
+            if n < 4 {
+                // Pieces are still to come: the place is taken.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                assert_eq!(s.available_permits(), 0, "after piece {n}");
+            }
+        }
+        assert_eq!(n, 4);
+        assert_eq!(got, content);
+        freed(&s, 1).await;
+        // Nothing to send is nothing to wait for.
+        let (s, p) = slots(1);
+        let mut body = Box::pin(pieces(Vec::new(), p, Duration::from_secs(5), Duration::from_secs(5)));
+        assert!(body.next().await.is_none());
+        freed(&s, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_stops_or_goes_away_loses_the_place() {
+        use futures::StreamExt;
+        let content = vec![7u8; SEND_PIECE * 4];
+        // Takes one piece, then nothing: given up after the stall time, and
+        // the body ends short of the content.
+        let (s, p) = slots(1);
+        let mut body = Box::pin(pieces(content.clone(), p, Duration::from_millis(80), Duration::from_secs(5)));
+        assert_eq!(body.next().await.unwrap().unwrap().len(), SEND_PIECE);
+        assert_eq!(s.available_permits(), 0);
+        freed(&s, 1).await;
+        let mut rest = 0;
+        while let Some(piece) = body.next().await {
+            rest += piece.unwrap().len();
+        }
+        assert!(rest < SEND_PIECE * 3, "the body ended early: {rest}");
+        // Reads steadily but too slowly for the whole: given up at the total time.
+        let (s, p) = slots(1);
+        let mut body = Box::pin(pieces(content.clone(), p, Duration::from_secs(5), Duration::from_millis(120)));
+        let mut got = 0;
+        while let Some(piece) = body.next().await {
+            got += piece.unwrap().len();
+            tokio::time::sleep(Duration::from_millis(70)).await;
+        }
+        assert!(got < content.len(), "cut off: {got}");
+        freed(&s, 1).await;
+        // Gone (the connection closed): the place is free at once.
+        let (s, p) = slots(1);
+        let mut body = Box::pin(pieces(content, p, Duration::from_secs(5), Duration::from_secs(5)));
+        assert!(body.next().await.is_some());
+        drop(body);
+        freed(&s, 1).await;
+    }
+
+    #[test]
+    fn a_transfer_gets_time_by_its_size() {
+        assert_eq!(transfer_time(0), TRANSFER_GRACE);
+        assert_eq!(transfer_time(25 * 1024 * 1024), TRANSFER_GRACE + Duration::from_secs(800));
+        assert!(transfer_time(512 * 1024 * 1024) < Duration::from_secs(5 * 3600));
+    }
+
+    #[test]
+    fn sealing_in_place_keeps_the_stored_form() {
+        // nonce ‖ sealed content ‖ tag, as written by earlier versions: a
+        // file stored before this change opens, and an empty one works.
+        use chacha20poly1305::aead::{Aead, Payload};
+        let (_d, f) = files(Some("0123456789abcdef"));
+        let id = "0f3a-aa";
+        let nonce = [5u8; NONCE_LEN];
+        let old = f.cipher(id).unwrap().encrypt(Nonce::from_slice(&nonce), Payload { msg: b"alt", aad: id.as_bytes() }).unwrap();
+        assert_eq!(f.open(id, [&nonce[..], &old].concat()).as_deref(), Some(&b"alt"[..]));
+        let now = f.seal(id, b"neu");
+        let (n, sealed) = now.split_at(NONCE_LEN);
+        assert_eq!(f.cipher(id).unwrap().decrypt(Nonce::from_slice(n), Payload { msg: sealed, aad: id.as_bytes() }).unwrap(), b"neu");
+        assert_eq!(f.open(id, f.seal(id, b"")).as_deref(), Some(&b""[..]));
     }
 }

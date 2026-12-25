@@ -166,7 +166,7 @@ direkt (`VOICE_PUBLIC_PORT`, Standard 8443). Er muss von außen erreichbar sein
 | `VOICE_PORT` | wie `PORT` | UDP-Port für Funk; `0` ist ein Startfehler |
 | `VOICE_PUBLIC_PORT` | wie `VOICE_PORT` | UDP-Port, wie Clients ihn von außen sehen; nur setzen, wenn er außen anders heißt; `0` ist ein Startfehler |
 | `VOICE_CHANNEL_MAX` | `100` | Höchstzahl Personen pro Funk-Kanal, 2 bis 1000; alles andere ist ein Startfehler |
-| `FILE_MAX_MB` | `25` | Größte Datei, die ein Mitglied an eine Nachricht hängen darf, 1 bis 512 MB. Eine Datei steht beim Speichern und Ausliefern ganz im Arbeitsspeicher, höchstens vier Übertragungen laufen gleichzeitig: Der Server braucht dafür bis zu viermal diesen Wert an RAM |
+| `FILE_MAX_MB` | `25` | Größte Datei, die ein Mitglied an eine Nachricht hängen darf, 1 bis 512 MB. Eine Datei steht beim Speichern und Ausliefern ganz im Arbeitsspeicher, höchstens vier Übertragungen laufen gleichzeitig. Beim Hochladen liegt sie kurz doppelt vor (empfangen und versiegelt): Der Server braucht dafür bis zu achtmal diesen Wert an RAM, beim Standard also bis zu 200 MB. Eine Übertragung behält ihren Platz, bis das letzte Byte übergeben ist. Sie wird abgebrochen, wenn der Leser 20 Sekunden lang nichts abnimmt oder wenn sie länger dauert als 30 Sekunden plus die Zeit, die die Datei bei 32 KiB/s braucht (bei 25 MB rund 14 Minuten) |
 | `FILES_MAX_GB` | `10` | Speicher für alle angehängten Dateien zusammen, 1 bis 100000 GB. Ist er voll, lehnt der Server neue Dateien ab |
 | `LINK_PREVIEW` | `1` | `1`: Der Server ruft die Seiten ab, auf die Nachrichten verlinken, und zeigt Titel, Beschreibung und ein Bild. `0`: keine Abrufe. Der Server ruft nur öffentliche Adressen über Port 80 und 443 ab, nie Adressen des eigenen Netzes; verlinkte Seiten sehen dabei die Adresse des Servers |
 | `GIF_API_KEY` | leer | Ein App-Schlüssel von KLIPY (16 bis 128 Buchstaben und Ziffern). Ist er gesetzt, bekommen angemeldete Mitglieder ihn mitgeteilt, und ihre Apps suchen damit **direkt bei KLIPY** nach GIFs. Jedes Mitglied kann den Schlüssel also auslesen. Leer: keine GIF-Suche |
@@ -358,8 +358,11 @@ Ehrlich gesagt, was der verschlüsselte Modus **nicht** leistet:
   zurückhalten. Das macht Stimmen stumm (am Mitglied steht „Schlüssel
   fehlt“), öffnet aber nichts.
 
-Die Verschlüsselung gilt nur für Funk. Text gibt es noch nicht und wird für den
-Betreiber lesbar sein.
+Die Verschlüsselung gilt nur für Funk. Text und Dateien kann der Betreiber
+dieses Servers lesen: Der Server verarbeitet sie im Klartext (Verlauf, Suche,
+Linkvorschau, Moderation). `DATA_KEY` schützt Datenbank und Dateien auf dem
+Datenträger, nicht vor dem Betreiber. Das gilt auch für den Chat eines
+verschlüsselten Funkkanals.
 
 ### Bandbreite
 
