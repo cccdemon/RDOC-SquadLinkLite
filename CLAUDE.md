@@ -455,11 +455,19 @@ umgesetzt (2026-10-20)", the decision + commit for every design question it
 raised. Only the Impressum TODO is still open — read those sections before
 re-auditing the same ground or re-opening a settled decision.
 
-Encode-once fan-out is the load-bearing performance assumption: one
-`TrackLocalStaticRTP` is attached to all peer connections and a single `write_rtp()`
-fans out to every peer, with webrtc-rs rewriting PT/SSRC and doing SRTP per peer.
-Opus encodes once per 20 ms frame regardless of peer count. Verified in
-`spikes/track-fanout/`.
+Encode-once fan-out is the load-bearing performance assumption: Opus encodes
+once per 20 ms frame regardless of peer count, the frame is sealed once, and
+`pc.rs::AudioOut` turns it into ONE RTP packet whose payload (a shared `Bytes`)
+goes to every peer. Since the port to `webrtc` 0.21 (the async layer over the
+sans-IO `rtc` crates) a local track binds to exactly one peer connection, so
+each peer has a `TrackLocalStaticRTP` of its own that stamps only its SSRC and
+the negotiated payload type; SRTP is per peer in the library. Do not move the
+encode or the seal into the per-peer path. The old shared-track design is what
+`spikes/track-fanout/` (webrtc 0.11) verified. Other things `pc.rs` carries
+because the library has no equivalent: the connection state (no getters, only
+handler events), close-on-drop (a dropped peer connection keeps its driver and
+sockets), and a 5 s bound on the non-trickle gathering wait. Handler callbacks
+run on the connection's driver task: spawn anything that waits.
 
 ## Conventions and gotchas
 
