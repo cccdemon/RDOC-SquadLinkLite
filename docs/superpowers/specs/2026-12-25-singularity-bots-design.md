@@ -735,6 +735,18 @@ hoch. Bots trifft das nicht, sie hängen an `/bot/v1/`.
 
 ## Offene Punkte
 
+**Stand 2026-12-25 abends: alle sieben Punkte sind entschieden (Torsten, per Dialog).** Die Punkte unten bleiben zur Nachvollziehbarkeit stehen; es gilt:
+
+1. Was ein Bot über Mitglieder erfährt: Verfasser an Nachrichten **und die Liste derer, die einen freigegebenen Kanal sehen** (b, gegen die Empfehlung). Keine ganze Mitgliederliste, keine Anwesenheit. Die Liste kommt aus `Visibility::viewers_of_channel`; Protokoll 13 baut dafür `GetViewers`, die Schnittstelle bekommt einen entsprechenden Endpunkt.
+2. Moderation: **volle Moderation** (c): Bots bekommen Rollen mit Rang wie Mitglieder, dazu Kick, Bann und Rollenvergabe über die Schnittstelle. **Als zweite Lieferung**; die erste liefert Lesen, Schreiben und Eigenes bearbeiten. Der Entwurf der ersten Lieferung darf dem nicht im Weg stehen: „ein Bot steht auf Rang 0“ und die feste Rechtemaske in `perms_of` gelten nur für Lieferung 1. Die Rangregel gilt für Bots wie für Mitglieder, geprüft in der Transaktion.
+3. Freigabe eines Kanals: nur wer **Bots verwaltet und Kanäle verwaltet** (a).
+4. Dateien: **zuerst nicht** (a); über die Einmal-Tickets als spätere Lieferung.
+5. Token: **läuft nicht ab** (a); „zuletzt benutzt“ wird angezeigt.
+6. Abschalten durch den Betreiber: **ja, Vorgabe an** (b).
+7. Unverträgliche Änderung der Schnittstelle: **Übergangszeit** (b, gegen die Empfehlung): `/bot/v1/` bleibt eine angekündigte Zeit neben `/bot/v2/` bestehen. Das ist eine bewusste Ausnahme von der Regel „keine alten Versionen“ und gilt nur für die Bot-Schnittstelle, nicht für das Protokoll zwischen App und Server. Der Entwurf muss festlegen, wie lange und wie angekündigt wird.
+
+Die Reihenfolge der Lieferungen ist damit: L1 Bots mit Token (lesen, schreiben), L2 Moderation für Bots, danach `/`-Befehle und Dateien.
+
 Die Entscheidungen vom 2026-12-25 lassen diese Punkte offen. Jeder ändert
 den Bau. Entschieden ist keiner; die Empfehlung ist ein Vorschlag.
 
