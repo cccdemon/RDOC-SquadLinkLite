@@ -38,6 +38,7 @@ import {
   type TextState,
   firstNewSeq,
   unreadMark,
+  applyReaction,
 } from "./sgtext";
 
 const msg = (seq: number, text: string | null = `m${seq}`, channel = "c1"): TextMessage => ({
@@ -53,6 +54,8 @@ const msg = (seq: number, text: string | null = `m${seq}`, channel = "c1"): Text
   files: [],
   previews: [],
   gif: null,
+  reactions: [],
+  mentions: { everyone: false, roles: [] },
 });
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i));
 const seqs = (s: TextState, c = "c1") => s[c].messages.map((m) => m.seq);
@@ -395,5 +398,53 @@ describe("the divider for what is new", () => {
     expect(firstNewSeq(msgs, 7)).toBeNull();
     expect(firstNewSeq(msgs, 1)).toBe(4);
     expect(firstNewSeq(msgs, null)).toBeNull();
+  });
+});
+
+describe("reactions", () => {
+  const open = (): TextState => textReducer({}, { t: "page", channelId: "c1", before: null, messages: range(1, 3), more: false });
+  const react = (s: TextState, id: string, emoji: string, userId: string, on: boolean, channelId = "c1") => textReducer(s, { t: "reaction", channelId, id, emoji, userId, on });
+  const of = (s: TextState, seq: number) => s.c1.messages.find((m) => m.seq === seq)?.reactions;
+
+  it("adds in order: a new emoji at the end, a user at the end of its emoji", () => {
+    let s = react(open(), "idc12", "👍", "a", true);
+    s = react(s, "idc12", "🎉", "b", true);
+    s = react(s, "idc12", "👍", "b", true);
+    expect(of(s, 2)).toEqual([
+      { emoji: "👍", users: ["a", "b"] },
+      { emoji: "🎉", users: ["b"] },
+    ]);
+    expect(of(s, 1)).toEqual([]);
+  });
+
+  it("takes back, and drops an emoji nobody is left on", () => {
+    let s = react(open(), "idc12", "👍", "a", true);
+    s = react(s, "idc12", "👍", "b", true);
+    s = react(s, "idc12", "👍", "a", false);
+    expect(of(s, 2)).toEqual([{ emoji: "👍", users: ["b"] }]);
+    s = react(s, "idc12", "👍", "b", false);
+    expect(of(s, 2)).toEqual([]);
+  });
+
+  it("is idempotent: the same event twice changes nothing", () => {
+    const once = react(open(), "idc12", "👍", "a", true);
+    expect(react(once, "idc12", "👍", "a", true)).toBe(once);
+    const fresh = open();
+    expect(react(fresh, "idc12", "👍", "a", false)).toBe(fresh);
+    expect(applyReaction([], "👍", "a", false)).toEqual([]);
+  });
+
+  it("ignores a message that is not loaded, a channel that was never opened, a deleted message", () => {
+    const s = open();
+    expect(react(s, "nope", "👍", "a", true)).toBe(s);
+    expect(react(s, "idc12", "👍", "a", true, "c9")).toBe(s);
+    const gone = textReducer(s, { t: "message", message: msg(2, null) });
+    expect(react(gone, "idc12", "👍", "a", true)).toBe(gone);
+  });
+
+  it("a changed message brings its own reactions", () => {
+    let s = react(open(), "idc12", "👍", "a", true);
+    s = textReducer(s, { t: "message", message: { ...msg(2, "neu"), reactions: [{ emoji: "🎉", users: ["b"] }] } });
+    expect(of(s, 2)).toEqual([{ emoji: "🎉", users: ["b"] }]);
   });
 });

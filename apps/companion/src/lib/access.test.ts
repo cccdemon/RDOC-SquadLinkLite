@@ -46,6 +46,7 @@ function snap(): Snapshot {
     text_heads: [],
     gif_key: null,
     password_set: false,
+    mentions: [],
   };
 }
 
@@ -149,7 +150,7 @@ describe("a hidden channel in the snapshot", () => {
     s = applyDelta(s, { t: "channel_upserted", channel: { id: "p", category_id: "k", kind: "voice", name: "Stab", position: 1, e2e: false, restricted: true } });
     expect(s.channels.find((c) => c.id === "p")?.restricted).toBe(true);
     s = applyDelta(s, { t: "voice_state", user_id: "u1", state: { user_id: "u1", channel_id: "p", muted: false, deafened: false, commander: false, server_muted: false } });
-    s = applyDelta(s, { t: "msg_posted", message: { origin: "s", id: "m", channel_id: "p", seq: 1, author: "u1", at: 1, edited_at: null, text: "x", reply: null, files: [], previews: [], gif: null } });
+    s = applyDelta(s, { t: "msg_posted", message: { origin: "s", id: "m", channel_id: "p", seq: 1, author: "u1", at: 1, edited_at: null, text: "x", reply: null, files: [], previews: [], gif: null, reactions: [], mentions: { everyone: false, roles: [] } } });
     s = applyDelta(s, { t: "category_upserted", category: { id: "k", name: "Einsatz", position: 0, restricted: true } });
     expect(s.categories[0].restricted).toBe(true);
     s = applyDelta(s, { t: "channel_deleted", id: "p" });

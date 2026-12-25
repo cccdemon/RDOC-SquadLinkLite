@@ -23,8 +23,22 @@ import {
 } from "../lib/gifs";
 import { highlightTree, type HNode } from "../lib/highlight";
 import { coverSpoilers, parseMarkdown, type Block, type Inline } from "../lib/markdown";
-import { decodeMentions, encodeMentions, mentionLabel, mentionsUser, namesOf, plainMentions, type Names, type MentionPick } from "../lib/mentions";
+import {
+  EVERYONE_NAME,
+  decodeMentions,
+  encodeMentions,
+  honoured,
+  mentionLabel,
+  mentionsMe,
+  namesOf,
+  plainMentions,
+  type Honoured,
+  type MentionKind,
+  type Names,
+  type MentionPick,
+} from "../lib/mentions";
 import { mayDeleteMessage } from "../lib/moderation";
+import { mentionShown } from "../lib/notify";
 import { drafts } from "../lib/sgdrafts";
 import {
   MESSAGE_FILES_MAX,
@@ -68,21 +82,46 @@ import { MentionInput } from "./MentionInput";
 
 type OnLink = (href: string, shown: string) => void;
 
+const NO_ROLES: string[] = [];
+const NOT_HONOURED: Honoured = { everyone: false, roles: [] };
+
 /** What a mention needs to be shown: the names of this moment, taken from
  *  my own snapshot (never from the message), and where a click leads. */
 interface MentionView {
   snapshot: Snapshot;
   names: Names;
   me: string;
+  /** The roles I hold, for "this role mention means me". */
+  myRoles: string[];
+  /** What the server honoured of this message's role and everyone
+   *  mentions; anything else of that kind is drawn as plain text. */
+  honoured: Honoured;
+  /** Whether a mention of that kind is marked as meaning me (the mute
+   *  switches turn the mark off). */
+  marks(kind: "direct" | "broad"): boolean;
   onChannel(channelId: string): void;
 }
 
-function Mention({ kind, id, view }: { kind: "@" | "#"; id: string; view: MentionView }) {
+function Mention({ kind, id, view }: { kind: MentionKind; id: string; view: MentionView }) {
+  if (kind === "role" || kind === "everyone") {
+    // Not honoured by the server (no right, or too many at once): the
+    // words stay, the mention does not.
+    const label = mentionLabel(kind, id, view.names);
+    if (!honoured(view.honoured, { kind, id })) return <>{label}</>;
+    const name = kind === "everyone" ? EVERYONE_NAME : (view.names.role?.(id) ?? null);
+    if (name === null) return <span className="sg-mention unknown">{label}</span>;
+    const mine = (kind === "everyone" || view.myRoles.includes(id)) && view.marks("broad");
+    return (
+      <span className={`sg-mention${mine ? " me" : ""}`} title={kind === "everyone" ? "Alle, die diesen Kanal lesen dürfen" : "Rolle"}>
+        @<bdi>{name}</bdi>
+      </span>
+    );
+  }
   if (kind === "@") {
     const name = view.names.user(id);
     if (name === null) return <span className="sg-mention unknown">{mentionLabel(kind, id, view.names)}</span>;
     return (
-      <span className={`sg-mention${id === view.me ? " me" : ""}`}>
+      <span className={`sg-mention${id === view.me && view.marks("direct") ? " me" : ""}`}>
         @<bdi>{name}</bdi>
       </span>
     );
@@ -426,6 +465,8 @@ export function TextView(props: {
   /** The read mark this channel is opened with, if something newer waits
    *  (`unreadMark`); only its value at opening counts. */
   unreadFrom: number | null;
+  /** The mute switches for mentions on this server (`lib/notify.ts`). */
+  mentionMute: { muted: boolean; broadMuted: boolean };
 }) {
   const { serverId, channel, call, state, online } = props;
   const channelId = channel.id;
@@ -664,7 +705,10 @@ export function TextView(props: {
   const now = Date.now();
   const count = textCount(encodeMentions(draft, picks));
   const names = namesOf(props.snapshot);
-  const mv: MentionView = { snapshot: props.snapshot, names, me: props.me, onChannel: props.onOpenChannel };
+  const myRoles = props.snapshot.members.find((x) => x.user_id === props.me)?.roles ?? NO_ROLES;
+  // "Stumm" also takes the highlight away (decision D3).
+  const marks = (kind: "direct" | "broad") => mentionShown(kind, props.mentionMute);
+  const mv: MentionView = { snapshot: props.snapshot, names, me: props.me, myRoles, honoured: NOT_HONOURED, marks, onChannel: props.onOpenChannel };
   const putBack = (text: string) => {
     const d = decodeMentions(text, names);
     setDraft(d.draft);
@@ -873,6 +917,7 @@ export function TextView(props: {
           const name = nameOf(m.author);
           const mine = m.author === props.me;
           const isEditing = editing?.id === m.id;
+          const hit = mentionsMe(m, props.me, myRoles);
           return (
             <div key={m.seq} data-seq={m.seq}>
               {sep && <div className="sg-tday">{dayLabel(m.at, now)}</div>}
@@ -881,7 +926,7 @@ export function TextView(props: {
                   Neu seit deinem letzten Besuch
                 </div>
               )}
-              <div className={`sg-msg${mine ? " mine" : ""}${flash === m.seq ? " flash" : ""}${m.text !== null && mentionsUser(m.text, props.me) ? " mentioned" : ""}`}>
+              <div className={`sg-msg${mine ? " mine" : ""}${flash === m.seq ? " flash" : ""}${hit !== null && marks(hit) ? " mentioned" : ""}`}>
                 <div className="sg-msghead">
                   <bdi className="sg-msgname">{name ?? shortId(m.author)}</bdi>
                   {name === null && <span className="sg-dim">nicht mehr Mitglied</span>}
@@ -959,7 +1004,7 @@ export function TextView(props: {
                     </div>
                   </div>
                 ) : (
-                  m.text !== "" && <Markdown text={m.text ?? ""} onLink={onLink} mv={mv} />
+                  m.text !== "" && <Markdown text={m.text ?? ""} onLink={onLink} mv={{ ...mv, honoured: m.mentions }} />
                 )}
                 {m.gif !== null && gifOk(m.gif) && <KlipyGif gif={m.gif} load={gifLoad} />}
                 {m.previews.map((p, i) => (

@@ -24,6 +24,7 @@ import {
 } from "../lib/singularity";
 import { topRole } from "../lib/moderation";
 import { lastReadKey, loadLastRead, markRead, unreadChannels, unreadMark, type TextAction, type TextState } from "../lib/sgtext";
+import { loadMentionPrefs } from "../lib/notify";
 import { ChannelTree } from "./ChannelTree";
 import { TextView } from "./TextView";
 import { ConnNotice, UnsavedNotice } from "./ConnNotice";
@@ -147,6 +148,7 @@ export function ServerView({
     if (selected !== null) u.delete(selected);
     return u;
   }, [snap?.text_heads, read, selected]);
+  const mentionPrefs = loadMentionPrefs((k) => localStorage.getItem(k), view.server_id);
   const category = channel ? snap?.categories.find((c) => c.id === channel.category_id) : undefined;
 
   let right: JSX.Element;
@@ -190,6 +192,7 @@ export function ServerView({
             onRead={(seq) => onRead(channel.id, seq)}
             onOpenChannel={(id) => setSelected(id)}
             unreadFrom={unreadMark(snap.text_heads, read, channel.id)}
+            mentionMute={mentionPrefs}
           />
         )}
       </>

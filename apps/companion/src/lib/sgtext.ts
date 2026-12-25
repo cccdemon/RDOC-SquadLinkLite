@@ -28,6 +28,25 @@ export interface TextMessage {
   /** A GIF from KLIPY's search: a reference to check with `gifOk` before
    *  anything is loaded. null: none, or the message is deleted. */
   gif: GifRef | null;
+  /** The reactions to it, in the order of each emoji's first reaction;
+   *  empty once it is deleted. */
+  reactions: Reaction[];
+  /** The role and everyone mentions of the text that the server honoured.
+   *  A role or everyone token is drawn as a mention only if it is listed
+   *  here; any other is plain text. */
+  mentions: BroadMentions;
+}
+
+/** One emoji under a message and who reacted with it, in the order they did. */
+export interface Reaction {
+  emoji: string;
+  users: string[];
+}
+
+/** The mentions of a message that reach more than the members it names. */
+export interface BroadMentions {
+  everyone: boolean;
+  roles: string[];
 }
 
 /** What the server found behind a link. All of it is text from a
@@ -248,6 +267,8 @@ export type TextAction =
   | { t: "failed"; channelId: string; code: string }
   /** A new, edited or deleted message (`msg_posted`, `msg_sent`, `msg_changed`). */
   | { t: "message"; message: TextMessage }
+  /** Somebody reacted to a message or took a reaction back (`msg_reaction`). */
+  | { t: "reaction"; channelId: string; id: string; emoji: string; userId: string; on: boolean }
   | { t: "drop"; channelId: string }
   /** Another server or a reconnect: everything is asked again. */
   | { t: "reset" };
@@ -260,6 +281,23 @@ function merge(a: TextMessage[], b: TextMessage[]): TextMessage[] {
   for (const m of a) bySeq.set(m.seq, m);
   for (const m of b) bySeq.set(m.seq, m);
   return [...bySeq.values()].sort((x, y) => x.seq - y.seq);
+}
+
+/** The reactions after `userId` reacted with `emoji` (`on`) or took it
+ *  back. A new emoji goes to the end, a user to the end of its emoji; an
+ *  emoji nobody is left on disappears. The same array if nothing changed.
+ *  (The server orders the emoji by the oldest reaction that is left; after
+ *  a removal this list can differ from that until the page is loaded again.) */
+export function applyReaction(reactions: Reaction[], emoji: string, userId: string, on: boolean): Reaction[] {
+  const i = reactions.findIndex((r) => r.emoji === emoji);
+  const has = i >= 0 && reactions[i].users.includes(userId);
+  if (on === has) return reactions;
+  if (on) {
+    if (i < 0) return [...reactions, { emoji, users: [userId] }];
+    return reactions.map((r, k) => (k === i ? { ...r, users: [...r.users, userId] } : r));
+  }
+  const users = reactions[i].users.filter((u) => u !== userId);
+  return users.length === 0 ? reactions.filter((_r, k) => k !== i) : reactions.map((r, k) => (k === i ? { ...r, users } : r));
 }
 
 export function textReducer(state: TextState, a: TextAction): TextState {
@@ -316,6 +354,20 @@ export function textReducer(state: TextState, a: TextAction): TextState {
         more = true;
       }
       return { ...state, [a.message.channel_id]: { ...cur, messages, more } };
+    }
+    case "reaction": {
+      // A message that is not loaded holds nothing to change: its
+      // reactions come with the page it is loaded with.
+      const cur = state[a.channelId];
+      const i = cur ? cur.messages.findIndex((m) => m.id === a.id) : -1;
+      if (!cur || i < 0) return state;
+      const m = cur.messages[i];
+      if (m.text === null) return state;
+      const reactions = applyReaction(m.reactions, a.emoji, a.userId, a.on);
+      if (reactions === m.reactions) return state;
+      const messages = cur.messages.slice();
+      messages[i] = { ...m, reactions };
+      return { ...state, [a.channelId]: { ...cur, messages } };
     }
     default: {
       const _never: never = a;

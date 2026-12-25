@@ -1,0 +1,66 @@
+import { describe, expect, it } from "vitest";
+import { columnCount, columnGroups, columnMembers, columnOpen, needsViewers, staleOn } from "./members";
+import type { Member, Role, Snapshot } from "./singularity";
+
+const roles: Role[] = [
+  { id: "owner", name: "Besitzer", perms: 0, builtin: true, rank: 1000 },
+  { id: "admin", name: "Admin", perms: 0, builtin: true, rank: 900 },
+  { id: "moderator", name: "Moderator", perms: 0, builtin: true, rank: 500 },
+  { id: "r1", name: "Raidlead", perms: 0, builtin: false, rank: 300 },
+  { id: "member", name: "Mitglied", perms: 0, builtin: true, rank: 0 },
+];
+const m = (id: string, name: string, online: boolean, ...r: string[]): Member => ({ user_id: id, name, sign_pub: "", kem_pub: "", online, roles: ["member", ...r], server_muted: false });
+const members = [m("o", "Olga", true, "owner"), m("a", "Anton", false, "admin"), m("m1", "Zoe", true, "moderator"), m("m2", "Ben", true, "moderator", "r1"), m("u1", "Kira", true), m("u2", "Kira", true), m("u3", "Uwe", false), m("rl", "Rita", true, "r1")];
+const snap = { roles, members } as unknown as Snapshot;
+
+describe("who is in the column", () => {
+  it("everyone for a channel that is not restricted, without asking", () => {
+    expect(needsViewers({ restricted: false })).toBe(false);
+    expect(columnMembers(snap, { restricted: false }, null)).toBe(members);
+    // A stale list of another channel changes nothing.
+    expect(columnMembers(snap, { restricted: false }, ["o"])).toBe(members);
+  });
+
+  it("the server's list for a restricted one, nothing while it loads", () => {
+    expect(needsViewers({ restricted: true })).toBe(true);
+    expect(columnMembers(snap, { restricted: true }, null)).toBeNull();
+    expect(columnMembers(snap, { restricted: true }, ["o", "u1", "gone"])?.map((x) => x.user_id)).toEqual(["o", "u1"]);
+    expect(columnMembers(snap, { restricted: true }, [])).toEqual([]);
+  });
+
+  it("asks again when the server says the set changed, for that channel only", () => {
+    expect(staleOn({ t: "viewers_changed", channel_id: "c1" }, "c1")).toBe(true);
+    expect(staleOn({ t: "viewers_changed", channel_id: "c2" }, "c1")).toBe(false);
+    expect(staleOn({ t: "member_left", user_id: "c1" }, "c1")).toBe(false);
+  });
+});
+
+describe("groups (D8: offline in a group of its own at the end)", () => {
+  it("groups who is online by highest role, in rank order", () => {
+    const g = columnGroups(snap, members);
+    expect(g.map((x) => [x.key, x.title, x.members.map((y) => y.user_id)])).toEqual([
+      ["owner", "Besitzer", ["o"]],
+      ["moderator", "Moderator", ["m2", "m1"]],
+      ["r1", "Raidlead", ["rl"]],
+      ["member", "Mitglieder", ["u1", "u2"]],
+      ["offline", "Offline", ["a", "u3"]],
+    ]);
+  });
+
+  it("leaves empty groups out and sorts equal names by id", () => {
+    expect(columnGroups(snap, [members[5], members[4]]).map((x) => [x.key, x.members.map((y) => y.user_id)])).toEqual([["member", ["u1", "u2"]]]);
+    expect(columnGroups(snap, [])).toEqual([]);
+    expect(columnGroups(snap, [members[1]]).map((x) => x.key)).toEqual(["offline"]);
+  });
+
+  it("counts", () => {
+    expect(columnCount(members)).toBe("8 · 6 online");
+    expect(columnCount([])).toBe("0 · 0 online");
+  });
+
+  it("is open unless closed", () => {
+    expect(columnOpen(null)).toBe(true);
+    expect(columnOpen("1")).toBe(true);
+    expect(columnOpen("0")).toBe(false);
+  });
+});
