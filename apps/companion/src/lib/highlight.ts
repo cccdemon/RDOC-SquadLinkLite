@@ -30,7 +30,15 @@ import yaml from "highlight.js/lib/languages/yaml";
 const low = createLowlight({ bash, c, cpp, csharp, css, diff, go, ini, java, javascript, json, lua, markdown, python, rust, sql, typescript, xml, yaml });
 
 /** Names people write on a fence that the grammars do not know themselves. */
-const ALIAS: Record<string, string> = { "c++": "cpp", "c#": "csharp", toml: "ini", html: "xml", shell: "bash", golang: "go" };
+// A Map: a plain object would answer "constructor" with a function.
+const ALIAS = new Map([
+  ["c++", "cpp"],
+  ["c#", "csharp"],
+  ["toml", "ini"],
+  ["html", "xml"],
+  ["shell", "bash"],
+  ["golang", "go"],
+]);
 
 /** Longer blocks stay uncoloured: the grammars are regular expressions. */
 export const HIGHLIGHT_MAX_CHARS = 20_000;
@@ -69,7 +77,7 @@ function plain(n: Hast): string {
 /** The language a fence names, as a grammar knows it; null if none does. */
 export function knownLanguage(lang: string | null): string | null {
   if (lang === null) return null;
-  const name = ALIAS[lang] ?? lang;
+  const name = ALIAS.get(lang) ?? lang;
   return low.registered(name) ? name : null;
 }
 
