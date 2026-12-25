@@ -1,0 +1,46 @@
+# Singularity: chat design, step 1 (Markdown, formatting bar, emoji) — implementation plan
+
+Spec: `docs/superpowers/specs/2026-12-25-singularity-chat-gestaltung-design.md` (German; decisions of 2026-12-25). Register entry B15 in `2026-12-25-anforderungen.md`.
+
+## Global constraints
+
+- Branch `feat/singularity-fluestern`. **UI only**: no protocol, no schema, no server change. Protocol stays 12.
+- Message text stays untrusted. Everything new is a node of the tree of `src/lib/markdown.ts`, drawn as React elements, never as HTML. The highlighter's output is a tree too and is drawn the same way; no `dangerouslySetInnerHTML` anywhere.
+- The webview still fetches nothing: the emoji list is a file of the app, emoji are drawn with the system's emoji font.
+- Every scan of the parser moves forward (cost bounded by the text's length); the highlighter only runs on blocks that name a known language and are at most 20 000 characters.
+- Pure logic in `src/lib/*.ts` with vitest; code, comments, commits English; UI strings and CHANGELOG German. Commit per task.
+- One new dependency (`lowlight`, which brings `highlight.js`); `pnpm audit --audit-level moderate` must stay clean. Downloads: about 1 MB for it, about 1.6 MB once for the two Unicode source files of the emoji list (not committed; the generated list is).
+
+## Task 1: Markdown extensions (`src/lib/markdown.ts`)
+
+- [ ] Inline `strike` (`~~text~~`) and `spoiler` (`||text||`), nesting like bold (depth limit as today), never inside code.
+- [ ] Block `heading` (level 1 or 2): `#` or `##` (more counts as 2) followed by a space at the start of a line. `#name` without a space stays text, so channel mentions and hashtags are untouched.
+- [ ] Code block keeps its language: `{ t: "code", lang, text }`, `lang` cleaned to `[a-z0-9+#-]{1,20}` or null.
+- [ ] `plainText(text)` for one-line excerpts: spoilers as `▮▮▮`; used by reply lines and search hits together with `plainMentions`.
+- [ ] Tests for each, including: unclosed markers stay text, `a || b` in prose is no spoiler without a closing pair on the same line, heading inside a quote or list is text.
+
+## Task 2: rendering (`TextView.tsx`, CSS)
+
+- [ ] `<s>`, a spoiler that reveals on click (a button; until then its text is hidden from sight and from screen readers), headings as `div role="heading"` (slightly larger, bold).
+- [ ] `src/lib/highlight.ts`: lowlight with a fixed set of languages (rust, typescript, javascript, json, bash, python, c, cpp, csharp, java, go, lua, sql, yaml, ini/toml, xml/html, css, diff, markdown) and a pure `highlightTree(lang, text)` that returns our own small node type (`{ text } | { cls, children }`) or null; `CodeBlock` draws it. Token colours from the app's own palette in `singularity.css`.
+
+## Task 3: formatting bar and shortcuts
+
+- [ ] `src/lib/format.ts`: pure `wrapSelection(value, start, end, mark)` and `prefixLines(value, start, end, prefix)` returning the new value and selection; toggles off when the selection already carries the mark. Tests.
+- [ ] Bar above the composer: Fett, Kursiv, Durchgestrichen, Code, Zitat, Liste, Link, Spoiler (text buttons with tooltips that name the shortcut and the Markdown). Shortcuts Ctrl/Cmd+B, +I, +E in the composer and the edit field. The mention picks survive (labels are not touched by wrapping).
+
+## Task 4: emoji
+
+- [ ] `scripts/gen-emoji.mjs` (run by hand, not in the build): reads Unicode `emoji-test.txt` and CLDR `annotations/de.xml`, writes `src/lib/emoji-data.json` (fully-qualified base emoji without skin-tone variants: character, German name, keywords, group). The generated file is committed with the versions it was made from.
+- [ ] `src/lib/emoji.ts`: `searchEmoji(query, limit)` (name prefix first, then name contains, then keyword), `emojiQuery(draft, caret)` (`:` at a word start plus at least two letters), recent list (16, `localStorage`). Tests.
+- [ ] `MentionInput` offers emoji after `:` in the same list as members and channels (it becomes the field's one suggestion list); a choice inserts the character.
+- [ ] Picker: button "Emoji" in the composer row; search field, "Zuletzt benutzt", groups; click inserts at the caret and keeps the picker open with Shift.
+
+## Task 5: docs, checks, build
+
+- [ ] `CHANGELOG.md`, `CLAUDE.md` (text rules: new nodes, highlighter tree, emoji data; test count), register, `docs/projekt/Stand.md`.
+- [ ] `pnpm build`, `pnpm test`, `pnpm audit --audit-level moderate`; app build in `test-build/`. No server rollout (nothing changed there).
+
+## Not in this plan
+
+Reactions, mentions stage 2 and the member column of a channel (protocol 13, own plan). The usability items of B11 (own plan).
