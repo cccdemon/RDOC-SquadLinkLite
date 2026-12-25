@@ -5,9 +5,10 @@
 // address. Rendering (React elements from this tree) lives in the view.
 //
 // Supported: paragraphs with line breaks, **bold**, *italic* / _italic_,
-// `code`, fenced code blocks, quotes (> ), lists (-, *, 1.), [text](url) and
-// bare http(s) addresses, and mention tokens (`lib/mentions.ts`). No headings, tables, images, HTML or nesting of
-// blocks. Every scan moves forward, so the cost is bounded by the length of
+// ~~struck~~, ||spoiler||, `code`, fenced code blocks (with the language
+// the fence names), headings (# and ##), quotes (> ), lists (-, *, 1.),
+// [text](url), bare http(s) addresses and mention tokens
+// (`lib/mentions.ts`). No tables, images, HTML or nesting of blocks. Every scan moves forward, so the cost is bounded by the length of
 // the text times a small constant.
 
 import { mentionAt } from "./mentions";
@@ -16,6 +17,9 @@ export type Inline =
   | { t: "text"; text: string }
   | { t: "bold"; children: Inline[] }
   | { t: "italic"; children: Inline[] }
+  | { t: "strike"; children: Inline[] }
+  /** Hidden until the reader asks for it. */
+  | { t: "spoiler"; children: Inline[] }
   | { t: "code"; text: string }
   | { t: "link"; href: string; text: string }
   /** A member (@) or channel (#) named by its id; the view looks the name up. */
@@ -24,7 +28,9 @@ export type Inline =
 
 export type Block =
   | { t: "p"; children: Inline[] }
-  | { t: "code"; text: string }
+  /** `lang`: what the opening fence named, cleaned; null if nothing usable. */
+  | { t: "code"; lang: string | null; text: string }
+  | { t: "heading"; level: 1 | 2; children: Inline[] }
   | { t: "quote"; children: Inline[] }
   | { t: "list"; ordered: boolean; items: Inline[][] };
 
@@ -98,6 +104,16 @@ export function parseInline(s: string, depth = 0): Inline[] {
         continue;
       }
     }
+    if (depth < 3 && (c === "~" || c === "|") && s[i + 1] === c) {
+      // ~~struck~~ and ||spoiler||, closed on the same line.
+      const end = s.indexOf(c + c, i + 2);
+      if (end > i + 2 && s[i + 2] !== " " && s[end - 1] !== " " && !s.slice(i + 2, end).includes("\n")) {
+        flush();
+        out.push({ t: c === "~" ? "strike" : "spoiler", children: parseInline(s.slice(i + 2, end), depth + 1) });
+        i = end + 2;
+        continue;
+      }
+    }
     if (depth < 3 && (c === "*" || c === "_") && s[i + 1] !== c) {
       // `_` inside a word (snake_case) is no emphasis.
       const inWord = c === "_" && i > 0 && /[\p{L}\p{N}]/u.test(s[i - 1]);
@@ -150,6 +166,11 @@ export function parseInline(s: string, depth = 0): Inline[] {
   return out;
 }
 
+/** `# Title` or `## Title`: the space is what tells a heading from a
+ *  channel mention or a hashtag. More than two marks count as two. */
+const HEADING = /^(#{1,6})\s+(\S.*)$/;
+const LANG = /^[a-z0-9+#-]{1,20}$/;
+
 const LIST_ITEM = /^\s{0,3}(?:([-*])|(\d{1,3})[.)])\s+(.*)$/;
 
 /** Parses a whole message into blocks. */
@@ -168,7 +189,14 @@ export function parseMarkdown(text: string): Block[] {
       i++;
       while (i < lines.length && !lines[i].startsWith("```")) body.push(lines[i++]);
       i++; // the closing fence, or past the end if it is missing
-      blocks.push({ t: "code", text: body.join("\n") });
+      const named = line.slice(3).trim().toLowerCase();
+      blocks.push({ t: "code", lang: LANG.test(named) ? named : null, text: body.join("\n") });
+      continue;
+    }
+    const h = HEADING.exec(line);
+    if (h) {
+      blocks.push({ t: "heading", level: h[1].length === 1 ? 1 : 2, children: parseInline(h[2].trim()) });
+      i++;
       continue;
     }
     if (line.startsWith(">")) {
@@ -191,7 +219,7 @@ export function parseMarkdown(text: string): Block[] {
       continue;
     }
     const body: string[] = [];
-    while (i < lines.length && lines[i].trim() !== "" && !lines[i].startsWith("```") && !lines[i].startsWith(">") && !LIST_ITEM.test(lines[i])) {
+    while (i < lines.length && lines[i].trim() !== "" && !lines[i].startsWith("```") && !lines[i].startsWith(">") && !LIST_ITEM.test(lines[i]) && !HEADING.test(lines[i])) {
       body.push(lines[i++]);
     }
     blocks.push({ t: "p", children: parseInline(body.join("\n")) });
@@ -206,12 +234,20 @@ export function linksOf(blocks: Block[]): string[] {
   const walk = (xs: Inline[]) => {
     for (const x of xs) {
       if (x.t === "link") out.push(x.href);
-      else if (x.t === "bold" || x.t === "italic") walk(x.children);
+      else if (x.t === "bold" || x.t === "italic" || x.t === "strike" || x.t === "spoiler") walk(x.children);
     }
   };
   for (const b of blocks) {
-    if (b.t === "p" || b.t === "quote") walk(b.children);
+    if (b.t === "p" || b.t === "quote" || b.t === "heading") walk(b.children);
     else if (b.t === "list") b.items.forEach(walk);
   }
   return out;
+}
+
+const SPOILER_MARK = "▮▮▮";
+
+/** The text of one line as an excerpt shows it: a spoiler stays covered.
+ *  Everything else is left as written (an excerpt shows the marks). */
+export function coverSpoilers(text: string): string {
+  return text.replace(/\|\|(?! )[^\n|](?:[^\n]*?[^ \n])?\|\|/g, SPOILER_MARK);
 }

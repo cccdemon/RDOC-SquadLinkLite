@@ -7,7 +7,7 @@
 // HTML), and a link is opened in the system browser, after showing its real
 // address when the visible text is something else.
 
-import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import {
   GIF_LOAD_STORAGE,
   GIF_PRIVACY_NOTE,
@@ -21,7 +21,8 @@ import {
   type GifChoice,
   type GifRef,
 } from "../lib/gifs";
-import { parseMarkdown, type Block, type Inline } from "../lib/markdown";
+import { highlightTree, type HNode } from "../lib/highlight";
+import { coverSpoilers, parseMarkdown, type Block, type Inline } from "../lib/markdown";
 import { decodeMentions, encodeMentions, mentionLabel, mentionsUser, namesOf, plainMentions, type Names, type MentionPick } from "../lib/mentions";
 import { mayDeleteMessage } from "../lib/moderation";
 import {
@@ -94,6 +95,51 @@ function Mention({ kind, id, view }: { kind: "@" | "#"; id: string; view: Mentio
   );
 }
 
+/** Covered text: shown once the reader asks for it. Until then it is
+ *  neither visible nor read out, and nothing inside it can be clicked. */
+function Spoiler({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  if (open) return <span className="sg-spoiler open">{children}</span>;
+  return (
+    <span
+      className="sg-spoiler"
+      role="button"
+      tabIndex={0}
+      aria-label="Verdeckter Text. Zum Zeigen auswählen."
+      title="Verdeckter Text: klicken, um ihn zu zeigen"
+      onClick={() => setOpen(true)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          setOpen(true);
+        }
+      }}
+    >
+      <span aria-hidden="true">
+        {children}
+      </span>
+    </span>
+  );
+}
+
+function hnodes(xs: HNode[]): ReactNode[] {
+  return xs.map((x, i) =>
+    typeof x === "string" ? (
+      x
+    ) : (
+      <span key={i} className={x.cls}>
+        {hnodes(x.children)}
+      </span>
+    ),
+  );
+}
+
+/** A fenced block; coloured when its fence names a language we know. */
+function CodeBlock({ lang, text }: { lang: string | null; text: string }) {
+  const tree = useMemo(() => highlightTree(lang, text), [lang, text]);
+  return <pre className="sg-tpre">{tree === null ? text : hnodes(tree)}</pre>;
+}
+
 function inlines(xs: Inline[], onLink: OnLink, mv: MentionView): ReactNode[] {
   return xs.map((x, i) => {
     switch (x.t) {
@@ -105,6 +151,10 @@ function inlines(xs: Inline[], onLink: OnLink, mv: MentionView): ReactNode[] {
         return <b key={i}>{inlines(x.children, onLink, mv)}</b>;
       case "italic":
         return <i key={i}>{inlines(x.children, onLink, mv)}</i>;
+      case "strike":
+        return <s key={i}>{inlines(x.children, onLink, mv)}</s>;
+      case "spoiler":
+        return <Spoiler key={i}>{inlines(x.children, onLink, mv)}</Spoiler>;
       case "code":
         return (
           <code key={i} className="sg-tcode">
@@ -134,10 +184,12 @@ function Markdown({ text, onLink, mv }: { text: string; onLink: OnLink; mv: Ment
           case "quote":
             return <blockquote key={i}>{inlines(b.children, onLink, mv)}</blockquote>;
           case "code":
+            return <CodeBlock key={i} lang={b.lang} text={b.text} />;
+          case "heading":
             return (
-              <pre key={i} className="sg-tpre">
-                {b.text}
-              </pre>
+              <div key={i} role="heading" aria-level={b.level + 2} className={`sg-th sg-th${b.level}`}>
+                {inlines(b.children, onLink, mv)}
+              </div>
             );
           case "list": {
             const items = b.items.map((it, j) => <li key={j}>{inlines(it, onLink, mv)}</li>);
@@ -775,7 +827,7 @@ export function TextView(props: {
                         </span>
                       )}
                     </span>
-                    <span className="sg-replytext">{plainMentions(excerptOf(m.text ?? ""), names)}</span>
+                    <span className="sg-replytext">{coverSpoilers(plainMentions(excerptOf(m.text ?? ""), names))}</span>
                   </button>
                 );
               })}
@@ -850,7 +902,7 @@ export function TextView(props: {
                   >
                     <span className="sg-mono">↳ </span>
                     <bdi className="sg-msgname">{nameOf(m.reply.author) ?? shortId(m.reply.author)}</bdi>
-                    <span className="sg-replytext">{m.reply.excerpt === null ? "gelöschte Nachricht" : plainMentions(m.reply.excerpt, names)}</span>
+                    <span className="sg-replytext">{m.reply.excerpt === null ? "gelöschte Nachricht" : coverSpoilers(plainMentions(m.reply.excerpt, names))}</span>
                   </button>
                 )}
                 {isEditing && editing ? (
@@ -980,7 +1032,7 @@ export function TextView(props: {
           {replyTo && (
             <div className="sg-replying" role="status">
               <span className="sg-replytext">
-                Antwort an <bdi className="sg-msgname">{nameOf(replyTo.author) ?? shortId(replyTo.author)}</bdi>: {plainMentions(excerptOf(replyTo.text ?? ""), names)}
+                Antwort an <bdi className="sg-msgname">{nameOf(replyTo.author) ?? shortId(replyTo.author)}</bdi>: {coverSpoilers(plainMentions(excerptOf(replyTo.text ?? ""), names))}
               </span>
               <button type="button" className="sg-link" onClick={() => setReplyTo(null)}>
                 Abbrechen

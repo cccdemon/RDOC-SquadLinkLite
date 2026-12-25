@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { linksOf, parseInline, parseMarkdown, safeHref, type Block, type Inline } from "./markdown";
+import { coverSpoilers, linksOf, parseInline, parseMarkdown, safeHref, type Block, type Inline } from "./markdown";
 
 const text = (s: string): Inline => ({ t: "text", text: s });
 
@@ -125,13 +125,13 @@ describe("blocks", () => {
       { t: "quote", children: [text("Zitat eins"), { t: "br" }, text("Zitat zwei")] },
       { t: "list", ordered: false, items: [[text("a")], [{ t: "bold", children: [text("b")] }]] },
       { t: "list", ordered: true, items: [[text("eins")], [text("zwei")]] },
-      { t: "code", text: "let x = <b>1</b>;\n*kein* Markdown" },
+      { t: "code", lang: null, text: "let x = <b>1</b>;\n*kein* Markdown" },
       { t: "p", children: [text("Ende")] },
     ]);
   });
   it("an unterminated code block takes the rest", () => {
-    expect(parseMarkdown("```\noffen\nbis zum Ende")).toEqual([{ t: "code", text: "offen\nbis zum Ende" }]);
-    expect(parseMarkdown("```")).toEqual([{ t: "code", text: "" }]);
+    expect(parseMarkdown("```\noffen\nbis zum Ende")).toEqual([{ t: "code", lang: null, text: "offen\nbis zum Ende" }]);
+    expect(parseMarkdown("```")).toEqual([{ t: "code", lang: null, text: "" }]);
   });
   it("empty and blank input give no blocks", () => {
     expect(parseMarkdown("")).toEqual([]);
@@ -186,5 +186,46 @@ describe("hostile input", () => {
     const blocks = parseMarkdown(deep);
     expect(blocks[0].t).toBe("p");
     if (blocks[0].t === "p") expect(depthOf(blocks[0].children)).toBeLessThanOrEqual(3);
+  });
+
+  it("strikes and covers, closed on the same line only", () => {
+    expect(parseInline("a ~~weg~~ b")).toEqual([text("a "), { t: "strike", children: [text("weg")] }, text(" b")]);
+    expect(parseInline("||**geheim**||")).toEqual([{ t: "spoiler", children: [{ t: "bold", children: [text("geheim")] }] }]);
+    // Prose and code that merely contain the marks stay text.
+    expect(parseInline("a || b || c")).toEqual([text("a || b || c")]);
+    expect(parseInline("~~offen")).toEqual([text("~~offen")]);
+    expect(parseInline("||eins\nzwei||")).toEqual([text("||eins"), { t: "br" }, text("zwei||")]);
+    expect(parseInline("`~~x~~ ||y||`")).toEqual([{ t: "code", text: "~~x~~ ||y||" }]);
+    expect(parseInline("~~~~")).toEqual([text("~~~~")]);
+  });
+
+  it("reads headings only with a space after the marks", () => {
+    expect(parseMarkdown("# Titel\nText\n## Unter *titel*\n##### tief")).toEqual([
+      { t: "heading", level: 1, children: [text("Titel")] },
+      { t: "p", children: [text("Text")] },
+      { t: "heading", level: 2, children: [text("Unter "), { t: "italic", children: [text("titel")] }] },
+      { t: "heading", level: 2, children: [text("tief")] },
+    ]);
+    // A hashtag, a channel typed by hand, a bare mark: text.
+    expect(parseMarkdown("#raid heute")).toEqual([{ t: "p", children: [text("#raid heute")] }]);
+    expect(parseMarkdown("#")).toEqual([{ t: "p", children: [text("#")] }]);
+    expect(parseMarkdown("# ")).toEqual([{ t: "p", children: [text("# ")] }]);
+    // Not inside a quote or a list.
+    expect(parseMarkdown("> # nein")).toEqual([{ t: "quote", children: [text("# nein")] }]);
+    expect(parseMarkdown("- # nein")).toEqual([{ t: "list", ordered: false, items: [[text("# nein")]] }]);
+    expect(linksOf(parseMarkdown("# siehe https://a.example/x"))).toEqual(["https://a.example/x"]);
+  });
+
+  it("keeps the language a fence names, if it is a plain word", () => {
+    expect(parseMarkdown("```Rust\nfn main() {}\n```")).toEqual([{ t: "code", lang: "rust", text: "fn main() {}" }]);
+    expect(parseMarkdown("```c++\nx\n```")).toEqual([{ t: "code", lang: "c++", text: "x" }]);
+    expect(parseMarkdown('```"><script>\nx\n```')).toEqual([{ t: "code", lang: null, text: "x" }]);
+    expect(parseMarkdown("```" + "a".repeat(21) + "\nx\n```")).toEqual([{ t: "code", lang: null, text: "x" }]);
+  });
+
+  it("covers spoilers in an excerpt", () => {
+    expect(coverSpoilers("Der Mörder ist ||der Gärtner|| und ||x||.")).toBe("Der Mörder ist ▮▮▮ und ▮▮▮.");
+    expect(coverSpoilers("a || b || c")).toBe("a || b || c");
+    expect(coverSpoilers("||offen")).toBe("||offen");
   });
 });

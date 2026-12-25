@@ -13,16 +13,18 @@ Spec: `docs/superpowers/specs/2026-12-25-singularity-chat-gestaltung-design.md` 
 
 ## Task 1: Markdown extensions (`src/lib/markdown.ts`)
 
-- [ ] Inline `strike` (`~~text~~`) and `spoiler` (`||text||`), nesting like bold (depth limit as today), never inside code.
-- [ ] Block `heading` (level 1 or 2): `#` or `##` (more counts as 2) followed by a space at the start of a line. `#name` without a space stays text, so channel mentions and hashtags are untouched.
-- [ ] Code block keeps its language: `{ t: "code", lang, text }`, `lang` cleaned to `[a-z0-9+#-]{1,20}` or null.
-- [ ] `plainText(text)` for one-line excerpts: spoilers as `▮▮▮`; used by reply lines and search hits together with `plainMentions`.
-- [ ] Tests for each, including: unclosed markers stay text, `a || b` in prose is no spoiler without a closing pair on the same line, heading inside a quote or list is text.
+- [x] Inline `strike` (`~~text~~`) and `spoiler` (`||text||`), nesting like bold (depth limit as today), never inside code.
+- [x] Block `heading` (level 1 or 2): `#` or `##` (more counts as 2) followed by a space at the start of a line. `#name` without a space stays text, so channel mentions and hashtags are untouched.
+- [x] Code block keeps its language: `{ t: "code", lang, text }`, `lang` cleaned to `[a-z0-9+#-]{1,20}` or null.
+- [x] `plainText(text)` for one-line excerpts: spoilers as `▮▮▮`; used by reply lines and search hits together with `plainMentions`.
+- [x] Tests for each, including: unclosed markers stay text, `a || b` in prose is no spoiler without a closing pair on the same line, heading inside a quote or list is text.
 
 ## Task 2: rendering (`TextView.tsx`, CSS)
 
-- [ ] `<s>`, a spoiler that reveals on click (a button; until then its text is hidden from sight and from screen readers), headings as `div role="heading"` (slightly larger, bold).
-- [ ] `src/lib/highlight.ts`: lowlight with a fixed set of languages (rust, typescript, javascript, json, bash, python, c, cpp, csharp, java, go, lua, sql, yaml, ini/toml, xml/html, css, diff, markdown) and a pure `highlightTree(lang, text)` that returns our own small node type (`{ text } | { cls, children }`) or null; `CodeBlock` draws it. Token colours from the app's own palette in `singularity.css`.
+- [x] `<s>`, a spoiler that reveals on click (a button; until then its text is hidden from sight and from screen readers), headings as `div role="heading"` (slightly larger, bold).
+- [x] `src/lib/highlight.ts`: lowlight with a fixed set of languages (rust, typescript, javascript, json, bash, python, c, cpp, csharp, java, go, lua, sql, yaml, ini/toml, xml/html, css, diff, markdown) and a pure `highlightTree(lang, text)` that returns our own small node type (`{ text } | { cls, children }`) or null; `CodeBlock` draws it. Token colours from the app's own palette in `singularity.css`.
+
+**Done (tasks 1 and 2).** The excerpt helper is `coverSpoilers` (it covers spoilers and leaves the other marks as written, as excerpts did before). `highlight.js` is a direct dependency too (same version as lowlight's, one copy), because its grammars are imported one by one. The bundle grew by about 100 kB (34 kB gzipped). Nobody has seen any of it on screen.
 
 ## Task 3: formatting bar and shortcuts
 
