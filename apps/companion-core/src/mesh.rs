@@ -1384,6 +1384,10 @@ mod rekey_tests {
         let got = heard(&src_b, frame("b", b"from-b"), &mut dec_a_rx).await;
         assert_eq!(got, Some(("b".to_string(), Bytes::from_static(b"from-b"))), "answerer's audio never arrived");
 
+        // The transport counters behind the UI's up/down rate count this traffic.
+        let (up, down) = a.lock().await.stats_bytes().await;
+        assert!(up > 0 && down > 0, "transport stats stayed at ({up}, {down})");
+
         // Replace both links (rekey): the old legs are gone, the new ones carry audio.
         a.lock().await.rekey().await.unwrap();
         b.lock().await.rekey().await.unwrap();

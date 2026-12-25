@@ -50,6 +50,10 @@ const FRAME_SAMPLES: u32 = OPUS_CLOCK / 50;
 /// cannot hold up the frame for everyone else.
 const LEG_QUEUE: usize = 50;
 
+/// Longest wait for ICE gathering in a non-trickle exchange: the bound the
+/// previous library put on its STUN gathering.
+const GATHER_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) fn stun_servers() -> Vec<RTCIceServer> {
     vec![RTCIceServer { urls: vec!["stun:stun.l.google.com:19302".to_owned()], ..Default::default() }]
 }
@@ -231,10 +235,15 @@ impl Conn {
     }
 
     /// Wait until ICE gathering completed (non-trickle exchange: the local
-    /// description then carries every candidate).
+    /// description then carries every candidate), but no longer than
+    /// [`GATHER_TIMEOUT`]. The library keeps asking a STUN server from every
+    /// interface until its own retransmissions run out (about 10 s measured
+    /// with interfaces that have no route to it); the candidates found by
+    /// then are already in the local description, so the caller goes on with
+    /// those.
     pub(crate) async fn gathered(&self) {
         let mut rx = self.state.gathered.subscribe();
-        let _ = rx.wait_for(|done| *done).await;
+        let _ = tokio::time::timeout(GATHER_TIMEOUT, rx.wait_for(|done| *done)).await;
     }
 
     /// Close the connection: stops its driver, releases its sockets and ends
