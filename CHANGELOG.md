@@ -6,6 +6,11 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
+- **Singularity-Protokoll 12 (Sichtbarkeit von Kategorien und Kanälen):
+  Server und Client gemeinsam aktualisieren.** Ein Server oder Client mit
+  einem älteren Protokoll wird beim Verbinden abgewiesen. Die Datenbank geht
+  beim ersten Start auf Schema 11, wieder nur in eine Richtung: vorher das
+  Daten-Volume sichern. Was es schon gibt, bleibt für alle sichtbar.
 - **Singularity-Protokoll 11 (Text, Antworten, Dateien, Suche, Vorschau,
   GIFs, Moderation): Server und Client gemeinsam aktualisieren.** Mit den Textkanälen
   und der Moderation ändert sich das Protokoll
@@ -31,6 +36,34 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Server-Modus: Sichtbarkeit von Kategorien und Kanälen.** Eine Kategorie
+  oder ein Kanal (Text, Funk, Forum) ist entweder für alle sichtbar oder
+  nur für bestimmte Rollen und einzelne Mitglieder. So entstehen private
+  Kanäle, und so sieht zum Beispiel nur die Rolle „Warcrafter“ die
+  Kategorie World of Warcraft und nur die Rolle „Citizen“ die Kategorie
+  Star Citizen; wer beide Rollen hat, sieht beides. Es gibt nur
+  Erlaubnisse: Wer nicht genannt ist, sieht es nicht. Ein Kanal folgt
+  seiner Kategorie, solange er keine eigene Einstellung hat; hat er eine,
+  gilt nur seine. Einstellen lässt es sich im Menü einer Kategorie oder
+  eines Kanals unter „Sichtbarkeit“ (Recht „Kanäle anlegen, ändern,
+  löschen“), und beim Anlegen eines Kanals gleich mit, damit ein privater
+  Kanal keinen Moment offen ist. Was nicht jeder sieht, trägt ein Schloss.
+  - Was du nicht siehst, gibt es für dich nicht: Es fehlt im Kanalbaum, in
+    der Suche und im Verlauf, und wer in einem solchen Funkkanal steht, ist
+    für dich nicht im Funk. Das setzt der Server durch, nicht die App.
+  - Verlierst du die Freigabe, verschwindet der Kanal sofort. Stehst du
+    gerade in diesem Funkkanal, endet dein Funk mit „Du hast keinen Zugang
+    mehr zu diesem Kanal.“
+  - Wer Kanäle verwalten darf, sieht jeden Kanal. Ein privater Kanal ist
+    also privat gegenüber Mitgliedern, nicht gegenüber Besitzer und Admins.
+  - Die Mitgliederliste bleibt für alle gleich: Jeder sieht weiter alle
+    Mitglieder und ihre Rollen.
+  - Grenzen: Text und Dateien kann der Betreiber dieses Servers lesen, auch
+    in privaten Kanälen. Wer das Moderationsprotokoll lesen darf, liest dort
+    die Namen von Kanälen, die er nicht sieht. Flüstern an einzelne Personen
+    hängt nicht an Kanälen und erreicht jemanden auch in einem Funkkanal,
+    den du nicht siehst; dabei erfährst du, dass die Person im Funk ist,
+    aber nicht, in welchem Kanal.
 - **Server-Modus: Dateien ablegen und einfügen.** Dateien lassen sich jetzt
   auf einen Text- oder Funk-Chat ziehen oder mit Strg+V / Cmd+V in das
   Eingabefeld einfügen, zum Beispiel ein Bildschirmfoto aus der

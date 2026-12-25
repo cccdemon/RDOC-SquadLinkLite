@@ -6,6 +6,14 @@ Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
 mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
 Teil 4) ist für den Betreiber lesbar.
 
+**Update (Sichtbarkeit von Kategorien und Kanälen):** Protokoll 12, Schema
+11. Die Umstellung ergänzt die Freigabe an Kategorien und Kanälen und
+entfernt eine nie benutzte Tabelle; alles, was es schon gibt, bleibt für
+alle sichtbar. Vorher das Daten-Volume sichern, ein Zurück gibt es nur mit
+der Sicherung. Server und Clients müssen zusammen aktualisiert werden. Was
+die Sichtbarkeit leistet und was nicht, steht unter
+[Sichtbarkeit](#sichtbarkeit).
+
 **Update (Stummschalten, Bann mit Adresse, Besitz übertragen):** Protokoll
 11, Schema 10. Die Umstellung ergänzt nur zwei Spalten; vorhandene Banne
 und Mitglieder bleiben, wie sie sind. Vorher das Daten-Volume sichern, ein
@@ -476,6 +484,56 @@ dazu 2 Unbeteiligte in einem Kanal, den die Durchsage nicht nennt.
   [Besitzer werden](#besitzer-werden)).
 - Stummschalten, Aufheben, Bann (mit oder ohne Adresse) und die Übertragung
   stehen im Moderationsprotokoll.
+
+## Sichtbarkeit
+
+Eine Kategorie oder ein Kanal ist für alle sichtbar oder nur für die
+genannten Rollen und Mitglieder. Es gibt nur Erlaubnisse; wer nicht genannt
+ist, sieht nichts davon. Eingestellt wird das in der App (Menü einer
+Kategorie oder eines Kanals, „Sichtbarkeit“).
+
+- **Die Regel.** Ein Mitglied sieht einen Kanal, wenn es Kanäle verwalten
+  darf, oder wenn die geltende Freigabe „alle“ lautet, oder wenn sie eine
+  seiner Rollen oder es selbst nennt. Geltend ist die Freigabe des Kanals;
+  hat er keine eigene, die seiner Kategorie. Mehrere Rollen addieren sich.
+- **Der Server setzt es durch.** Was ein Mitglied nicht sieht, bekommt
+  seine App gar nicht erst geschickt: nicht bei der Anmeldung, nicht als
+  Ereignis, nicht in der Suche. Jeder Befehl auf einen solchen Kanal wird
+  beantwortet, als gäbe es ihn nicht (`not-found`). Wer in einem solchen
+  Funkkanal steht, ist für dieses Mitglied nicht im Funk.
+- **Freigabe entzogen.** Der Kanal verschwindet sofort. Wer gerade in
+  diesem Funkkanal steht, wird vom Server aus dem Funk genommen.
+- **Wer Kanäle verwalten darf, sieht alles.** Das sind von Haus aus
+  Besitzer und Admin, dazu jede Rolle, der du das Recht „Kanäle anlegen,
+  ändern, löschen“ gibst. Ein privater Kanal ist privat gegenüber
+  Mitgliedern, nicht gegenüber diesen Rollen. Nur sie erfahren auch, wer
+  auf der Liste eines Kanals steht; alle anderen sehen höchstens das
+  Schloss.
+- **Verlässt jemand den Server oder wird entfernt,** verschwindet er aus
+  allen Listen. Wird eine Rolle gelöscht, verschwindet sie aus allen
+  Listen; ein Kanal, der nur für diese Rolle sichtbar war, ist danach nur
+  noch für die sichtbar, die Kanäle verwalten dürfen.
+
+Was die Sichtbarkeit **nicht** leistet:
+
+- Sie schützt vor Mitgliedern, nicht vor dir als Betreiber: Text und
+  Dateien kann der Betreiber dieses Servers lesen, auch in privaten
+  Kanälen. Für Funk gilt unverändert der Modus des Kanals
+  ([Die zwei Modi](#die-zwei-modi)).
+- Im Moderationsprotokoll stehen Kanalnamen, etwa bei „hat X nach Y
+  verschoben“ oder wenn eine Sichtbarkeit geändert wurde. Wer das Protokoll
+  lesen darf, liest dort auch Namen von Kanälen, die er nicht sieht. Wer auf
+  einer Liste steht, steht dort nicht.
+- Was ein Mitglied gesehen hat, bevor ihm die Freigabe entzogen wurde, hat
+  es gesehen. Ein Ticket für eine Datei, das es kurz vorher geholt hat,
+  bleibt die wenigen Minuten gültig, die ein Ticket gilt.
+- Flüstern an einzelne Personen hängt nicht an Kanälen. Es erreicht ein
+  Mitglied auch in einem Funkkanal, den der Flüsternde nicht sieht; der
+  Flüsternde erfährt dabei, dass die Person im Funk ist (und eine interne
+  Kennung des Kanals, nicht seinen Namen). Wer das nicht will, blockiert
+  das Flüstern dieser Person.
+- Rechte je Kanal („alle lesen, nur manche schreiben“) gibt es nicht: Wer
+  einen Kanal sieht, darf darin, was seine Rollen ihm überall erlauben.
 
 ## Wartung
 

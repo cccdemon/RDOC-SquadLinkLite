@@ -99,7 +99,10 @@ impl Visibility {
 
     /// THE question "who receives an event about this channel", sorted.
     pub fn viewers_of_channel(&self, channel_id: &str) -> Vec<Id> {
-        let mut out: Vec<Id> = self.members.keys().filter(|u| self.sees_channel(u, channel_id)).cloned().collect();
+        // The same answer as `sees_channel` for every member, with the
+        // channel looked up once.
+        let Some((channel, access)) = self.channels.iter().find(|(c, _)| c.id == channel_id) else { return Vec::new() };
+        let mut out: Vec<Id> = self.members.iter().filter(|(user, seer)| self.sees_entry(user, seer, channel, access)).map(|(user, _)| user.clone()).collect();
         out.sort();
         out
     }

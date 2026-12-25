@@ -8,8 +8,12 @@
 #   bash e2e/text.sh                         # needs the subraum-test image
 #   IMG=subraum-rust-local bash e2e/text.sh  # any image with cargo that can build the workspace
 #
+# A private channel is part of it: one member sees it, another does not, and
+# the one that does not gets nothing of it (snapshot, history, search, file).
+#
 # Not covered here (unit tests do): rights other than the defaults, the send
-# rate, paging of long histories, and everything the UI does with a message.
+# rate, paging of long histories, visibility by role and in voice, and
+# everything the UI does with a message.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -171,6 +175,63 @@ grep -qE '"text":"ich auch","reply":\{"id":"'"$ID2"'","seq":2,"author":"[^"]+","
 grep -qE '"seq":1,[^}]*"text":null' <<<"$H" || fail "the deleted message is not an empty entry at number 1: $H"
 ok "the owner deletes it; the text is gone, the entry stays"
 
+echo "== a private channel =="
+# Created with its access: only Bert sees it (and Anna, who manages channels).
+sg Anna create-channel --category Einsatz --kind text --name Stab --only-users Bert >/dev/null || fail "Anna could not create the private channel"
+SNAP="$(sg Anna snapshot)"
+STAB="$(printf '%s' "$SNAP" | sed -nE 's/.*\{"id":"([^"]+)","category_id":"[^"]+","kind":"text","name":"Stab","position":[0-9]+,"e2e":false,"restricted":true\}.*/\1/p')"
+[ -n "$STAB" ] || fail "the owner's snapshot does not show the channel with its lock: $SNAP"
+grep -qF '"name":"Log","position":0,"e2e":false,"restricted":false' <<<"$SNAP" || fail "an open channel is marked as restricted: $SNAP"
+A="$(sg Anna get-access --channel Stab)" || fail "Anna could not read the access"
+grep -qE '"access":\{"kind":"only","roles":\[\],"users":\["[^"]+"\]\}' <<<"$A" || fail "the access is not the one asked for: $A"
+ok "a channel is created with its access and carries a lock"
+{ printf '\x89PNG\r\n\x1a\n'; head -c 4096 /dev/urandom; } > "$WORK/Bert/plan.png"
+P1="$(sg Bert say --channel Stab --text 'streng vertraulich' --file /vault/plan.png)" || fail "Bert could not write into the private channel: $P1"
+PFID="$(printf '%s' "$P1" | sed -nE 's/.*"files":\[\{"id":"([^"]+)".*/\1/p')"
+[ -n "$PFID" ] || fail "the private message carries no file: $P1"
+grep -qF 'streng vertraulich' <<<"$(sg Bert history --channel Stab)" || fail "Bert does not read the private channel"
+ok "the member it is for writes and reads in it"
+SNAP="$(sg Cem snapshot)"
+grep -qF "$STAB" <<<"$SNAP" && fail "the snapshot of a member without access names the channel: $SNAP"
+grep -qF '"name":"Stab"' <<<"$SNAP" && fail "the snapshot of a member without access shows the channel's name"
+grep -qF '"name":"Log"' <<<"$SNAP" || fail "Cem lost the open channel: $SNAP"
+if OUT="$(sg Cem history --channel Stab 2>&1)"; then fail "Cem read the private channel by name: $OUT"; fi
+ok "the snapshot of a member without access does not list it"
+# By its id, past the snapshot: the server answers as for a channel that does not exist.
+NOPE="00000000-0000-4000-8000-000000000000"
+for CH in "$STAB" "$NOPE"; do
+  if OUT="$(sg Cem history --channel "id:$CH" 2>&1)"; then fail "Cem read the history of $CH: $OUT"; fi
+  grep -qF 'not-found' <<<"$OUT" || fail "history of $CH: expected not-found, got: $OUT"
+  if OUT="$(sg Cem search --query 'vertraulich' --channel "id:$CH" 2>&1)"; then fail "Cem searched $CH: $OUT"; fi
+  grep -qF 'not-found' <<<"$OUT" || fail "search in $CH: expected not-found, got: $OUT"
+  if OUT="$(sg Cem fetch --channel "id:$CH" --file "$PFID" --out /vault/plan.png 2>&1)"; then fail "Cem fetched a file of $CH: $OUT"; fi
+  grep -qF 'not-found' <<<"$OUT" || fail "file of $CH: expected not-found, got: $OUT"
+  if OUT="$(sg Cem say --channel "id:$CH" --text 'x' 2>&1)"; then fail "Cem wrote into $CH: $OUT"; fi
+  grep -qF 'not-found' <<<"$OUT" || fail "writing into $CH: expected not-found, got: $OUT"
+done
+[ -e "$WORK/Cem/plan.png" ] && fail "a file of the private channel reached Cem"
+ok "history, search, file and writing are refused like for a channel that does not exist"
+S="$(sg Cem search --query 'vertraulich')" || fail "Cem could not search"
+grep -qF '"messages":[]' <<<"$S" || fail "the search over all channels found the private message: $S"
+S="$(sg Bert search --query 'vertraulich')"
+grep -qF 'streng vertraulich' <<<"$S" || fail "Bert does not find his own private message: $S"
+ok "the search over all channels leaves it out for who does not see it"
+if OUT="$(sg Cem get-access --channel Log 2>&1)"; then fail "Cem read an access list: $OUT"; fi
+grep -qF 'forbidden' <<<"$OUT" || fail "expected forbidden, got: $OUT"
+ok "who sees what is told only to who manages channels"
+# Access given: everything is there. Access taken: everything is gone again.
+sg Anna set-access --channel Stab --to only --only-users Bert,Cem >/dev/null || fail "Anna could not change the access"
+H="$(sg Cem history --channel Stab)" || fail "Cem cannot read after being given access"
+grep -qF 'streng vertraulich' <<<"$H" || fail "the history is not there after access was given: $H"
+sg Cem fetch --channel Stab --file "$PFID" --out /vault/plan.png >/dev/null || fail "Cem could not fetch the file after being given access"
+cmp -s "$WORK/Bert/plan.png" "$WORK/Cem/plan.png" || fail "the fetched private file differs"
+ok "given access, the member sees the channel, its history and its file"
+sg Anna set-access --channel Stab --to only --only-users Bert >/dev/null || fail "Anna could not take the access back"
+grep -qF "$STAB" <<<"$(sg Cem snapshot)" && fail "the channel is still in Cem's snapshot after the access was taken"
+if OUT="$(sg Cem history --channel "id:$STAB" 2>&1)"; then fail "Cem still reads after the access was taken: $OUT"; fi
+grep -qF 'not-found' <<<"$OUT" || fail "expected not-found, got: $OUT"
+ok "with the access taken, the channel is gone for that member again"
+
 echo "== restart =="
 "$DOCKER" rm -f "$P-$SRV" >/dev/null
 OLD_FP="$FP"
@@ -184,5 +245,9 @@ M4="$(sg Bert say --channel Log --text 'wieder da')"
 H="$(sg Anna history --channel Bruecke)"
 grep -qF 'wer kommt in den Funk?' <<<"$H" || fail "the voice channel's chat did not survive: $H"
 ok "history, deletion and numbering survive a server restart"
+grep -qF "$STAB" <<<"$(sg Cem snapshot)" && fail "the private channel is in Cem's snapshot after the restart"
+if OUT="$(sg Cem history --channel "id:$STAB" 2>&1)"; then fail "Cem reads the private channel after the restart: $OUT"; fi
+grep -qF 'streng vertraulich' <<<"$(sg Bert history --channel Stab)" || fail "Bert lost the private channel across the restart"
+ok "the private channel is as private after a restart"
 
 echo "PASS: text channels and the voice-channel chat ($CHECKS checks)"

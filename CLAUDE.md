@@ -80,15 +80,15 @@ no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `feat/singularity-fluestern` (2026-12-25): init 145,
-singularity-protocol 62, subraum-singularity 343 + 4 (with `test-hooks`, as
-`test-all.sh` runs it), singularity-client 282 + 30 (sg-load),
-src-tauri 129; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
+singularity-protocol 68, subraum-singularity 373 + 4 (with `test-hooks`, as
+`test-all.sh` runs it), singularity-client 283 + 30 (sg-load),
+src-tauri 130; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 345). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 358). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -115,7 +115,9 @@ bash e2e/desktop.sh   # REAL Linux desktop app (webkit2gtk) under Xvfb; probes
                       # proves boot + webview
 bash e2e/text.sh          # text channels and the chat of a voice channel:
                           # server and three headless members (`sg-smoke
-                          # say/history/edit/unsay`), with a server restart.
+                          # say/history/edit/unsay`), with a server restart;
+                          # and a private channel that one of them does
+                          # not see (snapshot, history, search, file).
                           # Not part of test-all.sh.
                           # IMG=subraum-rust-local bash e2e/text.sh
 bash e2e/whisper.sh       # whisper lists, blocks and the command circle: a
@@ -372,9 +374,10 @@ selection and mic gain versus a webview-based client).
   `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (11 on branch `feat/singularity-fluestern`
-  since the mute by a moderator, address bans and the owner transfer were
-  added on 2026-12-25; 10 was roles with a rank, kick, ban, moving members
+  `SINGULARITY_PROTOCOL_VERSION` (12 on branch `feat/singularity-fluestern`
+  since the visibility of categories and channels was added on 2026-12-25,
+  schema 11; 11 was the mute by a moderator, address bans and the owner
+  transfer; 10 was roles with a rank, kick, ban, moving members
   and the settable server password; 2 on `main`; what the test
   server LXC 115 runs is in the newest rollout note of
   `docs/superpowers/plans/2026-12-23-singularity-4a-text.md`. An app build
@@ -387,7 +390,8 @@ selection and mic gain versus a webview-based client).
   server (EXPERIMENTAL, "Singularity" parts 1-2: members, roles, channel tree,
   invites, owner code, voice "Funk"; no text yet). axum WS, SQLCipher DB
   (`db.rs`, `store.rs`), own self-signed TLS (`tls.rs`), per-IP throttling
-  (`throttle.rs`). `voice.rs` is the voice control plane (occupancy, modes,
+  (`throttle.rs`). `view.rs` is who sees which category and channel
+  (`Visibility`, see "Singularity visibility rules"). `voice.rs` is the voice control plane (occupancy, modes,
   key relay, WS-fallback frames, commander per channel), `voice_targets.rs`
   the whisper targets (per sender and slot a maintained recipient set;
   `voice.rs` turns its changes into ready-to-send messages under the hub
@@ -573,8 +577,8 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   `Login`, and `Unban` lifts key and address together. `TransferOwner`
   is the one command that moves the owner role (an owner only; the old
   owner becomes an admin, one transaction); `SetMemberRoles` still never
-  touches it. Not built: rights per channel (`channel_overrides` is
-  unused), closing the connections of other members behind a freshly
+  touches it. Not built: rights per channel (only who sees a channel
+  can be set, see the visibility rules), closing the connections of other members behind a freshly
   banned address (they are refused at their next login).
   The server password (asked at registration together with the invite)
   starts as `SERVER_PASSWORD` and can be set, changed or removed from the
@@ -583,6 +587,60 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   (`meta.server_password`: absent, empty for "removed", or salt and
   SHA-256). That hash is fast: the guard against guessing is the per-IP
   throttle, not the hash.
+- **Singularity visibility rules:** a category or a channel is seen by
+  everyone or only by listed roles and members (`Access`: `Everyone`,
+  `Inherit` for a channel, `Only { roles, users }`; allow lists only, no
+  denies). The rule is `singularity_protocol::sees`: a member sees a
+  channel if it holds `MANAGE_CHANNELS`, or if the access in force (the
+  channel's own, else its category's) admits it; a category is seen by who
+  its own access admits and by who sees a channel in it. **Who manages
+  channels sees everything**, so a private channel is private towards
+  members, not towards owner and admins.
+  - **Two functions decide, nothing else does:**
+    `Visibility::sees_channel` (does this member see it) and
+    `Visibility::viewers_of_channel` / `viewers_of_category` (who gets an
+    event about it), in `server/singularity/src/view.rs`.
+    `store::visibility(c)` reads the whole answer; `store::seen_channel`
+    is how a command gets a channel a member named.
+  - **A channel a member does not see answers `not-found`,** never
+    `forbidden`: exactly like one that does not exist, on every command
+    (text, files, search, voice join, mode switch, moving a member). A
+    member in such a voice channel is "not in voice" to who does not see
+    it (`VoiceMove`, `VoiceCommander` answer `not-in-voice`).
+  - **The tree leaves the server in two places only:** the snapshot
+    (`Visibility::visible`) and `ws::resync`. No command sends a
+    `ChannelUpserted`, `ChannelDeleted`, `CategoryUpserted` or
+    `CategoryDeleted` itself: it changes the database, and `ws::view`
+    (called under `mutate` by every command that can change roles,
+    members, access or the tree) sends each connected member the
+    difference of its own view (`view::shift`): hidden = deleted, shown =
+    upserted. `resync` also ends voice sessions in channels that went out
+    of sight (`VoiceEnded { reason: "no-access" }`) and hands the view to
+    the voice plane (`VoiceHub::set_view`). `VoiceState` is sent by
+    `ws::tell_voice_state` only: to the viewers of the channel, and `None`
+    only to who saw the member before.
+  - **`Hub::broadcast` refuses what is not for everyone**
+    (`hub::for_everyone`, a `match` without a catch-all): a new
+    `ServerMsg` must be placed there before it compiles. Text events go to
+    `store::text_readers`. Add no sender past these; the test
+    `the_tree_and_voice_states_leave_through_one_door` reads `ws.rs` for it.
+  - Positions are counted per viewer (no holes where hidden things stand).
+    The lists are told only to who manages channels (`GetAccess`); everyone
+    else learns `restricted` (the lock). A channel is created with its
+    access in one transaction (`create_channel_with`).
+  - Whisper: a listed channel the sender does not see matches nobody; two
+    commanders are in one circle only if each sees the other's channel
+    (`World::sees` in `voice_targets.rs`).
+  - **Known limits (decided, do not "fix" without asking):** the operator
+    reads text and files anyway; the moderation log names channels to who
+    may read it; what a member saw before it lost access it has seen (a
+    file ticket stays valid its few minutes); a whisper to a *person*
+    reaches it in a channel the sender does not see and tells the sender
+    that it is in voice, with the channel's id but not its name; the
+    member list is the same for everyone. No rights per channel, no deny
+    lists. Spec and plan:
+    `docs/superpowers/specs/2026-12-25-singularity-sichtbarkeit-design.md`,
+    `plans/2026-12-25-singularity-sichtbarkeit.md`.
 - **A display name never identifies a whisper target** (user rule, 2026-12-23):
   names only help choosing. A whisper list stores user ids and pins each
   person's fingerprint (`WhisperList.pins`); a person that shows another
