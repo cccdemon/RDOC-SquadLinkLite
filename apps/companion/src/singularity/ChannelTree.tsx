@@ -9,6 +9,10 @@
 // everyone my client treats as in it (its key recipients in the encrypted
 // mode), tagged "nicht in der Kanalliste" when the server does not show them.
 //
+// A category or channel that not every member sees carries a lock. What I do
+// not see is simply not in the tree: the server never sent it. With
+// MANAGE_CHANNELS the menus offer "Sichtbarkeit".
+//
 // The tree only ever renders the server's state: a move or rename sends a
 // request and waits for the server's event; nothing is reordered locally.
 
@@ -32,8 +36,10 @@ import {
   type Funk,
   type ServerMsg,
   type Snapshot,
+  type AccessTarget,
   type TreeCategory,
 } from "../lib/singularity";
+import { AccessDialog, Lock, NewChannelDialog } from "./AccessDialog";
 import { ErrorLine, Menu, Modal, NameDialog, asCode, useAlive, type MenuItem } from "./common";
 import { VolumeDialog } from "./FunkBar";
 
@@ -45,6 +51,7 @@ type Dialog =
   | { k: "rename-category"; category: Category }
   | { k: "rename-channel"; channel: Channel }
   | { k: "delete"; item: DragItem; name: string }
+  | { k: "access"; target: AccessTarget; name: string }
   | { k: "volume"; serverId: string; userId: string; name: string }
   | { k: "encryption-off"; channel: Channel };
 
@@ -138,6 +145,7 @@ export function ChannelTree(props: {
     const items: MenuItem[] = [
       { label: "Kanal anlegen", onSelect: () => setDialog({ k: "new-channel", category: c }) },
       { label: "Umbenennen", onSelect: () => setDialog({ k: "rename-category", category: c }) },
+      { label: "Sichtbarkeit", onSelect: () => setDialog({ k: "access", target: { kind: "category", id: c.id }, name: c.name }) },
     ];
     if (i > 0) items.push({ label: "Nach oben", onSelect: () => send({ t: "move_category", id: c.id, position: i - 1 }) });
     if (i < tree.length - 1) items.push({ label: "Nach unten", onSelect: () => send({ t: "move_category", id: c.id, position: i + 1 }) });
@@ -147,7 +155,10 @@ export function ChannelTree(props: {
 
   const channelItems = (ci: number, ch: Channel, j: number): MenuItem[] => {
     const own = tree[ci].channels;
-    const items: MenuItem[] = [{ label: "Umbenennen", onSelect: () => setDialog({ k: "rename-channel", channel: ch }) }];
+    const items: MenuItem[] = [
+      { label: "Umbenennen", onSelect: () => setDialog({ k: "rename-channel", channel: ch }) },
+      { label: "Sichtbarkeit", onSelect: () => setDialog({ k: "access", target: { kind: "channel", id: ch.id }, name: ch.name }) },
+    ];
     // Up and down stay inside the category; at its edge they cross into the
     // neighbouring one, so every place is reachable without dragging.
     if (j > 0) {
@@ -309,25 +320,13 @@ export function ChannelTree(props: {
           />
         );
         break;
-      case "new-channel": {
-        const category_id = dialog.category.id;
-        dialogEl = (
-          <NameDialog
-            title="Kanal anlegen"
-            note={
-              <>
-                In <bdi>{dialog.category.name}</bdi>
-              </>
-            }
-            label="Name"
-            submitLabel="Anlegen"
-            withKind
-            onSubmit={(name, kind) => request({ t: "create_channel", category_id, kind, name })}
-            onClose={close}
-          />
-        );
+      case "new-channel":
+        // Without a snapshot there is no tree, so no way to get here.
+        dialogEl = props.snapshot && <NewChannelDialog snapshot={props.snapshot} category={dialog.category} request={request} onClose={close} />;
         break;
-      }
+      case "access":
+        dialogEl = props.snapshot && <AccessDialog snapshot={props.snapshot} target={dialog.target} name={dialog.name} request={request} onClose={close} />;
+        break;
       case "rename-category": {
         const id = dialog.category.id;
         dialogEl = (
@@ -414,6 +413,7 @@ export function ChannelTree(props: {
             onContextMenu={(e) => onContext(e, () => (canManage ? categoryItems(t, ci) : []), t.category.name)}
           >
             <bdi className="sg-catname">{t.category.name}</bdi>
+            {t.category.restricted && <Lock />}
             {canManage && (
               <>
                 <button
@@ -460,6 +460,7 @@ export function ChannelTree(props: {
                   <span className="sg-kind">{kindLabel(ch.kind)}</span>
                   {voice && ch.e2e && <span className="sg-kind sg-e2e">E2E</span>}
                   <bdi className="sg-chname">{ch.name}</bdi>
+                  {ch.restricted && <Lock />}
                   {!voice && props.unread.has(ch.id) && (
                     <span className="sg-kind sg-new" aria-label="Ungelesene Nachrichten">
                       NEU

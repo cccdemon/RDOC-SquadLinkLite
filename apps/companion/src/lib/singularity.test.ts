@@ -95,7 +95,7 @@ import {
   type Views,
 } from "./singularity";
 
-const cat = (id: string, position: number): Category => ({ id, name: `cat-${id}`, position });
+const cat = (id: string, position: number): Category => ({ id, name: `cat-${id}`, position, restricted: false });
 const chan = (id: string, category_id: string, position = 0): Channel => ({
   id,
   category_id,
@@ -103,6 +103,7 @@ const chan = (id: string, category_id: string, position = 0): Channel => ({
   name: `ch-${id}`,
   position,
   e2e: false,
+  restricted: false,
 });
 const member = (user_id: string, roles: string[], online: boolean): Member => ({
   user_id,
@@ -689,6 +690,7 @@ describe("funkReducer", () => {
     expect(voiceLeftText("channel-deleted")).toBe("Der Kanal wurde gelöscht.");
     expect(voiceLeftText("superseded")).toBe("Du hast dich an einem anderen Gerät angemeldet.");
     expect(voiceLeftText("reset")).toBe("Der Kanal wurde neu gestartet. Bitte erneut betreten.");
+    expect(voiceLeftText("no-access")).toBe("Du hast keinen Zugang mehr zu diesem Kanal.");
     expect(voiceLeftText("audio")).toBe(errorText("audio"));
     expect(PERM.MANAGE_VOICE_ENCRYPTION).toBe(32768);
   });

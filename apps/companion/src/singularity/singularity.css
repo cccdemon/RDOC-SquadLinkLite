@@ -374,3 +374,11 @@
 .sg-check.off { opacity: 0.5; }
 .sg-ch.drop-into { outline: 2px solid var(--accent, currentColor); outline-offset: -2px; }
 .sg-occ[draggable="true"] { cursor: grab; }
+
+/* Visibility: the lock on what not every member sees, and its dialog. */
+.sg-lock { display: inline-flex; align-items: center; margin-left: 5px; color: var(--copper); flex: none; }
+.sg-cat .sg-lock { margin: 0 6px 0 4px; }
+.sg-acc-modes { flex-wrap: wrap; margin-bottom: 6px; }
+.sg-acc-list { list-style: none; margin: 4px 0; padding: 0; max-height: 120px; overflow-y: auto; }
+.sg-acc-list li, .sg-acc-row { display: flex; align-items: baseline; gap: 8px; font-size: 13px; padding: 1px 0; }
+.sg-acc-who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

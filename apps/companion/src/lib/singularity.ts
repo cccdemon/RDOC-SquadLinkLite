@@ -16,6 +16,9 @@ export interface Category {
   id: string;
   name: string;
   position: number;
+  /** Not every member sees this category. Who does is told only to those
+   *  that manage channels (`get_access`). */
+  restricted: boolean;
 }
 
 export interface Channel {
@@ -25,7 +28,22 @@ export interface Channel {
   name: string;
   position: number;
   e2e: boolean;
+  /** Not every member sees this channel (by its own access or by its
+   *  category's). */
+  restricted: boolean;
 }
+
+/** Who sees a category or a channel. There are allow lists only. `inherit`
+ *  is for a channel: whatever its category says. */
+export type Access = { kind: "everyone" } | { kind: "inherit" } | { kind: "only"; roles: string[]; users: string[] };
+
+/** What `set_access` and `get_access` name. */
+export type AccessTarget = { kind: "category"; id: string } | { kind: "channel"; id: string };
+
+/** Members one category or channel may name one by one. */
+export const MAX_ACCESS_USERS = 200;
+/** Roles a server may have, so also the most an access may name. */
+export const MAX_ROLES = 50;
 
 export interface VoiceStateInfo {
   user_id: string;
@@ -182,10 +200,12 @@ export type ServerMsg =
   | { t: "role_deleted"; id: string }
   | { t: "bans"; req: number; bans: Ban[] }
   | { t: "audit"; req: number; entries: AuditEntry[] }
+  /** Answer to `get_access`. */
+  | { t: "access"; req: number; target: AccessTarget; access: Access }
   | { t: "voice_moved"; channel_id: string; by: string }
   | { t: "presence"; user_id: string; online: boolean }
   | { t: "voice_joined"; req: number; channel_id: string; session: VoiceSession; peers: VoicePeerInfo[]; secret: VoiceSecretInfo | null }
-  /** `state: null` = left voice. */
+  /** `state: null` = left voice, or went where I do not see it. */
   | { t: "voice_state"; user_id: string; state: VoiceStateInfo | null }
   | { t: "voice_peer_joined"; peer: VoicePeerInfo }
   | { t: "voice_peer_left"; user_id: string }
@@ -221,10 +241,12 @@ export type ClientMsg =
   | { t: "rename_category"; id: string; name: string }
   | { t: "move_category"; id: string; position: number }
   | { t: "delete_category"; id: string }
-  | { t: "create_channel"; category_id: string; kind: ChannelKind; name: string }
+  | { t: "create_channel"; category_id: string; kind: ChannelKind; name: string; access: Access }
   | { t: "rename_channel"; id: string; name: string }
   | { t: "move_channel"; id: string; category_id: string; position: number }
   | { t: "delete_channel"; id: string }
+  | { t: "set_access"; target: AccessTarget; access: Access }
+  | { t: "get_access"; target: AccessTarget }
   | { t: "create_invite"; expires_in_secs: number | null; max_uses: number | null }
   | { t: "list_invites" }
   | { t: "revoke_invite"; id: string }
@@ -445,6 +467,7 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "invites":
     case "bans":
     case "audit":
+    case "access":
     // The shell joins the named channel; the list of who is where follows
     // from the voice states.
     case "voice_moved":
@@ -847,6 +870,8 @@ export function voiceLeftText(reason: string): string | null {
       return "Der Modus des Kanals hat sich geändert. Bitte erneut betreten.";
     case "moved":
       return "Du wurdest in einen anderen Kanal verschoben.";
+    case "no-access":
+      return "Du hast keinen Zugang mehr zu diesem Kanal.";
     default:
       return errorText(reason);
   }

@@ -195,6 +195,10 @@ export function NameDialog(props: {
   initial?: string;
   submitLabel: string;
   withKind?: boolean;
+  /** More fields below the name (and the kind), e.g. who sees a new channel. */
+  extra?: ReactNode;
+  /** Those fields do not allow sending right now. */
+  blocked?: boolean;
   onSubmit(name: string, kind: ChannelKind): Promise<unknown>;
   onClose(): void;
 }) {
@@ -206,7 +210,7 @@ export function NameDialog(props: {
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (working) return;
+    if (working || props.blocked) return;
     const clean = cleanName(name);
     if (!clean) {
       setErr("invalid-name");
@@ -249,8 +253,9 @@ export function NameDialog(props: {
             ))}
           </fieldset>
         )}
+        {props.extra}
         <ErrorLine code={err} />
-        <button className="btn primary sg-wide" type="submit" disabled={working}>
+        <button className="btn primary sg-wide" type="submit" disabled={working || props.blocked === true}>
           {working ? "Bitte warten …" : props.submitLabel}
         </button>
         <div className="sg-row">
