@@ -4,6 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 # subraum — project notes
 
+**What is done and what is open:** `docs/ToDo-und-Done.md` (German) is the
+one-page overview with checkboxes: done, in progress, open, and what waits
+for the owner. Read it at the start of a session; update its line and date
+when you finish, roll out or register something. Details stay in the
+requirements register (`docs/superpowers/plans/2026-12-25-anforderungen.md`)
+and the single plans.
+
 Serverless P2P voice mesh for small squads (warn-cap 12, hard-cap 16). No SFU, no
 media server, no accounts, no recording. Audio/chat go **directly peer-to-peer**
 (WebRTC, Opus, DTLS-SRTP/SCTP); the only central service is **InitConnection**,
