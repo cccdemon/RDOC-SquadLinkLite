@@ -8,7 +8,9 @@ Specs (German; read them first, they hold the decisions):
 
 Register entries B3, B11, B13, B15 in `2026-12-25-anforderungen.md`. The three items are bundled so that the protocol is bumped once.
 
-**State of this plan:** written 2026-12-25, nothing built. Eight questions are open (next section); Tasks 3, 4, 9, 10 and 11 contain steps that depend on them and are marked with the decision's number.
+**State of this plan:** written 2026-12-25. The eight questions are decided (next section). **Tasks 1 to 5 are built** (2026-12-25: protocol, schema, server, client core, `sg-smoke`; each task has a "Deviation" note where the code differs from what is written here). Tasks 6 to 13 are open.
+
+**Before any app is built from this state (hand-over to Tasks 6 and 7):** the webview does not know the new events yet. `applyDelta` in `apps/companion/src/lib/singularity.ts` ends in a `default` branch that returns the message in place of the snapshot, so a `msg_reaction`, `mentioned`, `mentions_changed` or `viewers_changed` from a protocol-13 server would break the view of that server. Task 7 adds them to the `ServerMsg` union; until then this branch is for the headless tools and the tests only. Of Task 6 only the arms of `valid_request` exist (the match is exhaustive): `MsgReact` and `MsgReactionRemove` are refused, `MentionsRead` and `GetViewers` pass with a valid id; no `sg_text_react` command yet.
 
 ## Decided by Torsten (2026-12-25, by dialog)
 
