@@ -11,7 +11,7 @@ use singularity_client::conn::ConnectError;
 use singularity_client::keystore::MemKeystore;
 use singularity_client::manager::{ClientEvent, ConnState, Manager, ServerView, SgError, TrustSpec, WhisperList};
 use singularity_client::voice::{VoiceEvent, VoiceIo};
-use singularity_protocol::{ChannelKind, ClientMsg, ServerMsg, Snapshot};
+use singularity_protocol::{Access, AccessTarget, ChannelKind, ClientMsg, ServerMsg, Snapshot};
 
 const USAGE: &str = "\
 usage: sg-smoke --dir <vault dir> [--pass <passphrase>] <command> [options]
@@ -27,6 +27,17 @@ commands:
   claim           --code <owner code>
   create-category --name <name>
   create-channel  --category <category name> --kind voice|text|forum --name <name>
+                  [--only-roles <role>[,<role>…]] [--only-users <member>[,<member>…]]
+                  with one of the two the channel is created visible only to
+                  the holders of those roles and to those members (an empty
+                  value: to nobody but who manages channels); without them
+                  it is seen like its category
+  set-access      --channel <channel name> | --category <category name>
+                  --to everyone|inherit|only [--only-roles …] [--only-users …]
+                  who sees it: everyone, like its category (a channel only),
+                  or only the roles and members named
+  get-access      --channel <channel name> | --category <category name>
+                  print {target,access} (only for who manages channels)
   set-e2e         --channel <voice channel name> --on true|false
                   switch the channel's voice end-to-end encryption
   say             --channel <text or voice channel name> --text <text> [--reply <message id>] [--file <path>]
@@ -39,6 +50,9 @@ commands:
   search          --query <text> [--channel <name>]
                   print {messages,more}: the messages I may read that contain
                   the text, newest first
+                  For say, fetch, search, history, edit and unsay a channel
+                  may be given as id:<channel id> instead of its name: that
+                  asks the server about a channel my snapshot does not show
   history         --channel <name> [--limit <n>]
                   print {messages,more}: the newest messages, oldest first
   edit            --channel <name> --id <message id> --text <text>
@@ -123,7 +137,9 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "join" => &["url", "fp", "invite", "name"],
         "claim" => &["code"],
         "create-category" => &["name"],
-        "create-channel" => &["category", "kind", "name"],
+        "create-channel" => &["category", "kind", "name", "only-roles", "only-users"],
+        "set-access" => &["channel", "category", "to", "only-roles", "only-users"],
+        "get-access" => &["channel", "category"],
         "set-e2e" => &["channel", "on"],
         "voice" => &["channel", "secs", "send", "send-after", "commander", "appoint", "block", "unblock", "echo"],
         "say" => &["channel", "text", "reply", "file"],
@@ -308,6 +324,40 @@ async fn voice_channel_id(m: &Manager, name: &str) -> Result<String, Failure> {
     let is = |s: &Snapshot| s.channels.iter().any(|c| c.kind == ChannelKind::Voice && c.name == name);
     let v = wait_view(m, NAME_WAIT, &format!("voice channel {name:?}"), |v| v.snapshot.as_ref().is_some_and(is)).await?;
     Ok(snap(&v).channels.iter().find(|c| c.kind == ChannelKind::Voice && c.name == name).map(|c| c.id.clone()).unwrap_or_default())
+}
+
+/// The id of the text channel, or voice channel (its chat), called `name`
+/// in my snapshot. `id:<channel id>` is taken as it stands: the server is
+/// then asked about a channel whether my snapshot shows it or not.
+fn text_channel_id(v: &ServerView, name: &str) -> Result<String, Failure> {
+    if let Some(id) = name.strip_prefix("id:") {
+        return Ok(id.to_string());
+    }
+    match snap(v).channels.iter().find(|c| c.kind != ChannelKind::Forum && c.name == name) {
+        Some(c) => Ok(c.id.clone()),
+        None => run_err(format!("no text or voice channel named {name:?}")),
+    }
+}
+
+/// `Access::Only` from comma-separated role names and member selectors
+/// (a member as for `voice`: a display name, or `fp:<fingerprint>` when the
+/// name is not unique). A role name must be unique too.
+async fn only(m: &Manager, v: &ServerView, roles: Option<&str>, users: Option<&str>) -> Result<Access, Failure> {
+    let list = |s: Option<&str>| -> Vec<String> { s.unwrap_or("").split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect() };
+    let mut role_ids = Vec::new();
+    for name in list(roles) {
+        let found: Vec<&singularity_protocol::Role> = snap(v).roles.iter().filter(|r| r.name == name || r.id == name).collect();
+        match found.as_slice() {
+            [one] => role_ids.push(one.id.clone()),
+            [] => return run_err(format!("no role named {name:?}")),
+            _ => return run_err(format!("{name:?} matches {} roles; name one by its id", found.len())),
+        }
+    }
+    let mut user_ids = Vec::new();
+    for who in list(users) {
+        user_ids.push(member_id(m, &who).await?);
+    }
+    Ok(Access::Only { roles: role_ids, users: user_ids })
 }
 
 fn server_err(e: SgError) -> Failure {
@@ -576,8 +626,40 @@ async fn run(args: Args) -> Result<(), Failure> {
             let Some(category) = snap(&v).categories.iter().find(|c| c.name == cat) else {
                 return run_err(format!("no category named {cat:?}"));
             };
-            send(&m, &sid, ClientMsg::CreateChannel { category_id: category.id.clone(), kind, name: name.clone() }).await?;
+            let access = match (args.opt("only-roles"), args.opt("only-users")) {
+                (None, None) => Access::Inherit,
+                (roles, users) => only(&m, &v, roles, users).await?,
+            };
+            send(&m, &sid, ClientMsg::CreateChannel { category_id: category.id.clone(), kind, name: name.clone(), access }).await?;
             wait_view(&m, SETTLE_WAIT, "the new channel", |v| v.snapshot.as_ref().is_some_and(|s| s.channels.iter().any(|c| c.name == name))).await?;
+        }
+        "set-access" | "get-access" => {
+            let target = match (args.opt("channel"), args.opt("category")) {
+                (Some(name), None) => match snap(&v).channels.iter().find(|c| c.name == name) {
+                    Some(c) => AccessTarget::Channel { id: c.id.clone() },
+                    None => return run_err(format!("no channel named {name:?}")),
+                },
+                (None, Some(name)) => match snap(&v).categories.iter().find(|c| c.name == name) {
+                    Some(c) => AccessTarget::Category { id: c.id.clone() },
+                    None => return run_err(format!("no category named {name:?}")),
+                },
+                _ => return usage(format!("{} needs exactly one of --channel and --category", args.cmd)),
+            };
+            if args.cmd == "get-access" {
+                return match m.request(&sid, ClientMsg::GetAccess { target }).await {
+                    Ok(ServerMsg::Access { target, access, .. }) => print_json(&serde_json::json!({ "target": target, "access": access })),
+                    Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+                    Err(e) => Err(server_err(e)),
+                };
+            }
+            let access = match args.need("to")? {
+                "everyone" => Access::Everyone,
+                "inherit" => Access::Inherit,
+                "only" => only(&m, &v, args.opt("only-roles"), args.opt("only-users")).await?,
+                other => return usage(format!("--to must be everyone, inherit or only, not {other:?}")),
+            };
+            send(&m, &sid, ClientMsg::SetAccess { target, access }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
         }
         "set-e2e" => {
             let name = args.need("channel")?.to_string();
@@ -599,20 +681,12 @@ async fn run(args: Args) -> Result<(), Failure> {
         "search" => {
             let channel = match args.opt("channel") {
                 None => None,
-                Some(name) => match snap(&v).channels.iter().find(|c| c.kind != ChannelKind::Forum && c.name == name) {
-                    Some(c) => Some(c.id.clone()),
-                    None => return run_err(format!("no text or voice channel named {name:?}")),
-                },
+                Some(name) => Some(text_channel_id(&v, name)?),
             };
             print_json(&m.text_search(&sid, args.need("query")?, channel.as_deref()).await.map_err(server_err)?)?;
         }
         "say" | "history" | "edit" | "unsay" | "fetch" => {
-            let name = args.need("channel")?.to_string();
-            // A text channel, or a voice channel (its chat).
-            let Some(channel) = snap(&v).channels.iter().find(|c| c.kind != ChannelKind::Forum && c.name == name) else {
-                return run_err(format!("no text or voice channel named {name:?}"));
-            };
-            let ch = channel.id.clone();
+            let ch = text_channel_id(&v, args.need("channel")?)?;
             match args.cmd.as_str() {
                 "say" => {
                     let nonce = Manager::new_text_nonce();

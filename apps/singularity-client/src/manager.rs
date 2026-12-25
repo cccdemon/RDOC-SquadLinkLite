@@ -2499,6 +2499,7 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
         | ServerMsg::Invites { req, .. }
         | ServerMsg::Bans { req, .. }
         | ServerMsg::Audit { req, .. }
+        | ServerMsg::Access { req, .. }
         | ServerMsg::Pong { req }
         | ServerMsg::WhisperBlock { req, .. }
         | ServerMsg::MsgSent { req, .. }
@@ -3181,7 +3182,7 @@ mod tests {
             Err(SgError::Server { code, .. }) => assert_eq!(code, "forbidden"),
             other => panic!("{other:?}"),
         }
-        match b.m.request(&id, ClientMsg::CreateChannel { category_id: "nope".into(), kind: ChannelKind::Voice, name: "X".into() }).await {
+        match b.m.request(&id, ClientMsg::CreateChannel { category_id: "nope".into(), kind: ChannelKind::Voice, name: "X".into(), access: singularity_protocol::Access::Inherit }).await {
             Err(SgError::Server { code, .. }) => assert_eq!(code, "forbidden"),
             other => panic!("{other:?}"),
         }
@@ -3956,7 +3957,7 @@ mod tests {
         let ClientEvent::Delta { msg: ServerMsg::CategoryUpserted { category }, .. } = ev else { unreachable!() };
         let mut out = Vec::new();
         for name in names {
-            t.m.request(id, ClientMsg::CreateChannel { category_id: category.id.clone(), kind: ChannelKind::Voice, name: name.to_string() }).await.unwrap();
+            t.m.request(id, ClientMsg::CreateChannel { category_id: category.id.clone(), kind: ChannelKind::Voice, name: name.to_string(), access: singularity_protocol::Access::Inherit }).await.unwrap();
             let ev = wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::ChannelUpserted { channel }, .. } if channel.name == *name)).await;
             let ClientEvent::Delta { msg: ServerMsg::ChannelUpserted { channel }, .. } = ev else { unreachable!() };
             out.push(channel.id);
@@ -4024,6 +4025,43 @@ mod tests {
         assert!(got.iter().all(|o| o[..] == opus()[1..]), "played without the slot byte");
         hear(&au_b, &mut au_a, &f.b_id, 3).await;
         assert!(none_within(&mut f.a.rx, 300, |e| is_voice(e, |v| matches!(v, VoiceEvent::Transport { udp: false }))).await);
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn losing_sight_of_the_channel_ends_the_voice_session() {
+        use singularity_protocol::{Access, AccessTarget};
+        let (mut f, _sd) = funk().await;
+        let (io_b, _au_b) = audio();
+        f.b.m.voice_join(&f.id, &f.chans[0], io_b).await.unwrap();
+        wait_voice(&mut f.b.rx, 5, &f.id, joined).await;
+        // The owner makes the channel its own: `Access` travels like any command.
+        let target = AccessTarget::Channel { id: f.chans[0].clone() };
+        let only_a = Access::Only { roles: vec![], users: vec![f.a_id.clone()] };
+        f.a.m.request(&f.id, ClientMsg::SetAccess { target: target.clone(), access: only_a.clone() }).await.unwrap();
+        // B: the session ends with the reason, and the channel is gone like a deleted one.
+        let (mut left, mut hidden) = (None, false);
+        while left.is_none() || !hidden {
+            match wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Voice { ev: VoiceEvent::Left { .. }, .. } | ClientEvent::Delta { msg: ServerMsg::ChannelDeleted { .. }, .. })).await {
+                ClientEvent::Voice { ev: VoiceEvent::Left { reason }, .. } => left = Some(reason),
+                ClientEvent::Delta { msg: ServerMsg::ChannelDeleted { id }, .. } => hidden |= id == f.chans[0],
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(left.as_deref(), Some("no-access"));
+        assert_eq!(f.b.m.voice_channel(), None);
+        let snapshot = f.b.m.state()[0].snapshot.clone().unwrap();
+        assert!(snapshot.channels.iter().all(|c| c.id != f.chans[0]) && snapshot.voice.is_empty());
+        let (io, _au) = audio();
+        assert!(f.b.m.voice_join(&f.id, &f.chans[0], io).await.is_err(), "there is no such channel for B");
+        // The answer to `GetAccess` is a reply the manager hands back.
+        match f.a.m.request(&f.id, ClientMsg::GetAccess { target: target.clone() }).await.unwrap() {
+            ServerMsg::Access { target: t, access, .. } => assert_eq!((t, access), (target.clone(), only_a)),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(f.b.m.request(&f.id, ClientMsg::GetAccess { target }).await, Err(SgError::Server { code, .. }) if code == "forbidden"));
+        // The owner still has the channel, with its lock.
+        assert!(f.a.m.state()[0].snapshot.as_ref().unwrap().channels.iter().any(|c| c.id == f.chans[0] && c.restricted));
         f.run.shutdown().await;
     }
 
@@ -4492,6 +4530,7 @@ mod tests {
             name: "Funk".into(),
             position: 0,
             e2e: false,
+            restricted: false,
         };
         let snapshot = Snapshot {
             server_id: "sid".into(),
@@ -4667,6 +4706,7 @@ mod tests {
             name: "Funk".into(),
             position: 0,
             e2e: false,
+            restricted: false,
         };
         let (io, _au) = audio();
         let (driver, _join) = VoiceDriver::start(Identity::generate(), "u".into(), &channel, "ws://127.0.0.1:1/ws", io);

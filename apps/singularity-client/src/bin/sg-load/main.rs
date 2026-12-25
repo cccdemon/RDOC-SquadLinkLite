@@ -467,7 +467,7 @@ mod tests {
         let mut req = 2;
         for (name, e2e) in channels {
             req += 1;
-            let seen = ask(&mut sock, req, ClientMsg::CreateChannel { category_id: cat.clone(), kind: ChannelKind::Voice, name: name.to_string() }).await;
+            let seen = ask(&mut sock, req, ClientMsg::CreateChannel { category_id: cat.clone(), kind: ChannelKind::Voice, name: name.to_string(), access: singularity_protocol::Access::Inherit }).await;
             let pick = |m: &ServerMsg| match m {
                 ServerMsg::ChannelUpserted { channel } if channel.name == *name => Some(channel.id.clone()),
                 _ => None,

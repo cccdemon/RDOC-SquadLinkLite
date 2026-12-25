@@ -1481,7 +1481,7 @@ mod tests {
     }
 
     fn channel(e2e: bool) -> Channel {
-        Channel { id: CH.into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e }
+        Channel { id: CH.into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e, restricted: false }
     }
 
     fn gen_of(e: u32) -> u16 {
@@ -2640,6 +2640,11 @@ mod tests {
         let (mut early, _) = VoiceCore::start(&id, "a".into(), &channel(false), t);
         let out = early.on_server(&id, &ServerMsg::VoiceEnded { reason: "superseded".into() }, &|_| None, t);
         assert_eq!(out, [Out::Event(VoiceEvent::Left { reason: "superseded".into() })]);
+        // The member no longer sees the channel: the same end, with its reason.
+        let (id, mut core) = joined_core(t);
+        let out = core.on_server(&id, &ServerMsg::VoiceEnded { reason: "no-access".into() }, &|_| None, t);
+        assert_eq!(out, [Out::Event(VoiceEvent::Left { reason: "no-access".into() })]);
+        assert!(core.on_opus(b"x", t).is_empty());
     }
 
     #[test]
@@ -2719,7 +2724,7 @@ mod tests {
 
         fn chan(&self, id: &str) -> Channel {
             let category_id = self.categories.get(id).cloned().unwrap_or_else(|| "cat".into());
-            Channel { id: id.into(), category_id, kind: ChannelKind::Voice, name: id.into(), position: 0, e2e: false }
+            Channel { id: id.into(), category_id, kind: ChannelKind::Voice, name: id.into(), position: 0, e2e: false, restricted: false }
         }
 
         fn add(&mut self, name: &str, ch: &str) {
@@ -2948,7 +2953,7 @@ mod tests {
     fn list_is_announced_after_join_and_again_after_rejoin() {
         let identity = Identity::generate();
         let t = Instant::now();
-        let ch = Channel { id: CH.into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e: false };
+        let ch = Channel { id: CH.into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e: false, restricted: false };
         let lists = |out: &[Out]| -> Vec<(u8, Vec<Id>, Vec<Id>)> {
             out.iter().filter_map(|o| if let Out::Control(ClientMsg::VoiceTargetSet { slot, channels, users }) = o { Some((*slot, channels.clone(), users.clone())) } else { None }).collect()
         };

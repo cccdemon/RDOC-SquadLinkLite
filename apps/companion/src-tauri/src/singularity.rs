@@ -248,7 +248,11 @@ fn valid_request(msg: &ClientMsg) -> bool {
         SetName { name } | SetServerName { name } | CreateCategory { name } => name_ok(name),
         RenameCategory { id, name } | RenameChannel { id, name } => valid_id(id) && name_ok(name),
         MoveCategory { id, .. } | DeleteCategory { id } | DeleteChannel { id } | RevokeInvite { id } => valid_id(id),
-        CreateChannel { category_id, name, .. } => valid_id(category_id) && name_ok(name),
+        CreateChannel { category_id, name, access, .. } => valid_id(category_id) && name_ok(name) && access_ok(access, true),
+        // Who sees a category or a channel: the server decides by right;
+        // here the shape, and that a category never inherits.
+        SetAccess { target, access } => target_ok(target) && access_ok(access, matches!(target, singularity_protocol::AccessTarget::Channel { .. })),
+        GetAccess { target } => target_ok(target),
         MoveChannel { id, category_id, .. } => valid_id(id) && valid_id(category_id),
         CreateInvite { expires_in_secs, max_uses } => valid_invite_request(*expires_in_secs, *max_uses),
         // Moderation: the server decides by right and rank; here only the shape.
@@ -263,6 +267,26 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // A moderator's mute of another member and the hand-over of the
         // owner role: plain requests, the voice core has no part in them.
         VoiceServerMute { user_id, .. } | TransferOwner { user_id } => valid_id(user_id),
+    }
+}
+
+fn target_ok(target: &singularity_protocol::AccessTarget) -> bool {
+    use singularity_protocol::AccessTarget::*;
+    match target {
+        Category { id } | Channel { id } => valid_id(id),
+    }
+}
+
+/// An access as the webview may send it: `Inherit` only where there is
+/// something to inherit from (`channel`), the lists within the protocol's
+/// limits, every id of a plausible length and named once.
+fn access_ok(access: &singularity_protocol::Access, channel: bool) -> bool {
+    use singularity_protocol::{Access::*, MAX_ACCESS_USERS, MAX_ROLES};
+    let unique = |ids: &[String]| ids.iter().all(|id| valid_id(id)) && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len();
+    match access {
+        Everyone => true,
+        Inherit => channel,
+        Only { roles, users } => roles.len() <= MAX_ROLES && users.len() <= MAX_ACCESS_USERS && unique(roles) && unique(users),
     }
 }
 
@@ -1617,6 +1641,39 @@ mod tests {
             sig: "c".into()
         }));
         assert!(!ok(ClientMsg::DeleteChannel { id: "x".repeat(65) }));
+    }
+
+    #[test]
+    fn access_request_validation() {
+        use singularity_protocol::{Access, AccessTarget, ChannelKind, MAX_ACCESS_USERS, MAX_ROLES};
+        let ok = |m: ClientMsg| valid_request(&m);
+        let only = |roles: &[&str], users: &[&str]| Access::Only { roles: roles.iter().map(|s| s.to_string()).collect(), users: users.iter().map(|s| s.to_string()).collect() };
+        let (channel, category) = (AccessTarget::Channel { id: "c".into() }, AccessTarget::Category { id: "k".into() });
+        let create = |access: Access| ClientMsg::CreateChannel { category_id: "k".into(), kind: ChannelKind::Text, name: "Stab".into(), access };
+        // Creating a channel carries its access.
+        assert!(ok(create(Access::Inherit)) && ok(create(Access::Everyone)) && ok(create(only(&["r"], &["u"]))) && ok(create(only(&[], &[]))));
+        assert!(!ok(create(only(&[""], &[]))));
+        assert!(!ok(create(only(&[], &[&"x".repeat(65)]))));
+        // Setting it: a category never inherits.
+        for access in [Access::Everyone, Access::Inherit, only(&["r1", "r2"], &["u"])] {
+            assert!(ok(ClientMsg::SetAccess { target: channel.clone(), access }));
+        }
+        assert!(ok(ClientMsg::SetAccess { target: category.clone(), access: Access::Everyone }));
+        assert!(ok(ClientMsg::SetAccess { target: category.clone(), access: only(&["r"], &[]) }));
+        assert!(!ok(ClientMsg::SetAccess { target: category.clone(), access: Access::Inherit }));
+        // The lists: bounded, no id twice, no empty or oversized id.
+        let many = |n: usize| (0..n).map(|i| format!("id{i}")).collect::<Vec<_>>();
+        assert!(ok(ClientMsg::SetAccess { target: channel.clone(), access: Access::Only { roles: many(MAX_ROLES), users: many(MAX_ACCESS_USERS) } }));
+        assert!(!ok(ClientMsg::SetAccess { target: channel.clone(), access: Access::Only { roles: many(MAX_ROLES + 1), users: vec![] } }));
+        assert!(!ok(ClientMsg::SetAccess { target: channel.clone(), access: Access::Only { roles: vec![], users: many(MAX_ACCESS_USERS + 1) } }));
+        assert!(!ok(ClientMsg::SetAccess { target: channel.clone(), access: only(&["r", "r"], &[]) }));
+        assert!(!ok(ClientMsg::SetAccess { target: channel.clone(), access: only(&[], &["u", "u"]) }));
+        assert!(!ok(ClientMsg::SetAccess { target: AccessTarget::Channel { id: "".into() }, access: Access::Everyone }));
+        assert!(!ok(ClientMsg::SetAccess { target: AccessTarget::Category { id: "x".repeat(65) }, access: Access::Everyone }));
+        // Reading it.
+        assert!(ok(ClientMsg::GetAccess { target: channel }) && ok(ClientMsg::GetAccess { target: category }));
+        assert!(!ok(ClientMsg::GetAccess { target: AccessTarget::Channel { id: "".into() } }));
+        assert!(!ok(ClientMsg::GetAccess { target: AccessTarget::Category { id: "x".repeat(65) } }));
     }
 
     #[test]

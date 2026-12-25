@@ -754,7 +754,7 @@ mod tests {
         let cat_id = find_event(&mut sock, cat, |m| if let ServerMsg::CategoryUpserted { category } = m { Some(category.id.clone()) } else { None }).await;
         let mut out = Vec::new();
         for (i, e2e) in modes.iter().enumerate() {
-            let seen = ask(&mut sock, ClientMsg::CreateChannel { category_id: cat_id.clone(), kind: ChannelKind::Voice, name: format!("Funk {i}") }).await;
+            let seen = ask(&mut sock, ClientMsg::CreateChannel { category_id: cat_id.clone(), kind: ChannelKind::Voice, name: format!("Funk {i}"), access: singularity_protocol::Access::Inherit }).await;
             let name = format!("Funk {i}");
             let mut ch = find_event(&mut sock, seen, |m| match m {
                 ServerMsg::ChannelUpserted { channel } if channel.name == name => Some(channel.clone()),
@@ -1082,7 +1082,7 @@ mod tests {
     async fn standalone_with(timing: Timing, fake: Arc<Fake>, no_udp: bool) -> (VoiceDriver, tokio::task::AbortHandle) {
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let port = sock.local_addr().unwrap().port();
-        let channel = Channel { id: "ch".into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e: false };
+        let channel = Channel { id: "ch".into(), category_id: "cat".into(), kind: ChannelKind::Voice, name: "Funk".into(), position: 0, e2e: false, restricted: false };
         let (_opus_tx, opus_rx) = mpsc::unbounded_channel();
         let (play_tx, _played) = mpsc::unbounded_channel();
         let io = VoiceIo { opus_rx, play_tx, bitrate: Arc::new(AtomicU32::new(0)) };
