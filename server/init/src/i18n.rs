@@ -820,7 +820,7 @@ fn server_svg(t: &RoadText) -> String {
 }
 
 /// The branch the installation guide builds from, and the operator guide in it.
-const SERVER_BRANCH: &str = "feat/singularity-fluestern";
+const SERVER_BRANCH: &str = "main";
 
 /// The commands of the installation guide, one block per step. They are the
 /// same in every language and follow `deploy/singularity/README.md`.
