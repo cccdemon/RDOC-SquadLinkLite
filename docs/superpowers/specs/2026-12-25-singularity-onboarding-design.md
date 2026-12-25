@@ -1,17 +1,18 @@
 # SubraumSingularity — Aufnahme neuer Mitglieder: Regeln, Interessen, Willkommen
 
-Stand: 2026-12-25 · Status: **Entwurf, nichts entschieden, nichts gebaut.**
-Die Fragen an dich stehen am Ende unter „Entscheidungen für dich“.
+Stand: 2026-12-25 · Status: **Alle Fragen entschieden (2026-12-25), nichts
+gebaut.** Der Text ist am 2026-12-25 an die Entscheidungen angeglichen
+worden. Plan: `docs/superpowers/plans/2026-12-26-singularity-onboarding.md`.
 
 Dach-Entwurf: `2026-12-21-singularity-overview-design.md`. Dieser Entwurf
 baut auf der Sichtbarkeit von Kategorien und Kanälen auf
 (`2026-12-25-singularity-sichtbarkeit-design.md`, Eintrag B1 der
-Anforderungsliste, wird gerade als Protokoll 12 gebaut) und ändert an ihr
-nichts außer einer Stelle, die unten ausdrücklich benannt ist.
+Anforderungsliste, fertig seit 2026-12-25 als Protokoll 12 und Schema 11)
+und ändert an ihr nichts außer einer Stelle, die unten ausdrücklich benannt
+ist.
 
 In der Anforderungsliste (`docs/superpowers/plans/2026-12-25-anforderungen.md`)
-steht diese Anforderung noch nicht. Sie braucht dort einen eigenen Eintrag
-(der nächste freie wäre B9); ich habe die Liste nicht angefasst.
+ist das der Eintrag B9.
 
 **Was ich gelesen habe und was nicht.** Gelesen: `CLAUDE.md`, der
 Dach-Entwurf, Entwurf und Plan der Sichtbarkeit, die Anforderungsliste,
@@ -32,6 +33,8 @@ Text-Entwurf von Teil 4, der Bot-Entwurf, `AddServerDialog.tsx`,
 Diese Punkte gelten und gehen dem Rest dieses Entwurfs vor.
 
 1. **Reihenfolge:** erst Interessen und frei wählbare Rollen, dann Regeln.
+   Gemeint ist die Reihenfolge der Lieferungen (A1 vor A2), nicht die der
+   Bildschirme: Auf dem Bildschirm stehen die Regeln vor den Fragen.
 2. **Vor der Zustimmung** sieht ein neues Mitglied nichts außer den Regeln.
    Kein Mitlesen.
 3. **Geänderte Regeln:** Bestehende Mitglieder können erneut zustimmen
@@ -55,6 +58,31 @@ Diese Punkte gelten und gehen dem Rest dieses Entwurfs vor.
 
 Nicht gefragt und nach der Empfehlung des Entwurfs gesetzt: „wartend“ ist
 eine Marke am Mitglied, keine Rolle „Neu“.
+
+### Im Plan gesetzt (nicht von Torsten entschieden)
+
+Die Entscheidungen 2, 6 und 8 lassen Dinge offen, ohne die sich kein Plan
+schreiben lässt. Der Plan setzt sie so; jede Zeile lässt sich ändern, bevor
+die betreffende Aufgabe gebaut wird.
+
+- **Zu 2, Mitgliederliste:** „Nichts außer den Regeln“ ist wörtlich
+  genommen. Ein Wartender bekommt auch die Mitgliederliste, die Rollen und
+  die Anwesenheit nicht. Der frühere Text dieses Entwurfs ließ ihm die
+  Mitgliederliste; das widersprach der Entscheidung. Die anderen sehen den
+  Wartenden weiterhin, mit dem Schild `NEU`.
+- **Zu 6, wer markiert:** Die Marke „frei wählbar“ setzt und nimmt, wer
+  „Einstieg verwalten“ hält und im Rang über der Rolle steht. „Rollen
+  verwalten“ braucht es dafür nicht (sonst wäre das neue Recht nicht
+  getrennt vergebbar). Rollen anlegen und ändern bleibt bei „Rollen
+  verwalten“.
+- **Zu 8, wer den Nachweis sieht:** das Mitglied seinen eigenen; wer das
+  Moderationsprotokoll lesen darf (`VIEW_AUDIT`), den jedes Mitglieds und,
+  über den Fingerabdruck, den eines früheren Mitglieds.
+- **Zu 8, wie lange:** ohne Ablauf, bis der Betreiber die Datenbank löscht.
+  Eine einstellbare Aufbewahrungsfrist ist nicht geplant und ließe sich
+  ohne Protokolländerung nachrüsten.
+- **Zu 8, Schlüssel statt Name:** Ein Nachweis nennt den Signaturschlüssel
+  und den Fingerabdruck, keinen Namen und keine Kennung des Mitglieds.
 
 ## Anforderung (Torsten, 2026-12-25)
 
@@ -147,7 +175,7 @@ hier nicht geben, siehe „Regeln“ unten.
 | Fragen mit Antworten, die Rollen geben | **ja** | Kern der Anforderung |
 | Seite „Kanäle & Rollen“ zum späteren Ändern | **ja** | ohne sie ist die Wahl endgültig |
 | Einfach/Mehrfach, Pflicht, „beim Beitritt fragen“ | **ja** | klein, und genau die drei Schalter, die Admins kennen |
-| Zwei Rechte nötig, um es einzurichten | **ja, als zwei getrennte Schritte** | siehe „Frei wählbare Rollen“ |
+| Zwei Rechte nötig, um es einzurichten | **nein, ein eigenes neues Recht** „Einstieg verwalten“ (Entscheidung 6) | siehe „Frei wählbare Rollen“ |
 | Antworten, die direkt Kanäle geben | **nein** | Es gäbe dann zwei Wege zu einem Kanal. Hier führt genau ein Weg: Antwort gibt Rolle, Rolle steht in der Sichtbarkeit des Kanals |
 | Standardkanäle, Mindestzahlen | **nein** | Bei uns sieht jeder alle Kanäle, die für alle sichtbar sind; es gibt keine Kanalliste zum Abonnieren |
 | Verifizierungsstufen | **nein** | Es gibt keine Konten, keine E-Mail, keine Telefonnummer (Anti-Ziel im Dach-Entwurf). Unser Gegenstück sind Einladung, Serverpasswort und die Bremse je Adresse |
@@ -187,7 +215,7 @@ hier nicht geben, siehe „Regeln“ unten.
 
 ## Absicht
 
-Ein Admin kann einstellen, dass neue Mitglieder erst die Regeln lesen und
+Wer „Einstieg verwalten“ hält, kann einstellen, dass neue Mitglieder erst die Regeln lesen und
 ihnen zustimmen müssen, bevor sie etwas sehen, schreiben oder sprechen. Er
 kann Fragen stellen („Was spielst du?“), deren Antworten Rollen geben, und
 diese Rollen öffnen über die Sichtbarkeit die passenden Kategorien. Jedes
@@ -263,15 +291,16 @@ Marke setzen, Rollen nicht anfassen. Der Preis: Rechte kommen nicht mehr
 allein aus Rollen. Das betrifft wenige, bekannte Stellen:
 
 - im Server `perms_of`, `members_with` (rechnet Rechte ein zweites Mal
-  selbst aus) und `rank_of_user` in `store.rs`, dazu die eine
-  Sichtbarkeits-Funktion aus B1;
+  selbst aus) und `rank_of_user` in `store.rs`, dazu `store.rs::load_view`,
+  das für die Sichtbarkeit aus B1 die Rollen und „Kanäle verwalten“ je
+  Mitglied ein drittes Mal selbst liest;
 - im Protokoll `Snapshot::perms_of` und `Snapshot::rank_of`, damit die App
   dasselbe rechnet wie der Server;
 - in der App `src/lib/moderation.ts` (was angeboten wird).
 
 Der Bot-Entwurf sieht für „was ein Bot nie darf“ dieselbe Technik vor
-(„eine Maske über den Rechten … an der einen Stelle, an der Rechte gelesen
-werden“). Beides sollte dieselbe Stelle benutzen.
+(eine Maske über den Rechten, dort, wo Rechte gelesen werden). Beides
+sollte dieselbe Stelle benutzen.
 
 ### Was ein Wartender darf und sieht
 
@@ -279,11 +308,11 @@ In der ersten Lieferung: **nichts außer der Aufnahme selbst.**
 
 | Bereich | für Wartende |
 | --- | --- |
-| Kanäle, Kategorien | keine. Ohne `SEE_CHANNEL` „sieht man gar nichts“ (Sichtbarkeits-Entwurf, „Regel in einem Satz“). Das hängt an B1: Heute schickt `store.rs::snapshot` jedem alle Kanäle, unabhängig von seinen Rechten |
+| Kanäle, Kategorien | keine. Der Wartende steht nicht in der Sicht (`view.rs::Visibility`), die B1 gebaut hat; damit sieht er keinen Kanal und bekommt kein Ereignis dazu. `SEE_CHANNEL` allein würde das nicht leisten: Es sperrt im Code nur Text und Textstände, nicht den Baum |
 | Text, Verlauf, Suche, Dateien | nichts; alle prüfen Rechte über `perms_of` |
 | Funk betreten | nein (`voice_join` verlangt `JOIN`) |
 | Flüstern senden oder empfangen | nein. Beides setzt eine Funksitzung voraus (Empfänger sind Leute, die im Funk stehen; so lese ich die Tests in `voice_targets.rs`, die Datei habe ich nicht ganz gelesen) |
-| Mitgliederliste | **ja**, wie alle. Mitglieder-Ereignisse gehen heute an alle (`hub.broadcast`); sie je Empfänger zu filtern wäre ein größerer Umbau. Ein Wartender sieht also Namen, Rollen und wer online ist. Das ist nicht mehr, als jeder mit einer Einladung heute sofort sieht |
+| Mitgliederliste, Rollen, Anwesenheit | **nein** (Entscheidung 2). Sein Schnappschuss enthält nur ihn selbst. Mitglieder-, Rollen- und Anwesenheits-Ereignisse gehen heute an alle (`Hub::broadcast`, `hub::for_everyone`); eine wartende Verbindung wird davon ausgenommen. Mit der Aufnahme bekommt er den vollen Stand in einem Stück |
 | Eigener Name ändern, Server verlassen, Besitzer-Code eingeben | ja |
 | Regeln und Fragen lesen, zustimmen, Antworten wählen | ja, das ist der Zweck |
 
@@ -298,8 +327,8 @@ Schild `NEU`, in einer eigenen Gruppe am Ende. Moderatoren können ihn
 entfernen oder bannen wie jedes Mitglied: Er hat Rang 0, die Rangregel
 (`store.rs::above`) braucht keine Ausnahme.
 
-**Mitlesen vor der Zustimmung** (wie bei Discord) ist nicht in der ersten
-Lieferung; siehe Lieferung A4 und Entscheidung 3.
+**Mitlesen vor der Zustimmung** (wie bei Discord) wird nicht gebaut
+(Entscheidung 2).
 
 ### Zusammenspiel mit dem, was es gibt
 
@@ -365,49 +394,62 @@ Möglichkeiten:
    sofort wartend; wer gerade im Funk steht, fliegt heraus. Die App warnt
    davor.
 
-Empfehlung: alle drei anbieten, 1 als Vorgabe, 2 und 3 in einer späteren
-Lieferung (A3), weil die Frist eine Uhr im Server braucht (Entscheidung 4).
+Entschieden (3): Bestehende Mitglieder können erneut zustimmen müssen, mit
+Frist, Vorgabe 14 Tage, einstellbar. Alle drei werden angeboten, 1 als
+Vorgabe; 3 ist die Frist 0. Möglichkeit 2 und 3 kommen in Lieferung A3,
+weil die Frist eine Uhr im Server braucht.
 
 **Einschalten auf einem Server mit Mitgliedern** ist dasselbe wie
 „Fassung 1 veröffentlichen“, mit derselben Auswahl. Mit der Vorgabe gilt:
 Wer schon Mitglied ist, bleibt es, ohne Zustimmung. Im Nachweis steht bei
 ihm „Mitglied seit vor den Regeln“.
 
-**Ausschalten** nimmt allen Wartenden die Marke. Die gespeicherten
-Zustimmungen bleiben, bis die Mitgliedschaft endet.
+**Ausschalten** nimmt allen Wartenden die Marke (wer noch eine Pflichtfrage
+offen hat, bleibt wartend). Die gespeicherten Zustimmungen bleiben
+(Entscheidung 8).
 
 ### Der Nachweis
 
-Der Server speichert je Zustimmung: Mitglied (seine Kennung auf diesem
-Server), Fassung, Zeitpunkt. Sonst nichts: keine Adresse, kein Gerät.
+Der Server speichert je Zustimmung: den Signaturschlüssel des Mitglieds
+und dessen Fingerabdruck, die Fassung, den Zeitpunkt. Sonst nichts: keinen
+Namen, keine Kennung, keine Adresse, kein Gerät. Der Nachweis gehört damit
+zu einem Schlüssel, nicht zu einem Namen (Entscheidung 8).
 
-- **Wer sieht was:** Jeder sieht bei jedem, ob er wartend ist (das Schild
-  `NEU`). Welcher Fassung jemand wann zugestimmt hat, sieht das Mitglied
-  selbst und wer das Moderationsprotokoll lesen darf (`VIEW_AUDIT`, heute
-  Besitzer, Admin, Moderator), im Dialog des Mitglieds.
+- **Wer sieht was:** Jedes aufgenommene Mitglied sieht bei jedem, ob er
+  wartend ist (das Schild `NEU`). Welcher Fassung jemand wann zugestimmt
+  hat, sieht das Mitglied selbst und wer das Moderationsprotokoll lesen
+  darf (`VIEW_AUDIT`, heute Besitzer, Admin, Moderator), im Dialog des
+  Mitglieds. Den Nachweis eines früheren Mitglieds findet, wer
+  `VIEW_AUDIT` hält, über dessen Fingerabdruck (im Plan gesetzt).
 - **Nicht im Moderationsprotokoll.** Das Protokoll zeigt die letzten 200
   Einträge (`MAX_AUDIT_ENTRIES`); Zustimmungen würden Kicks und Banns
   hinausschieben. Ins Protokoll kommen nur die Handlungen der Admins:
   Fassung veröffentlicht, Aufnahme ein- oder ausgeschaltet.
 - **Datenschutz.** Der Eintrag ist eine personenbezogene Angabe über einen
   Schlüssel und einen Zeitpunkt. Verantwortlich ist der Betreiber. Der
-  Eintrag gehört zur Mitgliedschaft und wird gelöscht, wenn sie endet
-  (Verlassen, Entfernen, Bann), wie heute die Flüster-Sperren
-  (`store.rs::leave`). Der Zustimmungs-Bildschirm sagt es in einem Satz:
-  „Der Server merkt sich, dass und wann du zugestimmt hast.“ Die
+  Eintrag **bleibt, wenn die Mitgliedschaft endet** (Verlassen, Entfernen,
+  Bann; Entscheidung 8), anders als die Flüster-Sperren, die
+  `store.rs::leave` löscht. Das sind gespeicherte Angaben über frühere
+  Mitglieder: Die Datenschutzerklärung des Betreibers muss sie nennen, und
+  die Anleitung für Betreiber (`deploy/singularity/README.md`) sagt das.
+  Einen Ablauf gibt es nicht (im Plan gesetzt). Der Zustimmungs-Bildschirm
+  sagt es in einem Satz: „Der Server merkt sich, dass und wann du
+  zugestimmt hast, auch wenn du ihn später verlässt.“ Die
   Datenschutzerklärung (`docs/PRIVACY-POLICY.md`) bekommt einen Absatz.
 - **Nach einem Kick:** Wer entfernt wurde und mit einer neuen Einladung
   wiederkommt, ist für den Server ein neues Mitglied (`register_user` legt
-  immer eine neue Kennung an) und stimmt neu zu. Das ist gewollt.
+  immer eine neue Kennung an) und stimmt neu zu, auch wenn zu seinem
+  Schlüssel schon ein Nachweis liegt. Der alte Nachweis bleibt daneben
+  stehen.
 
 ### Aufräumen
 
-Wartende, die nie zustimmen, füllen die Mitgliederliste. Vorschlag: Wer
+Wartende, die nie zustimmen, füllen die Mitgliederliste. Entschieden (4): Wer
 seit der Registrierung 7 Tage wartend ist und nie zugestimmt hat, wird vom
 Server entfernt wie bei einem Kick (er kann mit einer Einladung
 wiederkommen), mit einem Eintrag im Protokoll. Die Zahl ist einstellbar,
 0 heißt nie. Das gilt nicht für bestehende Mitglieder, die nach einer
-Regeländerung wartend geworden sind (Entscheidung 5).
+Regeländerung wartend geworden sind.
 
 ## Teil 2: Interessen und automatische Rollen
 
@@ -426,8 +468,10 @@ Nur markierte Rollen können über Antworten vergeben werden. Der Server
 prüft, in der Transaktion, die die Änderung macht (wie alle
 Moderationsregeln):
 
-1. **Wer markieren darf:** wer `MANAGE_ROLES` hält und im Rang über der
-   Rolle steht, also genau die, die sie auch von Hand vergeben dürften.
+1. **Wer markieren darf:** wer das neue Recht „Einstieg verwalten“
+   (`MANAGE_ONBOARDING`) hält und im Rang über der Rolle steht
+   (Entscheidung 6: Die Rangregel gilt auch für Inhaber des neuen Rechts).
+   `MANAGE_ROLES` braucht es dafür nicht (im Plan gesetzt).
 2. **Welche Rolle markiert werden darf:**
    - keine eingebaute Rolle (Besitzer, Admin, Moderator, Mitglied);
    - **Rang genau 0**, der Rang von „Mitglied“;
@@ -448,8 +492,9 @@ schlägt für neue Rollen heute Rang 100 vor (`Moderation.tsx`); beim
 Ankreuzen von „frei wählbar“ setzt er ihn auf 0 und sagt das.
 
 Warum eine Erlaubt-Liste statt einer Verbots-Liste: Es kommen neue Rechte
-(der Bot-Entwurf will `MANAGE_BOTS`, die Bildschirmfreigabe
-`SHARE_SCREEN`, die Erwähnungen ein Recht „Rollen und alle erwähnen“). Mit
+(dieser Entwurf bringt `MANAGE_ONBOARDING`, der Bot-Entwurf will
+`MANAGE_BOTS`, die Bildschirmfreigabe `SHARE_SCREEN`, die Erwähnungen ein
+Recht „Rollen und alle erwähnen“). Mit
 einer Erlaubt-Liste ist jedes neue Recht für frei wählbare Rollen verboten,
 bis jemand es ausdrücklich aufnimmt.
 
@@ -459,7 +504,7 @@ bis jemand es ausdrücklich aufnimmt.
 | --- | --- |
 | `MANAGE_CHANNELS` | Struktur ändern, und: wer es hält, sieht jeden privaten Kanal (B1, Punkt 4) |
 | `MUTE_MEMBERS`, `KICK_MEMBERS`, `BAN_MEMBERS`, `MOVE_MEMBERS`, `MANAGE_MESSAGES` | Moderation |
-| `MANAGE_ROLES`, `MANAGE_INVITES`, `MANAGE_SERVER`, `MANAGE_VOICE_ENCRYPTION`, `MANAGE_COMMANDERS` | Verwaltung |
+| `MANAGE_ROLES`, `MANAGE_INVITES`, `MANAGE_SERVER`, `MANAGE_VOICE_ENCRYPTION`, `MANAGE_COMMANDERS`, `MANAGE_ONBOARDING` | Verwaltung |
 | `VIEW_AUDIT` | das Protokoll nennt Namen versteckter Kanäle und Gründe von Banns |
 | `WHISPER_CHANNEL`, `CHANNEL_COMMANDER` | Reichweite im Funk über den eigenen Kanal hinaus; das soll jemand vergeben, nicht jeder sich nehmen |
 
@@ -470,7 +515,18 @@ wäre es ein Unfall. Deshalb zwei Hinweise in der App: Beim Markieren zeigt
 der Rollen-Editor, welche Kategorien und Kanäle die Rolle öffnet („Diese
 Rolle öffnet: World of Warcraft (Kategorie), raid-planung“), und im
 Sichtbarkeits-Dialog trägt jede frei wählbare Rolle das Schild
-`FREI WÄHLBAR`.
+`FREI WÄHLBAR`. Die Freigabelisten kennt die App nur bei jemandem, der
+Kanäle verwaltet (`GetAccess`); der Hinweis braucht deshalb eine eigene
+Auskunft des Servers. Sie nennt, was der Fragende selbst sieht, und sagt
+mit einem Ja oder Nein, ob die Rolle noch mehr öffnet.
+
+**Was das neue Recht damit bedeutet:** Wer „Einstieg verwalten“ hält, kann
+jede Rolle mit Rang 0 und nur Grundrechten frei wählbar machen und sie
+sich danach selbst geben. Er kommt so in jeden Kanal, den eine solche
+Rolle öffnet, ohne „Rollen verwalten“ oder „Kanäle verwalten“ zu halten.
+Das Recht ist deshalb ein Verwaltungsrecht: Ab Werk halten es nur Besitzer
+und Admin, es ist selbst nie frei wählbar, und weitergeben kann es nur,
+wer es hält (`may_shape_role`).
 
 ### Fragen und Antworten
 
@@ -479,13 +535,12 @@ Sichtbarkeits-Dialog trägt jede frei wählbare Rolle das Schild
   nur auf der Seite „Kanäle & Rollen“.
 - Eine **Antwort** hat: Titel, optionalen Hinweistext, und eine oder
   mehrere frei wählbare Rollen.
-- Die Fragen anlegen und ändern darf, wer `MANAGE_SERVER` hält. Er kann
-  einer Antwort **nur Rollen geben, die schon „frei wählbar“ markiert
-  sind**. Damit braucht es wie bei Discord zwei Rechte, aber in zwei
-  getrennten Schritten: Wer Rollen verwaltet, entscheidet, welche Rollen
-  sich jemand selbst nehmen darf; wer den Server verwaltet, baut daraus
-  die Fragen. Keiner von beiden kann allein eine Rolle mit Gewicht
-  verteilen.
+- Die Fragen anlegen und ändern darf, wer `MANAGE_ONBOARDING` hält
+  (Entscheidung 6). Er kann einer Antwort **nur Rollen geben, die schon
+  „frei wählbar“ markiert sind**. Markieren und Fragen bauen liegen damit
+  in einer Hand; der Schutz ist nicht mehr die Trennung zweier Rechte,
+  sondern allein die Schutzregel oben (Rang 0, nur Grundrechte, Rangregel
+  beim Markieren).
 - **Pflichtfragen** gelten nur beim Beitritt und sind Teil der Sperre:
   Ein neues Mitglied bleibt wartend, bis es den Regeln zugestimmt **und**
   jede Pflichtfrage beantwortet hat. Eine später hinzugefügte Pflichtfrage
@@ -530,7 +585,7 @@ Muster der vorhandenen Grenzen je Verbindung (`CommandBucket`,
 | --- | --- |
 | Eine **Rolle** wird gelöscht | Sie verschwindet aus allen Antworten. Eine Antwort ohne Rolle bleibt stehen und ist im Editor als „ohne Wirkung“ markiert; die Mitglieder verlieren die Rolle wie heute bei `DeleteRole` |
 | Einer Rolle wird die Marke **„frei wählbar“** genommen | Wer sie hat, behält sie; ab jetzt geben und nehmen sie nur noch Berechtigte von Hand. Antworten, die sie nennen, geben sie nicht mehr; der Editor zeigt „nicht mehr frei wählbar“ |
-| Eine **Antwort** oder **Frage** wird gelöscht | Die gespeicherte Wahl dazu entfällt. Die Rollen **bleiben** bei denen, die sie haben (Vorschlag; Entscheidung 8). Sie stehen dann unter „Weitere“ |
+| Eine **Antwort** oder **Frage** wird gelöscht | Die gespeicherte Wahl dazu entfällt. Die Rollen **bleiben** bei denen, die sie haben (Entscheidung 7). Sie stehen dann unter „Weitere“ |
 | Die Rollen einer Antwort werden geändert | Für alle, die die Antwort gewählt haben, werden die Rollen sofort neu berechnet. Bei vielen Mitgliedern ist das eine große Änderung auf einmal; der Editor nennt vor dem Speichern die Zahl der Betroffenen |
 
 ### Moderationsprotokoll
@@ -540,8 +595,9 @@ oder die Marke genommen, Fragen geändert (eine Zeile je Speichern, mit
 dem, was sich an Rollen geändert hat). Die Wahl der Mitglieder kommt
 **nicht** hinein, aus demselben Grund wie die Zustimmungen: Sie würde das
 Protokoll fluten. Wer wissen will, warum jemand eine Rolle hat, sieht im
-Dialog des Mitglieds bei frei wählbaren Rollen den Zusatz „selbst gewählt“
-(Entscheidung 9).
+Dialog des Mitglieds bei frei wählbaren Rollen den Zusatz „frei wählbar“.
+Ob das Mitglied sie selbst gewählt oder von Hand bekommen hat, hält der
+Server nicht fest.
 
 ## Teil 3: Willkommen
 
@@ -554,8 +610,8 @@ Klein, und Teil der Lieferung mit den Regeln:
   Sieht das Mitglied ihn nicht, oder ist keiner gesetzt, bleibt es wie
   heute (kein Kanal gewählt).
 
-Ein eigener Willkommenskanal, den nur Wartende sehen, gehört zu „Mitlesen
-vor der Zustimmung“ (Lieferung A4).
+Einen eigenen Willkommenskanal, den nur Wartende sehen, gibt es nicht
+(Entscheidung 2).
 
 ## Der Weg eines neuen Mitglieds
 
@@ -568,9 +624,9 @@ Zeile).
 | 1 | Einladung | „1 · Server hinzufügen“: Einladungslink, darunter das Serverpasswort, wenn der Server eines verlangt. Bei einem selbstsignierten Server danach „Zertifikat prüfen“ mit dem Fingerabdruck. Unverändert |
 | 2 | Identität | „2 · Wer bist du hier?“: Anzeigename und Fingerabdruck der neuen Identität. Unverändert. Mit „Beitreten“ ist das Mitglied registriert und die Einladung verbraucht |
 | – | (nur beim allerersten Mitglied) | „3 · Dieser Server hat noch keinen Besitzer“. Unverändert; auf einem frischen Server ist die Aufnahme ohnehin aus |
-| 3 | Regeln | Der Dialog schließt, der Reiter des Servers öffnet sich. Statt Kanalbaum und Verlauf steht dort eine Seite: Servername, Willkommenstext, darunter „Regeln dieses Servers · Fassung 3 vom 2026-12-25“ und der Text. Darunter: „Der Server merkt sich, dass und wann du zugestimmt hast.“, ein Haken „Ich habe die Regeln gelesen und stimme zu“ und die Knöpfe „Zustimmen“ und „Server verlassen“. Rechts die Mitgliederliste wie immer |
+| 3 | Regeln | Der Dialog schließt, der Reiter des Servers öffnet sich. Statt Kanalbaum und Verlauf steht dort eine Seite: Servername, Willkommenstext, darunter „Regeln dieses Servers · Fassung 3 vom 2026-12-25“ und der Text. Darunter: „Der Server merkt sich, dass und wann du zugestimmt hast, auch wenn du ihn später verlässt.“, ein Haken „Ich habe die Regeln gelesen und stimme zu“ und die Knöpfe „Zustimmen“ und „Server verlassen“. Keine Mitgliederliste (Entscheidung 2) |
 | 4 | Interessen | Dieselbe Seite, nächster Abschnitt: „Was interessiert dich?“ mit den Fragen, die beim Beitritt gestellt werden. Pflichtfragen tragen „Pflicht“. Darunter: „Du kannst das später unter ‚Kanäle & Rollen‘ ändern.“ und der Knopf „Fertig“ |
-| 5 | Willkommen | Der Kanalbaum erscheint mit dem, was die gewählten Rollen öffnen. Der Startkanal ist geöffnet. In einem Textkanal steht wie immer über dem Verlauf: „Text und Dateien kann der Betreiber dieses Servers lesen.“ |
+| 5 | Willkommen | Kanalbaum und Mitgliederliste erscheinen, der Baum mit dem, was die gewählten Rollen öffnen. Der Startkanal ist geöffnet. In einem Textkanal steht wie immer über dem Verlauf: „Text und Dateien kann der Betreiber dieses Servers lesen.“ |
 
 Warum die Regeln eine Seite im Reiter sind und kein vierter Schritt im
 Dialog: Der Zustand gehört dem Server, nicht dem Dialog. Wer die App
@@ -591,15 +647,15 @@ Beitritt, entfällt Schritt 4. Ist beides aus, ist alles wie heute.
   Regeln wurden geändert. Bitte stimme bis zum 2027-01-08 zu.“ mit dem
   Knopf „Regeln lesen“. Dahinter dieselbe Seite wie in Schritt 3. Bis zur
   Frist bleibt alles benutzbar.
-- *Nach Ablauf der Frist, oder bei „sofort“:* Der Kanalbaum verschwindet,
-  eine laufende Funksitzung endet mit „Bitte stimme zuerst den Regeln zu.“,
+- *Nach Ablauf der Frist, oder bei „sofort“:* Kanalbaum und
+  Mitgliederliste verschwinden, eine laufende Funksitzung endet mit „Bitte stimme zuerst den Regeln zu.“,
   und der Reiter zeigt die Seite aus Schritt 3. Rollen und Antworten sind
   unverändert und wirken nach der Zustimmung wieder.
 
 ## Die Seite der Admins
 
 Ein neuer Punkt **„Aufnahme“** im Servermenü (`ServerMenu.tsx`), neben
-„Serverpasswort“ und „Einladungen“, für alle mit `MANAGE_SERVER`.
+„Serverpasswort“ und „Einladungen“, für alle mit `MANAGE_ONBOARDING`.
 
 - **Regeln:** Schalter „Neue Mitglieder müssen den Regeln zustimmen“,
   Textfeld mit Vorschau daneben, „Veröffentlichen“ mit der Auswahl aus
@@ -617,15 +673,18 @@ Ein neuer Punkt **„Aufnahme“** im Servermenü (`ServerMenu.tsx`), neben
   Die Seite ist ohnehin ein eigenes Bauteil; die Vorschau füttert es mit
   dem Entwurf statt mit dem Stand des Servers.
 
-Die Marke „frei wählbar“ sitzt nicht hier, sondern im vorhandenen Dialog
-„Rollen“ (`Moderation.tsx::RolesDialog`), weil sie eine Eigenschaft der
-Rolle ist und das Recht `MANAGE_ROLES` braucht.
+Die Marke „frei wählbar“ ist eine Eigenschaft der Rolle. Gesetzt wird sie
+auf dieser Seite im Abschnitt „Frei wählbare Rollen“, weil sie das Recht
+`MANAGE_ONBOARDING` braucht und nicht `MANAGE_ROLES`; der vorhandene Dialog
+„Rollen“ (`Moderation.tsx::RolesDialog`) zeigt sie an und sperrt bei einer
+markierten Rolle Rang und die übrigen Rechte.
 
-**Kein neues Recht.** `MANAGE_SERVER` deckt schon Servername und
-Serverpasswort, also genau die Dinge, die den Beitritt regeln. Ein neues
-Recht würde außerdem die gespeicherten Rechte von Besitzer und Admin
-ändern müssen (so wie es die Migration 0009 für zwei neue Rechte getan
-hat).
+**Ein eigenes neues Recht (Entscheidung 6):** „Einstieg verwalten“
+(`MANAGE_ONBOARDING`), getrennt vergebbar. Es deckt Regeln, Willkommen,
+Fragen, das Aufräumen und die Marke „frei wählbar“. Die Migration gibt es
+den eingebauten Rollen Besitzer und Admin (so wie die Migration 0009 es
+für zwei neue Rechte getan hat); Moderator und Mitglied bekommen es
+nicht.
 
 **Vorgaben:** Alles aus. Kein Text, keine Fragen, keine Rolle frei
 wählbar. Ein Server, auf dem niemand „Aufnahme“ öffnet, verhält sich in
@@ -658,8 +717,7 @@ Rahmen nicht mit den Fragen teilen muss.
 - **Viele Registrierungen mit einer Einladung.** Wie heute begrenzt durch
   die Einladung (Ablauf, Zahl der Verwendungen), das Serverpasswort und
   die Bremse je Adresse. Neu ist nur, dass solche Mitglieder wartend
-  bleiben und nichts sehen außer der Mitgliederliste; das Aufräumen
-  entfernt sie.
+  bleiben und nichts sehen; das Aufräumen entfernt sie.
 - **Gebannter Schlüssel, gesperrte Adresse.** Unverändert: Ablehnung bei
   `Register` und `Login` mit `banned`, bevor Regeln eine Rolle spielen.
 - **Wiederkommen nach einem Kick.** Neue Kennung, neue Zustimmung, neue
@@ -670,9 +728,9 @@ Rahmen nicht mit den Fragen teilen muss.
   die Aufnahme prüfen können. Die bestehenden Läufe (`e2e/singularity.sh`,
   `e2e/text.sh`, `e2e/whisper.sh`) benutzen Server mit der Vorgabe „aus“
   und ändern sich nicht.
-- **Bots.** Nach dem Bot-Entwurf kommt ein Bot nicht über eine Einladung,
-  sondern über einen Bot-Zugang, den jemand mit dem Recht dazu ausstellt.
-  Ein Bot ist deshalb nie wartend und bekommt keine Fragen. Ein Bot mit
+- **Bots.** Nach dem Bot-Entwurf kommt ein Bot nicht über eine Einladung;
+  ihn legt jemand mit dem Recht dazu an. Ein Bot ist deshalb nie wartend
+  und bekommt keine Fragen. Ein Bot mit
   `MANAGE_ROLES` darf Rollen vergeben („Rolle auf Befehl“ nennt der
   Bot-Entwurf als häufigen Zweck); einem Wartenden gegebene Rollen wirken
   aber erst nach der Zustimmung. Die Discord-Lücke entsteht hier nicht.
@@ -715,13 +773,18 @@ Keine Abwärtskompatibilität, kein `#[serde(default)]`, wie überall.
   Antworten holen; zustimmen (mit Fassung); Antworten setzen (die ganze
   Liste). Die Marke „wartend“ nimmt der Server selbst, sobald Zustimmung
   und Pflichtfragen stimmen; einen eigenen Befehl „fertig“ gibt es nicht.
-- Für Admins (`MANAGE_SERVER`): Einstellungen der Aufnahme holen und
-  setzen (Willkommen, Startkanal, Fragen, Aufräumen), Regeln
-  veröffentlichen (Text, wen es betrifft, Frist) oder abschalten. Für
-  `VIEW_AUDIT`: den Stand eines Mitglieds holen.
-- Ereignisse: „Aufnahme geändert“ an alle (neue Fassung, Fragen geändert);
-  der Wechsel von wartend zu aufgenommen ist ein gewöhnliches
-  `MemberUpserted`.
+- Für `MANAGE_ONBOARDING` (neues Recht, Bit 20 nach heutigem Stand;
+  `perm::ALL` wächst): Einstellungen der Aufnahme holen und setzen
+  (Willkommen, Startkanal, Fragen, Aufräumen), Regeln veröffentlichen
+  (Text, wen es betrifft, Frist) oder abschalten, eine Rolle als frei
+  wählbar markieren. Für `VIEW_AUDIT`: den Nachweis eines Mitglieds oder
+  eines Fingerabdrucks holen.
+- Ereignisse: „Aufnahme geändert“ an alle Aufgenommenen (neue Fassung,
+  Fragen geändert); der Wechsel von wartend zu aufgenommen ist für die
+  anderen ein gewöhnliches `MemberUpserted`. Das Mitglied selbst bekommt
+  bei jedem Wechsel seinen ganzen Stand neu (einen Schnappschuss als
+  Ereignis), weil sich mit dem Wechsel Baum, Mitgliederliste und Rollen
+  auf einmal ändern.
 - Ein Ende-Grund für die Funksitzung („rules“) neben den vorhandenen.
 
 **Daten** (`server/singularity`, neue Migration):
@@ -729,23 +792,28 @@ Keine Abwärtskompatibilität, kein `#[serde(default)]`, wie überall.
 - `users`: Spalte für „wartend“.
 - Tabelle der Regel-Fassungen (Nummer, Text, wann, von wem, wen es
   betrifft, Frist).
-- Tabelle der Zustimmungen (Mitglied, Fassung, wann).
+- Tabelle der Zustimmungen (Signaturschlüssel, Fingerabdruck, Fassung,
+  wann), ohne Verweis auf die Mitgliedertabelle, damit sie das Mitglied
+  überdauert.
 - `roles`: Spalte für „frei wählbar“.
 - Tabellen für Fragen, Antworten, Rollen je Antwort (fällt mit der Rolle),
   gewählte Antworten je Mitglied (fällt mit der Antwort).
 - Willkommenstext, Startkanal und Aufräum-Frist in der vorhandenen Tabelle
   `meta`, wie das Serverpasswort.
-- Beim Verlassen, Entfernen und Bann: Zustimmungen und gewählte Antworten
-  des Mitglieds löschen (die Mitgliedschaft wird nicht gelöscht, sondern
-  mit `left_at` markiert; nichts räumt von selbst auf).
+- Beim Verlassen, Entfernen und Bann: die gewählten Antworten des
+  Mitglieds löschen (die Mitgliedschaft wird nicht gelöscht, sondern mit
+  `left_at` markiert; nichts räumt von selbst auf). Die Zustimmungen
+  bleiben (Entscheidung 8).
 
-**Nummern.** Der Branch steht bei Protokoll 11 und Schema 10
-(`SINGULARITY_PROTOCOL_VERSION` in `lib.rs`, Migration 0010). 12 und
-Schema 11 gehören der Sichtbarkeit. Der Forum-Entwurf rechnet mit 13 bis
-15, „wenn das Forum direkt nach der Sichtbarkeit gebaut wird“, die
-Erwähnungen Stufe 2 brauchen ebenfalls einen Schritt. Die Aufnahme nimmt
-je Lieferung die nächste freie Nummer in dem Moment, in dem sie gebaut
-wird; dieser Entwurf legt keine fest.
+**Nummern.** `main` steht bei Protokoll 12 und Schema 11
+(`SINGULARITY_PROTOCOL_VERSION` in `lib.rs`, Migration 0011, die
+Sichtbarkeit). Protokoll 13 wird getrennt geplant (Erwähnungen Stufe 2,
+Reaktionen, die Mitgliederspalte). Es wird immer nur eine
+Protokolländerung zugleich gebaut. Die Aufnahme nimmt je Lieferung die
+nächste freie Protokoll- und Schemanummer in dem Moment, in dem sie gebaut
+wird; dieser Entwurf legt keine fest. Dasselbe gilt für das Bit des neuen
+Rechts: Der Bot-Entwurf rechnet für `MANAGE_BOTS` mit demselben Bit 20;
+wer zuerst gebaut wird, bekommt es.
 
 ## Lieferungen
 
@@ -755,22 +823,23 @@ Kleinste nützliche zuerst. Jede ist für sich benutzbar.
 | --- | --- | --- | --- |
 | **A1** | **Frei wählbare Rollen und Interessen** | Marke an der Rolle mit der Schutzregel; Fragen und Antworten; Antworten setzen; Seite „Kanäle & Rollen“; Abschnitt „Fragen“ auf der Admin-Seite; nach dem ersten Beitritt öffnet sich die Seite einmal von selbst. Noch **keine** Pflichtfragen, weil es noch keine Sperre gibt. Ein Protokoll- und ein Schemaschritt; Server, Client-Kern (`sg-smoke` setzt Antworten), App-Schicht, Oberfläche | mittel. Kein Eingriff in das Lesen der Rechte; der schwierige Teil ist die Schutzregel mit ihren Tests |
 | **A2** | **Regeln und Willkommen** | Marke „wartend“ mit dem Ausblenden der Rechte an allen genannten Stellen; Regel-Fassungen; zustimmen; Nachweis; die Seite im Reiter; Admin-Seite „Regeln“ und „Willkommen“ mit Vorschau; Aufräumen; Pflichtfragen. Regeländerung nur „gilt für neue Mitglieder“. Ein Protokoll- und ein Schemaschritt, alle Schichten | mittel bis groß. Berührt das Lesen der Rechte und damit Text, Funk und Sichtbarkeit; braucht Tests über echte Verbindungen für jede Zeile der Tabelle „Was ein Wartender darf“ |
-| **A3** | **Erneut zustimmen** | „Alle fragen“ mit Frist oder sofort; Uhr im Server, die nach Ablauf die Marke setzt, die Sicht abgleicht und Funksitzungen beendet; Hinweiszeile über dem Kanalbaum. Ein Protokollschritt (Frist im Schnappschuss), kleines Schema | klein bis mittel |
-| **A4** | **Mitlesen vor der Zustimmung** (nur wenn gewünscht) | Wartende sehen Kanäle, die dafür freigegeben sind, und lesen dort, ohne zu schreiben; Willkommenskanal. Das ist eine Erweiterung der Sichtbarkeits-Regel und braucht einen eigenen kurzen Entwurf | klein bis mittel |
+| **A3** | **Erneut zustimmen** (entschieden, wird gebaut) | „Alle fragen“ mit Frist (Vorgabe 14 Tage, einstellbar) oder sofort; Uhr im Server, die nach Ablauf die Marke setzt, die Sicht abgleicht und Funksitzungen beendet; Hinweiszeile über dem Kanalbaum. Ein Protokollschritt (Frist im Schnappschuss), kleines Schema | klein bis mittel |
+
+A4 „Mitlesen vor der Zustimmung“ aus der früheren Fassung entfällt
+(Entscheidung 2).
 
 **Was von der Sichtbarkeit (B1) abhängt:**
 
 - A1 funktioniert technisch ohne B1, ist aber ohne sie nutzlos: Eine
   Rolle „Warcrafter“ öffnet erst mit B1 etwas. A1 benutzt außerdem den
   Abgleich der Sicht, den B1 für `SetMemberRoles` baut.
-- A2 **setzt B1 voraus**. Erst B1 sorgt dafür, dass der Schnappschuss und
-  die Ereignisse einem Mitglied ohne `SEE_CHANNEL` keine Kanäle und keine
-  Funkbelegung liefern; heute bekäme ein Wartender die ganze Struktur.
-  A2 hängt sich in die eine Sichtbarkeits-Funktion und in den Abgleich
-  ein.
-- A3 und A4 setzen A2 voraus.
+- A2 **setzt B1 voraus** (fertig). B1 liefert Schnappschuss und Ereignisse
+  je Empfänger; A2 nimmt den Wartenden aus der Sicht heraus
+  (`store.rs::load_view`), damit ihm die zwei Sichtbarkeits-Funktionen
+  nichts zeigen.
+- A3 setzt A2 voraus.
 
-A1 vor A2 ist eine Empfehlung, keine Notwendigkeit (Entscheidung 1): A1
+A1 vor A2 ist entschieden (1): A1
 macht die Sichtbarkeit sofort benutzbar, ohne dass ein Admin jedes
 Mitglied von Hand einsortiert, und fasst das Lesen der Rechte nicht an.
 Nach der Regel der Anforderungsliste läuft jede dieser Lieferungen allein
@@ -785,7 +854,8 @@ am Protokoll, nach B1.
   Verbots-Liste, damit ein neues Recht den Test bricht, bis jemand es
   einsortiert hat.
 - **Server über echte Verbindungen** (Helfer in `ws.rs`): Ein Wartender
-  bekommt keinen Kanal, keine Nachricht, keine Funkbelegung, kann nicht
+  bekommt keinen Kanal, keine Nachricht, keine Funkbelegung, kein Mitglied
+  außer sich selbst, keine Rolle und keine Anwesenheit, kann nicht
   schreiben, nicht suchen, keine Datei holen, keinen Funk betreten; jeder
   Befehl außerhalb der kurzen Liste wird abgelehnt. Eine von Hand gegebene
   Rolle ändert daran nichts. Nach der Zustimmung ist alles da, samt der
@@ -804,8 +874,13 @@ am Protokoll, nach B1.
 
 ## Bekannte Grenzen
 
-- Ein Wartender sieht die Mitgliederliste.
 - Wer zustimmt, hat nicht unbedingt gelesen.
+- Der Nachweis der Zustimmung bleibt ohne Ablauf gespeichert, auch über
+  frühere Mitglieder. Löschen kann ihn nur der Betreiber, in der
+  Datenbank.
+- Wer „Einstieg verwalten“ hält, kann sich in jeden Kanal bringen, den
+  eine Rolle mit Rang 0 und nur Grundrechten öffnet (siehe „Frei wählbare
+  Rollen“).
 - Der Betreiber sieht, wer was gewählt hat; Interessen sind über die
   Rollen ohnehin für alle Mitglieder sichtbar (Sichtbarkeit, Punkt 6: „Die
   Mitgliederliste bleibt für alle gleich“).
@@ -814,57 +889,24 @@ am Protokoll, nach B1.
 - Was ein Mitglied gesehen hat, bevor es wieder wartend wurde, hat es
   gesehen (wie bei der Sichtbarkeit).
 
-## Entscheidungen für dich
+## Die zehn Fragen und ihre Antworten
 
-Nur Fragen, die den Bau ändern. Jede mit Empfehlung.
+Alle beantwortet (Torsten, 2026-12-25, per Dialog). Maßgeblich ist der
+Abschnitt „Entschieden“ oben; diese Tabelle ordnet nur die früheren Fragen
+zu.
 
-1. **Reihenfolge: erst Interessen (A1), dann Regeln (A2)?**
-   Empfehlung: **ja.** A1 macht die Sichtbarkeit benutzbar und ist der
-   kleinere, ungefährlichere Eingriff; A2 greift in das Lesen der Rechte
-   ein und profitiert davon, dass B1 dann schon eine Weile läuft.
-2. **Modell für die Sperre: Marke am Mitglied (b) statt Rolle „Neu“ (a)?**
-   Empfehlung: **(b).** Nur so ist die Sperre dicht, wenn jemand dem
-   Neuen eine Rolle gibt, und nur so geht „alle müssen erneut zustimmen“,
-   ohne Rollen wegzunehmen und zurückzugeben.
-3. **Sehen Wartende vor der Zustimmung etwas vom Server (mitlesen wie bei
-   Discord), oder nichts?**
-   Empfehlung: **nichts**, und A4 nur bauen, wenn du es vermisst. „Nichts“
-   ist die kleinste und sicherste Form, und Willkommenstext und Regeln
-   stehen ohnehin auf der Seite, die der Wartende sieht.
-4. **Geänderte Regeln: sollen bestehende Mitglieder gesperrt werden
-   können, bis sie zustimmen (A3), oder reicht „gilt für neue
-   Mitglieder“?**
-   Empfehlung: **A3 bauen, aber nach A2**, mit Frist als Vorgabe (14
-   Tage). Ohne A3 ist die Fassungsnummer nur ein Etikett; mit „sofort“
-   allein flögen bei einer Veröffentlichung alle aus dem Funk.
-5. **Wartende, die nie zustimmen, nach 7 Tagen automatisch entfernen?**
-   Empfehlung: **ja, einstellbar, 0 = nie.** Sonst sammelt jede
-   weitergereichte Einladung Karteileichen in der Mitgliederliste.
-6. **Frei wählbare Rollen: Rang genau 0 und nur die sechs Grundrechte
-   (sehen, betreten, sprechen, schreiben, anhängen, Thema eröffnen)?**
-   Empfehlung: **ja.** Strenger ginge („gar keine Rechte, die Rolle ist
-   nur ein Etikett für die Sichtbarkeit“), aber der Rollen-Editor gibt
-   neuen Rollen heute genau diese Grundrechte mit, und sie schaden nicht,
-   weil „Mitglied“ sie ohnehin hat. Lockerer (Rang bis 99, oder
-   Kanal-Flüstern erlaubt) empfehle ich nicht.
-7. **Wer richtet ein: `MANAGE_SERVER` für Regeln und Fragen,
-   `MANAGE_ROLES` für die Marke „frei wählbar“, kein neues Recht?**
-   Empfehlung: **ja.** Zwei vorhandene Rechte, zwei getrennte Schritte;
-   ab Werk halten beide nur Besitzer und Admin.
-8. **Wird eine Antwort gelöscht: behalten die Mitglieder die Rolle?**
-   Empfehlung: **ja, behalten.** Ein Admin, der Fragen umbaut, soll damit
-   nicht nebenbei hundert Leuten ihre Kanäle nehmen; wer das will, löscht
-   die Rolle.
-9. **Zustimmungen und die Wahl der Mitglieder nicht ins
-   Moderationsprotokoll?**
-   Empfehlung: **nicht hinein.** Das Protokoll zeigt 200 Einträge und ist
-   für Handlungen von Moderatoren da; der Nachweis der Zustimmung steht
-   beim Mitglied.
-10. **Nachweis löschen, wenn die Mitgliedschaft endet (auch bei Kick und
-    Bann)?**
-    Empfehlung: **ja.** Der Bann trägt seinen eigenen Grund; ein
-    Nachweis über jemanden, der nicht mehr Mitglied ist, ist eine
-    Angabe, für die es keinen Zweck mehr gibt.
+| Frage | Empfehlung des Entwurfs | Entschieden |
+| --- | --- | --- |
+| 1 Reihenfolge: erst Interessen (A1), dann Regeln (A2)? | ja | **ja** (Entscheidung 1) |
+| 2 Marke am Mitglied statt Rolle „Neu“? | Marke | nicht gefragt, **Marke** gesetzt |
+| 3 Sehen Wartende etwas vom Server? | nichts | **nichts außer den Regeln** (2); A4 entfällt |
+| 4 Bestehende Mitglieder erneut fragen (A3)? | ja, nach A2, Frist 14 Tage | **ja, mit Frist, Vorgabe 14 Tage, einstellbar** (3) |
+| 5 Nie Zustimmende nach 7 Tagen entfernen? | ja, einstellbar, 0 = nie | **ja** (4) |
+| 6 Frei wählbar nur Rang 0 und die sechs Grundrechte? | ja | **ja** (5) |
+| 7 Vorhandene Rechte statt eines neuen? | vorhandene | **nein: eigenes neues Recht** (6) |
+| 8 Rolle bleibt bei gelöschter Antwort? | ja | **ja** (7) |
+| 9 Zustimmungen und Wahl nicht ins Moderationsprotokoll? | nicht hinein | **nicht hinein** (8) |
+| 10 Nachweis löschen, wenn die Mitgliedschaft endet? | löschen | **nein: wird aufbewahrt** (8) |
 
 ## Dem Erbauer überlassen
 
@@ -872,8 +914,8 @@ Nur Fragen, die den Bau ändern. Jede mit Empfehlung.
   wird. Eine Spalte ist einfacher zu prüfen und macht jeden Wechsel zu
   einem Ereignis; berechnen spart die Uhr nicht, weil die Frist ohnehin
   einen Zeitpunkt braucht, an dem der Server Funksitzungen beendet.
-- Die genaue Form der Befehle und ob Regeln und Fragen einen gemeinsamen
-  oder zwei Abruf-Befehle bekommen.
+- Die genaue Form der Befehle. Der Plan nennt sie; Regeln und Fragen
+  haben dort zwei Abruf-Befehle.
 - Wo die kurze Liste der Befehle für Wartende sitzt (vermutlich am
   Verteiler in `ws.rs::run`).
 - Ob die Seite „Kanäle & Rollen“ und die Seite der Aufnahme dasselbe
