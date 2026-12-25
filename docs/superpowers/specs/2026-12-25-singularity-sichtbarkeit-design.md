@@ -47,6 +47,12 @@ Entscheidung 3 oben.
    Mitglieder und ihre Rollen. Wer „Citizen“ ist, ist also sichtbar, auch
    wenn der Betrachter die Star-Citizen-Kanäle nicht sieht.
 
+## Nachtrag 2026-12-25: Admins
+
+Torsten, per Dialog: **Auch Admins sehen jeden privaten Kanal** („wer Kanäle
+verwalten darf, sieht alle“), wie gebaut. Die offene Frage am Ende dieses
+Dokuments ist damit beantwortet.
+
 ## Nachtrag 2026-12-25: wer Zugang hat, ist für die Sehenden sichtbar
 
 Torsten, 2026-12-25: Wer einen eingeschränkten Kanal sieht, darf auch sehen,

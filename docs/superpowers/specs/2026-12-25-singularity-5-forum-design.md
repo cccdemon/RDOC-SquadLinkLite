@@ -37,6 +37,35 @@ Liste am Ende dieses Abschnitts).
    löschen.** Der Verfasser seinen eigenen, der Admin auch fremde. Das gilt
    für Beiträge und für das Thema selbst (Titel, erster Beitrag).
 
+Weitere Entscheidungen (Torsten, 2026-12-25, per Dialog):
+
+3. **Kennzeichnung:** Ändert die Moderation einen fremden Beitrag, steht dort
+   sichtbar „bearbeitet von <Name> am <Zeit>“, mit Eintrag im
+   Moderationsprotokoll.
+4. **Wer fremde Beiträge ändern und löschen darf:** wer „Nachrichten anderer
+   löschen“ hat **und** im Rang über dem Verfasser steht (Besitzer, Admin,
+   Moderator). Die Rangregel gilt beim Löschen fremder Nachrichten überall,
+   auch in Textkanälen und Funk-Chats (B8).
+5. **Seitengröße fest:** 20 Beiträge je Seite im Thema, 25 Themen je Seite.
+6. **Thema eröffnen:** „Mitglied“ und „Moderator“ bekommen das Recht bei der
+   Umstellung automatisch.
+7. **Gelöschtes Thema bleibt sichtbar als gelöscht** („Dieses Thema wurde
+   gelöscht“ in der Liste, Inhalt weg). Abweichend von der Empfehlung
+   „nur Platzhalter“.
+8. **Moderationsprotokoll nennt den Titel**, beim Löschen des Themas wird er
+   dort geschwärzt. Abweichend von der Empfehlung „nie“.
+9. **Schlagworte** später, als dritte Lieferung.
+10. **Thema folgen** später, zusammen mit den Erwähnungen Stufe 2.
+11. **Schließen:** Ersteller und Moderation können ein Thema schließen und
+    wieder öffnen.
+12. **Thema löschen durch den Ersteller** nur, solange niemand sonst darin
+    geantwortet hat; danach löscht nur die Moderation das ganze Thema.
+13. **Technik wie empfohlen:** Thema als eigener Eintrag, Zählung je Thema
+    plus Aktivitätszähler je Forum, drei Lieferungen nach der Sichtbarkeit.
+
+Damit sind alle elf Fragen am Ende dieses Dokuments beantwortet.
+
+Frühere Vorschläge von mir (inzwischen durch die Punkte oben entschieden):
 Von mir dazu vorgeschlagen, noch nicht entschieden:
 
 - **Wer „der Admin“ ist:** Vorschlag: wer das Recht „Nachrichten anderer

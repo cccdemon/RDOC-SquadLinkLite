@@ -18,6 +18,37 @@ Protokoll 10, Schema 9): `crates/singularity-protocol/src/lib.rs`,
 Schnittstellen gelesen; was unten zum Funk steht, stützt sich auf die
 Regeln in `CLAUDE.md` und ist vor dem Bauen im Code nachzuprüfen.
 
+## Entschieden (Torsten, 2026-12-25, per Dialog)
+
+Diese Punkte gelten und gehen dem Rest dieses Entwurfs vor. **Punkt 1
+widerspricht der Empfehlung des Entwurfs; der Entwurf ist vor dem Plan auf
+Modell B umzuarbeiten.**
+
+1. **Modell B: eigene HTTP-Schnittstelle mit Token**, nicht „Bot als Mitglied
+   mit Schlüsselpaar“.
+2. **Ereignisse:** Der Bot hält selbst eine dauerhafte Verbindung zum Server
+   und bekommt Ereignisse darüber. Der Server ruft keine fremden Adressen
+   auf (keine Webhooks).
+3. **Funk:** Bots kommen jetzt gar nicht in Funkkanäle; mithörende Bots sind
+   ausgeschlossen.
+4. **Hinzufügen** dürfen Besitzer und Admin, über ein neues Recht „Bots
+   verwalten“.
+5. **Sicht:** Ein neuer Bot sieht nichts, bis ihm Kanäle oder Kategorien
+   freigegeben werden (Sichtbarkeit, B1).
+6. **Lesen:** Verlauf **und** Suche (abweichend von der Empfehlung „Suche
+   nein“), in den freigegebenen Kanälen.
+7. **Befehle:** zuerst Präfix-Nachrichten, danach angemeldete `/`-Befehle als
+   eigene Lieferung.
+8. **Grenzen:** wie Mitglieder, höchstens 25 Bots je Server.
+
+Frage 7 des Entwurfs (Node-Paket oder Brücke) entfällt mit Modell B: Eine
+HTTP-Schnittstelle ist aus jeder Sprache nutzbar. Was Modell B neu aufwirft
+und der umgearbeitete Entwurf beantworten muss: wie ein Token ausgestellt,
+gespeichert (nur als Hash), gedreht und widerrufen wird; dass die Marke
+„BOT“ und die Regeln zu Sichtbarkeit, Rang und Flüstern für einen
+Token-Zugang genauso gelten; und wie die zweite Schnittstelle dieselben
+Grenzen pro Adresse bekommt wie die erste.
+
 ## Absicht
 
 Ein Singularity-Server kennt heute nur Mitglieder, hinter denen ein Mensch

@@ -111,6 +111,9 @@ sinnvoll, weil der Server sie auflösen und begrenzen muss.
 5. **Auch Funkkanäle und Foren lassen sich mit # erwähnen**, jeweils mit
    ihrem Zeichen; der Klick öffnet beim Funkkanal dessen Chat.
 
+Nachtrag (Torsten, 2026-12-25, per Dialog): **drei Schalter**, wie
+vorgeschlagen (je Gerät, je Server, getrennt für Rollen und alle).
+
 ## Lieferung
 
 Nach der Sichtbarkeit (B1), weil beide den Kanalbaum ändern.
