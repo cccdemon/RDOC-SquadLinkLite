@@ -1,7 +1,8 @@
-//! Mesh: one PeerConnection per remote peer. A single shared local audio track
-//! (StaticSample) is added to every PC — encode-once, the lib does per-peer
-//! SRTP (proven in spikes/track-fanout). Each pair also gets a DataChannel for
-//! encrypted text chat. Glare: the lexicographically smaller user_id offers.
+//! Mesh: one PeerConnection per remote peer. Every PC gets an audio track of
+//! its own, all fed from the one `AudioOut` — a frame is encoded and sealed
+//! once and the same packet goes to every peer, the lib does per-peer SRTP.
+//! Each pair also gets a DataChannel for encrypted text chat. Glare: the
+//! lexicographically smaller user_id offers.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,23 +17,16 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::crypto::{Hello, Kind, PeerCrypto, Reply, RoomAudio};
 use crate::target::{self, Heard};
+use crate::pc::{AudioOut, Conn, ConnState, Dc, Events};
 use crate::{ChanState, MeshEvent};
-use webrtc::api::API;
-use webrtc::data_channel::data_channel_message::DataChannelMessage;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
-use webrtc::ice_transport::ice_server::RTCIceServer;
-use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::peer_connection::signaling_state::RTCSignalingState;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
-use webrtc::track::track_local::TrackLocal;
-use webrtc::track::track_remote::TrackRemote;
+use webrtc::data_channel::DataChannelEvent;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::peer_connection::{
+    RTCIceCandidateInit, RTCIceServer, RTCPeerConnectionState, RTCSessionDescription, StatsSelector,
+};
 
 pub type DecodeTx = UnboundedSender<(String, Bytes)>;
-type ChatSlot = Arc<Mutex<Option<Arc<RTCDataChannel>>>>;
+type ChatSlot = Arc<Mutex<Option<Dc>>>;
 
 /// Max ICE candidates buffered per peer before the remote description is set.
 const MAX_PENDING_ICE: usize = 128;
@@ -103,9 +97,16 @@ impl LinkDiag {
 }
 
 struct PeerConn {
-    pc: Arc<RTCPeerConnection>,
+    conn: Arc<Conn>,
     pending_ice: Mutex<Vec<String>>,
     remote_set: AtomicBool,
+    /// We applied a local offer and no answer yet: the signaling state
+    /// `have-local-offer`. The library has no getter for it, and its
+    /// state-change event arrives later on another task; this flag is set and
+    /// cleared by the very calls that move the state, all of which run under
+    /// `&mut Mesh`, so the glare check in `on_offer` reads it without a race.
+    /// A PC negotiates once and is then replaced, never renegotiated.
+    local_offer: AtomicBool,
     chat: ChatSlot,
     diag: Arc<LinkDiag>,
 }
@@ -114,7 +115,7 @@ impl PeerConn {
         self.diag.note_remote(&cand);
         if self.remote_set.load(Ordering::SeqCst) {
             if let Ok(init) = serde_json::from_str::<RTCIceCandidateInit>(&cand) {
-                let _ = self.pc.add_ice_candidate(init).await;
+                let _ = self.conn.pc.add_ice_candidate(init).await;
             }
         } else {
             // Cap the pre-remote-description queue: a flood of ICE frames from a
@@ -131,18 +132,15 @@ impl PeerConn {
         let pending = std::mem::take(&mut *self.pending_ice.lock().unwrap());
         for c in pending {
             if let Ok(init) = serde_json::from_str::<RTCIceCandidateInit>(&c) {
-                let _ = self.pc.add_ice_candidate(init).await;
+                let _ = self.conn.pc.add_ice_candidate(init).await;
             }
         }
     }
 }
 
-fn send_ctrl(dc: &Arc<RTCDataChannel>, msg: &CtrlMsg) {
+async fn send_ctrl(dc: &Dc, msg: &CtrlMsg) {
     if let Ok(j) = serde_json::to_string(msg) {
-        let dc = dc.clone();
-        tokio::spawn(async move {
-            let _ = dc.send_text(j).await;
-        });
+        let _ = dc.send_text(&j).await;
     }
 }
 
@@ -213,85 +211,167 @@ fn dispatch_inner(peer: &str, msg: CtrlMsg, events: &UnboundedSender<MeshEvent>,
 /// Wire a peer's DataChannel: drive the PQC handshake, route inbound control
 /// messages (decrypting once a session exists), and stash the channel for
 /// outbound sends. On open, the initiator sends its KemHello and both sides
-/// announce their current channel.
+/// announce their current channel. The channel's events are polled by a task
+/// of their own, which ends when the channel or its connection closes.
 fn wire_ctrl(
     peer: String,
     slot: ChatSlot,
-    dc: Arc<RTCDataChannel>,
+    dc: Dc,
     events: UnboundedSender<MeshEvent>,
     chan: Arc<ChanState>,
     crypto: Arc<PeerCrypto>,
 ) {
-    // On open: kick off the handshake (initiator) + announce our channel.
-    {
-        let (dc_o, peer_o, chan_o, crypto_o) = (dc.clone(), peer.clone(), chan.clone(), crypto.clone());
-        dc.on_open(Box::new(move || {
-            let (dc_o, peer_o, chan_o, crypto_o) = (dc_o.clone(), peer_o.clone(), chan_o.clone(), crypto_o.clone());
-            Box::pin(async move {
-                if let Some(hello) = crypto_o.begin(&peer_o) {
-                    send_ctrl(&dc_o, &hello_ctrl(&hello));
+    *slot.lock().unwrap() = Some(dc.clone());
+    tokio::spawn(async move {
+        while let Some(ev) = dc.poll().await {
+            match ev {
+                // On open: kick off the handshake (initiator) + announce our channel.
+                DataChannelEvent::OnOpen => {
+                    if let Some(hello) = crypto.begin(&peer) {
+                        send_ctrl(&dc, &hello_ctrl(&hello)).await;
+                    }
+                    send_ctrl(&dc, &CtrlMsg::Channel { name: chan.mine() }).await;
+                    // Hand the newcomer our channel directory so channels created
+                    // before it joined (incl. empty ones) are selectable for it.
+                    send_ctrl(&dc, &CtrlMsg::Channels { names: chan.dir() }).await;
                 }
-                send_ctrl(&dc_o, &CtrlMsg::Channel { name: chan_o.mine() });
-                // Hand the newcomer our channel directory so channels created
-                // before it joined (incl. empty ones) are selectable for it.
-                send_ctrl(&dc_o, &CtrlMsg::Channels { names: chan_o.dir() });
-            })
-        }));
+                DataChannelEvent::OnMessage(msg) => {
+                    on_ctrl_frame(&peer, &dc, &msg.data, &events, &chan, &crypto).await;
+                }
+                DataChannelEvent::OnClose => break,
+                _ => {}
+            }
+        }
+    });
+}
+
+/// One inbound DataChannel frame from `p`.
+async fn on_ctrl_frame(
+    p: &str,
+    dc: &Dc,
+    data: &[u8],
+    events: &UnboundedSender<MeshEvent>,
+    chan: &Arc<ChanState>,
+    crypto: &PeerCrypto,
+) {
+    if data.len() > crate::MAX_CTRL_BYTES {
+        return; // drop oversized frame before deserializing
+    }
+    match serde_json::from_slice::<CtrlMsg>(data) {
+        Ok(CtrlMsg::KemHello { kem_pk, x_pk }) => {
+            if let Some(hello) = parse_hello(&kem_pk, &x_pk) {
+                if let Some(reply) = crypto.on_hello(p, &hello) {
+                    send_ctrl(dc, &reply_ctrl(&reply)).await;
+                    let fingerprint = crypto.fingerprint(p).unwrap_or_default();
+                    let _ = events.send(MeshEvent::Secure { peer: p.to_string(), fingerprint });
+                }
+            }
+        }
+        Ok(CtrlMsg::KemReply { x_pk, kem_ct }) => {
+            if let Some(reply) = parse_reply(&x_pk, &kem_ct) {
+                if crypto.on_reply(p, &reply) {
+                    let fingerprint = crypto.fingerprint(p).unwrap_or_default();
+                    let _ = events.send(MeshEvent::Secure { peer: p.to_string(), fingerprint });
+                }
+            }
+        }
+        Ok(CtrlMsg::Enc { data }) => {
+            if let Ok(wire) = STANDARD.decode(&data) {
+                if let Some(pt) = crypto.open(p, Kind::Chat, &wire) {
+                    if let Ok(inner) = serde_json::from_slice::<CtrlMsg>(&pt) {
+                        dispatch_inner(p, inner, events, chan);
+                    }
+                }
+            }
+        }
+        // Plaintext chat/channel (pre-handshake or a peer with no session).
+        Ok(inner @ (CtrlMsg::Chat(_) | CtrlMsg::Channel { .. } | CtrlMsg::Channels { .. } | CtrlMsg::ChannelRemoved { .. })) => {
+            dispatch_inner(p, inner, events, chan);
+        }
+        Ok(_) => {}
+        // Not a CtrlMsg (e.g. a pre-0.4.0 bare ChatMsg): dropped. No
+        // cross-version compatibility on the DataChannel.
+        Err(_) => {}
+    }
+}
+
+/// The events of one peer's connection. Every method runs on that connection's
+/// driver task, so each returns at once and spawns what has to wait.
+struct PeerEvents {
+    peer: String,
+    state: Arc<ConnState>,
+    out: UnboundedSender<ClientMsg>,
+    events: UnboundedSender<MeshEvent>,
+    decode_tx: DecodeTx,
+    chan: Arc<ChanState>,
+    crypto: Arc<PeerCrypto>,
+    room: Arc<RoomAudio>,
+    chat: ChatSlot,
+    diag: Arc<LinkDiag>,
+}
+
+#[async_trait::async_trait]
+impl Events for PeerEvents {
+    /// Local ICE candidates → signaling.
+    async fn ice_candidate(&self, init: RTCIceCandidateInit) {
+        self.diag.note_local(&init.candidate);
+        if let Ok(s) = serde_json::to_string(&init) {
+            let _ = self.out.send(ClientMsg::Ice { to: self.peer.clone(), candidate: s });
+        }
     }
 
-    let p = peer.clone();
-    let slot_dc = dc.clone(); // stashed below; the closure moves its own handle
-    let msg_dc = dc.clone(); // moved into the on_message closure (not the outer `dc`)
-    dc.on_message(Box::new(move |msg: DataChannelMessage| {
-        let (p, events, chan, crypto, dc) = (p.clone(), events.clone(), chan.clone(), crypto.clone(), msg_dc.clone());
-        Box::pin(async move {
-            if msg.data.len() > crate::MAX_CTRL_BYTES {
-                return; // drop oversized frame before deserializing
+    /// Connection-state + transparency badge (DIREKT vs RELAY/TURN).
+    async fn state(&self, s: RTCPeerConnectionState) {
+        match s {
+            RTCPeerConnectionState::Connected => {
+                self.diag.paired.store(true, Ordering::SeqCst);
+                // Reading the selected pair waits for it (up to 2 s): off the
+                // driver task. Badge first, then the link, as before.
+                let (state, events, peer) = (self.state.clone(), self.events.clone(), self.peer.clone());
+                tokio::spawn(async move {
+                    let badge = state.selected_kind().await.unwrap_or("DIREKT").to_string();
+                    // The link may have dropped or been replaced while we
+                    // waited; a stale "up" would hide that from the watchdog.
+                    if state.connection_state() != RTCPeerConnectionState::Connected {
+                        return;
+                    }
+                    let _ = events.send(MeshEvent::Badge { peer: peer.clone(), badge });
+                    let _ = events.send(MeshEvent::Link { peer, up: true });
+                });
             }
-            match serde_json::from_slice::<CtrlMsg>(&msg.data) {
-                Ok(CtrlMsg::KemHello { kem_pk, x_pk }) => {
-                    if let Some(hello) = parse_hello(&kem_pk, &x_pk) {
-                        if let Some(reply) = crypto.on_hello(&p, &hello) {
-                            send_ctrl(&dc, &reply_ctrl(&reply));
-                            let fingerprint = crypto.fingerprint(&p).unwrap_or_default();
-                            let _ = events.send(MeshEvent::Secure { peer: p, fingerprint });
-                        }
-                    }
-                }
-                Ok(CtrlMsg::KemReply { x_pk, kem_ct }) => {
-                    if let Some(reply) = parse_reply(&x_pk, &kem_ct) {
-                        if crypto.on_reply(&p, &reply) {
-                            let fingerprint = crypto.fingerprint(&p).unwrap_or_default();
-                            let _ = events.send(MeshEvent::Secure { peer: p, fingerprint });
-                        }
-                    }
-                }
-                Ok(CtrlMsg::Enc { data }) => {
-                    if let Ok(wire) = STANDARD.decode(&data) {
-                        if let Some(pt) = crypto.open(&p, Kind::Chat, &wire) {
-                            if let Ok(inner) = serde_json::from_slice::<CtrlMsg>(&pt) {
-                                dispatch_inner(&p, inner, &events, &chan);
-                            }
-                        }
-                    }
-                }
-                // Plaintext chat/channel (pre-handshake or a peer with no session).
-                Ok(inner @ (CtrlMsg::Chat(_) | CtrlMsg::Channel { .. } | CtrlMsg::Channels { .. } | CtrlMsg::ChannelRemoved { .. })) => {
-                    dispatch_inner(&p, inner, &events, &chan);
-                }
-                Ok(_) => {}
-                // Not a CtrlMsg (e.g. a pre-0.4.0 bare ChatMsg): dropped. No
-                // cross-version compatibility on the DataChannel.
-                Err(_) => {}
+            // A dead link used to be invisible: no badge, no audio, no
+            // channel announces, and nothing telling the engine to retry.
+            // Report it so the loop can rebuild the connection and the UI
+            // can say so instead of showing a silently mute member.
+            RTCPeerConnectionState::Failed
+            | RTCPeerConnectionState::Disconnected
+            | RTCPeerConnectionState::Closed => {
+                let _ = self.events.send(MeshEvent::Link { peer: self.peer.clone(), up: false });
             }
-        })
-    }));
-    *slot.lock().unwrap() = Some(slot_dc);
+            _ => {}
+        }
+    }
+
+    /// Answerer side accepts the chat DataChannel the offerer creates.
+    async fn data_channel(&self, dc: Dc) {
+        wire_ctrl(self.peer.clone(), self.chat.clone(), dc, self.events.clone(), self.chan.clone(), self.crypto.clone());
+    }
+
+    /// Remote audio track → decode pipeline (channel RX-gate inside read_track).
+    async fn track(&self, track: Arc<dyn TrackRemote>) {
+        tokio::spawn(read_track(
+            track,
+            self.peer.clone(),
+            self.decode_tx.clone(),
+            self.chan.clone(),
+            self.room.clone(),
+            self.events.clone(),
+        ));
+    }
 }
 
 pub struct Mesh {
-    api: Arc<API>,
-    local: Arc<TrackLocalStaticSample>,
+    local: Arc<AudioOut>,
     my_id: String,
     out: UnboundedSender<ClientMsg>,
     decode_tx: DecodeTx,
@@ -309,8 +389,7 @@ impl Mesh {
     // leaked private type.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        api: Arc<API>,
-        local: Arc<TrackLocalStaticSample>,
+        local: Arc<AudioOut>,
         my_id: String,
         out: UnboundedSender<ClientMsg>,
         decode_tx: DecodeTx,
@@ -319,135 +398,58 @@ impl Mesh {
         crypto: Arc<PeerCrypto>,
         room: Arc<RoomAudio>,
     ) -> Self {
-        let ice_servers = vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }];
-        Self { api, local, my_id, out, decode_tx, ice_servers, peers: HashMap::new(), events, chan, crypto, room }
+        let ice_servers = crate::pc::stun_servers();
+        Self { local, my_id, out, decode_tx, ice_servers, peers: HashMap::new(), events, chan, crypto, room }
     }
 
     pub fn add_turn(&mut self, urls: Vec<String>, username: String, credential: String) {
-        self.ice_servers.push(RTCIceServer { urls, username, credential, ..Default::default() });
-    }
-
-    fn config(&self) -> RTCConfiguration {
-        RTCConfiguration { ice_servers: self.ice_servers.clone(), ..Default::default() }
+        self.ice_servers.push(RTCIceServer { urls, username, credential });
     }
 
     async fn ensure(&mut self, peer: &str) -> Result<()> {
         if self.peers.contains_key(peer) {
             return Ok(());
         }
-        let pc = Arc::new(self.api.new_peer_connection(self.config()).await?);
-
-        // Send our audio to this peer (shared track → encode-once).
-        let sender = pc.add_track(Arc::clone(&self.local) as Arc<dyn TrackLocal + Send + Sync>).await?;
-        tokio::spawn(async move {
-            let mut b = vec![0u8; 1500];
-            while sender.read(&mut b).await.is_ok() {}
-        });
-
         // What this link manages to gather / receive — read if it ever dies.
         let diag = Arc::new(LinkDiag::default());
-
-        // Local ICE candidates → signaling.
-        let out = self.out.clone();
-        let to = peer.to_string();
-        let diag_ice = diag.clone();
-        pc.on_ice_candidate(Box::new(move |c| {
-            let out = out.clone();
-            let to = to.clone();
-            let diag_ice = diag_ice.clone();
-            Box::pin(async move {
-                if let Some(c) = c {
-                    if let Ok(init) = c.to_json() {
-                        diag_ice.note_local(&init.candidate);
-                        if let Ok(s) = serde_json::to_string(&init) {
-                            let _ = out.send(ClientMsg::Ice { to, candidate: s });
-                        }
-                    }
-                }
-            })
-        }));
-
-        // Connection-state + transparency badge (DIREKT vs RELAY/TURN).
-        let pid_s = peer.to_string();
-        let pc_state = Arc::clone(&pc);
-        let ev_state = self.events.clone();
-        let diag_state = diag.clone();
-        pc.on_peer_connection_state_change(Box::new(move |s| {
-            let pid_s = pid_s.clone();
-            let pc_state = Arc::clone(&pc_state);
-            let ev_state = ev_state.clone();
-            let diag_state = diag_state.clone();
-            Box::pin(async move {
-                match s {
-                    RTCPeerConnectionState::Connected => {
-                        diag_state.paired.store(true, Ordering::SeqCst);
-                        let badge = selected_kind(&pc_state).await.unwrap_or("DIREKT").to_string();
-                        let _ = ev_state.send(MeshEvent::Badge { peer: pid_s.clone(), badge });
-                        let _ = ev_state.send(MeshEvent::Link { peer: pid_s, up: true });
-                    }
-                    // A dead link used to be invisible: no badge, no audio, no
-                    // channel announces, and nothing telling the engine to retry.
-                    // Report it so the loop can rebuild the connection and the UI
-                    // can say so instead of showing a silently mute member.
-                    RTCPeerConnectionState::Failed
-                    | RTCPeerConnectionState::Disconnected
-                    | RTCPeerConnectionState::Closed => {
-                        let _ = ev_state.send(MeshEvent::Link { peer: pid_s, up: false });
-                    }
-                    _ => {}
-                }
-            })
-        }));
-
-        // Remote audio track → decode pipeline (channel RX-gate inside read_track).
-        let dtx = self.decode_tx.clone();
-        let pid = peer.to_string();
-        let chan_rt = self.chan.clone();
-        let room_rt = self.room.clone();
-        let heard_tx = self.events.clone();
-        pc.on_track(Box::new(move |track: Arc<TrackRemote>, _, _| {
-            let dtx = dtx.clone();
-            let pid = pid.clone();
-            let chan_rt = chan_rt.clone();
-            let room_rt = room_rt.clone();
-            let heard_tx = heard_tx.clone();
-            Box::pin(async move {
-                tokio::spawn(read_track(track, pid, dtx, chan_rt, room_rt, heard_tx));
-            })
-        }));
-
-        // Answerer side accepts the chat DataChannel the offerer creates.
         let chat: ChatSlot = Arc::new(Mutex::new(None));
-        let chat_h = chat.clone();
-        let pid2 = peer.to_string();
-        let ev_chat = self.events.clone();
-        let chan_dc = self.chan.clone();
-        let crypto_dc = self.crypto.clone();
-        pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
-            let chat_h = chat_h.clone();
-            let pid2 = pid2.clone();
-            let ev_chat = ev_chat.clone();
-            let chan_dc = chan_dc.clone();
-            let crypto_dc = crypto_dc.clone();
-            Box::pin(async move {
-                wire_ctrl(pid2, chat_h, dc, ev_chat, chan_dc, crypto_dc);
-            })
-        }));
+        let conn = Conn::build(self.ice_servers.clone(), |state| PeerEvents {
+            peer: peer.to_string(),
+            state,
+            out: self.out.clone(),
+            events: self.events.clone(),
+            decode_tx: self.decode_tx.clone(),
+            chan: self.chan.clone(),
+            crypto: self.crypto.clone(),
+            room: self.room.clone(),
+            chat: chat.clone(),
+            diag: diag.clone(),
+        })
+        .await?;
+        // Send our audio to this peer: a track of its own, fed from the one
+        // shared source (encode-once, see `AudioOut`).
+        conn.add_audio(&self.local).await?;
 
         self.peers.insert(
             peer.to_string(),
             PeerConn {
-                pc,
+                conn: Arc::new(conn),
                 pending_ice: Mutex::new(Vec::new()),
                 remote_set: AtomicBool::new(false),
+                local_offer: AtomicBool::new(false),
                 chat,
                 diag,
             },
         );
         Ok(())
+    }
+
+    /// Close a connection we are done with and say so. The library reports no
+    /// state once a connection is closed, so the "link down" the engine and the
+    /// roster rely on is sent from here.
+    async fn retire(&self, peer: &str, old: PeerConn) {
+        old.conn.close().await;
+        let _ = self.events.send(MeshEvent::Link { peer: peer.to_string(), up: false });
     }
 
     /// Saw a peer (roster or peer-joined): establish/refresh the link. Only the
@@ -467,7 +469,7 @@ impl Mesh {
         if self.my_id.as_str() < peer {
             if let Some(old) = self.peers.remove(peer) {
                 self.crypto.remove(peer); // stale session; a fresh DC re-handshakes
-                let _ = old.pc.close().await;
+                self.retire(peer, old).await;
             }
             self.ensure(peer).await?;
             self.offer(peer).await?;
@@ -497,7 +499,7 @@ impl Mesh {
         // Never tear down a negotiation that is still running — a slow ICE run
         // is not a dead link, and rebuilding it would restart the clock forever.
         // Only an absent, failed, disconnected or closed connection is rebuilt;
-        // webrtc-rs reaches those states on its own when checking gives up.
+        // the library reaches those states on its own when checking gives up.
         //
         // One exception: a PC with no remote description never leaves `New` —
         // ICE cannot start without the peer's candidates — so `New` there means
@@ -505,7 +507,7 @@ impl Mesh {
         // stagger (LINK_RETRY_*) already gives a fresh offer time to be answered.
         if let Some(p) = self.peers.get(peer) {
             let negotiating = p.remote_set.load(Ordering::SeqCst);
-            match p.pc.connection_state() {
+            match p.conn.connection_state() {
                 RTCPeerConnectionState::New | RTCPeerConnectionState::Connecting if negotiating => {
                     return Ok(())
                 }
@@ -514,7 +516,7 @@ impl Mesh {
         }
         if let Some(old) = self.peers.remove(peer) {
             self.crypto.remove(peer); // stale session; a fresh DC re-handshakes
-            let _ = old.pc.close().await;
+            self.retire(peer, old).await;
         }
         self.ensure(peer).await?;
         self.offer(peer).await?;
@@ -524,11 +526,12 @@ impl Mesh {
     async fn offer(&mut self, peer: &str) -> Result<()> {
         let p = self.peers.get(peer).unwrap();
         // Offerer creates the chat channel (must exist before the offer).
-        let dc = p.pc.create_data_channel("chat", None).await?;
+        let dc = p.conn.pc.create_data_channel("chat", None).await?;
         wire_ctrl(peer.to_string(), p.chat.clone(), dc, self.events.clone(), self.chan.clone(), self.crypto.clone());
 
-        let offer = p.pc.create_offer(None).await?;
-        p.pc.set_local_description(offer.clone()).await?;
+        let offer = p.conn.pc.create_offer(None).await?;
+        p.conn.pc.set_local_description(offer.clone()).await?;
+        p.local_offer.store(true, Ordering::SeqCst);
         let _ = self.out.send(ClientMsg::Offer { to: peer.to_string(), sdp: offer.sdp });
         Ok(())
     }
@@ -538,13 +541,13 @@ impl Mesh {
         // offer and ignores the peer's; the other side drops its own half-built PC
         // and answers instead.
         if let Some(p) = self.peers.get(from) {
-            if p.pc.signaling_state() == RTCSignalingState::HaveLocalOffer {
+            if p.local_offer.load(Ordering::SeqCst) {
                 if self.my_id.as_str() < from {
                     return Ok(());
                 }
                 if let Some(old) = self.peers.remove(from) {
                     self.crypto.remove(from);
-                    let _ = old.pc.close().await;
+                    self.retire(from, old).await;
                 }
             }
         }
@@ -554,23 +557,24 @@ impl Mesh {
             if p.remote_set.load(Ordering::SeqCst) {
                 if let Some(old) = self.peers.remove(from) {
                     self.crypto.remove(from); // stale session; the new DC re-handshakes
-                    let _ = old.pc.close().await;
+                    self.retire(from, old).await;
                 }
             }
         }
         self.ensure(from).await?;
         let p = self.peers.get(from).unwrap();
-        p.pc.set_remote_description(RTCSessionDescription::offer(sdp)?).await?;
+        p.conn.pc.set_remote_description(RTCSessionDescription::offer(sdp)?).await?;
         p.flush_ice().await;
-        let answer = p.pc.create_answer(None).await?;
-        p.pc.set_local_description(answer.clone()).await?;
+        let answer = p.conn.pc.create_answer(None).await?;
+        p.conn.pc.set_local_description(answer.clone()).await?;
         let _ = self.out.send(ClientMsg::Answer { to: from.to_string(), sdp: answer.sdp });
         Ok(())
     }
 
     pub async fn on_answer(&mut self, from: &str, sdp: String) -> Result<()> {
         if let Some(p) = self.peers.get(from) {
-            p.pc.set_remote_description(RTCSessionDescription::answer(sdp)?).await?;
+            p.conn.pc.set_remote_description(RTCSessionDescription::answer(sdp)?).await?;
+            p.local_offer.store(false, Ordering::SeqCst);
             p.flush_ice().await;
         }
         Ok(())
@@ -586,16 +590,17 @@ impl Mesh {
     /// engine shutdown so peers see the DTLS/ICE teardown right away instead of
     /// a ghost member that only fades once their ICE times out.
     pub async fn close_all(&mut self) {
-        for (id, p) in self.peers.drain() {
+        let peers: Vec<(String, PeerConn)> = self.peers.drain().collect();
+        for (id, p) in peers {
             self.crypto.remove(&id);
-            let _ = p.pc.close().await;
+            self.retire(&id, p).await;
         }
     }
 
     pub async fn on_left(&mut self, peer: &str) {
         self.crypto.remove(peer);
         if let Some(p) = self.peers.remove(peer) {
-            let _ = p.pc.close().await;
+            self.retire(peer, p).await;
         }
     }
 
@@ -609,7 +614,7 @@ impl Mesh {
         for id in &ids {
             if self.my_id.as_str() < id.as_str() {
                 if let Some(old) = self.peers.remove(id) {
-                    let _ = old.pc.close().await;
+                    self.retire(id, old).await;
                 }
                 self.on_peer(id).await?; // ensure a fresh PC + re-offer
             }
@@ -619,8 +624,8 @@ impl Mesh {
     }
 
     #[cfg(test)]
-    pub(crate) fn peer_pc(&self, id: &str) -> Option<Arc<RTCPeerConnection>> {
-        self.peers.get(id).map(|p| p.pc.clone())
+    pub(crate) fn peer_pc(&self, id: &str) -> Option<Arc<Conn>> {
+        self.peers.get(id).map(|p| p.conn.clone())
     }
 
     /// Sum transport bytes (sent, received) across all peer connections.
@@ -629,12 +634,10 @@ impl Mesh {
         let mut up = 0u64;
         let mut down = 0u64;
         for p in self.peers.values() {
-            let report = p.pc.get_stats().await;
-            for v in report.reports.values() {
-                if let webrtc::stats::StatsReportType::Transport(t) = v {
-                    up += t.bytes_sent as u64;
-                    down += t.bytes_received as u64;
-                }
+            let report = p.conn.pc.get_stats(std::time::Instant::now(), StatsSelector::None).await;
+            if let Some(t) = report.transport() {
+                up += t.bytes_sent;
+                down += t.bytes_received;
             }
         }
         (up, down)
@@ -649,7 +652,7 @@ impl Mesh {
         for p in self.peers.values() {
             let dc = p.chat.lock().unwrap().clone();
             if let Some(dc) = dc {
-                let _ = dc.send_text(json.clone()).await;
+                let _ = dc.send_text(&json).await;
             }
         }
     }
@@ -663,7 +666,7 @@ impl Mesh {
         for p in self.peers.values() {
             let dc = p.chat.lock().unwrap().clone();
             if let Some(dc) = dc {
-                let _ = dc.send_text(json.clone()).await;
+                let _ = dc.send_text(&json).await;
             }
         }
     }
@@ -677,7 +680,7 @@ impl Mesh {
         for p in self.peers.values() {
             let dc = p.chat.lock().unwrap().clone();
             if let Some(dc) = dc {
-                let _ = dc.send_text(json.clone()).await;
+                let _ = dc.send_text(&json).await;
             }
         }
     }
@@ -699,7 +702,7 @@ impl Mesh {
                 None => chat.clone(),
             };
             if let Ok(j) = serde_json::to_string(&out) {
-                let _ = dc.send_text(j).await;
+                let _ = dc.send_text(&j).await;
             }
         }
     }
@@ -737,29 +740,10 @@ impl Mesh {
         if let Some(dc) = dc {
             let env = CtrlMsg::Enc { data: STANDARD.encode(sealed) };
             if let Ok(j) = serde_json::to_string(&env) {
-                let _ = dc.send_text(j).await;
+                let _ = dc.send_text(&j).await;
             }
         }
     }
-}
-
-/// Classify the live connection from the selected ICE candidate pair:
-/// any `relay` candidate → via TURN, else direct. Retries briefly because the
-/// pair can lag the Connected state. (ARCHITECTURE §9 transparency.)
-async fn selected_kind(pc: &RTCPeerConnection) -> Option<&'static str> {
-    let sctp = pc.sctp();
-    let dtls = sctp.transport();
-    let ice = dtls.ice_transport();
-    for _ in 0..10 {
-        if let Some(pair) = ice.get_selected_candidate_pair().await {
-            // Pair fields are private; its Display lists each candidate's type
-            // ("host"/"srflx"/"prflx"/"relay"). A relay candidate ⇒ via TURN.
-            let relay = format!("{pair}").contains("relay");
-            return Some(if relay { "RELAY (TURN)" } else { "DIREKT" });
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    None
 }
 
 /// The receive gate, pure so it is testable without a `TrackRemote`: unseal
@@ -816,7 +800,7 @@ impl HeardTracker {
 }
 
 async fn read_track(
-    track: Arc<TrackRemote>,
+    track: Arc<dyn TrackRemote>,
     peer: String,
     dtx: DecodeTx,
     chan: Arc<ChanState>,
@@ -830,7 +814,7 @@ async fn read_track(
     loop {
         // While a kind is held, silence ends it; otherwise wait indefinitely.
         let read = if tracker.is_holding() {
-            match tokio::time::timeout(HEARD_IDLE, track.read_rtp()).await {
+            match tokio::time::timeout(HEARD_IDLE, track.poll()).await {
                 Ok(r) => r,
                 Err(_) => {
                     if let Some(ev) = tracker.idle() {
@@ -840,9 +824,14 @@ async fn read_track(
                 }
             }
         } else {
-            track.read_rtp().await
+            track.poll().await
         };
-        let Ok((pkt, _)) = read else { break };
+        // `None`: the track ended and its queue is drained (connection closed).
+        let pkt = match read {
+            Some(TrackRemoteEvent::OnRtpPacket(pkt)) => pkt,
+            Some(TrackRemoteEvent::OnEnded) | None => break,
+            Some(_) => continue,
+        };
         if pkt.payload.is_empty() {
             continue;
         }
@@ -1080,17 +1069,10 @@ mod ctrl_tests {
 #[cfg(test)]
 mod peer_conn_tests {
     use super::*;
-    use crate::build_api;
     use tokio::sync::mpsc::unbounded_channel;
-    use webrtc::api::media_engine::MIME_TYPE_OPUS;
-    use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
 
-    fn track() -> Arc<TrackLocalStaticSample> {
-        Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability { mime_type: MIME_TYPE_OPUS.to_owned(), clock_rate: 48000, channels: 2, ..Default::default() },
-            "audio".to_owned(),
-            "t".to_owned(),
-        ))
+    fn track() -> Arc<AudioOut> {
+        Arc::new(AudioOut::new())
     }
 
     fn mesh(id: &str) -> (Mesh, tokio::sync::mpsc::UnboundedReceiver<ClientMsg>) {
@@ -1101,7 +1083,7 @@ mod peer_conn_tests {
         tokio::spawn(async move { while dec_rx.recv().await.is_some() {} });
         tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
         let m = Mesh::new(
-            Arc::new(build_api().unwrap()), track(), id.into(), out_tx, dec, ev,
+            track(), id.into(), out_tx, dec, ev,
             Arc::new(ChanState::new()), Arc::new(PeerCrypto::new(id.into())), Arc::new(RoomAudio::new()),
         );
         (m, out_rx)
@@ -1175,12 +1157,11 @@ mod peer_conn_tests {
     #[tokio::test]
     async fn add_turn_extends_the_ice_server_list() {
         let (mut m, _out) = mesh("a");
-        assert_eq!(m.config().ice_servers.len(), 1);
+        assert_eq!(m.ice_servers.len(), 1);
         m.add_turn(vec!["turn:relay.example:3478".into()], "u".into(), "c".into());
-        let cfg = m.config();
-        assert_eq!(cfg.ice_servers.len(), 2);
-        assert_eq!(cfg.ice_servers[1].username, "u");
-        assert_eq!(cfg.ice_servers[1].urls, vec!["turn:relay.example:3478".to_string()]);
+        assert_eq!(m.ice_servers.len(), 2);
+        assert_eq!(m.ice_servers[1].username, "u");
+        assert_eq!(m.ice_servers[1].urls, vec!["turn:relay.example:3478".to_string()]);
     }
 
     /// After `on_left` the peer's PC is closed and its PQC session forgotten.
@@ -1209,23 +1190,11 @@ mod peer_conn_tests {
 #[cfg(test)]
 mod rekey_tests {
     use super::*;
-    use crate::build_api;
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::sync::Mutex as AsyncMutex;
-    use webrtc::api::media_engine::MIME_TYPE_OPUS;
-    use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
 
-    fn track() -> Arc<TrackLocalStaticSample> {
-        Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability {
-                mime_type: MIME_TYPE_OPUS.to_owned(),
-                clock_rate: 48000,
-                channels: 2,
-                ..Default::default()
-            },
-            "audio".to_owned(),
-            "t".to_owned(),
-        ))
+    fn track() -> Arc<AudioOut> {
+        Arc::new(AudioOut::new())
     }
 
     async fn wait_connected(m: &AsyncMutex<Mesh>, peer: &str) -> bool {
@@ -1259,12 +1228,12 @@ mod rekey_tests {
 
         let crypto_a = Arc::new(crate::crypto::PeerCrypto::new("a".into()));
         let a = Arc::new(AsyncMutex::new(Mesh::new(
-            Arc::new(build_api().unwrap()), track(), "a".into(), out_a_tx, dec_a, ev_a,
+            track(), "a".into(), out_a_tx, dec_a, ev_a,
             Arc::new(ChanState::new()), crypto_a.clone(),
             Arc::new(crate::crypto::RoomAudio::new()),
         )));
         let b = Arc::new(AsyncMutex::new(Mesh::new(
-            Arc::new(build_api().unwrap()), track(), "b".into(), out_b_tx, dec_b, ev_b,
+            track(), "b".into(), out_b_tx, dec_b, ev_b,
             Arc::new(ChanState::new()), Arc::new(crate::crypto::PeerCrypto::new("b".into())),
             Arc::new(crate::crypto::RoomAudio::new()),
         )));
@@ -1332,6 +1301,120 @@ mod rekey_tests {
         while ev_a_rx.try_recv().is_ok() {}
     }
 
+    /// Forward one side's signaling to the other mesh, stamped with `from`.
+    fn relay_to(
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
+        to: Arc<AsyncMutex<Mesh>>,
+        from: &'static str,
+    ) {
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                let mut g = to.lock().await;
+                match msg {
+                    ClientMsg::Offer { sdp, .. } => { let _ = g.on_offer(from, sdp).await; }
+                    ClientMsg::Answer { sdp, .. } => { let _ = g.on_answer(from, sdp).await; }
+                    ClientMsg::Ice { candidate, .. } => { g.on_ice(from, candidate).await; }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Audio end to end over real peer connections, in both directions, and
+    /// across a replaced link: a frame written ONCE to a mesh's `AudioOut`
+    /// arrives at the peer's decoder with the same bytes. Each side has a
+    /// track of its own per peer; this is what proves the per-peer SSRC and
+    /// the negotiated payload type are right on the offerer and the answerer.
+    #[tokio::test]
+    async fn audio_written_once_reaches_the_peer_in_both_directions() {
+        use crate::target::TxTarget;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (out_a_tx, out_a_rx) = unbounded_channel::<ClientMsg>();
+        let (out_b_tx, out_b_rx) = unbounded_channel::<ClientMsg>();
+        let (dec_a, mut dec_a_rx) = unbounded_channel::<(String, Bytes)>();
+        let (dec_b, mut dec_b_rx) = unbounded_channel::<(String, Bytes)>();
+        let (ev_a, mut ev_a_rx) = unbounded_channel::<MeshEvent>();
+        let (ev_b, mut ev_b_rx) = unbounded_channel::<MeshEvent>();
+        tokio::spawn(async move { while ev_a_rx.recv().await.is_some() {} });
+        tokio::spawn(async move { while ev_b_rx.recv().await.is_some() {} });
+
+        let (src_a, src_b) = (track(), track());
+        let a = Arc::new(AsyncMutex::new(Mesh::new(
+            src_a.clone(), "a".into(), out_a_tx, dec_a, ev_a,
+            Arc::new(ChanState::new()), Arc::new(crate::crypto::PeerCrypto::new("a".into())),
+            Arc::new(crate::crypto::RoomAudio::new()),
+        )));
+        let b = Arc::new(AsyncMutex::new(Mesh::new(
+            src_b.clone(), "b".into(), out_b_tx, dec_b, ev_b,
+            Arc::new(ChanState::new()), Arc::new(crate::crypto::PeerCrypto::new("b".into())),
+            Arc::new(crate::crypto::RoomAudio::new()),
+        )));
+        relay_to(out_a_rx, b.clone(), "a");
+        relay_to(out_b_rx, a.clone(), "b");
+
+        // An un-keyed room passes frames raw; "to all" is admitted on any channel.
+        let frame = |sender: &str, opus: &[u8]| {
+            let mut p = TxTarget { all: true, ..Default::default() }.header().unwrap();
+            p.extend_from_slice(opus);
+            Bytes::from(RoomAudio::new().seal_outbound(sender, &p).unwrap())
+        };
+        // Write 20 ms frames until one comes out at the other end.
+        async fn heard(
+            src: &AudioOut,
+            wire: Bytes,
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Bytes)>,
+        ) -> Option<(String, Bytes)> {
+            while rx.try_recv().is_ok() {} // frames of an earlier round
+            for _ in 0..250 {
+                src.write(wire.clone());
+                if let Ok(Some(got)) = tokio::time::timeout(Duration::from_millis(20), rx.recv()).await {
+                    return Some(got);
+                }
+            }
+            None
+        }
+
+        a.lock().await.on_peer("b").await.unwrap();
+        assert!(wait_connected(&a, "b").await, "A->B connect failed");
+        assert!(wait_connected(&b, "a").await, "B->A connect failed");
+        assert_eq!((src_a.legs(), src_b.legs()), (1, 1));
+
+        let got = heard(&src_a, frame("a", b"from-a"), &mut dec_b_rx).await;
+        assert_eq!(got, Some(("a".to_string(), Bytes::from_static(b"from-a"))), "offerer's audio never arrived");
+        let got = heard(&src_b, frame("b", b"from-b"), &mut dec_a_rx).await;
+        assert_eq!(got, Some(("b".to_string(), Bytes::from_static(b"from-b"))), "answerer's audio never arrived");
+
+        // The transport counters behind the UI's up/down rate count this traffic.
+        let (up, down) = a.lock().await.stats_bytes().await;
+        assert!(up > 0 && down > 0, "transport stats stayed at ({up}, {down})");
+
+        // Replace both links (rekey): the old legs are gone, the new ones carry audio.
+        a.lock().await.rekey().await.unwrap();
+        b.lock().await.rekey().await.unwrap();
+        for _ in 0..150 {
+            let fresh = match (a.lock().await.peer_pc("b"), b.lock().await.peer_pc("a")) {
+                (Some(x), Some(y)) => {
+                    x.connection_state() == RTCPeerConnectionState::Connected
+                        && y.connection_state() == RTCPeerConnectionState::Connected
+                }
+                _ => false,
+            };
+            if fresh {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!((src_a.legs(), src_b.legs()), (1, 1), "a replaced link left its audio leg behind");
+        let got = heard(&src_a, frame("a", b"again-a"), &mut dec_b_rx).await;
+        assert_eq!(got, Some(("a".to_string(), Bytes::from_static(b"again-a"))), "no audio after the rekey");
+        let got = heard(&src_b, frame("b", b"again-b"), &mut dec_a_rx).await;
+        assert_eq!(got, Some(("b".to_string(), Bytes::from_static(b"again-b"))), "no audio back after the rekey");
+
+        // A member that left takes its leg with it.
+        a.lock().await.on_left("b").await;
+        assert_eq!(src_a.legs(), 0);
+    }
+
     // Two real meshes wired through a mock relay: connect, rotate keys, and
     // verify both links re-handshake into brand-new PeerConnections (= new
     // DTLS-SRTP keys) and reach Connected again.
@@ -1350,12 +1433,12 @@ mod rekey_tests {
         tokio::spawn(async move { while ev_b_rx.recv().await.is_some() {} });
 
         let a = Arc::new(AsyncMutex::new(Mesh::new(
-            Arc::new(build_api().unwrap()), track(), "a".into(), out_a_tx, dec_a, ev_a,
+            track(), "a".into(), out_a_tx, dec_a, ev_a,
             Arc::new(ChanState::new()), Arc::new(crate::crypto::PeerCrypto::new("a".into())),
             Arc::new(crate::crypto::RoomAudio::new()),
         )));
         let b = Arc::new(AsyncMutex::new(Mesh::new(
-            Arc::new(build_api().unwrap()), track(), "b".into(), out_b_tx, dec_b, ev_b,
+            track(), "b".into(), out_b_tx, dec_b, ev_b,
             Arc::new(ChanState::new()), Arc::new(crate::crypto::PeerCrypto::new("b".into())),
             Arc::new(crate::crypto::RoomAudio::new()),
         )));
@@ -1433,7 +1516,7 @@ mod rekey_tests {
         tokio::spawn(async move { while dec_rx.recv().await.is_some() {} });
         tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
         let mut a = Mesh::new(
-            Arc::new(build_api().unwrap()), track(), "a".into(), out_tx, dec, ev,
+            track(), "a".into(), out_tx, dec, ev,
             Arc::new(ChanState::new()), Arc::new(crate::crypto::PeerCrypto::new("a".into())),
             Arc::new(crate::crypto::RoomAudio::new()),
         );
@@ -1468,12 +1551,12 @@ mod rekey_tests {
         tokio::spawn(async move { while ev_b_rx.recv().await.is_some() {} });
 
         let a = Arc::new(AsyncMutex::new(Mesh::new(
-            Arc::new(build_api().unwrap()), track(), "a".into(), out_a_tx, dec_a, ev_a,
+            track(), "a".into(), out_a_tx, dec_a, ev_a,
             Arc::new(ChanState::new()), Arc::new(crate::crypto::PeerCrypto::new("a".into())),
             Arc::new(crate::crypto::RoomAudio::new()),
         )));
         let b = Arc::new(AsyncMutex::new(Mesh::new(
-            Arc::new(build_api().unwrap()), track(), "b".into(), out_b_tx, dec_b, ev_b,
+            track(), "b".into(), out_b_tx, dec_b, ev_b,
             Arc::new(ChanState::new()), Arc::new(crate::crypto::PeerCrypto::new("b".into())),
             Arc::new(crate::crypto::RoomAudio::new()),
         )));
@@ -1540,7 +1623,7 @@ mod rekey_tests {
         tokio::spawn(async move { while dec_rx.recv().await.is_some() {} });
         tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
         let mut a = Mesh::new(
-            Arc::new(build_api().unwrap()), track(), "a".into(), out_tx, dec, ev,
+            track(), "a".into(), out_tx, dec, ev,
             Arc::new(ChanState::new()), Arc::new(crate::crypto::PeerCrypto::new("a".into())),
             Arc::new(crate::crypto::RoomAudio::new()),
         );

@@ -61,11 +61,11 @@ Anforderungsliste, dann hierher.
 - [x] `rusqlite` 0.44, `serde_json`, `tokio`, `url`, `cookie`, `rustix`, `quick-xml`; im Plugin `ws`, `semver` (`777b679`)
 - [x] Dieselben drei (`serde_json`, `tokio`, `url`) in der Produktion ausgerollt
 - [x] Tauri 2.13: behebt `tao` und `glib` (`d34842a`); die echte Linux-App startet damit unter Xvfb, das Fenster lädt (`e2e/desktop.sh`)
+- [x] Mesh auf `webrtc` 0.21 umgestellt: `curve25519-dalek` 4 und `crypto-bigint` sind weg; der OSV-Abgleich meldet keine Lücke mit Korrektur mehr. Geprüft mit Tests (macOS, Linux) und einem 3-Teilnehmer-Mesh in Containern; echte Geräte stehen aus (siehe 4.2)
 - [x] `x25519-dalek` und `ed25519-dalek` 3, also `curve25519-dalek` 5.1 für unsere eigenen Schlüssel (`676945c`), auf LXC 115 ausgerollt
 
 ## 3. In Arbeit
 
-- [~] **Mesh auf `webrtc` 0.21 umstellen** (letzter Rest von B17 mit Sicherheitsgrund): entfernt die alte `curve25519-dalek` 4 und `crypto-bigint` aus dem DTLS-Teil. Läuft in einer eigenen Arbeitskopie; noch nichts auf `main`. Vor der Übernahme: echtes 3-Teilnehmer-Mesh (`e2e/run.sh`) und eine Prüfung mit echten Geräten.
 - [~] **Verteilt auf Agenten am 2026-12-25 abends**, jeder in einer eigenen Arbeitskopie; auf `main` kommt nichts ungeprüft:
   1. Sicherheit: Signaturprüfung beim festgelegten Zertifikat im Mesh-Client (`signaling.rs`)
   2. Plan für Protokoll 13 (Erwähnungen Stufe 2, Reaktionen, Mitgliederspalte)
@@ -82,6 +82,7 @@ Anforderungsliste, dann hierher.
 ### 4.2 Prüfungen durch Torsten (niemand hat es bisher laufen sehen)
 - [ ] Am Bildschirm: Text, Dateien, Suche, Linkvorschau, GIF-Suche, Moderation, Serverpasswort, Ziehen-und-Ablegen, Chat-Knopf, Kanalsymbole, Erwähnungen, Sichtbarkeit
 - [ ] Handprüfung Teil 3 mit drei Personen, mindestens eine unter Windows (elf Punkte im Plan `2026-12-22-singularity-3-fluestern.md`, Schritt 4)
+- [ ] **Mesh nach der `webrtc`-Umstellung mit echten Geräten:** zwei bis drei Personen, mindestens eine unter Windows, mindestens eine hinter einem anderen Router; hören und gehört werden, Neuverbindung nach WLAN aus und an, serverloser 1:1-Modus. Vor jeder Veröffentlichung nötig.
 - [ ] Sendesperre nach echter Netzunterbrechung (WLAN länger als 15 s aus)
 - [ ] Dependabot-Seite auf GitHub ansehen: stimmt die Zahl der Meldungen mit unserem Stand überein
 - [ ] Nach den Bibliothekswechseln auf LXC 115: Login, Text, Datei, Funk einmal von Hand

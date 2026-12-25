@@ -89,7 +89,7 @@ it is out of the workspace). Counts on
 `main` (2026-12-25): init 145,
 singularity-protocol 68, subraum-singularity 379 + 4 (with `test-hooks`, as
 `test-all.sh` runs it), singularity-client 284 + 30 (sg-load),
-src-tauri 130; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
+src-tauri 130; companion-core 220 (after the webrtc 0.21 port) and protocol 18. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
@@ -462,11 +462,24 @@ umgesetzt (2026-10-20)", the decision + commit for every design question it
 raised. Only the Impressum TODO is still open — read those sections before
 re-auditing the same ground or re-opening a settled decision.
 
-Encode-once fan-out is the load-bearing performance assumption: one
-`TrackLocalStaticRTP` is attached to all peer connections and a single `write_rtp()`
-fans out to every peer, with webrtc-rs rewriting PT/SSRC and doing SRTP per peer.
-Opus encodes once per 20 ms frame regardless of peer count. Verified in
-`spikes/track-fanout/`.
+Encode-once fan-out is the load-bearing performance assumption: Opus encodes
+once per 20 ms frame regardless of peer count, the frame is sealed once, and
+`pc.rs::AudioOut` turns it into ONE RTP packet whose payload (a shared `Bytes`)
+goes to every peer. Since the port to `webrtc` 0.21 (the async layer over the
+sans-IO `rtc` crates) a local track binds to exactly one peer connection, so
+each peer has a `TrackLocalStaticRTP` of its own that stamps only its SSRC and
+the negotiated payload type; SRTP is per peer in the library. Do not move the
+encode or the seal into the per-peer path. The old shared-track design is what
+`spikes/track-fanout/` (webrtc 0.11) verified. Other things `pc.rs` carries
+because the library has no equivalent: the connection state (no getters, only
+handler events), close-on-drop (a dropped peer connection keeps its driver and
+sockets), and a 5 s bound on the non-trickle gathering wait. Handler callbacks
+run on the connection's driver task: spawn anything that waits. `pc.rs` binds
+no socket on IPv6 unique-local addresses (`usable_local_ip`): the library drops
+a socket whose read fails with "no route to host", which macOS reports there
+after the STUN request, and ICE then hung on a pair it had already validated
+(one connect in five between two meshes on one machine). Do not remove the
+filter without repeating that measurement.
 
 ## Conventions and gotchas
 

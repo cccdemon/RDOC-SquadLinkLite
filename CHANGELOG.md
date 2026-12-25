@@ -369,11 +369,16 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   bringt `tao` 0.38 und `glib` 0.22 mit, damit sind auch diese beiden
   Meldungen erledigt. Unsere eigenen Schlüssel (Identität, Schlüsseltausch)
   rechnen jetzt mit `curve25519-dalek` 5.1 (`x25519-dalek` und
-  `ed25519-dalek` 3); gespeicherte Identitäten bleiben gültig. Noch offen,
-  bis die Mesh-Verbindung auf die neue `webrtc`-Linie umgestellt ist: die
-  alte `curve25519-dalek` 4 und `crypto-bigint` in deren DTLS-Teil (der
-  gemeldete Fehler steckt im AVX-512-Teil, der nur mit Nightly-Rust
-  übersetzt wird; unsere Builds nutzen Stable).
+  `ed25519-dalek` 3); gespeicherte Identitäten bleiben gültig. Die
+  Mesh-Verbindung läuft jetzt auf der neuen `webrtc`-Linie (0.21); damit
+  sind auch die alte `curve25519-dalek` 4 und `crypto-bigint` aus dem
+  DTLS-Teil verschwunden, und der Abgleich mit der OSV-Datenbank meldet für
+  beide Lockfiles keine Lücke mit verfügbarer Korrektur mehr. Die
+  Umstellung ist mit Tests und einem Mesh aus drei Teilnehmern in
+  Containern geprüft, noch nicht mit echten Geräten, unter Windows oder
+  hinter einem echten NAT. Bekannte Einschränkung: über IPv6-Adressen aus
+  dem privaten Bereich (fc00::/7) wird keine Verbindung mehr aufgebaut;
+  IPv4 und öffentliches IPv6 gehen wie bisher.
 - **Singularity-Server: Dateiübertragungen belegen nur noch begrenzt
   Arbeitsspeicher.** Ein Download gab seinen Platz unter den vier
   gleichzeitigen Übertragungen frei, sobald die Antwort begonnen hatte; wer
