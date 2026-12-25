@@ -22,7 +22,8 @@ import {
   type VaultStatus,
   type Confirmed,
 } from "../lib/singularity";
-import { lastReadKey, loadLastRead, markRead, unreadChannels, type TextAction, type TextState } from "../lib/sgtext";
+import { topRole } from "../lib/moderation";
+import { lastReadKey, loadLastRead, markRead, unreadChannels, unreadMark, type TextAction, type TextState } from "../lib/sgtext";
 import { ChannelTree } from "./ChannelTree";
 import { TextView } from "./TextView";
 import { ConnNotice, UnsavedNotice } from "./ConnNotice";
@@ -149,13 +150,17 @@ export function ServerView({
   const category = channel ? snap?.categories.find((c) => c.id === channel.category_id) : undefined;
 
   let right: JSX.Element;
-  if (!online) {
+  // Offline with a text or voice-chat channel open: the notice goes above
+  // the channel, which stays, so nothing typed or attached is lost.
+  const keepChannel = !online && !!snap && !!channel && channel.kind !== "forum";
+  if (!online && !keepChannel) {
     right = <ConnNotice view={view} call={call} />;
   } else if (!snap) {
     right = <div className="sg-dim">Lade …</div>;
   } else if (channel) {
     right = (
       <>
+        {!online && <ConnNotice view={view} call={call} />}
         <div className="sg-ttl">
           <b className="sg-ttlname">
             <ChannelIcon kind={channel.kind} />
@@ -184,6 +189,7 @@ export function ServerView({
             dispatch={textDispatch}
             onRead={(seq) => onRead(channel.id, seq)}
             onOpenChannel={(id) => setSelected(id)}
+            unreadFrom={unreadMark(snap.text_heads, read, channel.id)}
           />
         )}
       </>
@@ -206,7 +212,12 @@ export function ServerView({
         <span>
           {/* No role is guessed until the own member row is known. */}
           Ich <b>{me ? <bdi>{me.name}</bdi> : "…"}</b>
-          {me && <> · {me.roles.includes("owner") ? "Besitzer" : "Mitglied"}</>}
+          {me && snap && (
+            <>
+              {" "}
+              · <bdi>{topRole(snap, me)?.name ?? "Mitglied"}</bdi>
+            </>
+          )}
         </span>
         <span className="sg-statusend">
           <ServerMenu view={view} vault={vault} perms={perms} call={call} request={request} onError={setMenuErr} onSettings={onSettings} />

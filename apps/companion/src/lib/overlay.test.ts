@@ -61,8 +61,8 @@ describe("overlayText", () => {
     expect(overlayText("", [])).toEqual({ text: "—", whisper: false });
   });
   it("a whisper takes the place of the channel name", () => {
-    expect(overlayText("Brücke", ["◂ Anna · direkt"])).toEqual({ text: "◂ Anna · direkt", whisper: true });
-    expect(overlayText("Brücke", ["◂ Anna · Durchsage", "◂ Bert · Führungskreis", "◂ Cem · direkt"])).toEqual({
+    expect(overlayText("Brücke", ["◂ Anna · an dich"])).toEqual({ text: "◂ Anna · an dich", whisper: true });
+    expect(overlayText("Brücke", ["◂ Anna · Durchsage", "◂ Bert · Führungskreis", "◂ Cem · an dich"])).toEqual({
       text: "◂ Anna · Durchsage +2",
       whisper: true,
     });

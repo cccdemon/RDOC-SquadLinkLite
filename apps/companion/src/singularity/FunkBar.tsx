@@ -22,7 +22,12 @@ import {
   modeMismatchText,
   parsePeerVol,
   peerVolKey,
+  E2E_MARK_TIP,
+  STANDARD_MARK_TIP,
+  holdTip,
   sendingLabel,
+  talkLabel,
+  targetUsers,
   targetCount,
   unlistedNotice,
   whisperLine,
@@ -56,6 +61,8 @@ function HoldButton(props: {
   label: string;
   slot: number;
   count: number;
+  /** The names of who hears this target right now, for the tooltip. */
+  heard: string[];
   sending: string | null;
   disabled: boolean;
   audio: FunkAudio;
@@ -68,7 +75,7 @@ function HoldButton(props: {
       type="button"
       className={`btn sm sg-talk sg-hold${props.sending ? " live" : ""}`}
       aria-pressed={props.sending !== null}
-      title={empty ? NOBODY_REACHABLE : "Halten zum Flüstern"}
+      title={empty ? NOBODY_REACHABLE : holdTip(props.heard)}
       disabled={props.disabled || empty}
       onPointerDown={() => audio.whisperDown(slot)}
       onPointerUp={up}
@@ -134,15 +141,28 @@ export function FunkBar(props: {
   // commander key is held the voice goes to that target and not here.
   const live = !audio.micMuted && audio.transmitting && (audio.target === 0 || audio.target === null);
   const unlisted = unlistedNotice(props.unlistedCount, funk.e2e);
-  const holdOff = audio.micMuted || funk.state !== "in" || props.whisperOff;
-  const sendingTo = (slot: number) => (audio.target === slot ? sendingLabel(slot, props.lists) : null);
+  // Muted by a moderator: the server drops channel talk and every whisper,
+  // so no control here pretends to send.
+  const holdOff = audio.micMuted || funk.state !== "in" || props.whisperOff || props.serverMuted;
+  const heard = (slot: number) => targetUsers(funk, slot).map(props.nameOf);
+  const sendingTo = (slot: number) => (audio.target === slot && !props.serverMuted ? sendingLabel(slot, props.lists) : null);
 
   return (
     <section className="sg-funkbar" aria-label="Funk">
       <div className="sg-funkrow">
         <div className="sg-funkwhere">
           Im Funk: <b><bdi>{props.channelName}</bdi></b>
-          {funk.e2e === true && <span className="sg-kind sg-e2e sg-funke2e">E2E</span>} · <bdi>{props.serverName}</bdi> ·{" "}
+          {funk.e2e === true && (
+            <span className="sg-kind sg-e2e sg-funke2e" title={E2E_MARK_TIP}>
+              E2E
+            </span>
+          )}
+          {funk.e2e === false && (
+            <span className="sg-kind sg-std sg-funke2e" title={STANDARD_MARK_TIP}>
+              STANDARD
+            </span>
+          )}{" "}
+          · <bdi>{props.serverName}</bdi> ·{" "}
           <span className={`sg-mono sg-funkpath${status === "Unterbrochen" ? " bad" : status === "Rückfall" ? " warn" : ""}`}>{status}</span>
         </div>
         <div className="sg-btnrow">
@@ -154,17 +174,23 @@ export function FunkBar(props: {
           </button>
           <button
             type="button"
-            className={`btn sm sg-talk${live ? " live" : ""}${latched ? " latched" : ""}`}
-            aria-pressed={live}
-            title={latched ? "Klicken oder Taste drücken zum Beenden" : "Halten zum Sprechen · lang drücken = Dauersenden"}
-            disabled={audio.micMuted || funk.state !== "in" || props.channelBlocked}
+            className={`btn sm sg-talk${live && !props.serverMuted ? " live" : ""}${latched && !props.serverMuted ? " latched" : ""}`}
+            aria-pressed={live && !props.serverMuted}
+            title={
+              props.serverMuted
+                ? "Ein Moderator hat dich stummgeschaltet. Niemand hört dich, bis das aufgehoben wird."
+                : latched
+                  ? "Klicken oder Taste drücken zum Beenden"
+                  : "Halten zum Sprechen · lang drücken = Dauersenden"
+            }
+            disabled={audio.micMuted || funk.state !== "in" || props.channelBlocked || props.serverMuted}
             onPointerDown={audio.pttDown}
             onPointerUp={audio.pttUp}
             onPointerCancel={audio.pttUp}
             onPointerLeave={audio.pttUp}
             onContextMenu={(e) => e.preventDefault()}
           >
-            {latched ? "DAUERSENDEN" : live ? "SENDET" : "Sprechen"}
+            {talkLabel({ serverMuted: props.serverMuted, latched, live })}
           </button>
           <button
             type="button"
@@ -199,6 +225,7 @@ export function FunkBar(props: {
                 label={`◆ ${COMMAND_CIRCLE}`}
                 slot={COMMAND_SLOT}
                 count={targetCount(funk, COMMAND_SLOT)}
+                heard={heard(COMMAND_SLOT)}
                 sending={sendingTo(COMMAND_SLOT)}
                 disabled={holdOff}
                 audio={audio}
@@ -210,7 +237,7 @@ export function FunkBar(props: {
           )}
           {props.lists.map((l) => (
             <span key={l.slot} className="sg-holdgroup">
-              <HoldButton label={l.name} slot={l.slot} count={targetCount(funk, l.slot)} sending={sendingTo(l.slot)} disabled={holdOff} audio={audio} />
+              <HoldButton label={l.name} slot={l.slot} count={targetCount(funk, l.slot)} heard={heard(l.slot)} sending={sendingTo(l.slot)} disabled={holdOff} audio={audio} />
               <button type="button" className="sg-link" aria-label={`Liste ${l.name} bearbeiten`} title="Liste bearbeiten oder löschen" onClick={() => props.onEditList(l.slot)}>
                 Bearbeiten
               </button>

@@ -1,7 +1,8 @@
 // "Add server" flow behind the "+" tab, in the three steps of the mockup:
-//   1. invite link (+ optional server password) -> sg_prepare_join,
+//   1. invite link -> sg_prepare_join,
 //      with the self-signed-certificate interstitial and identity import;
-//   2. display name + the new identity's fingerprint -> sg_join;
+//   2. display name + the new identity's fingerprint, and the server
+//      password if the server asks for one -> sg_join;
 //   3. only on a server without owner: owner code -> claim_owner.
 // Leaving before step 2 completed cancels the prepared join.
 //
@@ -356,8 +357,12 @@ export function AddServerDialog(props: {
       }
       setWorking(false);
       const untrusted = code.startsWith("cert-untrusted:") ? errorPayload(code) : null;
-      if (code === "bad-invite" || code === "bad-password") {
-        // The pending join was restored by the shell: fix step 1, keep it.
+      if (code === "bad-password") {
+        // The pending join was restored by the shell: the field is right
+        // here in step 2.
+        setErr(code);
+      } else if (code === "bad-invite") {
+        // Restored as well: fix the link in step 1, keep the join.
         setErr(code);
         setStep("link");
       } else if (untrusted) {
@@ -472,10 +477,6 @@ export function AddServerDialog(props: {
             value={linkText}
             onChange={(e) => setLinkText(e.target.value)}
           />
-          <label htmlFor="sg-add-pw">
-            Server-Passwort <span className="sg-opt">optional</span>
-          </label>
-          <input id="sg-add-pw" type="password" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} />
           {messages}
           <button className="btn primary sg-wide" type="submit" disabled={working}>
             {working ? "Verbinde …" : "Verbinden"}
@@ -587,8 +588,16 @@ export function AddServerDialog(props: {
           <input id="sg-add-name" autoFocus autoComplete="off" maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
           <label htmlFor="sg-add-fp">Fingerabdruck</label>
           <input id="sg-add-fp" className="mono sg-fpin" readOnly value={prepared?.fingerprint ?? ""} />
+          {/* Asked only when the server said it wants one. */}
+          {prepared?.password_required && (
+            <>
+              <label htmlFor="sg-add-pw">Server-Passwort</label>
+              <input id="sg-add-pw" type="password" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} />
+              <div className="sg-s sg-s0">Dieser Server verlangt zusätzlich zur Einladung ein Passwort. Du bekommst es von dem, der dich eingeladen hat.</div>
+            </>
+          )}
           {messages}
-          <button className="btn primary sg-wide" type="submit" disabled={working}>
+          <button className="btn primary sg-wide" type="submit" disabled={working || (prepared?.password_required === true && password === "")}>
             {working ? "Trete bei …" : "Beitreten"}
           </button>
           <div className="sg-row">
@@ -607,7 +616,7 @@ export function AddServerDialog(props: {
       body = (
         <form onSubmit={submitOwner}>
           <h4>3 · Dieser Server hat noch keinen Besitzer</h4>
-          <div className="sg-s sg-s0">Wenn du ihn hostest: Code aus dem Server-Log eingeben.</div>
+          <div className="sg-s sg-s0">Wenn du diesen Server betreibst: Hol dir den Code auf dem Host mit „subraum-singularity owner-code“.</div>
           <label htmlFor="sg-add-owner">Besitzer-Code</label>
           <input
             id="sg-add-owner"

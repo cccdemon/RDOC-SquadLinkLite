@@ -52,7 +52,7 @@ export function overlayPosition(mon: MonitorLike, pos: OverlayPos, size: Overlay
 }
 
 /** What the main window sends the overlay. `whispers`: one ready-made line
- *  per person whispering to me right now (server voice), e.g. "◂ Anna · direkt". */
+ *  per person whispering to me right now (server voice), e.g. "◂ Anna · an dich". */
 export interface OverlayUpdate {
   channel: string;
   size: OverlaySize;

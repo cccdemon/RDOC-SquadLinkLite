@@ -25,6 +25,7 @@ import { highlightTree, type HNode } from "../lib/highlight";
 import { coverSpoilers, parseMarkdown, type Block, type Inline } from "../lib/markdown";
 import { decodeMentions, encodeMentions, mentionLabel, mentionsUser, namesOf, plainMentions, type Names, type MentionPick } from "../lib/mentions";
 import { mayDeleteMessage } from "../lib/moderation";
+import { drafts } from "../lib/sgdrafts";
 import {
   MESSAGE_FILES_MAX,
   TAKE_NAME_HEADER,
@@ -36,6 +37,7 @@ import {
   canSend,
   composerKey,
   excerptOf,
+  firstNewSeq,
   dayKey,
   dayLabel,
   isFileDrag,
@@ -421,6 +423,9 @@ export function TextView(props: {
   onRead(seq: number): void;
   /** Opens another channel (a search result from there). */
   onOpenChannel(channelId: string): void;
+  /** The read mark this channel is opened with, if something newer waits
+   *  (`unreadMark`); only its value at opening counts. */
+  unreadFrom: number | null;
 }) {
   const { serverId, channel, call, state, online } = props;
   const channelId = channel.id;
@@ -446,13 +451,19 @@ export function TextView(props: {
   const firstSeq = messages.length > 0 ? messages[0].seq : null;
   const lastSeq = messages.length > 0 ? messages[messages.length - 1].seq : null;
 
-  const [pending, setPending] = useState<PendingText[]>([]);
-  const [draft, setDraft] = useState("");
+  // What was begun here and not sent comes back from the draft store: the
+  // view is rebuilt on every channel change and after a lost connection.
+  const [kept] = useState(() => drafts.get(serverId, channelId));
+  // Fixed at opening: reading moves the mark, the divider stays where the
+  // visit began.
+  const [openMark] = useState(props.unreadFrom);
+  const [pending, setPending] = useState<PendingText[]>(kept.pending);
+  const [draft, setDraft] = useState(kept.draft);
   // The mentions chosen for the draft: label in the field -> id.
-  const [picks, setPicks] = useState<MentionPick[]>([]);
+  const [picks, setPicks] = useState<MentionPick[]>(kept.picks);
   const [editing, setEditing] = useState<{ id: string; text: string; picks: MentionPick[] } | null>(null);
   // The message the next one answers.
-  const [replyTo, setReplyTo] = useState<TextMessage | null>(null);
+  const [replyTo, setReplyTo] = useState<TextMessage | null>(kept.replyTo);
   const [flash, setFlash] = useState<number | null>(null);
   // Search: null = the history is shown.
   const [query, setQuery] = useState("");
@@ -495,7 +506,7 @@ export function TextView(props: {
       .catch((e: unknown) => setErr(asCode(e)));
   };
   // Files picked for the next message.
-  const [picked, setPicked] = useState<PickedFile[]>([]);
+  const [picked, setPicked] = useState<PickedFile[]>(kept.picked);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const [deleteAsk, setDeleteAsk] = useState<string | null>(null);
   const [linkAsk, setLinkAsk] = useState<{ href: string; shown: string } | null>(null);
@@ -525,6 +536,11 @@ export function TextView(props: {
 
   // Uploads what is not uploaded yet (each file once), then sends the
   // message that names the files. A retry goes on where it stopped.
+  // A send outlives the view: once that is gone, it reports to the store.
+  const applyPending = (change: (ps: PendingText[]) => PendingText[]) => {
+    if (mounted.current) setPending(change);
+    else drafts.updatePending(serverId, channelId, change);
+  };
   const attempt = async (p: PendingText) => {
     const files = p.files.map((f) => ({ ...f }));
     try {
@@ -532,15 +548,15 @@ export function TextView(props: {
         if (f.id !== null) continue;
         f.id = await call<string>("sg_file_upload", { serverId, channelId: p.channelId, handle: f.handle });
         const done = files.map((x) => ({ ...x }));
-        setPending((ps) => ps.map((x) => (x.nonce === p.nonce ? { ...x, files: done } : x)));
+        applyPending((ps) => ps.map((x) => (x.nonce === p.nonce ? { ...x, files: done } : x)));
       }
       const ids = files.map((f) => f.id as string);
       const m = await call<TextMessage>("sg_text_send", { serverId, channelId: p.channelId, nonce: p.nonce, text: p.text, replyTo: p.replyTo, files: ids });
-      setPending((ps) => ps.filter((x) => x.nonce !== p.nonce));
+      applyPending((ps) => ps.filter((x) => x.nonce !== p.nonce));
       dispatchRef.current({ t: "message", message: m });
     } catch (e: unknown) {
       const code = asCode(e);
-      setPending((ps) => ps.map((x) => (x.nonce === p.nonce ? { ...x, files, state: "failed", code } : x)));
+      applyPending((ps) => ps.map((x) => (x.nonce === p.nonce ? { ...x, files, state: "failed", code } : x)));
     }
   };
   const pickFiles = () => {
@@ -560,7 +576,8 @@ export function TextView(props: {
   const send = () => {
     // What is sent names ids, not labels; its length is what counts.
     const text = encodeMentions(draft, picks);
-    if (!canSend(text, picked.length)) return;
+    // Offline the field stays open for writing; nothing leaves it.
+    if (!online || !canSend(text, picked.length)) return;
     const [shownDraft, shownPicks] = [draft, picks];
     const answering = replyTo;
     const files = picked;
@@ -654,6 +671,7 @@ export function TextView(props: {
     setPicks(d.picks);
   };
   const shown = messages.filter((m) => m.text !== null);
+  const newFrom = firstNewSeq(shown, openMark);
 
   // Files dropped onto the view or pasted into the composer. The webview
   // has their content but no path: the bytes go to the shell, which keeps
@@ -672,12 +690,15 @@ export function TextView(props: {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      // What was attached and never sent is of no use any more; taken
-      // files would otherwise stay in the shell's memory.
-      const failed = pendingRef.current.filter((x) => x.state === "failed").flatMap((x) => x.files.filter((f) => f.id === null));
-      for (const f of [...pickedRef.current, ...failed]) call<void>("sg_file_forget", { handle: f.handle }).catch(() => {});
     };
-  }, [call]);
+  }, []);
+  // Everything unsent goes to the draft store as it changes, so it is
+  // there when this view comes back. The files stay held in the shell
+  // under their handles; they are released when the message is sent or
+  // discarded, or with the server (`drafts.dropServer`).
+  useEffect(() => {
+    drafts.put(serverId, channelId, { draft, picks, replyTo, picked, pending });
+  }, [serverId, channelId, draft, picks, replyTo, picked, pending]);
   const block = attachBlock(canWrite, canAttach, online);
   const takeFiles = async (files: File[], pasted: boolean) => {
     if (files.length === 0) return;
@@ -855,6 +876,11 @@ export function TextView(props: {
           return (
             <div key={m.seq} data-seq={m.seq}>
               {sep && <div className="sg-tday">{dayLabel(m.at, now)}</div>}
+              {m.seq === newFrom && (
+                <div className="sg-tnew" role="separator">
+                  Neu seit deinem letzten Besuch
+                </div>
+              )}
               <div className={`sg-msg${mine ? " mine" : ""}${flash === m.seq ? " flash" : ""}${m.text !== null && mentionsUser(m.text, props.me) ? " mentioned" : ""}`}>
                 <div className="sg-msghead">
                   <bdi className="sg-msgname">{name ?? shortId(m.author)}</bdi>
@@ -1047,9 +1073,8 @@ export function TextView(props: {
             snapshot={props.snapshot}
             rows={Math.min(6, Math.max(1, draft.split("\n").length))}
             maxLength={TEXT_MAX_CHARS * 2}
-            placeholder={online ? "Nachricht schreiben. Enter sendet, Umschalt+Enter macht eine neue Zeile." : "Der Server ist nicht erreichbar."}
+            placeholder={online ? "Nachricht schreiben. Enter sendet, Umschalt+Enter macht eine neue Zeile." : "Der Server ist nicht erreichbar. Du kannst weiterschreiben; gesendet wird, wenn er zurück ist."}
             label={`Nachricht an ${channel.name}`}
-            disabled={!online}
             onChange={(text, ps) => {
               setDraft(text);
               setPicks(ps);

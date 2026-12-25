@@ -55,6 +55,7 @@ import { keyOf, useFingerprints } from "./MemberList";
 import { VaultDialog } from "./VaultDialog";
 import { ServerView, readLastRead } from "./ServerView";
 import { ErrorLine, Modal, asCode, isBusy, useAlive } from "./common";
+import { drafts } from "../lib/sgdrafts";
 import { useSingularity } from "./useSingularity";
 import "./singularity.css";
 
@@ -195,6 +196,17 @@ export function ServerShell(props: {
     audioRef.current.pushSettings();
   });
   const { vault, vaultError, views, call, failure, funk } = sg;
+  // A server that left the list takes its unsent drafts with it; the files
+  // they held in the shell are released.
+  const knownServers = useRef<string[]>([]);
+  useEffect(() => {
+    const now = Object.keys(views);
+    for (const id of knownServers.current) {
+      if (now.includes(id)) continue;
+      for (const handle of drafts.dropServer(id)) call<void>("sg_file_forget", { handle }).catch(() => {});
+    }
+    knownServers.current = now;
+  }, [views, call]);
   const alive = useAlive();
 
   // A file dropped anywhere but on a text view is refused: left to itself
@@ -555,7 +567,7 @@ export function ServerShell(props: {
     [],
   );
 
-  const tabButton = (id: string, label: ReactNode, mark?: string) => (
+  const tabButton = (id: string, label: ReactNode, mark?: string, unread = false) => (
     <button
       key={id}
       type="button"
@@ -565,6 +577,7 @@ export function ServerShell(props: {
       onClick={() => setTab(id)}
     >
       {label}
+      {unread && <span className="sg-tabdot" role="img" aria-label="Ungelesene Nachrichten" title="Ungelesene Nachrichten" />}
       {mark ? <i className={mark === "…" ? "wait" : ""}>{mark}</i> : null}
     </button>
   );
@@ -656,7 +669,15 @@ export function ServerShell(props: {
             <>
               {locked
                 ? tabButton(UNLOCK, "Entsperren")
-                : servers.map((v) => tabButton(v.server_id, <bdi>{v.server_name}</bdi>, tabMark(v)))}
+                : servers.map((v) =>
+                    tabButton(
+                      v.server_id,
+                      <bdi>{v.server_name}</bdi>,
+                      tabMark(v),
+                      // The open server shows its unread channels in the tree.
+                      v.server_id !== shown && unreadChannels(v.snapshot?.text_heads ?? [], readLastRead(v.server_id)).size > 0,
+                    ),
+                  )}
               {tabButton(ADD, "+")}
             </>
           ) : null}
@@ -793,7 +814,7 @@ export function ServerShell(props: {
                 <div className="sub2">
                   {mayCommand
                     ? "Dasselbe geht im Kanalbaum: Rechtsklick auf deinen Namen im Funk-Kanal. Andere ernennst du dort mit „Zum Commander machen“, wenn du das Recht dazu hast."
-                    : "Dir fehlt auf diesem Server das Recht „Kanal-Commander“. Der Besitzer vergibt es über eine Rolle; ein anderer Commander-Verwalter kann dich im Kanalbaum per Rechtsklick auf deinen Namen ernennen."}
+                    : "Dir fehlt auf diesem Server das Recht „Commander sein“. Der Besitzer vergibt es über eine Rolle; ein anderer Commander-Verwalter kann dich im Kanalbaum per Rechtsklick auf deinen Namen ernennen."}
                 </div>
               </>
             )}

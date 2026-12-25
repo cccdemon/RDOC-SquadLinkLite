@@ -26,10 +26,11 @@ import {
   whisperKeyClash,
   type FunkTarget,
   type Snapshot,
-  type WhisperKind,
   type WhisperList,
   type WhisperMode,
   WHISPER_MODE_HINT,
+  WHISPER_OWN_CHANNEL_NOTE,
+  recipientKindWord,
   WHISPER_MODE_LABEL,
   modeEntries,
   pinUsers,
@@ -47,10 +48,6 @@ export interface WhisperKeys {
   /** Arms a capture for talk id `id`; `done` gets the key code. */
   capture(id: string, done: (code: string) => void): void;
   cancel(): void;
-}
-
-function kindWord(kind: WhisperKind): string {
-  return kind === "direct" ? "direkt" : kind === "announce" ? "Durchsage" : "Führungskreis";
 }
 
 export function WhisperEditor(props: {
@@ -72,6 +69,7 @@ export function WhisperEditor(props: {
 }) {
   const { snapshot } = props;
   const [name, setName] = useState(props.list.name);
+  const [deleteAsk, setDeleteAsk] = useState(false);
   const [channels, setChannels] = useState<string[]>(props.list.channels);
   const [users, setUsers] = useState<string[]>(props.list.users);
   // Unchecking a person drops its pin: choosing it again accepts the
@@ -148,6 +146,7 @@ export function WhisperEditor(props: {
         ))}
       </div>
       <div className="sg-s sg-s0">{WHISPER_MODE_HINT[mode]}</div>
+      <div className="sg-s sg-s0">{WHISPER_OWN_CHANNEL_NOTE}</div>
       {modeEntries(mode, channels, users).channels.length + modeEntries(mode, channels, users).users.length < channels.length + users.length && (
         <div className="sg-s sg-s0">
           {mode === "room" ? "Die gewählten Personen" : "Die gewählten Kanäle"} gehören zum anderen Modus und werden beim Speichern entfernt.
@@ -177,7 +176,7 @@ export function WhisperEditor(props: {
               </label>
             ))}
           </div>
-          {channels.length > 0 && <div className="sg-s">{SERVER_DECIDES} In Kanäle flüstern darf nur, wer das Recht dazu hat.</div>}
+          {channels.length > 0 && <div className="sg-s">{SERVER_DECIDES} Durchsagen in Kanäle darf nur machen, wer das Recht dazu hat.</div>}
 
         </>
       )}
@@ -242,7 +241,7 @@ export function WhisperEditor(props: {
           {props.target !== undefined && recipients.length === 0 && <div className="sg-s sg-s0">Niemand.</div>}
           {recipients.map((r) => (
             <div key={r.userId} className="sg-wl-r">
-              <bdi>{nameOf(r.userId)}</bdi> <span className="sg-wl-dim">{kindWord(r.kind)}</span>
+              <bdi>{nameOf(r.userId)}</bdi> <span className="sg-wl-dim">{recipientKindWord(r.kind)}</span>
               {r.held !== null ? (
                 <span className="sg-wl-held">{heldText(r.held)}</span>
               ) : (
@@ -265,11 +264,21 @@ export function WhisperEditor(props: {
           <button type="button" className="btn sm" onClick={save}>
             Speichern
           </button>
-          {!props.isNew && (
-            <button type="button" className="sg-link" onClick={() => props.onDelete(props.list.slot)}>
-              Liste löschen
-            </button>
-          )}
+          {!props.isNew &&
+            (deleteAsk ? (
+              <>
+                <button type="button" className="sg-link" onClick={() => props.onDelete(props.list.slot)}>
+                  Wirklich löschen?
+                </button>
+                <button type="button" className="sg-link" onClick={() => setDeleteAsk(false)}>
+                  Abbrechen
+                </button>
+              </>
+            ) : (
+              <button type="button" className="sg-link" onClick={() => setDeleteAsk(true)}>
+                Liste löschen
+              </button>
+            ))}
         </span>
         <button type="button" className="sg-link" onClick={props.onClose}>
           Abbrechen

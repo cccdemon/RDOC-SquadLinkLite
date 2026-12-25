@@ -377,6 +377,22 @@ export function unreadChannels(heads: TextHead[], read: Record<string, number>):
   return out;
 }
 
+/** Where the divider "new since your last visit" belongs when a channel
+ *  is opened: the read mark, if the member has been here before and
+ *  something newer waits; null otherwise (a first visit gets no divider). */
+export function unreadMark(heads: TextHead[], read: Record<string, number>, channelId: string): number | null {
+  const mark = read[channelId] ?? 0;
+  const head = heads.find((h) => h.channel_id === channelId)?.last_seq ?? 0;
+  return mark > 0 && head > mark ? mark : null;
+}
+
+/** The first shown message beyond the mark: the divider stands above it.
+ *  null when the mark is none or nothing newer is loaded. */
+export function firstNewSeq(messages: { seq: number }[], mark: number | null): number | null {
+  if (mark === null) return null;
+  return messages.find((m) => m.seq > mark)?.seq ?? null;
+}
+
 // ---------------------------------------------------------------- composer
 
 /** What a key press in the composer does. Enter sends, Shift+Enter breaks
