@@ -133,7 +133,7 @@ impl Initiator {
     /// Begin a handshake; returns the `Hello` to send to the peer.
     pub fn start(a_id: &str, b_id: &str) -> (Initiator, Hello) {
         let (dk, ek) = MlKem768::generate(&mut OsRng);
-        let x_secret = EphemeralSecret::random_from_rng(OsRng);
+        let x_secret = EphemeralSecret::random();
         let x_pk = x_pub_bytes(&PublicKey::from(&x_secret));
         let hello = Hello { kem_pk: ek.as_bytes().to_vec(), x_pk };
         (
@@ -156,7 +156,7 @@ impl Initiator {
 pub fn respond(a_id: &str, b_id: &str, hello: &Hello) -> Result<(Reply, Session)> {
     let ek = ek_from_bytes(&hello.kem_pk)?;
     let (kem_ct, ss_kem) = ek.encapsulate(&mut OsRng).map_err(|_| anyhow!("ML-KEM encapsulate failed"))?;
-    let x_secret = EphemeralSecret::random_from_rng(OsRng);
+    let x_secret = EphemeralSecret::random();
     let x_pk = x_pub_bytes(&PublicKey::from(&x_secret));
     let their_x = x_pub_from_bytes(hello.x_pk);
     let ss_x = x_secret.diffie_hellman(&their_x).to_bytes();

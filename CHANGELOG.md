@@ -367,10 +367,13 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   0.18.3, `rustix` 1.1.6, `quick-xml` 0.42. Stream-Deck-Plugin: `ws` 8.23
   (Speichererschöpfung durch Pong-Antworten) und `semver` 7.8.6. Tauri 2.13
   bringt `tao` 0.38 und `glib` 0.22 mit, damit sind auch diese beiden
-  Meldungen erledigt. Noch offen, bis die Mesh-Verbindung auf die neue
-  `webrtc`-Linie umgestellt ist: `curve25519-dalek` (der Fehler steckt im
-  AVX-512-Teil, der nur mit Nightly-Rust übersetzt wird; unsere Builds
-  nutzen Stable) und `crypto-bigint`.
+  Meldungen erledigt. Unsere eigenen Schlüssel (Identität, Schlüsseltausch)
+  rechnen jetzt mit `curve25519-dalek` 5.1 (`x25519-dalek` und
+  `ed25519-dalek` 3); gespeicherte Identitäten bleiben gültig. Noch offen,
+  bis die Mesh-Verbindung auf die neue `webrtc`-Linie umgestellt ist: die
+  alte `curve25519-dalek` 4 und `crypto-bigint` in deren DTLS-Teil (der
+  gemeldete Fehler steckt im AVX-512-Teil, der nur mit Nightly-Rust
+  übersetzt wird; unsere Builds nutzen Stable).
 - **Singularity-Server: Dateiübertragungen belegen nur noch begrenzt
   Arbeitsspeicher.** Ein Download gab seinen Platz unter den vier
   gleichzeitigen Übertragungen frei, sobald die Antwort begonnen hatte; wer

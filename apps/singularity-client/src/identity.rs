@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use singularity_protocol::member_fingerprint;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -28,8 +28,10 @@ pub struct Identity {
 
 impl Identity {
     pub fn generate() -> Identity {
-        let sign = SigningKey::generate(&mut OsRng);
-        let x = StaticSecret::random_from_rng(OsRng);
+        let mut seed = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(seed.as_mut_slice());
+        let sign = SigningKey::from_bytes(&seed);
+        let x = StaticSecret::random();
         let (dk, _ek) = MlKem768::generate(&mut OsRng);
         let x_bytes = Zeroizing::new(x.to_bytes());
         let mut dk_bytes = dk.as_bytes();
@@ -110,6 +112,29 @@ mod tests {
     use super::*;
     use ed25519_dalek::Verifier;
     use singularity_protocol::{KEM_PUB_LEN, SIGN_PUB_LEN};
+
+    /// Stored identities and every other build depend on these two
+    /// primitives giving the same bytes after a library update: the first
+    /// test vectors of RFC 8032 (Ed25519) and RFC 7748 (X25519).
+    #[test]
+    fn the_curve_libraries_give_the_standard_answers() {
+        let b32 = |h: &str| -> [u8; 32] { hex::decode(h).unwrap().try_into().unwrap() };
+        let sign = SigningKey::from_bytes(&b32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"));
+        assert_eq!(hex::encode(sign.verifying_key().to_bytes()), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        assert_eq!(
+            hex::encode(sign.sign(b"").to_bytes()),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+             5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+        let alice = StaticSecret::from(b32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"));
+        let bob = StaticSecret::from(b32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"));
+        assert_eq!(hex::encode(PublicKey::from(&alice).as_bytes()), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        assert_eq!(hex::encode(PublicKey::from(&bob).as_bytes()), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        assert_eq!(
+            hex::encode(alice.diffie_hellman(&PublicKey::from(&bob)).as_bytes()),
+            "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+        );
+    }
 
     #[test]
     fn verify_accepts_only_the_signers_signature_over_the_payload() {

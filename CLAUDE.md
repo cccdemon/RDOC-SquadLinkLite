@@ -81,7 +81,7 @@ src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
 `main` (2026-12-25): init 145,
 singularity-protocol 68, subraum-singularity 379 + 4 (with `test-hooks`, as
-`test-all.sh` runs it), singularity-client 283 + 30 (sg-load),
+`test-all.sh` runs it), singularity-client 284 + 30 (sg-load),
 src-tauri 130; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,

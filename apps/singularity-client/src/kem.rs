@@ -37,7 +37,7 @@ pub struct SessionKem {
 impl SessionKem {
     pub fn generate() -> SessionKem {
         let (dk, _ek) = MlKem768::generate(&mut OsRng);
-        SessionKem { x: StaticSecret::random_from_rng(OsRng), dk }
+        SessionKem { x: StaticSecret::random(), dk }
     }
 
     /// x25519 public (32) ‖ ML-KEM-768 encapsulation key (1184).
@@ -71,7 +71,7 @@ impl SessionKem {
         let mut enc = self.dk.as_bytes();
         let dk = Dk::from_bytes(&enc);
         enc.as_mut_slice().zeroize();
-        SessionKem { x: StaticSecret::random_from_rng(OsRng), dk }
+        SessionKem { x: StaticSecret::random(), dk }
     }
 
     /// Same x25519 key, a new ML-KEM key: lets tests isolate the ML-KEM half.
@@ -125,7 +125,7 @@ pub fn encapsulate(peer_pub: &[u8]) -> Option<(Vec<u8>, Zeroizing<[u8; 32]>)> {
     if ek.as_bytes().as_slice() != ek_bytes {
         return None;
     }
-    let eph = EphemeralSecret::random_from_rng(OsRng);
+    let eph = EphemeralSecret::random();
     let eph_pub = PublicKey::from(&eph);
     let ss_x = eph.diffie_hellman(&PublicKey::from(peer_x));
     let (ct_k, ss_k) = ek.encapsulate(&mut OsRng).ok()?;
