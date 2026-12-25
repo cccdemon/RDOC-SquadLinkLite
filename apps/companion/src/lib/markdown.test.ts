@@ -23,7 +23,7 @@ function typesOf(blocks: Block[]): Set<string> {
 /** All text of the tree, as a reader would see it. */
 function flat(blocks: Block[]): string {
   const walk = (xs: Inline[]): string =>
-    xs.map((x) => (x.t === "text" || x.t === "code" || x.t === "link" ? x.text : x.t === "br" ? "\n" : walk(x.children))).join("");
+    xs.map((x) => (x.t === "text" || x.t === "code" || x.t === "link" ? x.text : x.t === "br" ? "\n" : x.t === "mention" ? `<${x.kind}${x.id}>` : walk(x.children))).join("");
   return blocks.map((b) => (b.t === "code" ? b.text : b.t === "list" ? b.items.map(walk).join("\n") : walk(b.children))).join("\n\n");
 }
 

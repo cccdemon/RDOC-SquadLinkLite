@@ -6,9 +6,11 @@
 //
 // Supported: paragraphs with line breaks, **bold**, *italic* / _italic_,
 // `code`, fenced code blocks, quotes (> ), lists (-, *, 1.), [text](url) and
-// bare http(s) addresses. No headings, tables, images, HTML or nesting of
+// bare http(s) addresses, and mention tokens (`lib/mentions.ts`). No headings, tables, images, HTML or nesting of
 // blocks. Every scan moves forward, so the cost is bounded by the length of
 // the text times a small constant.
+
+import { mentionAt } from "./mentions";
 
 export type Inline =
   | { t: "text"; text: string }
@@ -16,6 +18,8 @@ export type Inline =
   | { t: "italic"; children: Inline[] }
   | { t: "code"; text: string }
   | { t: "link"; href: string; text: string }
+  /** A member (@) or channel (#) named by its id; the view looks the name up. */
+  | { t: "mention"; kind: "@" | "#"; id: string }
   | { t: "br" };
 
 export type Block =
@@ -102,6 +106,15 @@ export function parseInline(s: string, depth = 0): Inline[] {
         flush();
         out.push({ t: "italic", children: parseInline(s.slice(i + 1, end), depth + 1) });
         i = end + 1;
+        continue;
+      }
+    }
+    if (c === "<") {
+      const m = mentionAt(s, i);
+      if (m) {
+        flush();
+        out.push({ t: "mention", kind: m.kind, id: m.id });
+        i += m.len;
         continue;
       }
     }

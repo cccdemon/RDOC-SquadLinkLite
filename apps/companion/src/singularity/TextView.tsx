@@ -22,6 +22,7 @@ import {
   type GifRef,
 } from "../lib/gifs";
 import { parseMarkdown, type Block, type Inline } from "../lib/markdown";
+import { decodeMentions, encodeMentions, mentionLabel, mentionsUser, namesOf, plainMentions, type Names, type MentionPick } from "../lib/mentions";
 import { mayDeleteMessage } from "../lib/moderation";
 import {
   MESSAGE_FILES_MAX,
@@ -60,10 +61,40 @@ import {
 } from "../lib/sgtext";
 import { PERM, shortId, type Channel, type Snapshot } from "../lib/singularity";
 import { ChannelIcon, asCode, type Call } from "./common";
+import { MentionInput } from "./MentionInput";
 
 type OnLink = (href: string, shown: string) => void;
 
-function inlines(xs: Inline[], onLink: OnLink): ReactNode[] {
+/** What a mention needs to be shown: the names of this moment, taken from
+ *  my own snapshot (never from the message), and where a click leads. */
+interface MentionView {
+  snapshot: Snapshot;
+  names: Names;
+  me: string;
+  onChannel(channelId: string): void;
+}
+
+function Mention({ kind, id, view }: { kind: "@" | "#"; id: string; view: MentionView }) {
+  if (kind === "@") {
+    const name = view.names.user(id);
+    if (name === null) return <span className="sg-mention unknown">{mentionLabel(kind, id, view.names)}</span>;
+    return (
+      <span className={`sg-mention${id === view.me ? " me" : ""}`}>
+        @<bdi>{name}</bdi>
+      </span>
+    );
+  }
+  const ch = view.snapshot.channels.find((c) => c.id === id);
+  if (!ch) return <span className="sg-mention unknown">{mentionLabel(kind, id, view.names)}</span>;
+  return (
+    <button type="button" className="sg-mention sg-mention-ch" title={ch.kind === "voice" ? "Chat dieses Funkkanals öffnen" : "Diesen Kanal öffnen"} onClick={() => view.onChannel(id)}>
+      <ChannelIcon kind={ch.kind} />
+      <bdi>{ch.name}</bdi>
+    </button>
+  );
+}
+
+function inlines(xs: Inline[], onLink: OnLink, mv: MentionView): ReactNode[] {
   return xs.map((x, i) => {
     switch (x.t) {
       case "text":
@@ -71,9 +102,9 @@ function inlines(xs: Inline[], onLink: OnLink): ReactNode[] {
       case "br":
         return <br key={i} />;
       case "bold":
-        return <b key={i}>{inlines(x.children, onLink)}</b>;
+        return <b key={i}>{inlines(x.children, onLink, mv)}</b>;
       case "italic":
-        return <i key={i}>{inlines(x.children, onLink)}</i>;
+        return <i key={i}>{inlines(x.children, onLink, mv)}</i>;
       case "code":
         return (
           <code key={i} className="sg-tcode">
@@ -86,20 +117,22 @@ function inlines(xs: Inline[], onLink: OnLink): ReactNode[] {
             {x.text}
           </button>
         );
+      case "mention":
+        return <Mention key={i} kind={x.kind} id={x.id} view={mv} />;
     }
   });
 }
 
-function Markdown({ text, onLink }: { text: string; onLink: OnLink }) {
+function Markdown({ text, onLink, mv }: { text: string; onLink: OnLink; mv: MentionView }) {
   const blocks: Block[] = parseMarkdown(text);
   return (
     <div className="sg-tbody">
       {blocks.map((b, i) => {
         switch (b.t) {
           case "p":
-            return <p key={i}>{inlines(b.children, onLink)}</p>;
+            return <p key={i}>{inlines(b.children, onLink, mv)}</p>;
           case "quote":
-            return <blockquote key={i}>{inlines(b.children, onLink)}</blockquote>;
+            return <blockquote key={i}>{inlines(b.children, onLink, mv)}</blockquote>;
           case "code":
             return (
               <pre key={i} className="sg-tpre">
@@ -107,7 +140,7 @@ function Markdown({ text, onLink }: { text: string; onLink: OnLink }) {
               </pre>
             );
           case "list": {
-            const items = b.items.map((it, j) => <li key={j}>{inlines(it, onLink)}</li>);
+            const items = b.items.map((it, j) => <li key={j}>{inlines(it, onLink, mv)}</li>);
             return b.ordered ? <ol key={i}>{items}</ol> : <ul key={i}>{items}</ul>;
           }
         }
@@ -363,7 +396,9 @@ export function TextView(props: {
 
   const [pending, setPending] = useState<PendingText[]>([]);
   const [draft, setDraft] = useState("");
-  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+  // The mentions chosen for the draft: label in the field -> id.
+  const [picks, setPicks] = useState<MentionPick[]>([]);
+  const [editing, setEditing] = useState<{ id: string; text: string; picks: MentionPick[] } | null>(null);
   // The message the next one answers.
   const [replyTo, setReplyTo] = useState<TextMessage | null>(null);
   const [flash, setFlash] = useState<number | null>(null);
@@ -471,11 +506,14 @@ export function TextView(props: {
     call<boolean>("sg_file_save", { serverId, channelId, fileId: f.id, name: f.name }).catch((e: unknown) => setErr(asCode(e)));
   };
   const send = () => {
-    if (!canSend(draft, picked.length)) return;
-    const text = draft;
+    // What is sent names ids, not labels; its length is what counts.
+    const text = encodeMentions(draft, picks);
+    if (!canSend(text, picked.length)) return;
+    const [shownDraft, shownPicks] = [draft, picks];
     const answering = replyTo;
     const files = picked;
     setDraft("");
+    setPicks([]);
     setReplyTo(null);
     setPicked([]);
     setErr(null);
@@ -488,7 +526,8 @@ export function TextView(props: {
       })
       .catch((e: unknown) => {
         // Nothing was sent: the text goes back into the field.
-        setDraft(text);
+        setDraft(shownDraft);
+        setPicks(shownPicks);
         setReplyTo(answering);
         setPicked(files);
         setErr(asCode(e));
@@ -507,8 +546,10 @@ export function TextView(props: {
   };
 
   const saveEdit = () => {
-    if (!editing || !textCount(editing.text).ok) return;
-    const { id, text } = editing;
+    if (!editing) return;
+    const id = editing.id;
+    const text = encodeMentions(editing.text, editing.picks);
+    if (!textCount(text).ok) return;
     setErr(null);
     call<void>("sg_text_edit", { serverId, channelId, id, text })
       .then(() => setEditing(null))
@@ -552,7 +593,14 @@ export function TextView(props: {
   const canAttach = (props.perms & PERM.ATTACH) !== 0;
   const nameOf = (userId: string) => props.snapshot.members.find((m) => m.user_id === userId)?.name ?? null;
   const now = Date.now();
-  const count = textCount(draft);
+  const count = textCount(encodeMentions(draft, picks));
+  const names = namesOf(props.snapshot);
+  const mv: MentionView = { snapshot: props.snapshot, names, me: props.me, onChannel: props.onOpenChannel };
+  const putBack = (text: string) => {
+    const d = decodeMentions(text, names);
+    setDraft(d.draft);
+    setPicks(d.picks);
+  };
   const shown = messages.filter((m) => m.text !== null);
 
   // Files dropped onto the view or pasted into the composer. The webview
@@ -727,7 +775,7 @@ export function TextView(props: {
                         </span>
                       )}
                     </span>
-                    <span className="sg-replytext">{excerptOf(m.text ?? "")}</span>
+                    <span className="sg-replytext">{plainMentions(excerptOf(m.text ?? ""), names)}</span>
                   </button>
                 );
               })}
@@ -755,7 +803,7 @@ export function TextView(props: {
           return (
             <div key={m.seq} data-seq={m.seq}>
               {sep && <div className="sg-tday">{dayLabel(m.at, now)}</div>}
-              <div className={`sg-msg${mine ? " mine" : ""}${flash === m.seq ? " flash" : ""}`}>
+              <div className={`sg-msg${mine ? " mine" : ""}${flash === m.seq ? " flash" : ""}${m.text !== null && mentionsUser(m.text, props.me) ? " mentioned" : ""}`}>
                 <div className="sg-msghead">
                   <bdi className="sg-msgname">{name ?? shortId(m.author)}</bdi>
                   {name === null && <span className="sg-dim">nicht mehr Mitglied</span>}
@@ -768,7 +816,10 @@ export function TextView(props: {
                       </button>
                     )}
                     {mine && canWrite && !isEditing && (
-                      <button type="button" className="sg-link" onClick={() => setEditing({ id: m.id, text: m.text ?? "" })}>
+                      <button type="button" className="sg-link" onClick={() => {
+                          const d = decodeMentions(m.text ?? "", names);
+                          setEditing({ id: m.id, text: d.draft, picks: d.picks });
+                        }}>
                         Bearbeiten
                       </button>
                     )}
@@ -799,18 +850,19 @@ export function TextView(props: {
                   >
                     <span className="sg-mono">↳ </span>
                     <bdi className="sg-msgname">{nameOf(m.reply.author) ?? shortId(m.reply.author)}</bdi>
-                    <span className="sg-replytext">{m.reply.excerpt === null ? "gelöschte Nachricht" : m.reply.excerpt}</span>
+                    <span className="sg-replytext">{m.reply.excerpt === null ? "gelöschte Nachricht" : plainMentions(m.reply.excerpt, names)}</span>
                   </button>
                 )}
                 {isEditing && editing ? (
                   <div className="sg-tedit">
-                    <textarea
-                      className="sg-tinput"
+                    <MentionInput
                       value={editing.text}
+                      picks={editing.picks}
+                      snapshot={props.snapshot}
                       rows={Math.min(8, Math.max(2, editing.text.split("\n").length))}
                       maxLength={TEXT_MAX_CHARS * 2}
-                      aria-label="Nachricht bearbeiten"
-                      onChange={(e) => setEditing({ id: m.id, text: e.target.value })}
+                      label="Nachricht bearbeiten"
+                      onChange={(text, ps) => setEditing({ id: m.id, text, picks: ps })}
                       onKeyDown={(e) => {
                         if (e.key === "Escape") setEditing(null);
                         else if (composerKey({ key: e.key, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing }) === "send") {
@@ -820,7 +872,7 @@ export function TextView(props: {
                       }}
                     />
                     <div className="sg-btnrow">
-                      <button type="button" className="btn sm" disabled={!textCount(editing.text).ok} onClick={saveEdit}>
+                      <button type="button" className="btn sm" disabled={!textCount(encodeMentions(editing.text, editing.picks)).ok} onClick={saveEdit}>
                         Speichern
                       </button>
                       <button type="button" className="btn alt sm" onClick={() => setEditing(null)}>
@@ -829,7 +881,7 @@ export function TextView(props: {
                     </div>
                   </div>
                 ) : (
-                  m.text !== "" && <Markdown text={m.text ?? ""} onLink={onLink} />
+                  m.text !== "" && <Markdown text={m.text ?? ""} onLink={onLink} mv={mv} />
                 )}
                 {m.gif !== null && gifOk(m.gif) && <KlipyGif gif={m.gif} load={gifLoad} />}
                 {m.previews.map((p, i) => (
@@ -865,7 +917,7 @@ export function TextView(props: {
                       // Not lost: back into the field if that is empty. Its
                       // files are dropped; what was uploaded, the server
                       // removes by itself.
-                      setDraft((d) => (d === "" ? p.text : d));
+                      if (draft === "") putBack(p.text);
                       for (const f of p.files) call<void>("sg_file_forget", { handle: f.handle }).catch(() => {});
                     }}
                   >
@@ -928,23 +980,27 @@ export function TextView(props: {
           {replyTo && (
             <div className="sg-replying" role="status">
               <span className="sg-replytext">
-                Antwort an <bdi className="sg-msgname">{nameOf(replyTo.author) ?? shortId(replyTo.author)}</bdi>: {excerptOf(replyTo.text ?? "")}
+                Antwort an <bdi className="sg-msgname">{nameOf(replyTo.author) ?? shortId(replyTo.author)}</bdi>: {plainMentions(excerptOf(replyTo.text ?? ""), names)}
               </span>
               <button type="button" className="sg-link" onClick={() => setReplyTo(null)}>
                 Abbrechen
               </button>
             </div>
           )}
-          <textarea
-            ref={inputRef}
-            className="sg-tinput"
+          <MentionInput
+            inputRef={inputRef}
             value={draft}
+            picks={picks}
+            snapshot={props.snapshot}
             rows={Math.min(6, Math.max(1, draft.split("\n").length))}
             maxLength={TEXT_MAX_CHARS * 2}
             placeholder={online ? "Nachricht schreiben. Enter sendet, Umschalt+Enter macht eine neue Zeile." : "Der Server ist nicht erreichbar."}
-            aria-label={`Nachricht an ${channel.name}`}
+            label={`Nachricht an ${channel.name}`}
             disabled={!online}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(text, ps) => {
+              setDraft(text);
+              setPicks(ps);
+            }}
             onKeyDown={onKey}
             onPaste={onPaste}
           />
@@ -988,7 +1044,7 @@ export function TextView(props: {
                 {count.chars > TEXT_MAX_CHARS - 500 ? `${count.chars} / ${TEXT_MAX_CHARS}` : ""}
               </span>
             </span>
-            <button type="button" className="btn sm" disabled={!online || taking > 0 || !canSend(draft, picked.length)} onClick={send}>
+            <button type="button" className="btn sm" disabled={!online || taking > 0 || !canSend(encodeMentions(draft, picks), picked.length)} onClick={send}>
               Senden
             </button>
           </div>

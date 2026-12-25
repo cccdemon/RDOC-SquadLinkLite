@@ -21,19 +21,21 @@ Spec: `docs/superpowers/specs/2026-12-25-singularity-symbole-erwaehnungen-design
 
 ## Task 2: mentions, pure logic (B3 stage 1)
 
-- [ ] Take `src/lib/mentions.ts`, `mentions.test.ts` and the `markdown.ts` node from the stash "unplanned: mentions"; review them and fix the one failing expectation.
-- [ ] `markdown.ts`: node `{ t: "mention", kind, id }`; no mention inside code spans and code blocks; `linksOf` unaffected.
-- [ ] Excerpts: the server cuts a reply's excerpt at a fixed length and may cut a token in half. `plainMentions` writes whole tokens out as names and turns a cut token at the end into `…`.
-- [ ] The length shown in the composer and checked before sending counts the **encoded** text (a token is 39 characters).
-- [ ] Tests: token round trip, query at the caret, suggestions (order, limit, only what the snapshot holds), two members of one name get distinct labels, encode/decode, unknown ids, cut token.
+- [x] Take `src/lib/mentions.ts`, `mentions.test.ts` and the `markdown.ts` node from the stash "unplanned: mentions"; review them and fix the one failing expectation.
+- [x] `markdown.ts`: node `{ t: "mention", kind, id }`; no mention inside code spans and code blocks; `linksOf` unaffected.
+- [x] Excerpts: the server cuts a reply's excerpt at a fixed length and may cut a token in half. `plainMentions` writes whole tokens out as names and turns a cut token at the end into `…`.
+- [x] The length shown in the composer and checked before sending counts the **encoded** text (a token is 39 characters).
+- [x] Tests: token round trip, query at the caret, suggestions (order, limit, only what the snapshot holds), two members of one name get distinct labels, encode/decode, unknown ids, cut token.
 
 ## Task 3: mentions, UI
 
-- [ ] Composer (`TextView.tsx`): after `@` or `#` at a word start a suggestion list (at most eight; arrow keys, Enter or Tab, click; Escape closes). Members show their fingerprint's short form when the name is not unique; channels show their symbol. Only channels of my snapshot.
-- [ ] Sending and editing: labels become tokens on send (`encodeMentions`); a message opened for editing shows labels again (`decodeMentions`). The picks live with the draft.
-- [ ] Reading: a member mention is a highlighted chip with the current name; a channel mention carries the symbol and opens the channel on click (a voice channel: its chat). Unknown or unseen: "@unbekannt", "#unbekannter-kanal", not clickable.
-- [ ] A message that mentions me is tinted.
-- [ ] Reply lines, the reply bar above the composer and search hits show mentions written out.
+- [x] Composer (`TextView.tsx`): after `@` or `#` at a word start a suggestion list (at most eight; arrow keys, Enter or Tab, click; Escape closes). Members show their fingerprint's short form when the name is not unique; channels show their symbol. Only channels of my snapshot.
+- [x] Sending and editing: labels become tokens on send (`encodeMentions`); a message opened for editing shows labels again (`decodeMentions`). The picks live with the draft.
+- [x] Reading: a member mention is a highlighted chip with the current name; a channel mention carries the symbol and opens the channel on click (a voice channel: its chat). Unknown or unseen: "@unbekannt", "#unbekannter-kanal", not clickable.
+- [x] A message that mentions me is tinted.
+- [x] Reply lines, the reply bar above the composer and search hits show mentions written out.
+
+**Done (tasks 2 and 3).** The pick type is `MentionPick`; the module reads a snapshot through the narrow `Known`. A pick whose label no longer stands in the field is dropped at once (`MentionInput`), so a name retyped by hand is plain text. The field with the list is `src/singularity/MentionInput.tsx`, used by the composer and by editing. A token pasted by hand is a mention too: it names an id. Nobody has seen the list or the chips on screen.
 
 ## Task 4: rank rule on deleting another member's message (B8)
 
