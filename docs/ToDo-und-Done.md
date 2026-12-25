@@ -88,7 +88,7 @@ Anforderungsliste, dann hierher.
 - [ ] Nach den Bibliothekswechseln auf LXC 115: Login, Text, Datei, Funk einmal von Hand
 
 ### 4.3 Geplant oder entschieden, noch nicht gebaut
-- [ ] **Protokoll 13:** B3 Stufe 2 (Benachrichtigung bei Erwähnung, Rollen, alle), Reaktionen (B15), Mitgliederspalte. Plan fehlt.
+- [ ] **Protokoll 13:** B3 Stufe 2 (Benachrichtigung bei Erwähnung, Rollen, alle), Reaktionen (B15), Mitgliederspalte. Plan liegt vor (`superpowers/plans/2026-12-26-singularity-protokoll-13.md`, 13 Aufgaben, nichts gebaut); acht Entscheidungen von Torsten stehen am Anfang des Plans und sind vor dem Bau zu treffen.
 - [ ] **B4 Forum** (Teil 5): Entwurf auf Seitenaufteilung umarbeiten, dann Plan
 - [ ] **B5 Bildschirmübertragung** (Teil 8): Entwurf umarbeiten, dann Plan
 - [ ] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): Plan fehlt
