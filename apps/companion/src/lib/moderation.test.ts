@@ -3,7 +3,7 @@ import { PERM, applyDelta, type Member, type Role, type Snapshot } from "./singu
 import { banAddressText, mayDeleteMessage, passwordProblem } from "./moderation";
 import { PERM_LIST, assignableRoles, auditText, cleanReason, editableRoles, mayShapeRole, memberActions, moveTargets, rankOf, rolesToSet, topRole } from "./moderation";
 
-const ALL = 2 ** 20 - 1;
+const ALL = 2 ** 21 - 1;
 const MOD = 31 | PERM.MUTE_MEMBERS | PERM.KICK_MEMBERS | PERM.BAN_MEMBERS | PERM.MANAGE_INVITES | PERM.MANAGE_MESSAGES | PERM.MOVE_MEMBERS | PERM.VIEW_AUDIT;
 
 const roles: Role[] = [

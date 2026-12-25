@@ -103,18 +103,20 @@ The specs do not answer these, and the plan must not answer them silently. Each 
 
 Files: `crates/singularity-protocol/src/lib.rs`, `server/singularity/src/db.rs`, `server/singularity/src/migrations/0012_reactions_mentions.sql` (new), `apps/companion/src/lib/singularity.ts`, `apps/companion/src/lib/moderation.ts`.
 
-- [ ] `SINGULARITY_PROTOCOL_VERSION = 13`.
-- [ ] `perm::MENTION_ROLES = 1 << 20`, `perm::ALL = (1 << 21) - 1`. `MODERATOR_DEFAULT` gains it if D5 = (a); `MEMBER_DEFAULT` if D5 = (c).
-- [ ] Migration 0012, registered in `MIGRATIONS`, `SCHEMA_VERSION = 12`:
+- [x] `SINGULARITY_PROTOCOL_VERSION = 13`.
+- [x] `perm::MENTION_ROLES = 1 << 20`, `perm::ALL = (1 << 21) - 1`. `MODERATOR_DEFAULT` gains it if D5 = (a); `MEMBER_DEFAULT` if D5 = (c).
+- [x] Migration 0012, registered in `MIGRATIONS`, `SCHEMA_VERSION = 12`:
   - `ALTER TABLE messages ADD COLUMN mentions TEXT;` (JSON of the honoured role and everyone mentions, `NULL` for none and after a deletion; the same pattern as `messages.gif`).
   - `CREATE TABLE reactions (origin, message_id, emoji TEXT NOT NULL, user_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (origin, message_id, emoji, user_id), FOREIGN KEY (origin, message_id) REFERENCES messages(origin, id) ON DELETE CASCADE)`. No reference to `users`: a member that left keeps its reactions, as `messages.author` does.
   - `CREATE TABLE mentions (user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE, origin TEXT NOT NULL, message_id TEXT NOT NULL, seq INTEGER NOT NULL, broad INTEGER NOT NULL CHECK (broad IN (0, 1)), PRIMARY KEY (user_id, origin, message_id), FOREIGN KEY (origin, message_id) REFERENCES messages(origin, id) ON DELETE CASCADE)` and `CREATE INDEX mentions_user_channel ON mentions(user_id, channel_id, seq)`.
   - `UPDATE roles SET perms = perms | 1048576 WHERE id IN ('owner', 'admin')`, plus `'moderator'` (D5 a) or `'member'` too (D5 c).
   - The comment on `message_events.kind` in 0004 says "'edit' or 'delete'"; there is no `CHECK`, so the new kinds need no table change. Say so in the migration's header comment.
-- [ ] Tests in `db.rs`: `migration_12_adds_reactions_and_mentions` (schema number, both tables, the column, the index, the right on the built-in roles as decided); the existing `fresh_db_ends_with_the_same_perms_as_a_migrated_one`, `migration_11_…` (its `assert_eq!(SCHEMA_VERSION, 11)` moves to the new test) and the `perm::ALL` assertions for owner and admin pass.
-- [ ] Protocol test: `perm::ALL` covers bit 20; `may_shape_role` refuses bit 21.
-- [ ] Frontend mirror: `PERM.MENTION_ROLES` in `singularity.ts`; `PERM_LIST` entry `{ bit: PERM.MENTION_ROLES, label: "Rollen und alle erwähnen" }` in `moderation.ts` (after "Schreiben"); the existing test that `PERM_LIST` covers every bit stays green.
-- [ ] Commit: `feat(singularity): protocol 13, schema 12, the right to mention roles`
+- [x] Tests in `db.rs`: `migration_12_adds_reactions_and_mentions` (schema number, both tables, the column, the index, the right on the built-in roles as decided); the existing `fresh_db_ends_with_the_same_perms_as_a_migrated_one`, `migration_11_…` (its `assert_eq!(SCHEMA_VERSION, 11)` moves to the new test) and the `perm::ALL` assertions for owner and admin pass.
+- [x] Protocol test: `perm::ALL` covers bit 20; `may_shape_role` refuses bit 21.
+- [x] Frontend mirror: `PERM.MENTION_ROLES` in `singularity.ts`; `PERM_LIST` entry `{ bit: PERM.MENTION_ROLES, label: "Rollen und alle erwähnen" }` in `moderation.ts` (after "Schreiben"); the existing test that `PERM_LIST` covers every bit stays green.
+- [x] Commit: `feat(singularity): protocol 13, schema 12, the right to mention roles`
+
+Deviation (Task 1): `ALL_PERMS` in `apps/companion/src/lib/moderation.ts` (the mirror of `perm::ALL` used by `mayShapeRole`) and the `ALL` constant of `moderation.test.ts` move to bit 20 as well; the plan lists only `PERM` and `PERM_LIST`, but without it the role editor would refuse the new right and the test "names every right once" fails. On macOS the server crate runs 3 tests fewer than the counts in CLAUDE.md (the `sendmmsg` tests are Linux only).
 
 ## Task 2: reactions on the server
 

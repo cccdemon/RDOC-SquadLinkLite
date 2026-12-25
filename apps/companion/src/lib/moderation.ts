@@ -8,7 +8,7 @@ export const RANK_OWNER = 1000;
 /** The highest rank a role other than the owner role can have. */
 export const RANK_MAX = 999;
 export const REASON_MAX = 200;
-const ALL_PERMS = 2 ** 20 - 1;
+const ALL_PERMS = 2 ** 21 - 1;
 
 /** The highest rank of the member's roles; 0 for an unknown member. */
 export function rankOf(s: Snapshot, userId: string): number {
@@ -157,6 +157,7 @@ export const PERM_LIST: PermInfo[] = [
   { bit: PERM.JOIN, label: "Funkkanäle betreten" },
   { bit: PERM.SPEAK, label: "Sprechen" },
   { bit: PERM.WRITE, label: "Schreiben" },
+  { bit: PERM.MENTION_ROLES, label: "Rollen und alle erwähnen" },
   { bit: PERM.ATTACH, label: "Dateien anhängen" },
   { bit: PERM.OPEN_THREAD, label: "Themen eröffnen (Forum)" },
   { bit: PERM.WHISPER_CHANNEL, label: "Durchsagen in Kanäle machen" },

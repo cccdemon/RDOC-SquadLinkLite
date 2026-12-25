@@ -13,7 +13,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use singularity_protocol::server_id_of;
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const DB_FILE: &str = "singularity.db";
 /// How long a connection waits for another writer (the CLI opens a second
@@ -35,6 +35,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (9, include_str!("migrations/0009_moderation.sql")),
     (10, include_str!("migrations/0010_mute_ipban.sql")),
     (11, include_str!("migrations/0011_visibility.sql")),
+    (12, include_str!("migrations/0012_reactions_mentions.sql")),
 ];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -456,12 +457,11 @@ mod tests {
 
     #[test]
     fn migration_11_adds_the_access_and_drops_the_overrides() {
-        assert_eq!(SCHEMA_VERSION, 11);
         let mut c = schema_2();
         c.pragma_update(None, "foreign_keys", "ON").unwrap();
         c.execute("INSERT INTO channel_overrides (channel_id, role_id, allow, deny) VALUES ('v1', 'member', 1, 0)", []).unwrap();
         migrate(&mut c).unwrap();
-        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "11");
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
         let has = |name: &str| c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)", [name], |r| r.get::<_, bool>(0)).unwrap();
         assert!(!has("channel_overrides") && !has("channel_overrides_channel") && !has("channel_overrides_category"));
         assert!(has("access_roles") && has("access_users"));
@@ -498,6 +498,69 @@ mod tests {
         assert!(c.execute("INSERT INTO access_roles (target_kind, target_id, role_id) VALUES ('server', 'x', 'r1')", []).is_err());
         // A second run is a no-op.
         migrate(&mut c).unwrap();
+    }
+
+    #[test]
+    fn migration_12_adds_reactions_and_mentions() {
+        assert_eq!(SCHEMA_VERSION, 12);
+        // A schema-11 database with a role an operator made, a member and a message.
+        let mut c = Connection::open_in_memory().unwrap();
+        for (_, sql) in &MIGRATIONS[..11] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '11')", []).unwrap();
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES ('r1', 'R', 9, 0, 1)", []).unwrap();
+        c.execute("INSERT INTO categories (id, name, position) VALUES ('c1', 'A', 0)", []).unwrap();
+        c.execute("INSERT INTO channels (id, category_id, kind, name, position) VALUES ('t1', 'c1', 'text', 'T', 0)", []).unwrap();
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen) VALUES ('u1', 'U', x'00', x'00', 0, 0)", []).unwrap();
+        c.execute("INSERT INTO messages (origin, id, channel_id, seq, author, at, text, nonce) VALUES ('s', 'm', 't1', 1, 'u1', 0, 'x', 'n')", []).unwrap();
+        let before = |id: &str| role_perms(&c, id);
+        let (owner, admin, moderator, member) = (before("owner"), before("admin"), before("moderator"), before("member"));
+        assert_eq!((owner, member), (1048575, 31));
+        migrate(&mut c).unwrap();
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "12");
+        // Every built-in role holds the new right (decision D5 c: the
+        // member too); a role an operator made is left alone.
+        use singularity_protocol::perm;
+        let bit = perm::MENTION_ROLES as i64;
+        assert_eq!(bit, 1048576, "the migration writes this number");
+        assert_eq!((role_perms(&c, "owner"), role_perms(&c, "admin")), (owner | bit, admin | bit));
+        assert_eq!((role_perms(&c, "moderator"), role_perms(&c, "member")), (moderator | bit, member | bit));
+        assert_eq!((role_perms(&c, "owner"), role_perms(&c, "admin")), (perm::ALL as i64, perm::ALL as i64));
+        assert_eq!((role_perms(&c, "moderator"), role_perms(&c, "member")), (perm::MODERATOR_DEFAULT as i64, perm::MEMBER_DEFAULT as i64));
+        assert_eq!(role_perms(&c, "r1"), 9);
+        let has = |kind: &str, name: &str| c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)", [kind, name], |r| r.get::<_, bool>(0)).unwrap();
+        assert!(has("table", "reactions") && has("table", "mentions") && has("index", "mentions_user_channel"));
+        // The old message has no honoured mentions.
+        let mentions: Option<String> = c.query_row("SELECT mentions FROM messages WHERE id = 'm'", [], |r| r.get(0)).unwrap();
+        assert_eq!(mentions, None);
+        let count = |c: &Connection, table: &str| c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        let fill = |c: &Connection| {
+            c.execute("INSERT INTO reactions (origin, message_id, emoji, user_id, at) VALUES ('s', 'm', '👍', 'u1', 1)", []).unwrap();
+            // A member that left (or never existed here) keeps its reaction.
+            c.execute("INSERT INTO reactions (origin, message_id, emoji, user_id, at) VALUES ('s', 'm', '👍', 'gone', 2)", []).unwrap();
+            c.execute("INSERT INTO mentions (user_id, channel_id, origin, message_id, seq, broad) VALUES ('u1', 't1', 's', 'm', 1, 0)", []).unwrap();
+        };
+        fill(&c);
+        // One reaction per member and emoji, one mention row per member and message.
+        assert!(c.execute("INSERT INTO reactions (origin, message_id, emoji, user_id, at) VALUES ('s', 'm', '👍', 'u1', 3)", []).is_err());
+        assert!(c.execute("INSERT INTO mentions (user_id, channel_id, origin, message_id, seq, broad) VALUES ('u1', 't1', 's', 'm', 1, 1)", []).is_err());
+        assert!(c.execute("INSERT INTO mentions (user_id, channel_id, origin, message_id, seq, broad) VALUES ('u1', 't1', 's', 'm', 1, 2)", []).is_err(), "broad is 0 or 1");
+        // Neither exists without its message, and a mention not without its member.
+        assert!(c.execute("INSERT INTO reactions (origin, message_id, emoji, user_id, at) VALUES ('s', 'nope', '👍', 'u1', 1)", []).is_err());
+        assert!(c.execute("INSERT INTO mentions (user_id, channel_id, origin, message_id, seq, broad) VALUES ('nope', 't1', 's', 'm', 1, 0)", []).is_err());
+        // The mention rows go with the member, both go with the channel's messages.
+        c.execute("DELETE FROM users WHERE id = 'u1'", []).unwrap();
+        assert_eq!((count(&c, "reactions"), count(&c, "mentions")), (2, 0));
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen) VALUES ('u1', 'U', x'00', x'00', 0, 0)", []).unwrap();
+        c.execute("DELETE FROM reactions", []).unwrap();
+        fill(&c);
+        c.execute("DELETE FROM channels WHERE id = 't1'", []).unwrap();
+        assert_eq!((count(&c, "messages"), count(&c, "reactions"), count(&c, "mentions")), (0, 0, 0));
+        // A second run is a no-op.
+        migrate(&mut c).unwrap();
+        assert_eq!(role_perms(&c, "member"), perm::MEMBER_DEFAULT as i64);
     }
 
     #[test]

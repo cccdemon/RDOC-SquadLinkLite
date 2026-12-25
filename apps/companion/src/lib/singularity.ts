@@ -363,7 +363,7 @@ export type ClientEvent =
 
 /** Permission bitfield. Persisted on the server — never renumber.
  *  Note: Rust holds these in a u64; JS `|` works on 32-bit ints, so combining
- *  with `|` is only safe below bit 31 (today the highest bit is 16). */
+ *  with `|` is only safe below bit 31 (today the highest bit is 20). */
 export const PERM = {
   SEE_CHANNEL: 1,
   JOIN: 2,
@@ -385,6 +385,7 @@ export const PERM = {
   MANAGE_MESSAGES: 131072,
   MOVE_MEMBERS: 262144,
   VIEW_AUDIT: 524288,
+  MENTION_ROLES: 1048576,
 } as const;
 
 export const NAME_MAX = 64;

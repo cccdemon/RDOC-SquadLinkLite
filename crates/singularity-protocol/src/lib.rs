@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 12;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 13;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -112,11 +112,15 @@ pub mod perm {
     pub const MOVE_MEMBERS: u64 = 1 << 18;
     /// Read the moderation log.
     pub const VIEW_AUDIT: u64 = 1 << 19;
-    pub const ALL: u64 = (1 << 20) - 1;
+    /// Mention a role or everyone so that they are notified. Every member
+    /// holds it until an admin takes it away; the guard against mass
+    /// mentions is the server's rate limit on them.
+    pub const MENTION_ROLES: u64 = 1 << 20;
+    pub const ALL: u64 = (1 << 21) - 1;
     /// What the built-in moderator role holds.
     pub const MODERATOR_DEFAULT: u64 =
         MEMBER_DEFAULT | MUTE_MEMBERS | KICK_MEMBERS | BAN_MEMBERS | MANAGE_INVITES | MANAGE_MESSAGES | MOVE_MEMBERS | VIEW_AUDIT;
-    pub const MEMBER_DEFAULT: u64 = SEE_CHANNEL | JOIN | SPEAK | WRITE | ATTACH;
+    pub const MEMBER_DEFAULT: u64 = SEE_CHANNEL | JOIN | SPEAK | WRITE | ATTACH | MENTION_ROLES;
 }
 
 /// UUID v4 text, or "owner"/"member" for the built-in roles.
@@ -1540,6 +1544,9 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         assert!(!may_shape_role(RANK_OWNER, perm::ALL, RANK_OWNER, 0));
         assert!(may_shape_role(RANK_OWNER, perm::ALL, RANK_MAX, perm::ALL));
         assert!(!may_shape_role(RANK_OWNER, u64::MAX, 1, 1 << 40));
+        // Bit 20 is a right since protocol 13, bit 21 is none.
+        assert!(may_shape_role(RANK_OWNER, perm::ALL, 1, perm::MENTION_ROLES));
+        assert!(!may_shape_role(RANK_OWNER, u64::MAX, 1, 1 << 21));
     }
 
     #[test]
@@ -1580,15 +1587,20 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
 
     #[test]
     fn version_and_perm_bits_part_4() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 12);
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 13);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
         assert_eq!(perm::MANAGE_MESSAGES, 131072);
         assert_eq!(perm::MOVE_MEMBERS, 262144);
         assert_eq!(perm::VIEW_AUDIT, 524288);
-        assert_eq!(perm::ALL, 1048575);
-        // Every member may write and attach from the start (part 4).
-        assert_eq!(perm::MEMBER_DEFAULT, 7 | perm::WRITE | perm::ATTACH);
+        assert_eq!(perm::MENTION_ROLES, 1048576);
+        assert_eq!(perm::ALL, 2097151);
+        assert_eq!(perm::ALL & perm::MENTION_ROLES, perm::MENTION_ROLES, "ALL covers bit 20");
+        // Every member may write and attach from the start (part 4), and
+        // mention roles and everyone until an admin takes that away
+        // (protocol 13).
+        assert_eq!(perm::MEMBER_DEFAULT, 7 | perm::WRITE | perm::ATTACH | perm::MENTION_ROLES);
+        assert_eq!(perm::MODERATOR_DEFAULT & perm::MENTION_ROLES, perm::MENTION_ROLES);
         assert_eq!(perm::MEMBER_DEFAULT & perm::MANAGE_MESSAGES, 0);
         // Until roles can be edited, only the owner whispers into channels or commands.
         assert_eq!(perm::MEMBER_DEFAULT & (perm::WHISPER_CHANNEL | perm::CHANNEL_COMMANDER | perm::MANAGE_COMMANDERS), 0);
