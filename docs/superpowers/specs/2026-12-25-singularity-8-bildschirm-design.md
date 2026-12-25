@@ -46,6 +46,36 @@ erstmal so“), also Teil der Anforderung:
   Summe für die eingestellte Zahl gleichzeitiger Freigaben und Zuschauer.
   Die Zahlen dafür sind zu messen, nicht zu schätzen (Abschnitt 8).
 
+Weitere Entscheidungen (Torsten, 2026-12-25, per Dialog):
+
+3. **Der Server leitet das Bild weiter** (Modell a), ungeöffnet wie beim
+   Funk.
+4. **Stufen:** 480 / 720 / 1080 / 1440 / 2160; 480p ist die kleinste.
+5. **Nur lizenzfreie Codecs** (VP9 oder AV1), **kein H.264**. Abweichend von
+   der Empfehlung des Entwurfs. Folge, die der umgearbeitete Entwurf
+   ausführen muss: Hardware-Kodierer dafür gibt es nur auf neueren
+   Grafikkarten; auf älteren Rechnern kodiert die CPU, was hohe Stufen
+   ausschließen kann. Welche Stufe ein Rechner anbieten darf, muss die App
+   deshalb selbst prüfen.
+6. **Die Oberfläche darf das empfangene Bild dekodieren und anzeigen**;
+   Aufnahme, Kodierung, Netzwerk und Schlüssel bleiben in Rust.
+7. **Alle drei Desktop-Systeme in der ersten brauchbaren Lieferung**
+   (Windows, macOS, Linux), teilen und zuschauen. Abweichend von der
+   Empfehlung „zuerst nur Windows teilt“; macht die erste Lieferung deutlich
+   größer.
+8. **Ton:** zuerst keiner.
+9. **Mehrere Teilende je Kanal von Anfang an**, vom Betreiber begrenzt.
+   Abweichend von der Empfehlung „zuerst einer“.
+10. **Vorgabe:** an, höchstens 1080p mit 30 Bildern und 50 Mbit/s für den
+    ganzen Server.
+
+Nicht gefragt und nach der Empfehlung gesetzt: erst messen (Versuche und
+Transport mit Testbildern), 4K erst versprechen, wenn die Fehlerbehandlung
+steht.
+
+**Der Entwurf ist vor dem Plan umzuarbeiten:** Codec-Abschnitt (4) auf VP9
+und AV1, Lieferungen (8) auf drei Systeme und mehrere Teilende.
+
 Berührt die Entscheidungsfragen 8 und 10 am Ende.
 
 ## Absicht

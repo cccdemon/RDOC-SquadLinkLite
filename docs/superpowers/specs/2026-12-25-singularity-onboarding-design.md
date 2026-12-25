@@ -27,6 +27,35 @@ Text-Entwurf von Teil 4, der Bot-Entwurf, `AddServerDialog.tsx`,
 `hub.rs`, `voice_targets.rs` über eine Suche hinaus, `src/lib/markdown.ts`,
 `sg-smoke`. Wo eine Aussage darauf beruht, steht es dabei.
 
+## Entschieden (Torsten, 2026-12-25, per Dialog)
+
+Diese Punkte gelten und gehen dem Rest dieses Entwurfs vor.
+
+1. **Reihenfolge:** erst Interessen und frei wählbare Rollen, dann Regeln.
+2. **Vor der Zustimmung** sieht ein neues Mitglied nichts außer den Regeln.
+   Kein Mitlesen.
+3. **Geänderte Regeln:** Bestehende Mitglieder können erneut zustimmen
+   müssen, mit Frist (Vorgabe 14 Tage, einstellbar).
+4. **Wer nie zustimmt,** wird nach einer Frist automatisch entfernt (Vorgabe
+   7 Tage, einstellbar, 0 = nie).
+5. **Frei wählbar sind nur harmlose Rollen:** ohne Rang und nur mit den
+   Grundrechten.
+6. **Eigenes neues Recht** zum Einrichten von Regeln, Fragen und wählbaren
+   Rollen („Einstieg verwalten“), getrennt vergebbar. Abweichend von der
+   Empfehlung „vorhandene Rechte“. Zu klären im Plan: Das Markieren einer
+   Rolle als frei wählbar bleibt an die Rangregel gebunden (nur Rollen unter
+   dem eigenen Rang), auch für Inhaber des neuen Rechts.
+7. **Gelöschte Antwort:** Mitglieder behalten die Rolle.
+8. **Nachweis der Zustimmung wird aufbewahrt**, auch nach Austritt, Kick
+   oder Bann. Abweichend von der Empfehlung „löschen“. Kein Eintrag im
+   Moderationsprotokoll. Zu klären im Plan: wer den Nachweis einsehen darf,
+   wie lange er bleibt, und dass er zu einem Schlüssel gehört, nicht zu
+   einem Namen. Das sind gespeicherte Personendaten über frühere Mitglieder;
+   die Datenschutzerklärung des Betreibers muss das nennen.
+
+Nicht gefragt und nach der Empfehlung des Entwurfs gesetzt: „wartend“ ist
+eine Marke am Mitglied, keine Rolle „Neu“.
+
 ## Anforderung (Torsten, 2026-12-25)
 
 „Regeln akzeptieren -> weitere Rechte etc. / Interessen wählen ->
