@@ -1,6 +1,6 @@
 # subraum: Erledigt und offen
 
-Stand: 2026-12-25, 16:15 UTC. Diese Seite ist der Überblick. Einzelheiten
+Stand: 2026-12-25, 16:40 UTC. Diese Seite ist der Überblick. Einzelheiten
 stehen in der Anforderungsliste
 ([`superpowers/plans/2026-12-25-anforderungen.md`](superpowers/plans/2026-12-25-anforderungen.md),
 Nummern A1 bis B18) und in den einzelnen Plänen unter `superpowers/plans/`.
@@ -66,6 +66,12 @@ Anforderungsliste, dann hierher.
 ## 3. In Arbeit
 
 - [~] **Mesh auf `webrtc` 0.21 umstellen** (letzter Rest von B17 mit Sicherheitsgrund): entfernt die alte `curve25519-dalek` 4 und `crypto-bigint` aus dem DTLS-Teil. Läuft in einer eigenen Arbeitskopie; noch nichts auf `main`. Vor der Übernahme: echtes 3-Teilnehmer-Mesh (`e2e/run.sh`) und eine Prüfung mit echten Geräten.
+- [~] **Verteilt auf Agenten am 2026-12-25 abends**, jeder in einer eigenen Arbeitskopie; auf `main` kommt nichts ungeprüft:
+  1. Sicherheit: Signaturprüfung beim festgelegten Zertifikat im Mesh-Client (`signaling.rs`)
+  2. Plan für Protokoll 13 (Erwähnungen Stufe 2, Reaktionen, Mitgliederspalte)
+  3. Entwürfe Forum (B4) und Bildschirmübertragung (B5) auf die Entscheidungen umarbeiten
+  4. Bot-Entwurf (A2) auf die HTTP-Schnittstelle umarbeiten; Plan für den Community-Einstieg (B9)
+  5. Drei kleine Mängel der Oberfläche (Abdämpfen 0 %, Leerzeichen, abgeschnittene Kanalnamen)
 
 ## 4. Offen
 
