@@ -21,7 +21,7 @@ Source: `docs/superpowers/specs/2026-12-25-bedienbarkeit-review.md` (German; the
 
 ## Task 2: the server password is asked only when needed (J1-4)
 
-- [ ] The join dialog asks the server first (`Challenge.password_required` is already there) and shows the password field only then; with a wrong password the field stays and says so.
+- [x] The join dialog asks the server first (`Challenge.password_required` is already there) and shows the password field only then; with a wrong password the field stays and says so.
 
 ## Task 3: unread is easier to see (J2-5)
 
