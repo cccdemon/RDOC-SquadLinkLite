@@ -22,6 +22,9 @@
 }
 .sg-tab:hover { border-color: var(--patina); color: var(--txt); }
 .sg-tab.on { color: var(--patina); border-color: var(--patina); background: var(--fill); }
+.sg-tabdot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--copper); margin-left: 6px; vertical-align: 1px; }
+.sg-tnew { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 10px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--copper); margin: 4px 0; }
+.sg-tnew::before, .sg-tnew::after { content: ""; flex: 1; border-top: 1px solid var(--copper); opacity: 0.6; }
 /* State mark (OFFLINE / GESTOPPT / ZERT): a word, so Warning only repeats it. */
 .sg-tab i { font-style: normal; font-weight: 400; color: var(--warn); font-family: var(--mono); font-size: 10px; margin-left: 6px; }
 .sg-tab i.wait { color: inherit; }

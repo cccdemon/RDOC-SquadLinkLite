@@ -22,7 +22,7 @@ import {
   type VaultStatus,
   type Confirmed,
 } from "../lib/singularity";
-import { lastReadKey, loadLastRead, markRead, unreadChannels, type TextAction, type TextState } from "../lib/sgtext";
+import { lastReadKey, loadLastRead, markRead, unreadChannels, unreadMark, type TextAction, type TextState } from "../lib/sgtext";
 import { ChannelTree } from "./ChannelTree";
 import { TextView } from "./TextView";
 import { ConnNotice, UnsavedNotice } from "./ConnNotice";
@@ -188,6 +188,7 @@ export function ServerView({
             dispatch={textDispatch}
             onRead={(seq) => onRead(channel.id, seq)}
             onOpenChannel={(id) => setSelected(id)}
+            unreadFrom={unreadMark(snap.text_heads, read, channel.id)}
           />
         )}
       </>

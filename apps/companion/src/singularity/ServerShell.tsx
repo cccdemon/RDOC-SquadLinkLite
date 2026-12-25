@@ -567,7 +567,7 @@ export function ServerShell(props: {
     [],
   );
 
-  const tabButton = (id: string, label: ReactNode, mark?: string) => (
+  const tabButton = (id: string, label: ReactNode, mark?: string, unread = false) => (
     <button
       key={id}
       type="button"
@@ -577,6 +577,7 @@ export function ServerShell(props: {
       onClick={() => setTab(id)}
     >
       {label}
+      {unread && <span className="sg-tabdot" role="img" aria-label="Ungelesene Nachrichten" title="Ungelesene Nachrichten" />}
       {mark ? <i className={mark === "…" ? "wait" : ""}>{mark}</i> : null}
     </button>
   );
@@ -668,7 +669,15 @@ export function ServerShell(props: {
             <>
               {locked
                 ? tabButton(UNLOCK, "Entsperren")
-                : servers.map((v) => tabButton(v.server_id, <bdi>{v.server_name}</bdi>, tabMark(v)))}
+                : servers.map((v) =>
+                    tabButton(
+                      v.server_id,
+                      <bdi>{v.server_name}</bdi>,
+                      tabMark(v),
+                      // The open server shows its unread channels in the tree.
+                      v.server_id !== shown && unreadChannels(v.snapshot?.text_heads ?? [], readLastRead(v.server_id)).size > 0,
+                    ),
+                  )}
               {tabButton(ADD, "+")}
             </>
           ) : null}

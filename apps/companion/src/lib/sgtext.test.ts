@@ -36,6 +36,8 @@ import {
   takeSizeBlock,
   type TextMessage,
   type TextState,
+  firstNewSeq,
+  unreadMark,
 } from "./sgtext";
 
 const msg = (seq: number, text: string | null = `m${seq}`, channel = "c1"): TextMessage => ({
@@ -372,5 +374,26 @@ describe("dropped and pasted files", () => {
     expect(takeNameHeader("a/b\\c\n")).toBe("a%2Fb%5Cc%0A");
     expect(takeNameHeader("ü".repeat(500))).toBe("%C3%BC".repeat(200));
     expect(/^[\x21-\x7e]*$/.test(takeNameHeader("😀 日本.txt"))).toBe(true);
+  });
+});
+
+describe("the divider for what is new", () => {
+  const heads = [
+    { channel_id: "a", last_seq: 9 },
+    { channel_id: "b", last_seq: 4 },
+  ];
+  it("stands at the read mark only when something newer waits", () => {
+    expect(unreadMark(heads, { a: 5 }, "a")).toBe(5);
+    expect(unreadMark(heads, { a: 9 }, "a")).toBeNull();
+    // A first visit and a channel without messages get none.
+    expect(unreadMark(heads, {}, "b")).toBeNull();
+    expect(unreadMark(heads, { c: 2 }, "c")).toBeNull();
+  });
+  it("is drawn above the first loaded message beyond the mark", () => {
+    const msgs = [{ seq: 4 }, { seq: 5 }, { seq: 6 }, { seq: 7 }];
+    expect(firstNewSeq(msgs, 5)).toBe(6);
+    expect(firstNewSeq(msgs, 7)).toBeNull();
+    expect(firstNewSeq(msgs, 1)).toBe(4);
+    expect(firstNewSeq(msgs, null)).toBeNull();
   });
 });

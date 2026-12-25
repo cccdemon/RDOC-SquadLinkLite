@@ -25,8 +25,8 @@ Source: `docs/superpowers/specs/2026-12-25-bedienbarkeit-review.md` (German; the
 
 ## Task 3: unread is easier to see (J2-5)
 
-- [ ] A dot on the server tab when any channel of that server has unread messages (pure: `hasUnread` over the heads and the read marks, tested).
-- [ ] In the history a divider "Neu seit deinem letzten Besuch" above the first message newer than the read mark the channel was opened with; it goes when the channel is left.
+- [x] A dot on the server tab when any channel of that server has unread messages (pure: `hasUnread` over the heads and the read marks, tested).
+- [x] In the history a divider "Neu seit deinem letzten Besuch" above the first message newer than the read mark the channel was opened with; it goes when the channel is left.
 
 ## Task 4: whispering explained (J3-1, J3-2, J3-3, J3-9)
 

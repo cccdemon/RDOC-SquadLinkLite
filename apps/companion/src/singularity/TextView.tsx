@@ -37,6 +37,7 @@ import {
   canSend,
   composerKey,
   excerptOf,
+  firstNewSeq,
   dayKey,
   dayLabel,
   isFileDrag,
@@ -422,6 +423,9 @@ export function TextView(props: {
   onRead(seq: number): void;
   /** Opens another channel (a search result from there). */
   onOpenChannel(channelId: string): void;
+  /** The read mark this channel is opened with, if something newer waits
+   *  (`unreadMark`); only its value at opening counts. */
+  unreadFrom: number | null;
 }) {
   const { serverId, channel, call, state, online } = props;
   const channelId = channel.id;
@@ -450,6 +454,9 @@ export function TextView(props: {
   // What was begun here and not sent comes back from the draft store: the
   // view is rebuilt on every channel change and after a lost connection.
   const [kept] = useState(() => drafts.get(serverId, channelId));
+  // Fixed at opening: reading moves the mark, the divider stays where the
+  // visit began.
+  const [openMark] = useState(props.unreadFrom);
   const [pending, setPending] = useState<PendingText[]>(kept.pending);
   const [draft, setDraft] = useState(kept.draft);
   // The mentions chosen for the draft: label in the field -> id.
@@ -664,6 +671,7 @@ export function TextView(props: {
     setPicks(d.picks);
   };
   const shown = messages.filter((m) => m.text !== null);
+  const newFrom = firstNewSeq(shown, openMark);
 
   // Files dropped onto the view or pasted into the composer. The webview
   // has their content but no path: the bytes go to the shell, which keeps
@@ -868,6 +876,11 @@ export function TextView(props: {
           return (
             <div key={m.seq} data-seq={m.seq}>
               {sep && <div className="sg-tday">{dayLabel(m.at, now)}</div>}
+              {m.seq === newFrom && (
+                <div className="sg-tnew" role="separator">
+                  Neu seit deinem letzten Besuch
+                </div>
+              )}
               <div className={`sg-msg${mine ? " mine" : ""}${flash === m.seq ? " flash" : ""}${m.text !== null && mentionsUser(m.text, props.me) ? " mentioned" : ""}`}>
                 <div className="sg-msghead">
                   <bdi className="sg-msgname">{name ?? shortId(m.author)}</bdi>
