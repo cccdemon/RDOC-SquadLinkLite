@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -13,156 +13,91 @@ use bytes::Bytes;
 use crate::audio;
 use protocol::ChatMsg;
 use tokio::sync::mpsc::UnboundedSender;
-use webrtc::api::media_engine::MIME_TYPE_OPUS;
-use webrtc::data_channel::data_channel_message::DataChannelMessage;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::ice_transport::ice_server::RTCIceServer;
-use webrtc::media::Sample;
-use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
-use webrtc::track::track_local::TrackLocal;
-use webrtc::track::track_remote::TrackRemote;
+use webrtc::data_channel::DataChannelEvent;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::peer_connection::{RTCPeerConnectionState, RTCSessionDescription};
 
-use crate::{build_api, AudioRig, Participant, Sink, StopGuard, UiEvent};
+use crate::pc::{AudioOut, Conn, ConnState, Dc, Events};
+use crate::{AudioRig, Participant, Sink, StopGuard, UiEvent};
 
-type ChatSlot = Arc<Mutex<Option<Arc<RTCDataChannel>>>>;
+type ChatSlot = Arc<Mutex<Option<Dc>>>;
 
-fn wire_chat(slot: ChatSlot, dc: Arc<RTCDataChannel>, sink: Sink) {
-    dc.on_message(Box::new(move |msg: DataChannelMessage| {
-        let sink = sink.clone();
-        Box::pin(async move {
-            if msg.data.len() > crate::MAX_CHAT_BYTES {
-                return; // drop oversized frame before allocating a ChatMsg
-            }
-            if let Ok(mut c) = serde_json::from_slice::<ChatMsg>(&msg.data) {
-                if c.text.chars().count() > crate::MAX_CHAT_CHARS {
-                    c.text = c.text.chars().take(crate::MAX_CHAT_CHARS).collect();
+/// Stash the chat channel for sending and poll its inbound frames in a task
+/// that ends when the channel or its connection closes.
+fn wire_chat(slot: ChatSlot, dc: Dc, sink: Sink) {
+    *slot.lock().unwrap() = Some(dc.clone());
+    tokio::spawn(async move {
+        while let Some(ev) = dc.poll().await {
+            match ev {
+                DataChannelEvent::OnMessage(msg) => {
+                    if msg.data.len() > crate::MAX_CHAT_BYTES {
+                        continue; // drop oversized frame before allocating a ChatMsg
+                    }
+                    if let Ok(mut c) = serde_json::from_slice::<ChatMsg>(&msg.data) {
+                        if c.text.chars().count() > crate::MAX_CHAT_CHARS {
+                            c.text = c.text.chars().take(crate::MAX_CHAT_CHARS).collect();
+                        }
+                        sink(UiEvent::Chat { from: "Peer".to_string(), text: c.text });
+                    }
                 }
-                sink(UiEvent::Chat { from: "Peer".to_string(), text: c.text });
+                DataChannelEvent::OnClose => break,
+                _ => {}
             }
-        })
-    }));
-    *slot.lock().unwrap() = Some(dc);
+        }
+    });
 }
 
-async fn read_track(track: Arc<TrackRemote>, dtx: UnboundedSender<(String, Bytes)>) {
-    while let Ok((p, _)) = track.read_rtp().await {
-        if !p.payload.is_empty() {
-            let _ = dtx.send(("peer".to_string(), p.payload));
+async fn read_track(track: Arc<dyn TrackRemote>, dtx: UnboundedSender<(String, Bytes)>) {
+    while let Some(ev) = track.poll().await {
+        match ev {
+            TrackRemoteEvent::OnRtpPacket(p) => {
+                if !p.payload.is_empty() {
+                    let _ = dtx.send(("peer".to_string(), p.payload));
+                }
+            }
+            TrackRemoteEvent::OnEnded => break,
+            _ => {}
         }
     }
 }
 
-async fn badge_of(pc: &RTCPeerConnection) -> String {
-    let sctp = pc.sctp();
-    let dtls = sctp.transport();
-    let ice = dtls.ice_transport();
-    for _ in 0..10 {
-        if let Some(pair) = ice.get_selected_candidate_pair().await {
-            return if format!("{pair}").contains("relay") {
-                "RELAY (TURN)".to_string()
-            } else {
-                "DIREKT".to_string()
-            };
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    "DIREKT".to_string()
-}
-
-fn decode_code(code: &str) -> Result<String> {
-    // Chat apps hard-wrap long pastes; whitespace is never part of base64.
-    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    let bytes = STANDARD.decode(compact).map_err(|_| anyhow!("ungültiger Code (kein base64)"))?;
-    String::from_utf8(bytes).map_err(|_| anyhow!("ungültiger Code (kein UTF-8)"))
-}
-
-/// Build a single PeerConnection wired to the audio rig + chat slot + UI sink.
-async fn build_pc(
+/// The events of the one connection of a serverless session. Runs on the
+/// connection's driver task: nothing here may wait.
+struct SessionEvents {
+    state: Arc<ConnState>,
     sink: Sink,
     me: String,
-) -> Result<(Arc<RTCPeerConnection>, audio::TxPrefix, Arc<AtomicBool>, ChatSlot)> {
-    let AudioRig { tx: transmit, mut opus_rx, decode_tx, stop, .. } = AudioRig::open(None, None)?;
-    // Until `Serverless` owns `stop`, a failing `?` below must take the rig down.
-    let rig = StopGuard::new(stop.clone());
-    let api = build_api()?;
-    let local = Arc::new(TrackLocalStaticSample::new(
-        RTCRtpCodecCapability {
-            mime_type: MIME_TYPE_OPUS.to_owned(),
-            clock_rate: 48000,
-            channels: 2,
-            ..Default::default()
-        },
-        "audio".to_owned(),
-        "subraum".to_owned(),
-    ));
-    {
-        let local = local.clone();
-        tokio::spawn(async move {
-            while let Some(b) = opus_rx.recv().await {
-                let s = Sample { data: b, duration: Duration::from_millis(20), ..Default::default() };
-                let _ = local.write_sample(&s).await;
-            }
-        });
+    chat: ChatSlot,
+    decode_tx: UnboundedSender<(String, Bytes)>,
+}
+
+#[async_trait::async_trait]
+impl Events for SessionEvents {
+    async fn track(&self, track: Arc<dyn TrackRemote>) {
+        tokio::spawn(read_track(track, self.decode_tx.clone()));
     }
 
-    let cfg = RTCConfiguration {
-        ice_servers: vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let pc = Arc::new(api.new_peer_connection(cfg).await?);
-
-    let sender = pc.add_track(Arc::clone(&local) as Arc<dyn TrackLocal + Send + Sync>).await?;
-    tokio::spawn(async move {
-        let mut b = vec![0u8; 1500];
-        while sender.read(&mut b).await.is_ok() {}
-    });
-
-    let dtx = decode_tx.clone();
-    pc.on_track(Box::new(move |track: Arc<TrackRemote>, _, _| {
-        let dtx = dtx.clone();
-        Box::pin(async move {
-            tokio::spawn(read_track(track, dtx));
-        })
-    }));
-
-    let chat: ChatSlot = Arc::new(Mutex::new(None));
-    {
-        let chat = chat.clone();
-        let sink = sink.clone();
-        pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
-            let chat = chat.clone();
-            let sink = sink.clone();
-            Box::pin(async move {
-                wire_chat(chat, dc, sink);
-            })
-        }));
+    async fn data_channel(&self, dc: Dc) {
+        wire_chat(self.chat.clone(), dc, self.sink.clone());
     }
 
-    let pc_state = pc.clone();
-    let sink2 = sink.clone();
-    let me2 = me.clone();
-    pc.on_peer_connection_state_change(Box::new(move |s| {
-        let pc_state = pc_state.clone();
-        let sink2 = sink2.clone();
-        let me2 = me2.clone();
-        Box::pin(async move {
-            match s {
-                RTCPeerConnectionState::Connected => {
-                    let badge = badge_of(&pc_state).await;
-                    sink2(UiEvent::Status { connected: true, transmitting: false });
-                    sink2(UiEvent::Roster {
+    async fn state(&self, s: RTCPeerConnectionState) {
+        match s {
+            RTCPeerConnectionState::Connected => {
+                // The selected pair can lag the state by up to 2 s: wait for
+                // it off the driver task.
+                let (state, sink, me) = (self.state.clone(), self.sink.clone(), self.me.clone());
+                tokio::spawn(async move {
+                    let badge = state.selected_kind().await.unwrap_or("DIREKT").to_string();
+                    if state.connection_state() != RTCPeerConnectionState::Connected {
+                        return;
+                    }
+                    sink(UiEvent::Status { connected: true, transmitting: false });
+                    sink(UiEvent::Roster {
                         participants: vec![
                             Participant {
                                 user_id: "me".into(),
-                                name: me2.clone(),
+                                name: me,
                                 you: true,
                                 badge: None,
                                 speaking: false,
@@ -189,21 +124,56 @@ async fn build_pc(
                             },
                         ],
                     });
-                }
-                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Disconnected => {
-                    sink2(UiEvent::Status { connected: false, transmitting: false });
-                }
-                _ => {}
+                });
             }
-        })
-    }));
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Disconnected => {
+                (self.sink)(UiEvent::Status { connected: false, transmitting: false });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn decode_code(code: &str) -> Result<String> {
+    // Chat apps hard-wrap long pastes; whitespace is never part of base64.
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = STANDARD.decode(compact).map_err(|_| anyhow!("ungültiger Code (kein base64)"))?;
+    String::from_utf8(bytes).map_err(|_| anyhow!("ungültiger Code (kein UTF-8)"))
+}
+
+/// Build a single PeerConnection wired to the audio rig + chat slot + UI sink.
+async fn build_pc(sink: Sink, me: String) -> Result<(Conn, audio::TxPrefix, Arc<AtomicBool>, ChatSlot)> {
+    let AudioRig { tx: transmit, mut opus_rx, decode_tx, stop, .. } = AudioRig::open(None, None)?;
+    // Until `Serverless` owns `stop`, a failing `?` below must take the rig down.
+    let rig = StopGuard::new(stop.clone());
+    let local = Arc::new(AudioOut::new());
+    {
+        let local = local.clone();
+        tokio::spawn(async move {
+            while let Some(b) = opus_rx.recv().await {
+                local.write(b);
+            }
+        });
+    }
+
+    let chat: ChatSlot = Arc::new(Mutex::new(None));
+    let conn = Conn::build(crate::pc::stun_servers(), |state| SessionEvents {
+        state,
+        sink: sink.clone(),
+        me: me.clone(),
+        chat: chat.clone(),
+        decode_tx: decode_tx.clone(),
+    })
+    .await?;
+    conn.add_audio(&local).await?;
 
     rig.disarm();
-    Ok((pc, transmit, stop, chat))
+    Ok((conn, transmit, stop, chat))
 }
 
 pub struct Serverless {
-    pc: Arc<RTCPeerConnection>,
+    /// Closes itself when dropped (`Conn`'s `Drop`).
+    conn: Conn,
     /// Stops the audio rig `build_pc` started; set on drop.
     stop: Arc<AtomicBool>,
     transmit: audio::TxPrefix,
@@ -214,33 +184,27 @@ pub struct Serverless {
 
 impl Drop for Serverless {
     fn drop(&mut self) {
-        // Release the microphone and the PC: the Tauri layer replaces a
-        // `Serverless` on every new offer/accept and nothing else closes them.
+        // Release the microphone: the Tauri layer replaces a `Serverless` on
+        // every new offer/accept and nothing else does. The PC is closed by
+        // `conn`'s own `Drop`.
         self.stop.store(true, Ordering::SeqCst);
-        let pc = self.pc.clone();
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _ = pc.close().await;
-            });
-        }
     }
 }
 
 impl Serverless {
     /// Role A: create an offer, return the base64 code to hand to the peer.
     pub async fn create_offer(sink: Sink, me: String) -> Result<(Serverless, String)> {
-        let (pc, transmit, stop, chat) = build_pc(sink.clone(), me.clone()).await?;
+        let (conn, transmit, stop, chat) = build_pc(sink.clone(), me.clone()).await?;
         // Own the rig + PC before negotiating, so a failing step below drops
         // them through `Drop` instead of leaking an open microphone.
-        let s = Serverless { pc, stop, transmit, chat, sink, me };
-        let dc = s.pc.create_data_channel("chat", None).await?;
+        let s = Serverless { conn, stop, transmit, chat, sink, me };
+        let dc = s.conn.pc.create_data_channel("chat", None).await?;
         wire_chat(s.chat.clone(), dc, s.sink.clone());
 
-        let offer = s.pc.create_offer(None).await?;
-        let mut gather = s.pc.gathering_complete_promise().await;
-        s.pc.set_local_description(offer).await?;
-        let _ = gather.recv().await; // non-trickle: full SDP with candidates
-        let sdp = s.pc.local_description().await.ok_or_else(|| anyhow!("no local description"))?.sdp;
+        let offer = s.conn.pc.create_offer(None).await?;
+        s.conn.pc.set_local_description(offer).await?;
+        s.conn.gathered().await; // non-trickle: full SDP with candidates
+        let sdp = s.conn.pc.local_description().await.ok_or_else(|| anyhow!("no local description"))?.sdp;
         Ok((s, STANDARD.encode(sdp)))
     }
 
@@ -248,20 +212,20 @@ impl Serverless {
     pub async fn accept_offer(code: String, sink: Sink, me: String) -> Result<(Serverless, String)> {
         // Validate the code first: a typo must not open the mic or allocate a PC.
         let offer = RTCSessionDescription::offer(decode_code(&code)?)?;
-        let (pc, transmit, stop, chat) = build_pc(sink.clone(), me.clone()).await?;
-        let s = Serverless { pc, stop, transmit, chat, sink, me }; // see create_offer
-        s.pc.set_remote_description(offer).await?;
-        let answer = s.pc.create_answer(None).await?;
-        let mut gather = s.pc.gathering_complete_promise().await;
-        s.pc.set_local_description(answer).await?;
-        let _ = gather.recv().await;
-        let sdp = s.pc.local_description().await.ok_or_else(|| anyhow!("no local description"))?.sdp;
+        let (conn, transmit, stop, chat) = build_pc(sink.clone(), me.clone()).await?;
+        let s = Serverless { conn, stop, transmit, chat, sink, me }; // see create_offer
+        s.conn.pc.set_remote_description(offer).await?;
+        let answer = s.conn.pc.create_answer(None).await?;
+        s.conn.pc.set_local_description(answer).await?;
+        s.conn.gathered().await;
+        let sdp = s.conn.pc.local_description().await.ok_or_else(|| anyhow!("no local description"))?.sdp;
         Ok((s, STANDARD.encode(sdp)))
     }
 
     /// Role A: finish the handshake with the peer's answer code.
     pub async fn accept_answer(&self, code: String) -> Result<()> {
-        self.pc
+        self.conn
+            .pc
             .set_remote_description(RTCSessionDescription::answer(decode_code(&code)?)?)
             .await?;
         Ok(())
@@ -297,7 +261,7 @@ impl Serverless {
                 sink(UiEvent::Log { text: "Chat: Nachricht zu lang".into() });
                 return;
             }
-            if dc.send_text(j).await.is_err() {
+            if dc.send_text(&j).await.is_err() {
                 sink(UiEvent::Log { text: "Chat: Senden fehlgeschlagen".into() });
                 return;
             }
@@ -309,9 +273,19 @@ impl Serverless {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn sink() -> Sink {
         Arc::new(|_| {})
+    }
+
+    /// A connection nobody listens to.
+    struct Quiet;
+    impl Events for Quiet {}
+
+    async fn bare_conn() -> Conn {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Conn::build(Vec::new(), |_| Quiet).await.unwrap()
     }
 
     #[test]
@@ -339,12 +313,11 @@ mod tests {
     /// and close the PeerConnection; nothing else ever will.
     #[tokio::test]
     async fn dropping_the_session_stops_the_rig_and_closes_the_pc() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let api = build_api().unwrap();
-        let pc = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap());
+        let conn = bare_conn().await;
+        let pc = conn.pc.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let s = Serverless {
-            pc: pc.clone(),
+            conn,
             stop: stop.clone(),
             transmit: Arc::new(Mutex::new(None)),
             chat: Arc::new(Mutex::new(None)),
@@ -353,8 +326,10 @@ mod tests {
         };
         drop(s);
         assert!(stop.load(Ordering::SeqCst), "audio rig not stopped on drop");
+        // The library has no state getter; a closed connection is one that
+        // refuses to create an offer.
         for _ in 0..50 {
-            if pc.connection_state() == RTCPeerConnectionState::Closed {
+            if pc.create_offer(None).await.is_err() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -379,12 +354,11 @@ mod tests {
         (sink, log)
     }
 
-    async fn bare_session(sink: Sink) -> (Serverless, Arc<RTCPeerConnection>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let api = build_api().unwrap();
-        let pc = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap());
+    async fn bare_session(sink: Sink) -> (Serverless, Arc<dyn webrtc::peer_connection::PeerConnection>) {
+        let conn = bare_conn().await;
+        let pc = conn.pc.clone();
         let s = Serverless {
-            pc: pc.clone(),
+            conn,
             stop: Arc::new(AtomicBool::new(false)),
             transmit: Arc::new(Mutex::new(None)),
             chat: Arc::new(Mutex::new(None)),
@@ -472,52 +446,54 @@ mod tests {
     /// `wire_chat`: delivery, text clamping and the oversized-frame drop.
     #[tokio::test]
     async fn wire_chat_delivers_clamps_and_drops_oversized_frames() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let api = build_api().unwrap();
-        let a = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap());
-        let b = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap());
+        /// B's side: wires whatever channel the peer opens.
+        struct Wires {
+            slot: ChatSlot,
+            sink: Sink,
+        }
+        #[async_trait::async_trait]
+        impl Events for Wires {
+            async fn data_channel(&self, dc: Dc) {
+                wire_chat(self.slot.clone(), dc, self.sink.clone());
+            }
+        }
         let (sink, log) = recording_sink();
         let slot: ChatSlot = Arc::new(Mutex::new(None));
-        {
-            let (slot, sink) = (slot.clone(), sink.clone());
-            b.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
-                let (slot, sink) = (slot.clone(), sink.clone());
-                Box::pin(async move { wire_chat(slot, dc, sink) })
-            }));
-        }
-        let dc = a.create_data_channel("chat", None).await.unwrap();
-        let opened = Arc::new(AtomicBool::new(false));
-        {
-            let opened = opened.clone();
-            dc.on_open(Box::new(move || {
-                let opened = opened.clone();
-                Box::pin(async move { opened.store(true, Ordering::SeqCst) })
-            }));
-        }
-        let mut ga = a.gathering_complete_promise().await;
-        let offer = a.create_offer(None).await.unwrap();
-        a.set_local_description(offer).await.unwrap();
-        let _ = ga.recv().await;
-        b.set_remote_description(a.local_description().await.unwrap()).await.unwrap();
-        let mut gb = b.gathering_complete_promise().await;
-        let answer = b.create_answer(None).await.unwrap();
-        b.set_local_description(answer).await.unwrap();
-        let _ = gb.recv().await;
-        a.set_remote_description(b.local_description().await.unwrap()).await.unwrap();
-        for _ in 0..100 {
-            if opened.load(Ordering::SeqCst) {
+        let a = bare_conn().await;
+        let b = Conn::build(Vec::new(), |_| Wires { slot: slot.clone(), sink: sink.clone() }).await.unwrap();
+        let dc = a.pc.create_data_channel("chat", None).await.unwrap();
+        let offer = a.pc.create_offer(None).await.unwrap();
+        a.pc.set_local_description(offer).await.unwrap();
+        a.gathered().await;
+        b.pc.set_remote_description(a.pc.local_description().await.unwrap()).await.unwrap();
+        let answer = b.pc.create_answer(None).await.unwrap();
+        b.pc.set_local_description(answer).await.unwrap();
+        b.gathered().await;
+        a.pc.set_remote_description(b.pc.local_description().await.unwrap()).await.unwrap();
+        let opened = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = dc.poll().await {
+                if matches!(ev, DataChannelEvent::OnOpen) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(opened, "chat channel never opened");
+        for _ in 0..50 {
+            if slot.lock().unwrap().is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(opened.load(Ordering::SeqCst), "chat channel never opened");
         assert!(slot.lock().unwrap().is_some(), "wire_chat did not stash the channel");
 
         let long = "ü".repeat(crate::MAX_CHAT_CHARS + 10);
-        dc.send_text(serde_json::to_string(&ChatMsg { text: "hi".into(), ts: 1 }).unwrap()).await.unwrap();
-        dc.send_text(serde_json::to_string(&ChatMsg { text: long, ts: 2 }).unwrap()).await.unwrap();
-        dc.send_text("not json".to_string()).await.unwrap();
-        dc.send_text(serde_json::to_string(&ChatMsg { text: "y".repeat(crate::MAX_CHAT_BYTES), ts: 3 }).unwrap()).await.unwrap();
+        dc.send_text(&serde_json::to_string(&ChatMsg { text: "hi".into(), ts: 1 }).unwrap()).await.unwrap();
+        dc.send_text(&serde_json::to_string(&ChatMsg { text: long, ts: 2 }).unwrap()).await.unwrap();
+        dc.send_text("not json").await.unwrap();
+        dc.send_text(&serde_json::to_string(&ChatMsg { text: "y".repeat(crate::MAX_CHAT_BYTES), ts: 3 }).unwrap()).await.unwrap();
         for _ in 0..50 {
             if log.lock().unwrap().len() >= 2 {
                 break;
@@ -537,7 +513,7 @@ mod tests {
         assert_eq!(chats.len(), 2, "{chats:?}");
         assert_eq!(chats[0], ("Peer".to_string(), "hi".to_string()));
         assert_eq!(chats[1].1.chars().count(), crate::MAX_CHAT_CHARS);
-        let _ = a.close().await;
-        let _ = b.close().await;
+        a.close().await;
+        b.close().await;
     }
 }

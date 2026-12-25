@@ -5,6 +5,7 @@
 pub mod audio;
 pub mod crypto;
 pub mod mesh;
+mod pc;
 pub mod selfcheck;
 pub mod serverless;
 pub mod signaling;
@@ -20,13 +21,6 @@ use bytes::Bytes;
 use protocol::{ClientMsg, ServerMsg, ERR_ID_IN_USE, ERR_PROTOCOL_MISMATCH, PROTOCOL_VERSION};
 use serde::Serialize;
 use tokio::sync::mpsc;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_OPUS};
-use webrtc::api::{APIBuilder, API};
-use webrtc::interceptor::registry::Registry;
-use webrtc::media::Sample;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 use audio::{Buf, MixMap};
 use mesh::Mesh;
@@ -690,14 +684,6 @@ impl Engine {
     }
 }
 
-pub(crate) fn build_api() -> Result<API> {
-    let mut m = MediaEngine::default();
-    m.register_default_codecs()?;
-    let mut registry = Registry::new();
-    registry = register_default_interceptors(registry, &mut m)?;
-    Ok(APIBuilder::new().with_media_engine(m).with_interceptor_registry(registry).build())
-}
-
 /// The running audio pipeline: devices, encoder, decoder, mixer. Transport-
 /// agnostic: the mesh, the serverless 1:1 mode and server voice all drive it.
 ///
@@ -1022,17 +1008,8 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
     // so the frontend can toggle it on/off.
     let earcon_loop = earcon.clone();
 
-    let api = Arc::new(build_api()?);
-    let local = Arc::new(TrackLocalStaticSample::new(
-        RTCRtpCodecCapability {
-            mime_type: MIME_TYPE_OPUS.to_owned(),
-            clock_rate: 48000,
-            channels: 2,
-            ..Default::default()
-        },
-        "audio".to_owned(),
-        "subraum".to_owned(),
-    ));
+    // The one audio source every peer connection sends from.
+    let local = Arc::new(pc::AudioOut::new());
     // Group-audio keying, shared by the outbound writer below, the mesh RX
     // tasks, and the engine loop (which installs keys from the authority).
     let room = Arc::new(crypto::RoomAudio::new());
@@ -1044,17 +1021,12 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
             while let Some(b) = opus_rx.recv().await {
                 // Seal the Opus frame with the room key (raw passthrough until a
                 // key is installed; dropped while a key is staged but not yet
-                // sending) — sealed ONCE here, then fanned out to every peer,
-                // so encode-once is preserved.
+                // sending) — sealed ONCE here, then the same packet goes to
+                // every peer, so encode-once is preserved.
                 let Some(payload) = room.seal_outbound(&my_id_seal, &b) else {
                     continue;
                 };
-                let sample = Sample {
-                    data: Bytes::from(payload),
-                    duration: Duration::from_millis(20),
-                    ..Default::default()
-                };
-                let _ = local.write_sample(&sample).await;
+                local.write(Bytes::from(payload));
             }
         });
     }
@@ -1090,7 +1062,7 @@ pub async fn start(cfg: EngineConfig, sink: Sink) -> Result<Engine> {
     // Per-peer post-quantum sessions (ML-KEM-768 + X25519), established over each
     // DataChannel; used to AEAD-seal chat + audio.
     let crypto = Arc::new(crypto::PeerCrypto::new(cfg.user_id.clone()));
-    let mut mesh = Mesh::new(api, local, cfg.user_id.clone(), up_tx, decode_tx, mesh_tx, chan.clone(), crypto.clone(), room.clone());
+    let mut mesh = Mesh::new(local, cfg.user_id.clone(), up_tx, decode_tx, mesh_tx, chan.clone(), crypto.clone(), room.clone());
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
     // Delayed group-audio key promotions: a grace timer fires the staged
@@ -2562,13 +2534,8 @@ mod coordinator_tests {
         let (out_tx, _out_rx) = mpsc::unbounded_channel::<ClientMsg>();
         let (dec, _dec_rx) = mpsc::unbounded_channel::<(String, Bytes)>();
         let (ev, _ev_rx) = mpsc::unbounded_channel::<MeshEvent>();
-        let local = Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability { mime_type: MIME_TYPE_OPUS.to_owned(), clock_rate: 48000, channels: 2, ..Default::default() },
-            "audio".to_owned(),
-            "t".to_owned(),
-        ));
         let mesh = Mesh::new(
-            Arc::new(build_api().unwrap()), local, "a".into(), out_tx, dec, ev,
+            Arc::new(pc::AudioOut::new()), "a".into(), out_tx, dec, ev,
             Arc::new(ChanState::new()), Arc::new(crypto::PeerCrypto::new("a".into())), Arc::new(crypto::RoomAudio::new()),
         );
         perform_key_actions(&mesh, vec![
