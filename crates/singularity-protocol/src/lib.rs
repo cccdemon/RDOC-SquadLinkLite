@@ -880,6 +880,10 @@ pub enum ClientMsg {
     /// my unread mentions up to there. Answered with `Ok`, then
     /// `MentionsChanged`.
     MentionsRead { channel_id: Id, upto: u64 },
+    /// Asks who sees `channel_id`. Whoever sees a channel may know who
+    /// else does; a channel I do not see is `not-found`. Answered with
+    /// `Viewers`.
+    GetViewers { channel_id: Id },
 }
 
 /// Every client frame: `{"req":7,"t":"create_category","name":"Einsatz"}`.
@@ -970,6 +974,13 @@ pub enum ServerMsg {
     /// To the member whose unread mentions of a channel changed without a
     /// new one: it read them, or a message was edited or deleted.
     MentionsChanged { head: MentionHead },
+    /// Answer to `GetViewers`: every member that sees the channel, those
+    /// that manage channels included, sorted by id.
+    Viewers { req: u32, channel_id: Id, users: Vec<Id> },
+    /// To a member that sees the restricted channel `channel_id` and saw
+    /// it before: who else sees it changed. A client that shows the list
+    /// asks again (`GetViewers`).
+    ViewersChanged { channel_id: Id },
     /// Answer to `MsgSearch`: at most `MAX_SEARCH_RESULTS` messages, newest
     /// first. `more`: there are further matches, or the server stopped
     /// looking before the oldest message.
@@ -1838,6 +1849,27 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         snapshot.as_object_mut().unwrap().remove("mentions");
         assert!(serde_json::from_value::<Snapshot>(snapshot).is_err());
         assert!(serde_json::from_str::<ClientFrame>(r#"{"req":5,"t":"mentions_read","channel_id":"c"}"#).is_err());
+    }
+
+    #[test]
+    fn viewers_have_a_fixed_wire_shape() {
+        let f = ClientFrame { req: 6, msg: ClientMsg::GetViewers { channel_id: "c".into() } };
+        let text = r#"{"req":6,"t":"get_viewers","channel_id":"c"}"#;
+        assert_eq!(serde_json::to_string(&f).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ClientFrame>(text).unwrap(), f);
+        let r = ServerMsg::Viewers { req: 6, channel_id: "c".into(), users: vec!["a".into(), "b".into()] };
+        let text = r#"{"t":"viewers","req":6,"channel_id":"c","users":["a","b"]}"#;
+        assert_eq!(serde_json::to_string(&r).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ServerMsg>(text).unwrap(), r);
+        let e = ServerMsg::ViewersChanged { channel_id: "c".into() };
+        let text = r#"{"t":"viewers_changed","channel_id":"c"}"#;
+        assert_eq!(serde_json::to_string(&e).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ServerMsg>(text).unwrap(), e);
+        // Neither changes the snapshot: the list is asked for when it is shown.
+        let mut s = snap();
+        let before = s.clone();
+        assert!(!s.apply(&r) && !s.apply(&e));
+        assert_eq!(s, before);
     }
 
     #[test]

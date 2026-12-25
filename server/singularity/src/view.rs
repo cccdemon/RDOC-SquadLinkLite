@@ -196,6 +196,29 @@ pub fn shift(old: &Visibility, new: &Visibility, user: &str) -> Shift {
     out
 }
 
+/// The restricted channels whose set of viewers differs between `old` and
+/// `new`, each with the members that see it in both: they are the ones to
+/// tell that who else has access changed. (Who sees it only now learns of
+/// the channel itself, who no longer does of its "deletion".)
+///
+/// A channel that is restricted in neither view is left out, whoever came
+/// or went: everyone sees it, and the member list says who everyone is.
+/// A channel that exists in only one of the views is left out as well.
+pub fn viewer_changes(old: &Visibility, new: &Visibility) -> Vec<(Id, Vec<Id>)> {
+    let mut out = Vec::new();
+    for (before, _) in &old.channels {
+        let Some(after) = new.channel(&before.id) else { continue };
+        if !before.restricted && !after.restricted {
+            continue;
+        }
+        let (was, is) = (old.viewers_of_channel(&before.id), new.viewers_of_channel(&before.id));
+        if was != is {
+            out.push((before.id.clone(), was.into_iter().filter(|u| is.contains(u)).collect()));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +368,63 @@ mod tests {
         // Nothing changed: nothing to say. An unknown member: nothing either.
         assert_eq!(shift(&old, &old, "b"), Shift::default());
         assert_eq!(shift(&old, &new, "stranger"), Shift::default());
+    }
+
+    #[test]
+    fn viewer_changes_name_the_restricted_channels_and_who_stayed() {
+        // "k1" is open with a private channel in it, "k2" is for role "r".
+        let world = |who: &[(&str, &[&str], bool)], k2: Access, priv_access: Access, talk: Access| {
+            Visibility::new(
+                members(who),
+                vec![cat("k1", 0, Access::Everyone), cat("k2", 1, k2)],
+                vec![chan("talk", "k1", 0, talk), chan("priv", "k1", 1, priv_access), chan("club", "k2", 0, Access::Inherit)],
+            )
+        };
+        let people: &[(&str, &[&str], bool)] = &[("a", &["member"], false), ("b", &["member"], false), ("c", &["member", "r"], false), ("o", &["owner"], true)];
+        let base = || world(people, only(&["r"], &[]), only(&[], &["a"]), Access::Inherit);
+        let changes = |new: &Visibility| viewer_changes(&base(), new);
+        assert!(changes(&base()).is_empty(), "nothing changed");
+        // A member is added to the list: those that saw it before are told, the newcomer is not.
+        assert_eq!(changes(&world(people, only(&["r"], &[]), only(&[], &["a", "b"]), Access::Inherit)), vec![("priv".to_string(), ids(&["a", "o"]))]);
+        // Removed from it: the one that left is not among those told.
+        assert_eq!(changes(&world(people, only(&["r"], &[]), only(&[], &[]), Access::Inherit)), vec![("priv".to_string(), ids(&["o"]))]);
+        // A role gained: the channel that follows its category's list.
+        let gained: &[(&str, &[&str], bool)] = &[("a", &["member"], false), ("b", &["member", "r"], false), ("c", &["member", "r"], false), ("o", &["owner"], true)];
+        assert_eq!(changes(&world(gained, only(&["r"], &[]), only(&[], &["a"]), Access::Inherit)), vec![("club".to_string(), ids(&["c", "o"]))]);
+        // The role is deleted: nobody holds it, the category lists a role that is gone.
+        let deleted: &[(&str, &[&str], bool)] = &[("a", &["member"], false), ("b", &["member"], false), ("c", &["member"], false), ("o", &["owner"], true)];
+        assert_eq!(changes(&world(deleted, only(&[], &[]), only(&[], &["a"]), Access::Inherit)), vec![("club".to_string(), ids(&["o"]))]);
+        // The category's access changes under the channel that inherits it.
+        assert_eq!(changes(&world(people, only(&["r"], &["a"]), only(&[], &["a"]), Access::Inherit)), vec![("club".to_string(), ids(&["c", "o"]))]);
+        // From "only" to "everyone" and back: restricted in one of the two views is enough.
+        let open = world(people, only(&["r"], &[]), Access::Everyone, Access::Inherit);
+        assert_eq!(viewer_changes(&base(), &open), vec![("priv".to_string(), ids(&["a", "o"]))]);
+        assert_eq!(viewer_changes(&open, &base()), vec![("priv".to_string(), ids(&["a", "o"]))]);
+        // Someone becomes a manager: it sees every restricted channel from now on.
+        let manager: &[(&str, &[&str], bool)] = &[("a", &["member"], false), ("b", &["member", "admin"], true), ("c", &["member", "r"], false), ("o", &["owner"], true)];
+        assert_eq!(changes(&world(manager, only(&["r"], &[]), only(&[], &["a"]), Access::Inherit)), vec![("priv".to_string(), ids(&["a", "o"])), ("club".to_string(), ids(&["c", "o"]))]);
+        // A new member, and one that left: an open channel has no entry
+        // (the member list says it), a restricted one only if the
+        // newcomer is admitted.
+        let joined: &[(&str, &[&str], bool)] = &[("a", &["member"], false), ("b", &["member"], false), ("c", &["member", "r"], false), ("n", &["member"], false), ("o", &["owner"], true)];
+        assert!(changes(&world(joined, only(&["r"], &[]), only(&[], &["a"]), Access::Inherit)).is_empty());
+        let left: &[(&str, &[&str], bool)] = &[("a", &["member"], false), ("c", &["member", "r"], false), ("o", &["owner"], true)];
+        assert!(changes(&world(left, only(&["r"], &[]), only(&[], &["a"]), Access::Inherit)).is_empty());
+        let listed_left: &[(&str, &[&str], bool)] = &[("b", &["member"], false), ("c", &["member", "r"], false), ("o", &["owner"], true)];
+        assert_eq!(changes(&world(listed_left, only(&["r"], &[]), only(&[], &[]), Access::Inherit)), vec![("priv".to_string(), ids(&["o"]))]);
+        // The same list written differently, a rename, a move: no change of who sees it.
+        let mut renamed = base();
+        renamed.channels.iter_mut().for_each(|(c, _)| c.name = format!("{}!", c.name));
+        assert!(changes(&renamed).is_empty());
+        // A channel that exists on one side only is the tree's business (an upsert or a deletion).
+        let without = Visibility::new(members(people), vec![cat("k1", 0, Access::Everyone), cat("k2", 1, only(&["r"], &[]))], vec![chan("talk", "k1", 0, Access::Inherit), chan("club", "k2", 0, Access::Inherit)]);
+        assert!(viewer_changes(&base(), &without).is_empty() && viewer_changes(&without, &base()).is_empty());
+        // Whoever is told saw the channel before and sees it now.
+        for (channel, told) in changes(&world(manager, only(&["r"], &["a"]), only(&[], &["b"]), only(&[], &["c"]))) {
+            for user in told {
+                assert!(base().sees_channel(&user, &channel), "{user} {channel}");
+            }
+        }
     }
 
     #[test]

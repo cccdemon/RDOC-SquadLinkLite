@@ -419,6 +419,8 @@ pub fn for_everyone(msg: &ServerMsg) -> bool {
         | ServerMsg::MsgSent { .. }
         | ServerMsg::Mentioned { .. }
         | ServerMsg::MentionsChanged { .. }
+        | ServerMsg::Viewers { .. }
+        | ServerMsg::ViewersChanged { .. }
         | ServerMsg::MsgFound { .. }
         | ServerMsg::FileTicket { .. }
         | ServerMsg::MsgPage { .. } => false,

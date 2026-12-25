@@ -257,6 +257,8 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // here the shape, and that a category never inherits.
         SetAccess { target, access } => target_ok(target) && access_ok(access, matches!(target, singularity_protocol::AccessTarget::Channel { .. })),
         GetAccess { target } => target_ok(target),
+        // Who else sees a channel: the server answers only to who sees it.
+        GetViewers { channel_id } => valid_id(channel_id),
         MoveChannel { id, category_id, .. } => valid_id(id) && valid_id(category_id),
         CreateInvite { expires_in_secs, max_uses } => valid_invite_request(*expires_in_secs, *max_uses),
         // Moderation: the server decides by right and rank; here only the shape.

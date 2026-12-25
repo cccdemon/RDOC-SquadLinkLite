@@ -1453,6 +1453,21 @@ async fn mutate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             }
             return;
         }
+        // Whoever sees a channel may know who else does: no right beyond
+        // that. The answer is `Visibility`'s, like the decision whether
+        // the member sees the channel at all; one it does not see is
+        // `not-found`, exactly like one that does not exist.
+        ClientMsg::GetViewers { channel_id } => {
+            if !id_ok(&channel_id) {
+                return s.reply(error(Some(req), ERR_INVALID, "malformed channel id"));
+            }
+            let seen = view(st).await;
+            if !seen.sees_channel(&s.user_id, &channel_id) {
+                return s.fail(req, StoreError::NotFound);
+            }
+            let users = seen.viewers_of_channel(&channel_id);
+            return s.reply(ServerMsg::Viewers { req, channel_id, users });
+        }
         ClientMsg::DeleteChannel { id } => {
             if !s.allowed(st, req, perm::MANAGE_CHANNELS).await {
                 return;
@@ -1587,6 +1602,7 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<(), StoreError> {
         | ClientMsg::RevokeInvite { .. }
         | ClientMsg::SetAccess { .. }
         | ClientMsg::GetAccess { .. }
+        | ClientMsg::GetViewers { .. }
         | ClientMsg::VoiceJoin { .. }
         | ClientMsg::VoiceLeave
         | ClientMsg::VoiceSetState { .. }
@@ -1745,6 +1761,9 @@ async fn view(st: &AppState) -> Arc<Visibility> {
 ///    now as an upsert, and for a channel that appeared who is in voice
 ///    there. This is the ONLY place `CategoryUpserted`, `CategoryDeleted`,
 ///    `ChannelUpserted` and `ChannelDeleted` are sent from.
+/// 4. Who sees a restricted channel and saw it before is told when the
+///    set of members with access changed ([`view::viewer_changes`]). This
+///    is the ONLY place `ViewersChanged` is sent from.
 fn resync(st: &AppState, old: &Visibility, new: &Arc<Visibility>) {
     for state in st.voice.states() {
         if new.sees_channel(&state.user_id, &state.channel_id) {
@@ -1780,6 +1799,10 @@ fn resync(st: &AppState, old: &Visibility, new: &Arc<Visibility>) {
         for state in in_voice.iter().filter(|v| shift.appeared.contains(&v.channel_id)) {
             st.hub.send_to(&user, ServerMsg::VoiceState { user_id: state.user_id.clone(), state: Some(state.clone()) });
         }
+    }
+    // After the tree: every member told here knows the channel as it is now.
+    for (channel_id, stayed) in view::viewer_changes(old, new) {
+        st.hub.send_to_many(&stayed, &ServerMsg::ViewersChanged { channel_id });
     }
 }
 
@@ -6715,7 +6738,7 @@ pub(crate) mod tests {
         // Access back: the channel appears, with who is in voice there.
         set_access(&mut w.o, of_channel(&v1), only_users(&[&a_id, &b_id])).await;
         assert_eq!(tree(&heard(&mut b).await), ["+ch Brücke".to_string(), "+ch Hangar".into(), "+ch Log".into(), format!("voice {a_id} {v1}")]);
-        assert!(heard(&mut a).await.is_empty(), "nothing changed for A");
+        assert_eq!(heard(&mut a).await, vec![ServerMsg::ViewersChanged { channel_id: v1.clone() }], "A's tree is as it was; one more member sees the channel");
         joined(voice_join(&mut b, &v1).await);
         // Open again: the lock comes off for those who see it.
         set_access(&mut w.o, of_channel(&v1), Access::Inherit).await;
@@ -6825,6 +6848,134 @@ pub(crate) mod tests {
             positions.sort();
             assert_eq!(positions, (0..snap.categories.len() as u32).collect::<Vec<_>>());
         }
+    }
+
+    fn viewers(m: ServerMsg, channel: &str) -> Vec<String> {
+        match m {
+            ServerMsg::Viewers { channel_id, users, .. } => {
+                assert_eq!(channel_id, channel);
+                users
+            }
+            other => panic!("expected Viewers, got {other:?}"),
+        }
+    }
+
+    fn sorted_ids(ids: &[&String]) -> Vec<String> {
+        let mut v: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        v.sort();
+        v
+    }
+
+    fn viewers_changed(msgs: &[ServerMsg]) -> Vec<String> {
+        msgs.iter().filter_map(|m| if let ServerMsg::ViewersChanged { channel_id } = m { Some(channel_id.clone()) } else { None }).collect()
+    }
+
+    #[tokio::test]
+    async fn who_sees_a_restricted_channel_learns_who_else_does() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B", "C", "D"]).await;
+        let (mut d, d_id) = w.m.pop().unwrap();
+        let (mut c, c_id) = w.m.pop().unwrap();
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let o_id = w.oid.clone();
+        let cat = w.text.category_id.clone();
+        let stab = channel_with(&mut w.o, &cat, ChannelKind::Text, "Stabsraum", only_users(&[&a_id, &b_id])).await;
+        let ask_viewers = |id: &str| ClientMsg::GetViewers { channel_id: id.into() };
+        // A listed member gets the listed members and who manages channels, sorted.
+        let want = sorted_ids(&[&a_id, &b_id, &o_id]);
+        assert_eq!(viewers(answer(&mut a, ask_viewers(&stab.id)).await, &stab.id), want);
+        assert_eq!(viewers(answer(&mut w.o, ask_viewers(&stab.id)).await, &stab.id), want);
+        // Who does not see the channel: no such channel, as for an id that names none.
+        let unknown = "5f0c2a1e-0000-4000-8000-000000000000";
+        for id in [stab.id.as_str(), unknown] {
+            assert_eq!(code(&answer(&mut c, ask_viewers(id)).await), ERR_NOT_FOUND);
+        }
+        assert_eq!(code(&answer(&mut c, ask_viewers("")).await), ERR_INVALID);
+        // An open channel answers with every member, to every member.
+        let everyone = sorted_ids(&[&a_id, &b_id, &c_id, &d_id, &o_id]);
+        assert_eq!(viewers(answer(&mut d, ask_viewers(&w.text.id)).await, &w.text.id), everyone);
+        assert_eq!(viewers(answer(&mut c, ask_viewers(&w.v1.id)).await, &w.v1.id), everyone);
+        for x in [&mut a, &mut b, &mut c, &mut d, &mut w.o] {
+            settle(x).await;
+        }
+        // C is added to the list: who saw the channel before is told that the
+        // set changed; C gets the channel and nothing more; D, who never saw
+        // it, hears nothing at all.
+        set_access(&mut w.o, of_channel(&stab.id), only_users(&[&a_id, &b_id, &c_id])).await;
+        for x in [&mut a, &mut b, &mut w.o] {
+            assert_eq!(viewers_changed(&heard(x).await), vec![stab.id.clone()]);
+        }
+        let c_heard = heard(&mut c).await;
+        assert_eq!(tree(&c_heard), ["+ch Stabsraum"]);
+        assert!(viewers_changed(&c_heard).is_empty());
+        let d_heard = heard(&mut d).await;
+        assert!(d_heard.is_empty(), "{d_heard:?}");
+        assert_eq!(viewers(answer(&mut c, ask_viewers(&stab.id)).await, &stab.id), sorted_ids(&[&a_id, &b_id, &c_id, &o_id]));
+        // B is taken off: the others are told, B loses the channel and is told nothing else.
+        set_access(&mut w.o, of_channel(&stab.id), only_users(&[&a_id, &c_id])).await;
+        for x in [&mut a, &mut c, &mut w.o] {
+            assert_eq!(viewers_changed(&heard(x).await), vec![stab.id.clone()]);
+        }
+        let b_heard = heard(&mut b).await;
+        assert_eq!(tree(&b_heard), [format!("-ch {}", stab.id)]);
+        assert!(viewers_changed(&b_heard).is_empty());
+        assert_eq!(code(&answer(&mut b, ask_viewers(&stab.id)).await), ERR_NOT_FOUND);
+        // A role on the list, given to D: the same.
+        let staff = role_named(&mut w.o, "Stab", 0).await;
+        for x in [&mut a, &mut b, &mut c, &mut d] {
+            settle(x).await;
+        }
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::SetAccess { target: of_channel(&stab.id), access: Access::Only { roles: vec![staff.clone()], users: vec![a_id.clone(), c_id.clone()] } }).await));
+        for x in [&mut a, &mut c, &mut w.o] {
+            assert!(viewers_changed(&heard(x).await).is_empty(), "nobody holds the role yet: the same members see it");
+        }
+        give_roles(&mut w.o, &d_id, &[&staff]).await;
+        for x in [&mut a, &mut c, &mut w.o] {
+            assert_eq!(viewers_changed(&heard(x).await), vec![stab.id.clone()]);
+        }
+        let d_heard = heard(&mut d).await;
+        assert_eq!(tree(&d_heard), ["+ch Stabsraum"]);
+        assert!(viewers_changed(&d_heard).is_empty());
+        assert!(viewers_changed(&heard(&mut b).await).is_empty());
+        assert_eq!(viewers(answer(&mut d, ask_viewers(&stab.id)).await, &stab.id), sorted_ids(&[&a_id, &c_id, &d_id, &o_id]));
+        for x in [&mut a, &mut b, &mut c, &mut d, &mut w.o] {
+            settle(x).await;
+        }
+        // A newcomer is on no list: the open channels gain a member (the
+        // member list says so), the restricted one does not, and nobody
+        // is told that anything about access changed.
+        let (mut n, n_id) = member(&run, "Neu").await;
+        for x in [&mut a, &mut c, &mut d, &mut w.o] {
+            let got = heard(x).await;
+            assert!(viewers_changed(&got).is_empty(), "{got:?}");
+        }
+        assert!(viewers(answer(&mut n, ask_viewers(&w.text.id)).await, &w.text.id).contains(&n_id));
+        assert_eq!(code(&answer(&mut n, ask_viewers(&stab.id)).await), ERR_NOT_FOUND);
+        assert_eq!(viewers(answer(&mut a, ask_viewers(&stab.id)).await, &stab.id).len(), 4);
+        // The newcomer leaves again: still nothing. A listed member is kicked: told.
+        assert!(is_ok(&answer(&mut n, ClientMsg::Leave).await));
+        for x in [&mut a, &mut c, &mut d, &mut w.o] {
+            assert!(viewers_changed(&heard(x).await).is_empty());
+        }
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::Kick { user_id: c_id.clone(), reason: "".into() }).await));
+        for x in [&mut a, &mut d, &mut w.o] {
+            assert_eq!(viewers_changed(&heard(x).await), vec![stab.id.clone()]);
+        }
+        assert_eq!(viewers(answer(&mut a, ask_viewers(&stab.id)).await, &stab.id), sorted_ids(&[&a_id, &d_id, &o_id]));
+        // The lock comes off: everyone sees it. Who saw it before hears that
+        // the set changed (and gets the channel without its lock).
+        set_access(&mut w.o, of_channel(&stab.id), Access::Inherit).await;
+        for x in [&mut a, &mut d, &mut w.o] {
+            assert_eq!(viewers_changed(&heard(x).await), vec![stab.id.clone()]);
+        }
+        assert!(viewers_changed(&heard(&mut b).await).is_empty(), "B sees it only now");
+        // From now on it is an open channel: a role given or taken changes nothing about it.
+        give_roles(&mut w.o, &b_id, &[&staff]).await;
+        for x in [&mut a, &mut b, &mut d, &mut w.o] {
+            assert!(viewers_changed(&heard(x).await).is_empty());
+        }
+        assert_eq!(viewers(answer(&mut b, ask_viewers(&stab.id)).await, &stab.id), sorted_ids(&[&a_id, &b_id, &d_id, &o_id]));
     }
 
     #[tokio::test]
@@ -7044,6 +7195,11 @@ pub(crate) mod tests {
         assert_eq!((senders("ServerMsg::Mentioned {").len(), built("msg_send", "ServerMsg::Mentioned {")), (1, 1));
         assert_eq!(senders("ServerMsg::MentionsChanged {").len(), 2);
         assert_eq!((built("msg_change", "ServerMsg::MentionsChanged {"), built("mentions_read", "ServerMsg::MentionsChanged {")), (1, 1));
+        // Who sees a channel is told by `Visibility` alone: the answer in
+        // `mutate_locked`, the event in `resync` only.
+        assert_eq!((senders("ServerMsg::ViewersChanged {").len(), built("resync", "ServerMsg::ViewersChanged {")), (1, 1));
+        assert_eq!((code.matches("view::viewer_changes(").count(), built("resync", "view::viewer_changes(")), (1, 1));
+        assert_eq!((senders("ServerMsg::Viewers {").len(), built("mutate_locked", "ServerMsg::Viewers {")), (1, 1));
         // What is still broadcast is for everyone (the hub checks each one again).
         for line in senders(".broadcast(") {
             assert!(
