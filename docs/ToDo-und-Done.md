@@ -60,13 +60,12 @@ Anforderungsliste, dann hierher.
 ### Abhängigkeiten mit Sicherheitsmeldungen (2026-12-25)
 - [x] `rusqlite` 0.44, `serde_json`, `tokio`, `url`, `cookie`, `rustix`, `quick-xml`; im Plugin `ws`, `semver` (`777b679`)
 - [x] Dieselben drei (`serde_json`, `tokio`, `url`) in der Produktion ausgerollt
-- [x] Tauri 2.13: behebt `tao` und `glib` (`d34842a`)
+- [x] Tauri 2.13: behebt `tao` und `glib` (`d34842a`); die echte Linux-App startet damit unter Xvfb, das Fenster lädt (`e2e/desktop.sh`)
 - [x] `x25519-dalek` und `ed25519-dalek` 3, also `curve25519-dalek` 5.1 für unsere eigenen Schlüssel (`676945c`), auf LXC 115 ausgerollt
 
 ## 3. In Arbeit
 
 - [~] **Mesh auf `webrtc` 0.21 umstellen** (letzter Rest von B17 mit Sicherheitsgrund): entfernt die alte `curve25519-dalek` 4 und `crypto-bigint` aus dem DTLS-Teil. Läuft in einer eigenen Arbeitskopie; noch nichts auf `main`. Vor der Übernahme: echtes 3-Teilnehmer-Mesh (`e2e/run.sh`) und eine Prüfung mit echten Geräten.
-- [~] **Start der Linux-App mit Tauri 2.13** (`e2e/desktop.sh`): Lauf gestartet, Ergebnis steht aus. Tests und clippy sind auf macOS und Linux grün.
 
 ## 4. Offen
 
