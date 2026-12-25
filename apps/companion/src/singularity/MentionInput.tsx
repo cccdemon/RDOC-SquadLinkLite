@@ -1,6 +1,6 @@
-// The text field of a message: it offers members after "@" and channels
-// after "#", and writes Markdown marks from a small bar and from
-// shortcuts (`lib/format.ts`).
+// The text field of a message: it offers members after "@", channels
+// after "#" and emoji after ":", writes Markdown marks from a small bar
+// and from shortcuts (`lib/format.ts`), and opens the emoji picker.
 //
 // A name typed by hand stays plain text: only a choice from the list
 // becomes a mention, and the field remembers which id the chosen label
@@ -8,10 +8,12 @@
 // nothing I cannot see is ever named here.
 
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type MutableRefObject } from "react";
+import { emojiQuery, insertEmoji, rememberEmoji, searchEmoji, type Emoji } from "../lib/emoji";
 import { applyFormat, formatKey, type FormatKind } from "../lib/format";
-import { insertMention, mentionQuery, suggest, type MentionPick, type Suggestion } from "../lib/mentions";
+import { SUGGEST_MAX, insertMention, mentionQuery, suggest, type MentionPick, type Suggestion } from "../lib/mentions";
 import { fingerprintOf, type Snapshot } from "../lib/singularity";
 import { ChannelIcon } from "./common";
+import { EmojiPicker } from "./EmojiPicker";
 
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "Cmd" : "Strg";
 
@@ -26,6 +28,9 @@ const FORMATS: { kind: FormatKind; face: string; cls: string; tip: string }[] = 
   { kind: "link", face: "Link", cls: "", tip: "Link: [Text](https://adresse)" },
   { kind: "spoiler", face: "Spoiler", cls: "", tip: "Verdeckter Text, erst nach einem Klick lesbar: ||Text||" },
 ];
+
+/** An entry of the suggestion list: a member or channel, or an emoji. */
+type Item = { t: "m"; m: Suggestion } | { t: "e"; e: Emoji };
 
 /** The first two groups of a member's fingerprint, once computed. */
 function ShortFingerprint({ keys }: { keys: { sign_pub: string; kem_pub: string } }) {
@@ -67,9 +72,20 @@ export function MentionInput(props: {
   // The selection to restore after this component changed the text.
   const wantSel = useRef<[number, number] | null>(null);
 
+  const [picking, setPicking] = useState(false);
+
+  // One list: a mention being typed, else an emoji being typed.
   const q = props.disabled ? null : mentionQuery(props.value, caret);
-  const key = q ? `${q.kind}${q.from}:${q.query}` : null;
-  const items: Suggestion[] = q && key !== closed ? suggest(q.kind, q.query, props.snapshot) : [];
+  const eq = props.disabled || q ? null : emojiQuery(props.value, caret);
+  const key = q ? `${q.kind}${q.from}:${q.query}` : eq ? `:${eq.from}:${eq.query}` : null;
+  const items: Item[] =
+    key === closed
+      ? []
+      : q
+        ? suggest(q.kind, q.query, props.snapshot).map((m): Item => ({ t: "m", m }))
+        : eq
+          ? searchEmoji(eq.query, SUGGEST_MAX).map((e): Item => ({ t: "e", e }))
+          : [];
   const at = Math.min(index, Math.max(0, items.length - 1));
 
   useEffect(() => setIndex(0), [key]);
@@ -79,13 +95,38 @@ export function MentionInput(props: {
     wantSel.current = null;
   });
 
-  const choose = (s: Suggestion) => {
-    if (!q) return;
-    const r = insertMention(props.value, q, caret, s, props.picks);
+  const choose = (it: Item) => {
+    if (it.t === "m") {
+      if (!q) return;
+      const r = insertMention(props.value, q, caret, it.m, props.picks);
+      wantSel.current = [r.caret, r.caret];
+      setCaret(r.caret);
+      props.onChange(r.draft, r.picks);
+    } else {
+      if (!eq) return;
+      putEmoji(it.e.char, eq.from, caret);
+    }
+    own.current?.focus();
+  };
+  const putEmoji = (char: string, from: number, to: number) => {
+    const r = insertEmoji(props.value, from, to, char);
+    rememberEmoji(char);
     wantSel.current = [r.caret, r.caret];
     setCaret(r.caret);
-    props.onChange(r.draft, r.picks);
-    own.current?.focus();
+    props.onChange(
+      r.draft,
+      props.picks.filter((p) => r.draft.includes(p.label)),
+    );
+  };
+  /** From the picker: at the caret, over the selection if there is one. */
+  const pickEmoji = (char: string, keepOpen: boolean) => {
+    const el = own.current;
+    if (!el || props.disabled) return;
+    putEmoji(char, el.selectionStart, el.selectionEnd);
+    if (!keepOpen) {
+      setPicking(false);
+      el.focus();
+    }
   };
 
   const format = (kind: FormatKind) => {
@@ -150,12 +191,24 @@ export function MentionInput(props: {
               {f.face}
             </button>
           ))}
+          <button
+            type="button"
+            className={`sg-fmt${picking ? " on" : ""}`}
+            title="Emoji auswählen. Beim Tippen: Doppelpunkt und zwei Buchstaben, zum Beispiel :he"
+            aria-haspopup="dialog"
+            aria-expanded={picking}
+            disabled={props.disabled}
+            onClick={() => setPicking((p) => !p)}
+          >
+            Emoji
+          </button>
         </div>
       )}
+      {picking && <EmojiPicker onPick={pickEmoji} onClose={() => setPicking(false)} />}
       {items.length > 0 && (
-        <ul className="sg-msugg" role="listbox" aria-label={q?.kind === "@" ? "Mitglieder" : "Kanäle"}>
-          {items.map((s, i) => (
-            <li key={s.id} role="option" aria-selected={i === at}>
+        <ul className="sg-msugg" role="listbox" aria-label={q ? (q.kind === "@" ? "Mitglieder" : "Kanäle") : "Emoji"}>
+          {items.map((it, i) => (
+            <li key={it.t === "m" ? it.m.id : it.e.char} role="option" aria-selected={i === at}>
               <button
                 type="button"
                 className={`sg-msuggbtn${i === at ? " on" : ""}`}
@@ -163,12 +216,21 @@ export function MentionInput(props: {
                 // Not on click: the field must keep the focus and the caret.
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  choose(s);
+                  choose(it);
                 }}
               >
-                {s.kind === "#" && s.channelKind ? <ChannelIcon kind={s.channelKind} /> : <span className="sg-mono sg-dim">@</span>}
-                <bdi className="sg-msuggname">{s.name}</bdi>
-                {s.keys && <ShortFingerprint keys={s.keys} />}
+                {it.t === "e" ? (
+                  <>
+                    <span className="sg-emoji">{it.e.char}</span>
+                    <span className="sg-msuggname">{it.e.name}</span>
+                  </>
+                ) : (
+                  <>
+                    {it.m.kind === "#" && it.m.channelKind ? <ChannelIcon kind={it.m.channelKind} /> : <span className="sg-mono sg-dim">@</span>}
+                    <bdi className="sg-msuggname">{it.m.name}</bdi>
+                    {it.m.keys && <ShortFingerprint keys={it.m.keys} />}
+                  </>
+                )}
               </button>
             </li>
           ))}

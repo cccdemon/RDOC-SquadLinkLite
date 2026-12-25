@@ -35,10 +35,12 @@ Spec: `docs/superpowers/specs/2026-12-25-singularity-chat-gestaltung-design.md` 
 
 ## Task 4: emoji
 
-- [ ] `scripts/gen-emoji.mjs` (run by hand, not in the build): reads Unicode `emoji-test.txt` and CLDR `annotations/de.xml`, writes `src/lib/emoji-data.json` (fully-qualified base emoji without skin-tone variants: character, German name, keywords, group). The generated file is committed with the versions it was made from.
-- [ ] `src/lib/emoji.ts`: `searchEmoji(query, limit)` (name prefix first, then name contains, then keyword), `emojiQuery(draft, caret)` (`:` at a word start plus at least two letters), recent list (16, `localStorage`). Tests.
-- [ ] `MentionInput` offers emoji after `:` in the same list as members and channels (it becomes the field's one suggestion list); a choice inserts the character.
-- [ ] Picker: button "Emoji" in the composer row; search field, "Zuletzt benutzt", groups; click inserts at the caret and keeps the picker open with Shift.
+- [x] `scripts/gen-emoji.mjs` (run by hand, not in the build): reads Unicode `emoji-test.txt` and CLDR `annotations/de.xml`, writes `src/lib/emoji-data.json` (fully-qualified base emoji without skin-tone variants: character, German name, keywords, group). The generated file is committed with the versions it was made from.
+- [x] `src/lib/emoji.ts`: `searchEmoji(query, limit)` (name prefix first, then name contains, then keyword), `emojiQuery(draft, caret)` (`:` at a word start plus at least two letters), recent list (16, `localStorage`). Tests.
+- [x] `MentionInput` offers emoji after `:` in the same list as members and channels (it becomes the field's one suggestion list); a choice inserts the character.
+- [x] Picker: button "Emoji" in the composer row; search field, "Zuletzt benutzt", groups; click inserts at the caret and keeps the picker open with Shift.
+
+**Done.** 1870 emoji in nine groups (Unicode Emoji 16.0 list cut at version 15.0, CLDR 46 German names; all have a name, five have no extra search words). The data file is 127 kB. The "Emoji" button sits at the end of the formatting bar, not in the row below: the field component owns the caret, so the picker lives with it. A colour emoji font is the system's business; a Linux system without one shows outlines or boxes. Nobody has seen the picker or the list on screen.
 
 ## Task 5: docs, checks, build
 

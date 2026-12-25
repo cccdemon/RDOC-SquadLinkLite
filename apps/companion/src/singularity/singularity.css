@@ -323,6 +323,18 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-fmt-i { font-style: italic; }
 .sg-fmt-s { text-decoration: line-through; }
 .sg-fmt-c { font-family: var(--mono); font-size: 11px; }
+.sg-fmt.on { color: var(--txt); border-color: var(--steel); background: var(--fill); }
+/* Emoji: drawn by the system's emoji font. */
+.sg-emoji, .sg-emojicell { font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif; }
+.sg-emoji { font-size: 16px; line-height: 1; width: 20px; text-align: center; flex: none; }
+.sg-emojipick { position: absolute; left: 0; bottom: 100%; z-index: 6; width: min(340px, 100%); margin-bottom: 2px; padding: 6px; box-sizing: border-box; background: var(--panel); border: 1px solid var(--steel); display: flex; flex-direction: column; gap: 6px; }
+.sg-emojisearch { flex: none; }
+.sg-emojiscroll { max-height: 240px; overflow-y: auto; }
+.sg-emojihead { font-family: var(--mono); font-size: 10px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--dim); margin: 6px 0 2px; position: sticky; top: 0; background: var(--panel); }
+.sg-emojigrid { display: grid; grid-template-columns: repeat(auto-fill, 30px); gap: 1px; content-visibility: auto; }
+.sg-emojicell { width: 30px; height: 30px; font-size: 19px; line-height: 1; padding: 0; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; }
+.sg-emojicell:hover, .sg-emojicell:focus-visible { background: var(--fill); border-color: var(--line); outline: none; }
+.sg-emojifoot { font-size: 11px; }
 /* The suggestion list above a text field. */
 .sg-mwrap { position: relative; }
 .sg-msugg { position: absolute; left: 0; bottom: 100%; margin: 0 0 2px; padding: 3px; list-style: none; z-index: 5; min-width: 220px; max-width: 100%; background: var(--panel); border: 1px solid var(--steel); box-sizing: border-box; }
