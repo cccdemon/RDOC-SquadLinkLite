@@ -113,7 +113,7 @@ Nichts. Die am 2026-12-25 verteilten Arbeiten sind geprüft und auf `main`.
 
 ### 4.5 Entscheidungen, die bei Torsten liegen
 - [ ] Die offenen Punkte aus Protokoll 13 (8), Forum (6), Bildschirmübertragung (6), Bots (7) und Community-Einstieg (5); jeweils im Dokument unter „Offene Punkte“ oder „Open decisions“
-- [ ] Das Recht mit Bit 20 ist dreimal versprochen (Erwähnungen, Bots, Bildschirm, Einstieg): wer zuerst gebaut wird, bekommt es; die anderen Dokumente müssen dann nachziehen
+- [ ] Das Recht mit Bit 20 ist viermal versprochen (Erwähnungen, Bots, Bildschirm, Einstieg): wer zuerst gebaut wird, bekommt es; die anderen Dokumente müssen dann nachziehen
 - [ ] SUB-07 und SUB-02 aus der Sicherheitsprüfung
 - [ ] Build-Bescheinigungen (attestations) in den Workflows
 - [ ] e2e-Skripte in der CI laufen lassen
