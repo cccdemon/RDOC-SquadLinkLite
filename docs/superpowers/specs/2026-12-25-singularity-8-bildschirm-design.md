@@ -28,7 +28,8 @@ Diese Punkte gelten und gehen dem Rest dieses Entwurfs vor.
    erlauben“). Ein eigenes Recht entscheidet, wer freigeben darf; es wird wie
    alle Rechte über Rollen vergeben.
 
-Von mir dazu vorgeschlagen, noch nicht entschieden:
+Dazu vorgeschlagen und von Torsten am 2026-12-25 angenommen („ja das passt
+erstmal so“), also Teil der Anforderung:
 
 - **Zwei Ebenen der Grenze.** Der Betreiber setzt in der
   Server-Konfiguration eine harte Obergrenze (Stufe, Bildrate, Gesamtbudget),
