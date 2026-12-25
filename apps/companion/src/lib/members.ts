@@ -4,7 +4,7 @@
 // (`get_viewers`), for every other channel the answer is the member list.
 
 import { rolesByRank, topRole } from "./moderation";
-import type { Channel, Member, ServerMsg, Snapshot } from "./singularity";
+import type { Channel, Member, Snapshot } from "./singularity";
 
 export const COLUMN_TITLE = "Mitglieder dieses Kanals";
 export const COLUMN_RESTRICTED_NOTE = "Nur wer Zugang hat.";
@@ -15,11 +15,6 @@ export const COLUMN_NARROW_PX = 1000;
 /** Whether the server must say who sees this channel. */
 export function needsViewers(channel: Pick<Channel, "restricted">): boolean {
   return channel.restricted;
-}
-
-/** Whether `msg` makes the loaded list of `channelId` stale. */
-export function staleOn(msg: ServerMsg, channelId: string): boolean {
-  return msg.t === "viewers_changed" && msg.channel_id === channelId;
 }
 
 /** Who has access to the channel: every member if it is not restricted,
@@ -74,4 +69,19 @@ export function columnCount(members: Member[]): string {
  *  user closed it ("0"). */
 export function columnOpen(raw: string | null): boolean {
   return raw !== "0";
+}
+
+/** The newest "who sees this channel changed" per channel, as a counter:
+ *  the column asks again when its channel's number moves. */
+export type ViewersRev = Record<string, number>;
+
+export function bumpViewers(rev: ViewersRev, channelId: string): ViewersRev {
+  return { ...rev, [channelId]: (rev[channelId] ?? 0) + 1 };
+}
+
+/** Whether the column is drawn: wide windows follow the stored choice
+ *  (beside the text), narrow ones a choice that starts closed with every
+ *  channel (the column lies over the text there). */
+export function columnShown(narrow: boolean, stored: boolean, narrowOpen: boolean): boolean {
+  return narrow ? narrowOpen : stored;
 }

@@ -333,13 +333,22 @@ Deviations (Task 9):
 
 Files: new `apps/companion/src/singularity/MemberColumn.tsx`, `MemberList.tsx`, `ServerView.tsx`, `singularity.css`.
 
-- [ ] Move the row and its right-click menu out of `MemberList` into a shared piece (`MemberRow`, the menu builder, the moderation dialogs) so that list and column offer the same actions. No "⋯" button (Torsten, 2026-12-25: the right click is enough).
-- [ ] `MemberColumn`: shown to the right of an open channel (text, voice chat, forum); title "Mitglieder dieses Kanals" with the count; groups with the role name as heading; a compact row (lamp, name, FUNK badge, the trust and mute badges; the fingerprint in the `title` and in the menu, the full row stays in the member list).
-- [ ] For a restricted channel: `GetViewers` when the column opens and again on `viewers_changed` for it, on reconnect, and when the channel changes; while loading "Lade …"; on `not-found` the column closes with the channel. Under the title the line "Nur wer Zugang hat." with the lock (`LOCK_LABEL`).
-- [ ] Layout: `.sg-main` gets a third column (about 220 px); below a window width of about 1000 px it is hidden and a button "Mitglieder" in the channel's title line toggles it over the text; the choice is kept per device (`sa.sg.memberscol`). The window's `minWidth` is 720: check that tree, text and column never overlap at that size.
-- [ ] With no channel open the right pane stays the full member list as today.
-- [ ] Browser check with sample data at 720, 1000 and 1400 px; note it.
-- [ ] Commit: `feat(app): member column next to an open channel`
+- [x] Move the row and its right-click menu out of `MemberList` into a shared piece (`MemberRow`, the menu builder, the moderation dialogs) so that list and column offer the same actions. No "⋯" button (Torsten, 2026-12-25: the right click is enough).
+- [x] `MemberColumn`: shown to the right of an open channel (text, voice chat, forum); title "Mitglieder dieses Kanals" with the count; groups with the role name as heading; a compact row (lamp, name, FUNK badge, the trust and mute badges; the fingerprint in the `title` and in the menu, the full row stays in the member list).
+- [x] For a restricted channel: `GetViewers` when the column opens and again on `viewers_changed` for it, on reconnect, and when the channel changes; while loading "Lade …"; on `not-found` the column closes with the channel. Under the title the line "Nur wer Zugang hat." with the lock (`LOCK_LABEL`).
+- [x] Layout: `.sg-main` gets a third column (about 220 px); below a window width of about 1000 px it is hidden and a button "Mitglieder" in the channel's title line toggles it over the text; the choice is kept per device (`sa.sg.memberscol`). The window's `minWidth` is 720: check that tree, text and column never overlap at that size.
+- [x] With no channel open the right pane stays the full member list as today.
+- [ ] Browser check with sample data at 720, 1000 and 1400 px; note it. **Not done** (no screen). The widths are argued from the CSS only: tree 250 px, column 220 px, so at 1000 px the text keeps 530 px; below 1000 px the column is taken out of the row and lies over the right 240 px of the text, at 720 px the text itself keeps 470 px.
+- [x] Commit: `feat(app): member column next to an open channel`
+
+Deviations (Task 10; `pnpm test`: 454 tests):
+- **Not seen on a screen.** In particular nobody has checked that tree, text and column do not overlap at 720 px.
+- The shared piece is `apps/companion/src/singularity/MemberActions.tsx`: the hook `useMemberMenu` (the right-click menu, the moderation dialogs, the error line) and `useFingerprints` / `keyOf` (moved there; `MemberList.tsx` re-exports them). There is no `MemberRow` component: list and column draw different rows and share the menu and the dialogs, which is what makes the actions the same.
+- **No column for a forum channel:** its pane already is the full member list (the forum itself is not built). The column stands next to text channels and voice chats.
+- The fingerprint is in the row's tooltip; it is not an entry of the menu (the menu's fingerprint entries are "bestätigen" and "vergessen", as in the list). The role is the group's heading, so a row carries no role badge; the badges are FUNK (without the channel's name), STUMM, BLOCKIERT, BESTÄTIGT / GEÄNDERT.
+- Layout: from 1000 px the column stands beside the text and "Mitglieder AN / AUS" in the channel's title line keeps the choice (`sa.sg.memberscol`, "0" = closed). Below 1000 px the stored choice is not used: the column is closed, the same button lays it over the text, and it closes with every change of channel ("Ausblenden" in the column closes it too, because there it covers the button).
+- `viewers_changed` reaches the column as a counter per server and channel (`viewersRev` from `useSingularity`, `bumpViewers` in `lib/members.ts`); `staleOn` of Task 7 was removed again, nothing used it.
+- A restricted channel while offline shows the last loaded list, or "Der Server ist nicht erreichbar." if none was loaded. A failed request other than `not-found` reads "Die Liste konnte nicht geladen werden."; there is no retry button, the next change (reconnect, `viewers_changed`, another channel) asks again.
 
 ## Task 11: end to end
 
@@ -372,7 +381,7 @@ Not part of the build; after review. LXC 115 may be redeployed without asking (s
 - [ ] App: `pnpm tauri build` into `test-build/0.5.0-p13-<commit>/` (gitignored; never loose in the repo root). Builds of protocol 12 no longer connect to LXC 115; say so in the rollout note.
 - [ ] Add the dated rollout note at the end of this plan in the form of the earlier ones (image, backup file, previous image, what was checked, what was not), and update the newest-rollout pointers in `CLAUDE.md` and `docs/ToDo-und-Done.md`.
 - [ ] `server/init/src/i18n.rs`: status table and `road_text` / `ROAD_STATE` (five languages) say what runs on the test server. Editing is part of this task; **deploying the site is not** (production runs the tag `prod-init-…` and is not rebuilt from `main` before a protocol-3 release).
-- [ ] For Torsten, at the screen (nobody has seen any of it): react and un-react, the chip tooltip; a mention of a member, of a role, of all, with and without the right; the "@ n" mark after a restart of the app; the three switches; the column at three window sizes, on an open and on a private channel; the right-click menu in the column.
+- [ ] For Torsten, at the screen (nobody has seen any of it): the list "Am Bildschirm zu prüfen" at the end of this plan.
 
 ## Contradictions found while planning
 
@@ -391,3 +400,56 @@ Between specs, or between a spec and the code; each needs a line in the spec (Ta
 11. **The spec's own superseded proposal still stands in its body:** forum symbol "zwei überlappende Sprechblasen" (`…-symbole-erwaehnungen-design.md:27-29`), revoked further down (`:98-101`). Not part of this plan; noted because the file is read first.
 12. **CLAUDE.md is stale in two places this plan touches:** `CLAUDE.md:398` ("no text yet" for `server/singularity`) and `CLAUDE.md:518` (stage 1 only).
 13. **Stage 1's highlight and its rendering disagree:** `mentionsUser` (`mentions.ts:66-68`) is a substring test, while `markdown.ts:128-135` makes a mention node only outside code. A token inside a code block highlights the message without showing a mention. The server rule of this plan follows the substring test.
+
+## Am Bildschirm zu prüfen (für Torsten)
+
+Tasks 6 bis 10 hat ein Agent ohne Bildschirm gebaut. Geprüft sind Typen, Build und die Tests der reinen Logik. **Gesehen, gehört oder angeklickt hat das niemand**, auch nicht im Browser. Gebraucht wird ein Server mit Protokoll 13 (Task 13) und eine App aus diesem Stand. Ein Punkt je Zeile:
+
+Reaktionen
+- [ ] „Reagieren“ im Kopf einer Nachricht öffnet die Emoji-Auswahl unter der Nachricht; ein Klick setzt die Reaktion.
+- [ ] Der Chip zeigt Emoji und Zahl; meiner trägt „ich“ und ist umrandet.
+- [ ] Klick auf meinen Chip nimmt die Reaktion zurück, Klick auf einen fremden reagiert mit.
+- [ ] Der Tooltip eines Chips nennt, wer reagiert hat (ab vier Personen „… und n weitere“).
+- [ ] „+“ neben den Chips öffnet die Auswahl; das gewählte Emoji steht danach unter „Zuletzt benutzt“.
+- [ ] Die Auswahl ist am unteren Rand des Verlaufs ganz zu sehen (der Verlauf rollt zu ihr).
+- [ ] Ein zweites Mitglied sieht die Reaktion sofort, ohne neu zu laden.
+- [ ] Ohne Schreibrecht und ohne Verbindung sind die Chips zu sehen, aber ohne Wirkung; „Reagieren“ fehlt.
+- [ ] Als Moderator: Rechtsklick auf einen Chip eines Mitglieds bietet „Reaktion entfernen (Moderation)“; bei einem Chip nur von Admins oder nur von mir fehlt der Eintrag.
+- [ ] Die Emoji sehen auf Windows, macOS und Linux brauchbar aus (Schrift des Systems).
+
+Erwähnungen
+- [ ] Nach „@“ stehen Mitglieder, danach Rollen (mit „Rolle“) und „alle“; ohne das Recht „Rollen und alle erwähnen“ nur Mitglieder.
+- [ ] Eine Rollen- und eine „@alle“-Erwähnung sind in der Nachricht hervorgehoben; meine eigene Rolle stärker.
+- [ ] Ohne das Recht gesendet: der Name steht als normaler Text da, und unter dem Verlauf erscheint „Die Erwähnung von Rollen oder allen wurde nicht zugestellt.“
+- [ ] Eine Nachricht, die mich erwähnt, hat den farbigen Rand und Hintergrund.
+- [ ] Im Kanalbaum steht „@ n“ am Kanal, bei Funkkanälen am Knopf „Chat“; am Server-Reiter steht die Summe.
+- [ ] „@ n“ ist nach einem Neustart der App noch da und verschwindet, wenn der Kanal geöffnet und das Fenster im Vordergrund ist.
+- [ ] Fenster im Hintergrund: Erwähnung lässt das Symbol im Dock hüpfen oder den Eintrag in der Taskleiste blinken.
+- [ ] Fenster im Hintergrund: Die Systemmeldung erscheint mit „<Name> hat dich in <Kanal> erwähnt“ und dem Anfang der Nachricht; Erwähnungen darin sind ausgeschrieben (kein „<@…>“), verdeckter Text bleibt verdeckt.
+- [ ] macOS: Beim ersten Mal fragt das System nach der Erlaubnis für Mitteilungen. Kommt die Meldung auch aus der unsignierten App, und unter welchem Namen?
+- [ ] Windows (Installer und MSIX) und Linux: Kommt die Systemmeldung, und unter welchem Namen?
+- [ ] Der Ton ist zu hören, ohne dass ein Funkkanal oder Mesh-Raum offen ist, und kommt aus dem in den Einstellungen gewählten Ausgabegerät.
+- [ ] Der Ton ist zu hören, während ein Funkkanal offen ist, und stört das Gespräch nicht (kein Knacken, kein Aussetzer, keine Unterbrechung des Sendens).
+- [ ] Der Ton ist zu hören, während ein Mesh-Raum offen ist.
+- [ ] Einen Funkkanal genau in dem Moment betreten, in dem der Ton spielt: der Beitritt klappt (er wartet höchstens etwa eine halbe Sekunde).
+- [ ] Die Lautstärke des Tons passt (sie ist fest eingestellt; im Funk regelt die Gesamtlautstärke mit).
+- [ ] Fenster im Vordergrund, anderer Kanal offen: nur Ton und „@ n“, keine Systemmeldung.
+- [ ] Fenster im Vordergrund, der Kanal selbst offen: nichts außer der Hervorhebung.
+- [ ] Einstellungen, Abschnitt „Erwähnungen (Server)“: „Benachrichtigung bei Erwähnung“ aus, dann keine Systemmeldung; „Ton bei Erwähnung“ aus, dann kein Ton.
+- [ ] Server-Menü (Zahnrad): „Erwähnungen dieses Servers stumm“ nimmt Meldung, Ton, „@ n“ und die Hervorhebung weg; ein anderer Server bleibt davon unberührt.
+- [ ] Server-Menü: „Erwähnungen von Rollen und allen stumm“ nimmt dasselbe nur für Rollen und „@alle“ weg; eine Erwähnung mit Namen kommt weiter an.
+- [ ] Rollen-Dialog: Das Recht „Rollen und alle erwähnen“ lässt sich einer Rolle nehmen und geben.
+
+Mitgliederspalte
+- [ ] Rechts neben einem offenen Textkanal und neben dem Chat eines Funkkanals steht „Mitglieder dieses Kanals“ mit Anzahl.
+- [ ] Die Gruppen tragen die Rollennamen in der Reihenfolge des Rangs, darunter „Mitglieder“, am Ende „Offline“.
+- [ ] Privater Kanal: die Zeile „Nur wer Zugang hat.“ steht da, und die Liste zeigt nur, wer Zugang hat (samt Besitzer und Admins).
+- [ ] Privater Kanal: Wird jemandem der Zugang gegeben oder genommen, ändert sich die Liste ohne neu zu laden.
+- [ ] Rechtsklick auf ein Mitglied in der Spalte bietet dasselbe wie in der großen Mitgliederliste; Kick, Bann, Rollen und Verschieben öffnen ihre Dialoge.
+- [ ] Der Tooltip einer Zeile zeigt den Fingerabdruck.
+- [ ] Fenster 1400 px breit: Baum, Text und Spalte stehen nebeneinander, nichts überlappt.
+- [ ] Fenster 1000 px breit: ebenso; der Text ist noch gut lesbar.
+- [ ] Fenster 720 px breit (Mindestbreite): die Spalte ist zu; „Mitglieder“ in der Titelzeile legt sie über den Text, „Ausblenden“ schließt sie; Baum und Text überlappen nicht.
+- [ ] „Mitglieder AN / AUS“ merkt sich die Wahl über einen Neustart (breites Fenster).
+- [ ] Ohne offenen Kanal ist rechts die volle Mitgliederliste wie bisher, mit Rechtsklick-Menü wie bisher.
+- [ ] Die Titelzeile des Kanals bricht bei schmalem Fenster sauber um (Name, Art, Knopf).

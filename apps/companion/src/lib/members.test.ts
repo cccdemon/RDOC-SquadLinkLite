@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { columnCount, columnGroups, columnMembers, columnOpen, needsViewers, staleOn } from "./members";
+import { bumpViewers, columnCount, columnGroups, columnMembers, columnOpen, columnShown, needsViewers } from "./members";
 import type { Member, Role, Snapshot } from "./singularity";
 
 const roles: Role[] = [
@@ -29,9 +29,19 @@ describe("who is in the column", () => {
   });
 
   it("asks again when the server says the set changed, for that channel only", () => {
-    expect(staleOn({ t: "viewers_changed", channel_id: "c1" }, "c1")).toBe(true);
-    expect(staleOn({ t: "viewers_changed", channel_id: "c2" }, "c1")).toBe(false);
-    expect(staleOn({ t: "member_left", user_id: "c1" }, "c1")).toBe(false);
+    const r0 = {};
+    const r1 = bumpViewers(r0, "c1");
+    const r2 = bumpViewers(r1, "c1");
+    expect([r0, r1, r2].map((r: Record<string, number>) => r.c1 ?? 0)).toEqual([0, 1, 2]);
+    expect(bumpViewers(r2, "c2")).toEqual({ c1: 2, c2: 1 });
+    expect(r1).toEqual({ c1: 1 });
+  });
+
+  it("lies beside the text by choice, over it only on request", () => {
+    expect(columnShown(false, true, false)).toBe(true);
+    expect(columnShown(false, false, true)).toBe(false);
+    expect(columnShown(true, true, false)).toBe(false);
+    expect(columnShown(true, false, true)).toBe(true);
   });
 });
 

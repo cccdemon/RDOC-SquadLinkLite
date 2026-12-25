@@ -24,6 +24,7 @@ import {
 } from "../lib/singularity";
 import { textReducer, type TextAction, type TextState } from "../lib/sgtext";
 import { recentPut, recentText, type RecentText } from "../lib/notify";
+import { bumpViewers, type ViewersRev } from "../lib/members";
 import { asCode, type Call } from "./common";
 
 export interface Singularity {
@@ -60,6 +61,9 @@ export interface Singularity {
    *  were opened). New, edited and deleted messages arrive by themselves. */
   texts: Record<string, TextState>;
   textDispatch(serverId: string, a: TextAction): void;
+  /** Per server and channel: moves on when the server said that who sees
+   *  a restricted channel changed (the member column asks again). */
+  viewersRev: Record<string, ViewersRev>;
 }
 
 function toViews(list: ServerView[]): Views {
@@ -262,6 +266,8 @@ export function useSingularity(enabled: boolean, onRestored?: () => void, onMent
     });
   }, []);
 
+  const [viewersRev, setViewersRev] = useState<Record<string, ViewersRev>>({});
+
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
@@ -287,6 +293,7 @@ export function useSingularity(enabled: boolean, onRestored?: () => void, onMent
         });
       } else if (ev.t === "delta") {
         const m = ev.msg;
+        if (m.t === "viewers_changed") setViewersRev((all) => ({ ...all, [ev.server_id]: bumpViewers(all[ev.server_id] ?? {}, m.channel_id) }));
         if (m.t === "msg_posted") recent.current = recentPut(recent.current, { id: m.message.id, text: m.message.text });
         if (m.t === "mentioned") onMentionRef.current?.({ serverId: ev.server_id, channel_id: m.channel_id, author: m.author, broad: m.broad, text: recentText(recent.current, m.id) });
         if (m.t === "msg_posted" || m.t === "msg_sent" || m.t === "msg_changed") textDispatch(ev.server_id, { t: "message", message: m.message });
@@ -343,5 +350,6 @@ export function useSingularity(enabled: boolean, onRestored?: () => void, onMent
     funkMoved,
     texts,
     textDispatch,
+    viewersRev,
   };
 }

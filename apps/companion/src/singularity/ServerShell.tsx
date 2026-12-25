@@ -15,6 +15,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { UserAttentionType, getCurrentWindow } from "@tauri-apps/api/window";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { namesOf } from "../lib/mentions";
+import type { ViewersRev } from "../lib/members";
 import { NOTIFY_KEY, SOUND_KEY, countAria, countLabel, mentionSignals, notifyText, tabCount } from "../lib/notify";
 import { readMentionPrefs, setMentionSwitch, useMentionSwitches } from "./mentionPrefs";
 import { isFileDrag, unreadChannels, type TextState } from "../lib/sgtext";
@@ -57,7 +58,7 @@ import {
 import { AddServerDialog } from "./AddServerDialog";
 import { FunkBar, readPeerVol, storePeerVol } from "./FunkBar";
 import { CommanderKeyDialog, WhisperEditor, type WhisperKeys } from "./WhisperEditor";
-import { keyOf, useFingerprints } from "./MemberList";
+import { keyOf, useFingerprints } from "./MemberActions";
 import { VaultDialog } from "./VaultDialog";
 import { ServerView, readLastRead } from "./ServerView";
 import { ErrorLine, Modal, asCode, isBusy, useAlive } from "./common";
@@ -173,6 +174,7 @@ async function toast(title: string, body: string): Promise<void> {
 
 const NO_MEMBERS: Member[] = [];
 const NO_TEXTS: TextState = {};
+const NO_REV: ViewersRev = {};
 
 function readLists(serverId: string): WhisperList[] {
   try {
@@ -695,6 +697,7 @@ export function ServerShell(props: {
         onSettings={props.onSettings}
         texts={sg.texts[sid] ?? NO_TEXTS}
         textDispatch={(a) => sg.textDispatch(sid, a)}
+        viewersRev={sg.viewersRev[sid] ?? NO_REV}
         open={openChat && openChat.serverId === sid ? openChat.channelId : null}
         onOpened={() => setOpenChat(null)}
         onShown={(channelId) => setShownChannel({ serverId: sid, channelId })}

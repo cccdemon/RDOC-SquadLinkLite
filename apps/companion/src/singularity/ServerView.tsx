@@ -25,6 +25,8 @@ import {
 import { topRole } from "../lib/moderation";
 import { lastReadKey, loadLastRead, markRead, unreadChannels, unreadMark, type TextAction, type TextState } from "../lib/sgtext";
 import { shownCount } from "../lib/notify";
+import { COLUMN_KEY, COLUMN_NARROW_PX, COLUMN_TITLE, columnOpen, columnShown, type ViewersRev } from "../lib/members";
+import { MemberColumn } from "./MemberColumn";
 import { readMentionPrefs, useMentionSwitches } from "./mentionPrefs";
 import { ChannelTree } from "./ChannelTree";
 import { TextView } from "./TextView";
@@ -34,6 +36,7 @@ import { ExportDialog, ServerMenu } from "./ServerMenu";
 import { ChannelIcon, ErrorLine, type Call, asCode } from "./common";
 
 const COMING = "Forum folgt in einem späteren Ausbauschritt.";
+const NARROW_QUERY = `(max-width: ${COLUMN_NARROW_PX - 1}px)`;
 
 export function readLastRead(serverId: string): Record<string, number> {
   try {
@@ -62,6 +65,7 @@ export function ServerView({
   onSettings,
   texts,
   textDispatch,
+  viewersRev,
   open,
   onOpened,
   onShown,
@@ -85,6 +89,8 @@ export function ServerView({
   /** The loaded text history of this server, by channel. */
   texts: TextState;
   textDispatch(a: TextAction): void;
+  /** Moves on, per channel, when who sees a restricted channel changed. */
+  viewersRev: ViewersRev;
   /** A channel to open now (the Funk bar's "Chat"); taken once. */
   open: string | null;
   onOpened(): void;
@@ -193,6 +199,42 @@ export function ServerView({
       if (reported.current === key) reported.current = "";
     });
   }, [focused, online, shownId, headKey, readUpto, serverId, call]);
+  // The member column next to an open channel. In a wide window it stands
+  // beside the text and the choice is kept on this device; in a narrow one
+  // it lies over the text, only on request, and goes with the channel.
+  const [colStored, setColStored] = useState(() => {
+    try {
+      return columnOpen(localStorage.getItem(COLUMN_KEY));
+    } catch {
+      return true;
+    }
+  });
+  const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW_QUERY).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(NARROW_QUERY);
+    const on = () => setNarrow(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  const [colNarrowOpen, setColNarrowOpen] = useState(false);
+  useEffect(() => setColNarrowOpen(false), [shownId]);
+  // A forum channel's pane already is the member list.
+  const colFor = snap && channel && channel.kind !== "forum" ? channel : null;
+  const colShown = colFor !== null && columnShown(narrow, colStored, colNarrowOpen);
+  const toggleCol = () => {
+    if (narrow) {
+      setColNarrowOpen((o) => !o);
+      return;
+    }
+    const next = !colStored;
+    setColStored(next);
+    try {
+      if (next) localStorage.removeItem(COLUMN_KEY);
+      else localStorage.setItem(COLUMN_KEY, "0");
+    } catch {
+      /* ignore */
+    }
+  };
   const category = channel ? snap?.categories.find((c) => c.id === channel.category_id) : undefined;
 
   let right: JSX.Element;
@@ -212,9 +254,14 @@ export function ServerView({
             <ChannelIcon kind={channel.kind} />
             <bdi>{channel.name}</bdi>
           </b>
-          <span className="sg-mono sg-dim">
+          <span className="sg-mono sg-dim sg-ttlkind">
             {channel.kind === "voice" ? "Chat des Funkkanals" : kindLabel(channel.kind)} · <bdi>{category?.name ?? ""}</bdi>
           </span>
+          {colFor !== null && (
+            <button type="button" className={`btn alt sm sg-tog sg-colbtn${colShown ? " on" : ""}`} aria-pressed={colShown} title={COLUMN_TITLE} onClick={toggleCol}>
+              Mitglieder <i>{colShown ? "AN" : "AUS"}</i>
+            </button>
+          )}
         </div>
         {channel.kind === "forum" ? (
           <>
@@ -313,6 +360,21 @@ export function ServerView({
           request={request}
         />
         <div className="sg-right">{right}</div>
+        {snap && colFor !== null && colShown && (
+          <MemberColumn
+            key={colFor.id}
+            snapshot={snap}
+            me={view.user_id}
+            channel={colFor}
+            onBlock={onBlock}
+            confirmed={confirmed}
+            onConfirm={onConfirm}
+            request={online ? request : undefined}
+            online={online}
+            viewersRev={viewersRev[colFor.id] ?? 0}
+            onClose={toggleCol}
+          />
+        )}
       </div>
       <div className="encfoot">{encFooterText(funkInE2e(funk, view.server_id))}</div>
       {exporting && <ExportDialog view={view} call={call} onClose={() => setExporting(false)} />}
