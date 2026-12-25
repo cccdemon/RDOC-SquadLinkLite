@@ -360,6 +360,19 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   ist, statt gleichzeitig ein zweites Mal Mikrofon und Lautsprecher zu öffnen.
 
 ### Sicherheit
+- **Angeheftetes Zertifikat (`CERT_SHA256`): Die Gegenstelle muss jetzt auch
+  den Schlüssel dazu besitzen.** Betrifft nur, wer für den
+  Signalisierungsserver ein Zertifikat angeheftet hat (selbst betriebener
+  Server mit selbstsigniertem Zertifikat); Verbindungen ohne Anheftung, etwa
+  zu `subraum.cc`, wurden schon immer vollständig geprüft. Bisher verglich
+  die App nur den Fingerabdruck des vorgezeigten Zertifikats und prüfte nicht,
+  ob die Gegenstelle den privaten Schlüssel dazu hat. Das Zertifikat ist
+  öffentlich; wer sich in die Verbindung setzen konnte, konnte es vorzeigen
+  und sich so als der Signalisierungsserver ausgeben (Teilnehmerliste und
+  Verbindungsaufbau mitlesen und verändern). Jetzt wird die Signatur des
+  TLS-Handshakes gegen den Schlüssel des angehefteten Zertifikats geprüft,
+  mit TLS 1.2 und 1.3. Der Fingerabdruck bleibt derselbe, es ist nichts
+  umzustellen.
 - **Abhängigkeiten mit bekannten Lücken aktualisiert.** Singularity-Server:
   SQLite/SQLCipher über `rusqlite` 0.44 (behebt eine Lücke im mitgelieferten
   SQLite). Überall: `serde_json` 1.0.157 (unter anderem ein Stapelüberlauf
