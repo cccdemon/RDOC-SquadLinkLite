@@ -8,12 +8,13 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use singularity_protocol::{
     clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, valid_text_nonce,
-    clean_reason, may_shape_role, member_fingerprint, rank_of, AuditEntry, Ban, FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
+    clean_reason, may_shape_role, member_fingerprint, rank_of, Access, AccessTarget, AuditEntry, Ban, MAX_ACCESS_USERS, FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
     KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_AUDIT_ENTRIES, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, MAX_ROLES, ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN, ERR_BANNED,
 };
 
 use crate::codes::{hash_code, new_invite_code, password_matches};
+use crate::view::{Seer, Visibility};
 
 pub const INVITE_MAX_LIFETIME_SECS: u64 = 365 * 24 * 3600;
 /// Most members one member may block from whispering directly.
@@ -171,16 +172,11 @@ pub fn member(c: &Connection, user_id: &str) -> R<Member> {
     member_from(c, row.ok_or(StoreError::NotFound)?)
 }
 
+/// What `me` gets at login: only the categories and channels it sees
+/// ([`Visibility::visible`]), and the heads of those channels only.
 pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Snapshot> {
     let meta = server_meta(c)?;
-    let categories = list_categories(c)?;
-    let channels = {
-        let mut s = c.prepare(
-            "SELECT id, COALESCE(category_id, ''), kind, name, position, e2e FROM channels ORDER BY category_id, position",
-        )?;
-        let rows = s.query_map([], channel_row)?.collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter().collect::<R<Vec<_>>>()?
-    };
+    let (categories, channels) = visibility(c)?.visible(me);
     let roles = {
         roles(c)?
     };
@@ -196,8 +192,9 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
         members.push(m);
     }
     let whisper_blocks = whisper_blocks_of(c, me)?;
-    // Heads only for someone who may read the channels.
-    let text_heads = if perms_of(c, me).is_ok_and(|p| p & perm::SEE_CHANNEL != 0) { text_heads(c)? } else { Vec::new() };
+    // Heads only for someone who may read the channels, and only of those it sees.
+    let mut text_heads = if perms_of(c, me).is_ok_and(|p| p & perm::SEE_CHANNEL != 0) { text_heads(c)? } else { Vec::new() };
+    text_heads.retain(|h| channels.iter().any(|ch| ch.id == h.channel_id));
     // `gif_key` is the caller's to fill in: it comes from the configuration.
     Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, gif_key: None, password_set: false })
 }
@@ -303,6 +300,7 @@ pub fn leave(c: &mut Connection, user_id: &str, now: i64) -> R<()> {
     tx.execute("DELETE FROM user_roles WHERE user_id = ?1", params![user_id])?;
     // Leaving is a soft delete, so no cascade removes these.
     tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![user_id])?;
+    tx.execute("DELETE FROM access_users WHERE user_id = ?1", params![user_id])?;
     tx.commit()?;
     Ok(())
 }
@@ -556,6 +554,8 @@ pub fn remove_member(c: &mut Connection, actor_id: &str, target_id: &str, ban: b
     tx.execute("UPDATE users SET left_at = ?2 WHERE id = ?1", params![target_id, at])?;
     tx.execute("DELETE FROM user_roles WHERE user_id = ?1", params![target_id])?;
     tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![target_id])?;
+    // Who comes back with an invite is a new member: it is on no list.
+    tx.execute("DELETE FROM access_users WHERE user_id = ?1", params![target_id])?;
     audit(&tx, actor_id, if with_addr { "ban-address" } else if ban { "ban" } else { "kick" }, &name, &reason, at)?;
     tx.commit()?;
     Ok(())
@@ -635,15 +635,17 @@ pub fn unban(c: &mut Connection, actor_id: &str, id: &str, at: i64) -> R<()> {
 
 /// Checks that `actor_id` may move `target_id` into the voice channel
 /// `channel_id` (`MOVE_MEMBERS`, a higher rank, the member may join there)
-/// and writes the log line.
+/// and writes the log line. A channel the actor does not see is
+/// `NotFound`; one the moved member does not see is `Forbidden`, like one
+/// it may not join.
 pub fn voice_move(c: &mut Connection, actor_id: &str, target_id: &str, channel_id: &str, at: i64) -> R<()> {
     let tx = begin(c)?;
     above(&tx, actor_id, target_id, perm::MOVE_MEMBERS)?;
-    let ch = channel(&tx, channel_id)?;
+    let ch = seen_channel(&tx, actor_id, channel_id)?;
     if ch.kind != ChannelKind::Voice {
         return Err(StoreError::Invalid);
     }
-    if perms_of(&tx, target_id)? & perm::JOIN == 0 {
+    if perms_of(&tx, target_id)? & perm::JOIN == 0 || !sees_channel(&tx, target_id, channel_id)? {
         return Err(StoreError::Forbidden);
     }
     audit(&tx, actor_id, "voice-move", &user_name(&tx, target_id)?, &ch.name, at)?;
@@ -797,14 +799,10 @@ pub fn revoke_invite(c: &mut Connection, id: &str) -> R<()> {
 
 // ------------------------------------------------------------- structure
 
-fn list_categories(c: &Connection) -> R<Vec<Category>> {
-    let mut s = c.prepare("SELECT id, name, position FROM categories ORDER BY position, id")?;
-    let rows = s.query_map([], category_row)?.collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
+const CATEGORY_COLS: &str = "id, name, position, access";
 
 fn category_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Category> {
-    Ok(Category { id: r.get(0)?, name: r.get(1)?, position: r.get::<_, i64>(2)? as u32 })
+    Ok(Category { id: r.get(0)?, name: r.get(1)?, position: r.get::<_, i64>(2)? as u32, restricted: r.get::<_, String>(3)? == ACCESS_ONLY })
 }
 
 fn kind_str(k: ChannelKind) -> &'static str {
@@ -824,25 +822,240 @@ fn channel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<R<Channel>> {
         "forum" => ChannelKind::Forum,
         _ => return Ok(Err(bad_value("unknown channel kind"))),
     };
-    Ok(Ok(Channel { id: r.get(0)?, category_id: r.get(1)?, kind, name: r.get(3)?, position: r.get::<_, i64>(4)? as u32, e2e: r.get::<_, i64>(5)? != 0 }))
+    // The lock mark: the access in force (the channel's own, else its
+    // category's) is not "everyone". Nothing to inherit from is closed.
+    let (own, of_category): (String, Option<String>) = (r.get(6)?, r.get(7)?);
+    let restricted = match own.as_str() {
+        ACCESS_EVERYONE => false,
+        ACCESS_INHERIT => of_category.as_deref() != Some(ACCESS_EVERYONE),
+        _ => true,
+    };
+    Ok(Ok(Channel { id: r.get(0)?, category_id: r.get(1)?, kind, name: r.get(3)?, position: r.get::<_, i64>(4)? as u32, e2e: r.get::<_, i64>(5)? != 0, restricted }))
 }
 
-const CHANNEL_COLS: &str = "id, COALESCE(category_id, ''), kind, name, position, e2e";
+/// Columns 6 and 7 are the channel's own access and its category's.
+const CHANNEL_FROM: &str = "SELECT ch.id, COALESCE(ch.category_id, ''), ch.kind, ch.name, ch.position, ch.e2e, ch.access, k.access \
+     FROM channels ch LEFT JOIN categories k ON k.id = ch.category_id";
 
 fn get_category(c: &Connection, id: &str) -> R<Category> {
-    c.query_row("SELECT id, name, position FROM categories WHERE id = ?1", params![id], category_row)
+    c.query_row(&format!("SELECT {CATEGORY_COLS} FROM categories WHERE id = ?1"), params![id], category_row)
         .optional()?
         .ok_or(StoreError::NotFound)
 }
 
 fn get_channel(c: &Connection, id: &str) -> R<Channel> {
-    c.query_row(&format!("SELECT {CHANNEL_COLS} FROM channels WHERE id = ?1"), params![id], channel_row)
+    c.query_row(&format!("{CHANNEL_FROM} WHERE ch.id = ?1"), params![id], channel_row)
         .optional()?
         .ok_or(StoreError::NotFound)?
 }
 
+/// The channel, whoever asks. Nothing a member named may be answered from
+/// this: use [`seen_channel`] there.
 pub fn channel(c: &Connection, id: &str) -> R<Channel> {
     get_channel(c, id)
+}
+
+// ------------------------------------------------------------- visibility
+
+const ACCESS_EVERYONE: &str = "everyone";
+const ACCESS_INHERIT: &str = "inherit";
+const ACCESS_ONLY: &str = "only";
+const KIND_CATEGORY: &str = "category";
+const KIND_CHANNEL: &str = "channel";
+
+/// (target kind, target id) -> the ids listed for it, sorted.
+type AccessLists = std::collections::HashMap<(String, String), Vec<String>>;
+
+fn access_lists(c: &Connection, table: &str, column: &str) -> R<AccessLists> {
+    let mut s = c.prepare(&format!("SELECT target_kind, target_id, {column} FROM {table} ORDER BY {column}"))?;
+    let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let mut out = AccessLists::new();
+    for (kind, id, listed) in rows {
+        out.entry((kind, id)).or_default().push(listed);
+    }
+    Ok(out)
+}
+
+fn access_from(state: &str, kind: &str, id: &str, roles: &AccessLists, users: &AccessLists) -> R<Access> {
+    let key = (kind.to_string(), id.to_string());
+    match state {
+        ACCESS_EVERYONE => Ok(Access::Everyone),
+        ACCESS_INHERIT if kind == KIND_CHANNEL => Ok(Access::Inherit),
+        ACCESS_ONLY => Ok(Access::Only { roles: roles.get(&key).cloned().unwrap_or_default(), users: users.get(&key).cloned().unwrap_or_default() }),
+        _ => Err(bad_value("unknown access")),
+    }
+}
+
+/// `only`: just this member (enough to answer for it, and cheap);
+/// `None`: every live member.
+fn load_view(c: &Connection, only: Option<&str>) -> R<Visibility> {
+    let mut members: std::collections::HashMap<String, Seer> = std::collections::HashMap::new();
+    {
+        let mut s = c.prepare(
+            "SELECT u.id, ur.role_id, r.perms FROM users u LEFT JOIN user_roles ur ON ur.user_id = u.id LEFT JOIN roles r ON r.id = ur.role_id \
+             WHERE u.left_at IS NULL AND (?1 IS NULL OR u.id = ?1)",
+        )?;
+        let rows = s
+            .query_map(params![only], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, role, perms) in rows {
+            let seer = members.entry(id).or_default();
+            seer.roles.extend(role);
+            seer.manage |= perms.is_some_and(|p| p as u64 & perm::MANAGE_CHANNELS != 0);
+        }
+    }
+    let roles = access_lists(c, "access_roles", "role_id")?;
+    let users = access_lists(c, "access_users", "user_id")?;
+    let categories = {
+        let mut s = c.prepare(&format!("SELECT {CATEGORY_COLS} FROM categories"))?;
+        let rows = s.query_map([], |r| Ok((category_row(r)?, r.get::<_, String>(3)?)))?.collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (k, state) in rows {
+            let access = access_from(&state, KIND_CATEGORY, &k.id, &roles, &users)?;
+            out.push((k, access));
+        }
+        out
+    };
+    let channels = {
+        let mut s = c.prepare(CHANNEL_FROM)?;
+        let rows = s.query_map([], |r| Ok((channel_row(r)?, r.get::<_, String>(6)?)))?.collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (ch, state) in rows {
+            let ch = ch?;
+            let access = access_from(&state, KIND_CHANNEL, &ch.id, &roles, &users)?;
+            out.push((ch, access));
+        }
+        out
+    };
+    Ok(Visibility::new(members, categories, channels))
+}
+
+/// Who sees what, for every live member, read in one go. Every decision
+/// about visibility is taken on this ([`Visibility`]).
+pub fn visibility(c: &Connection) -> R<Visibility> {
+    load_view(c, None)
+}
+
+/// Whether the live member `user` sees `channel_id` right now. False for
+/// an unknown channel and for someone who is no live member.
+pub fn sees_channel(c: &Connection, user: &str, channel_id: &str) -> R<bool> {
+    Ok(load_view(c, Some(user))?.sees_channel(user, channel_id))
+}
+
+/// The channel if `user` sees it; `NotFound` otherwise, exactly as for a
+/// channel that does not exist. Every command a member aims at a channel
+/// starts here.
+pub fn seen_channel(c: &Connection, user: &str, channel_id: &str) -> R<Channel> {
+    let ch = get_channel(c, channel_id)?;
+    if !sees_channel(c, user, channel_id)? {
+        return Err(StoreError::NotFound);
+    }
+    Ok(ch)
+}
+
+fn target_parts(target: &AccessTarget) -> (&'static str, &str) {
+    match target {
+        AccessTarget::Category { id } => (KIND_CATEGORY, id),
+        AccessTarget::Channel { id } => (KIND_CHANNEL, id),
+    }
+}
+
+/// The name of the target, or `NotFound`.
+fn target_name(c: &Connection, target: &AccessTarget) -> R<String> {
+    Ok(match target {
+        AccessTarget::Category { id } => get_category(c, id)?.name,
+        AccessTarget::Channel { id } => get_channel(c, id)?.name,
+    })
+}
+
+/// Who sees `target`, as it is stored: the lists sorted. `NotFound` for an
+/// unknown target. Not for members: see [`get_access`].
+pub fn access_of(c: &Connection, target: &AccessTarget) -> R<Access> {
+    target_name(c, target)?;
+    let (kind, id) = target_parts(target);
+    let table = if kind == KIND_CATEGORY { "categories" } else { "channels" };
+    let state: String = c.query_row(&format!("SELECT access FROM {table} WHERE id = ?1"), params![id], |r| r.get(0))?;
+    let list = |table: &str, column: &str| -> R<AccessLists> {
+        let mut s = c.prepare(&format!("SELECT {column} FROM {table} WHERE target_kind = ?1 AND target_id = ?2 ORDER BY {column}"))?;
+        let ids = s.query_map(params![kind, id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(AccessLists::from([((kind.to_string(), id.to_string()), ids)]))
+    };
+    access_from(&state, kind, id, &list("access_roles", "role_id")?, &list("access_users", "user_id")?)
+}
+
+/// `access_of` for a member: the lists are told only to who manages
+/// channels (`Forbidden` otherwise, whether the target exists or not).
+pub fn get_access(c: &Connection, actor_id: &str, target: &AccessTarget) -> R<Access> {
+    actor(c, actor_id, perm::MANAGE_CHANNELS)?;
+    access_of(c, target)
+}
+
+/// Stores `access` for an existing target. `Invalid`: `Inherit` on a
+/// category. `Limit`: more than `MAX_ROLES` roles or `MAX_ACCESS_USERS`
+/// members. `NotFound`: a role that does not exist, or someone who is no
+/// live member. An id named twice counts once.
+fn write_access(tx: &Transaction<'_>, target: &AccessTarget, access: &Access) -> R<()> {
+    let (kind, id) = target_parts(target);
+    let none: &[String] = &[];
+    let (state, roles, users) = match access {
+        Access::Everyone => (ACCESS_EVERYONE, none, none),
+        Access::Inherit if kind == KIND_CHANNEL => (ACCESS_INHERIT, none, none),
+        Access::Inherit => return Err(StoreError::Invalid),
+        Access::Only { roles, users } => (ACCESS_ONLY, roles.as_slice(), users.as_slice()),
+    };
+    let unique = |ids: &[String]| -> Vec<String> {
+        let mut v = ids.to_vec();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let (roles, users) = (unique(roles), unique(users));
+    if roles.len() > MAX_ROLES || users.len() > MAX_ACCESS_USERS {
+        return Err(StoreError::Limit);
+    }
+    for r in &roles {
+        role(tx, r)?;
+    }
+    for u in &users {
+        match require_live(tx, u) {
+            Ok(()) => {}
+            Err(StoreError::Left) => return Err(StoreError::NotFound),
+            Err(e) => return Err(e),
+        }
+    }
+    let table = if kind == KIND_CATEGORY { "categories" } else { "channels" };
+    if tx.execute(&format!("UPDATE {table} SET access = ?2 WHERE id = ?1"), params![id, state])? == 0 {
+        return Err(StoreError::NotFound);
+    }
+    tx.execute("DELETE FROM access_roles WHERE target_kind = ?1 AND target_id = ?2", params![kind, id])?;
+    tx.execute("DELETE FROM access_users WHERE target_kind = ?1 AND target_id = ?2", params![kind, id])?;
+    for r in &roles {
+        tx.execute("INSERT INTO access_roles (target_kind, target_id, role_id) VALUES (?1, ?2, ?3)", params![kind, id, r])?;
+    }
+    for u in &users {
+        tx.execute("INSERT INTO access_users (target_kind, target_id, user_id) VALUES (?1, ?2, ?3)", params![kind, id, u])?;
+    }
+    Ok(())
+}
+
+/// Sets who sees a category or a channel (`MANAGE_CHANNELS`, checked in
+/// the transaction and before the target is looked at, so the answer to
+/// someone without the right says nothing about the target). The log line
+/// counts the listed roles and members and names none of them: the log is
+/// read by members that may not read the lists.
+pub fn set_access(c: &mut Connection, actor_id: &str, target: &AccessTarget, access: &Access, at: i64) -> R<()> {
+    let tx = begin(c)?;
+    actor(&tx, actor_id, perm::MANAGE_CHANNELS)?;
+    let name = target_name(&tx, target)?;
+    write_access(&tx, target, access)?;
+    let detail = match access_of(&tx, target)? {
+        Access::Everyone => "alle".to_string(),
+        Access::Inherit => "wie die Kategorie".to_string(),
+        Access::Only { roles, users } => format!("nur (Rollen: {}, Mitglieder: {})", roles.len(), users.len()),
+    };
+    audit(&tx, actor_id, "access", &name, &detail, at)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Switch a voice channel's end-to-end mode. Text and forum channels carry no voice.
@@ -900,7 +1113,7 @@ pub fn create_category(c: &mut Connection, name: &str) -> R<Category> {
     let id = new_id();
     tx.execute("INSERT INTO categories (id, name, position) VALUES (?1, ?2, ?3)", params![id, name, n])?;
     tx.commit()?;
-    Ok(Category { id, name, position: n as u32 })
+    Ok(Category { id, name, position: n as u32, restricted: false })
 }
 
 pub fn rename_category(c: &mut Connection, id: &str, name: &str) -> R<Category> {
@@ -941,7 +1154,15 @@ pub fn delete_category(c: &mut Connection, id: &str) -> R<Vec<Category>> {
     Ok(out)
 }
 
+/// A channel that is seen like its category.
 pub fn create_channel(c: &mut Connection, category_id: &str, kind: ChannelKind, name: &str) -> R<Channel> {
+    create_channel_with(c, category_id, kind, name, &Access::Inherit)
+}
+
+/// A new channel with its access, stored in one transaction: it never
+/// exists with another access than the one asked for. The lists are
+/// checked as in [`set_access`].
+pub fn create_channel_with(c: &mut Connection, category_id: &str, kind: ChannelKind, name: &str, access: &Access) -> R<Channel> {
     let name = name_of(name)?;
     let tx = begin(c)?;
     get_category(&tx, category_id)?;
@@ -955,8 +1176,10 @@ pub fn create_channel(c: &mut Connection, category_id: &str, kind: ChannelKind, 
         "INSERT INTO channels (id, category_id, kind, name, position) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![id, category_id, kind_str(kind), name, pos],
     )?;
+    write_access(&tx, &AccessTarget::Channel { id: id.clone() }, access)?;
+    let out = get_channel(&tx, &id)?;
     tx.commit()?;
-    Ok(Channel { id, category_id: category_id.to_string(), kind, name, position: pos as u32, e2e: false })
+    Ok(out)
 }
 
 pub fn rename_channel(c: &mut Connection, id: &str, name: &str) -> R<Channel> {
@@ -1093,10 +1316,13 @@ pub fn text_rights(channel: &Channel, write: bool) -> u64 {
     perm::SEE_CHANNEL | enter | if write { perm::WRITE } else { 0 }
 }
 
-/// Checks that `user` is a live member holding the rights for `channel_id`
-/// and returns the channel. `Forbidden` without them.
+/// Checks that `user` is a live member that sees `channel_id` and holds
+/// the rights for it, and returns the channel. `NotFound` for a channel it
+/// does not see, as for one that does not exist; `Forbidden` without the
+/// rights.
 pub fn may_text(c: &Connection, user: &str, channel_id: &str, write: bool) -> R<Channel> {
     let have = perms_of(c, user)?;
+    seen_channel(c, user, channel_id)?;
     let ch = text_channel(c, channel_id)?;
     let need = text_rights(&ch, write);
     if have & need != need {
@@ -1239,6 +1465,7 @@ pub fn edit_message(c: &mut Connection, user: &str, channel_id: &str, id: &str, 
 pub fn delete_message(c: &mut Connection, user: &str, channel_id: &str, id: &str, at: i64) -> R<Message> {
     let tx = begin(c)?;
     let have = perms_of(&tx, user)?;
+    seen_channel(&tx, user, channel_id)?;
     let ch = text_channel(&tx, channel_id)?;
     let read = text_rights(&ch, false);
     if have & read != read {
@@ -1459,10 +1686,9 @@ pub fn search(c: &Connection, user: &str, query: &str, channel: Option<&str>, li
     let readable: Vec<String> = match channel {
         Some(id) => vec![may_text(c, user, id, false)?.id],
         None => {
-            let mut s = c.prepare("SELECT id, COALESCE(category_id, ''), kind, name, position, e2e FROM channels")?;
-            let rows = s.query_map([], channel_row)?.collect::<Result<Vec<_>, _>>()?;
-            let all = rows.into_iter().collect::<R<Vec<Channel>>>()?;
-            all.into_iter().filter(|ch| ch.kind != ChannelKind::Forum && have & text_rights(ch, false) == text_rights(ch, false)).map(|ch| ch.id).collect()
+            // Only what the member sees is searched at all.
+            let (_, seen) = load_view(c, Some(user))?.visible(user);
+            seen.into_iter().filter(|ch| ch.kind != ChannelKind::Forum && have & text_rights(ch, false) == text_rights(ch, false)).map(|ch| ch.id).collect()
         }
     };
     let mut s = c.prepare(&format!("{MESSAGE_FROM} WHERE m.text IS NOT NULL ORDER BY m.at DESC, m.seq DESC LIMIT ?1"))?;
@@ -1491,8 +1717,16 @@ pub fn text_heads(c: &Connection) -> R<Vec<TextHead>> {
     Ok(rows)
 }
 
-/// The live members that hold all of `rights`: who gets the events of a
-/// channel that needs them.
+/// Who gets the events of the messages of `channel_id`: the live members
+/// that see the channel and hold the rights to read it.
+pub fn text_readers(c: &Connection, channel_id: &str) -> R<Vec<String>> {
+    let channel = get_channel(c, channel_id)?;
+    let viewers = visibility(c)?.viewers_of_channel(channel_id);
+    Ok(members_with(c, text_rights(&channel, false))?.into_iter().filter(|u| viewers.contains(u)).collect())
+}
+
+/// The live members that hold all of `rights`. On its own it says nothing
+/// about who sees a channel: see [`text_readers`].
 pub fn members_with(c: &Connection, rights: u64) -> R<Vec<String>> {
     let mut s = c.prepare(
         "SELECT u.id, r.perms FROM users u JOIN user_roles ur ON ur.user_id = u.id JOIN roles r ON r.id = ur.role_id WHERE u.left_at IS NULL ORDER BY u.id",
@@ -1822,6 +2056,7 @@ mod tests {
     #[test]
     fn positions_stay_dense() {
         let (_d, mut c) = db();
+        let me = user(&mut c, "X").user_id;
         let a = create_category(&mut c, "A").unwrap();
         let b = create_category(&mut c, "B").unwrap();
         let cc = create_category(&mut c, "C").unwrap();
@@ -1831,12 +2066,12 @@ mod tests {
         assert_eq!(positions(&ch), vec![("C".into(), 0), ("A".into(), 1), ("B".into(), 2)]);
         let ch = move_category(&mut c, &a.id, 99).unwrap();
         assert_eq!(positions(&ch).last().unwrap(), &("A".to_string(), 2));
-        let snap = snapshot(&c, "x", &|_| false).unwrap();
+        let snap = snapshot(&c, &me, &|_| false).unwrap();
         assert_eq!(positions(&snap.categories), vec![("C".into(), 0), ("B".into(), 1), ("A".into(), 2)]);
 
         let rest = delete_category(&mut c, &b.id).unwrap();
         assert_eq!(positions(&rest), vec![("A".into(), 1)]);
-        let snap = snapshot(&c, "x", &|_| false).unwrap();
+        let snap = snapshot(&c, &me, &|_| false).unwrap();
         assert_eq!(snap.categories.iter().map(|c| c.position).collect::<Vec<_>>(), vec![0, 1]);
 
         // channels across categories
@@ -1849,7 +2084,7 @@ mod tests {
         assert_eq!((by("one").category_id.as_str(), by("one").position), (a.id.as_str(), 0));
         assert_eq!(by("two").position, 0);
         assert_eq!(by("three").position, 1);
-        let snap = snapshot(&c, "x", &|_| false).unwrap();
+        let snap = snapshot(&c, &me, &|_| false).unwrap();
         for cat in [&a.id, &cc.id] {
             let mut p: Vec<_> = snap.channels.iter().filter(|x| &x.category_id == cat).map(|x| x.position).collect();
             p.sort();
@@ -2449,5 +2684,270 @@ mod tests {
         delete_channel(&mut c, &log.id).unwrap();
         assert_eq!((count(&c, "messages"), count(&c, "message_events")), (1, 0));
         assert_eq!(text_heads(&c).unwrap(), vec![TextHead { channel_id: funk.id, last_seq: 1 }]);
+    }
+
+    // --- visibility ---
+
+    fn only(roles: &[&str], users: &[&str]) -> Access {
+        Access::Only { roles: roles.iter().map(|s| s.to_string()).collect(), users: users.iter().map(|s| s.to_string()).collect() }
+    }
+    fn ch(id: &str) -> AccessTarget {
+        AccessTarget::Channel { id: id.to_string() }
+    }
+    fn cat(id: &str) -> AccessTarget {
+        AccessTarget::Category { id: id.to_string() }
+    }
+    fn new_role(c: &Connection, id: &str, perms: u64) {
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES (?1, ?1, ?2, 0, 10)", params![id, perms as i64]).unwrap();
+    }
+    fn give(c: &Connection, user: &str, role: &str) {
+        c.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![user, role]).unwrap();
+    }
+
+    /// An owner, two members, the text channel "Log" and the voice channel "Funk".
+    fn access_world(c: &mut Connection) -> (String, String, String, Channel, Channel) {
+        let (a, b, log, funk) = text_world(c);
+        let o = user(c, "O").user_id;
+        claim_owner_for_test(c, &o);
+        (o, a.user_id, b.user_id, log, funk)
+    }
+
+    #[test]
+    fn access_is_stored_read_and_checked() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, _funk) = access_world(&mut c);
+        let k = log.category_id.clone();
+        new_role(&c, "r1", 0);
+        // What exists is open: a category for everyone, a channel like its category.
+        assert_eq!(access_of(&c, &cat(&k)).unwrap(), Access::Everyone);
+        assert_eq!(access_of(&c, &ch(&log.id)).unwrap(), Access::Inherit);
+        // Only who manages channels sets and reads it; the answer says nothing about the target.
+        assert!(matches!(set_access(&mut c, &a, &ch(&log.id), &Access::Everyone, 1), Err(StoreError::Forbidden)));
+        assert!(matches!(set_access(&mut c, &a, &ch("nope"), &Access::Everyone, 1), Err(StoreError::Forbidden)));
+        assert!(matches!(get_access(&c, &a, &ch(&log.id)), Err(StoreError::Forbidden)));
+        assert!(matches!(get_access(&c, &a, &ch("nope")), Err(StoreError::Forbidden)));
+        // Stored sorted, each id once.
+        set_access(&mut c, &o, &ch(&log.id), &only(&["r1", "member", "r1"], &[&b, &a, &b]), 5).unwrap();
+        let mut users = vec![a.clone(), b.clone()];
+        users.sort();
+        assert_eq!(get_access(&c, &o, &ch(&log.id)).unwrap(), Access::Only { roles: vec!["member".into(), "r1".into()], users });
+        assert!(channel(&c, &log.id).unwrap().restricted);
+        // Replaced whole, not merged.
+        set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&a]), 6).unwrap();
+        assert_eq!(access_of(&c, &ch(&log.id)).unwrap(), only(&[], &[&a]));
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (0, 1));
+        set_access(&mut c, &o, &cat(&k), &only(&["r1"], &[]), 7).unwrap();
+        assert_eq!(access_of(&c, &cat(&k)).unwrap(), only(&["r1"], &[]));
+        set_access(&mut c, &o, &ch(&log.id), &Access::Inherit, 8).unwrap();
+        assert_eq!((access_of(&c, &ch(&log.id)).unwrap(), count(&c, "access_users")), (Access::Inherit, 0));
+        assert!(channel(&c, &log.id).unwrap().restricted, "it follows its restricted category");
+        set_access(&mut c, &o, &ch(&log.id), &Access::Everyone, 9).unwrap();
+        assert!(!channel(&c, &log.id).unwrap().restricted, "its own access counts");
+        // Refusals change nothing.
+        assert!(matches!(set_access(&mut c, &o, &cat(&k), &Access::Inherit, 9), Err(StoreError::Invalid)));
+        assert!(matches!(set_access(&mut c, &o, &cat("nope"), &Access::Everyone, 9), Err(StoreError::NotFound)));
+        assert!(matches!(set_access(&mut c, &o, &ch("nope"), &Access::Everyone, 9), Err(StoreError::NotFound)));
+        assert!(matches!(set_access(&mut c, &o, &ch(&log.id), &only(&["nope"], &[]), 9), Err(StoreError::NotFound)));
+        assert!(matches!(set_access(&mut c, &o, &ch(&log.id), &only(&[], &["nobody"]), 9), Err(StoreError::NotFound)));
+        let many: Vec<String> = (0..=MAX_ACCESS_USERS).map(|i| format!("u{i}")).collect();
+        assert!(matches!(set_access(&mut c, &o, &ch(&log.id), &Access::Only { roles: vec![], users: many }, 9), Err(StoreError::Limit)));
+        let many: Vec<String> = (0..=MAX_ROLES).map(|i| format!("r{i}")).collect();
+        assert!(matches!(set_access(&mut c, &o, &ch(&log.id), &Access::Only { roles: many, users: vec![] }, 9), Err(StoreError::Limit)));
+        assert_eq!(access_of(&c, &ch(&log.id)).unwrap(), Access::Everyone);
+        assert_eq!(access_of(&c, &cat(&k)).unwrap(), only(&["r1"], &[]));
+        assert!(matches!(access_of(&c, &ch("nope")), Err(StoreError::NotFound)));
+        // The log counts and names nobody.
+        let lines: Vec<(String, String, String)> = audit_log(&c, &o).unwrap().into_iter().filter(|e| e.action == "access").map(|e| (e.action, e.target, e.detail)).collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[4], ("access".into(), "Log".into(), "nur (Rollen: 2, Mitglieder: 2)".into()));
+        assert_eq!(lines[2].1, "K");
+        assert_eq!((lines[1].2.as_str(), lines[0].2.as_str()), ("wie die Kategorie", "alle"));
+    }
+
+    #[test]
+    fn someone_who_left_cannot_be_listed_and_leaves_every_list() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        let x = user(&mut c, "X").user_id;
+        claim_owner_for_test(&mut c, &x);
+        set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&a, &b]), 1).unwrap();
+        set_access(&mut c, &o, &cat(&log.category_id), &only(&[], &[&a, &b]), 1).unwrap();
+        set_access(&mut c, &o, &ch(&funk.id), &only(&[], &[&b]), 1).unwrap();
+        leave(&mut c, &a, 2).unwrap();
+        assert_eq!(access_of(&c, &ch(&log.id)).unwrap(), only(&[], &[&b]));
+        assert_eq!(access_of(&c, &cat(&log.category_id)).unwrap(), only(&[], &[&b]));
+        remove_member(&mut c, &o, &b, false, None, "", 3).unwrap();
+        assert_eq!(count(&c, "access_users"), 0);
+        // The channel stays restricted: nobody is listed, only managers see it.
+        assert_eq!(access_of(&c, &ch(&funk.id)).unwrap(), only(&[], &[]));
+        assert!(matches!(set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&a]), 4), Err(StoreError::NotFound)));
+        // A deleted role leaves its lists too.
+        new_role(&c, "r1", 0);
+        set_access(&mut c, &o, &ch(&log.id), &only(&["r1"], &[]), 5).unwrap();
+        c.execute("UPDATE roles SET rank = 1 WHERE id = 'r1'", []).unwrap();
+        delete_role(&mut c, &o, "r1", 6).unwrap();
+        assert_eq!(access_of(&c, &ch(&log.id)).unwrap(), only(&[], &[]));
+        // And the lists go with the channel and the category.
+        set_access(&mut c, &o, &ch(&log.id), &only(&["member"], &[&x]), 7).unwrap();
+        delete_channel(&mut c, &log.id).unwrap();
+        delete_channel(&mut c, &funk.id).unwrap();
+        set_access(&mut c, &o, &cat(&log.category_id), &only(&["member"], &[&x]), 8).unwrap();
+        delete_category(&mut c, &log.category_id).unwrap();
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (0, 0));
+    }
+
+    #[test]
+    fn a_channel_is_created_with_its_access_or_not_at_all() {
+        let (_d, mut c) = db();
+        let (_o, a, _b, log, _funk) = access_world(&mut c);
+        let k = log.category_id.clone();
+        let made = create_channel_with(&mut c, &k, ChannelKind::Text, "Geheim", &only(&["member"], &[&a])).unwrap();
+        assert!(made.restricted);
+        assert_eq!(access_of(&c, &ch(&made.id)).unwrap(), only(&["member"], &[&a]));
+        assert!(!create_channel_with(&mut c, &k, ChannelKind::Text, "Offen", &Access::Everyone).unwrap().restricted);
+        assert!(!create_channel(&mut c, &k, ChannelKind::Text, "Wie K").unwrap().restricted);
+        let before = count(&c, "channels");
+        assert!(matches!(create_channel_with(&mut c, &k, ChannelKind::Text, "X", &only(&["nope"], &[])), Err(StoreError::NotFound)));
+        assert!(matches!(create_channel_with(&mut c, &k, ChannelKind::Text, "X", &only(&[], &["nobody"])), Err(StoreError::NotFound)));
+        assert_eq!(count(&c, "channels"), before, "a refused access leaves no channel behind");
+    }
+
+    #[test]
+    fn the_snapshot_holds_only_what_the_member_sees() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        let k2 = create_category(&mut c, "Privat").unwrap();
+        let secret = create_channel(&mut c, &k2.id, ChannelKind::Text, "Geheim").unwrap();
+        post_message(&mut c, &o, &secret.id, &nonce(1), "x", None, &[], 1).unwrap();
+        post_message(&mut c, &o, &log.id, &nonce(2), "x", None, &[], 1).unwrap();
+        set_access(&mut c, &o, &cat(&k2.id), &only(&[], &[&a]), 1).unwrap();
+        set_access(&mut c, &o, &ch(&funk.id), &only(&[], &[&b]), 1).unwrap();
+        let ids = |s: &Snapshot| {
+            let mut v: Vec<String> = s.categories.iter().map(|k| k.name.clone()).chain(s.channels.iter().map(|c| c.name.clone())).collect();
+            v.sort();
+            v
+        };
+        let heads = |s: &Snapshot| s.text_heads.iter().map(|h| h.channel_id.clone()).collect::<Vec<_>>();
+        let sa = snapshot(&c, &a, &|_| false).unwrap();
+        assert_eq!(ids(&sa), ["Geheim", "K", "Log", "Privat"]);
+        assert!(sa.channels.iter().find(|c| c.name == "Geheim").unwrap().restricted);
+        assert!(sa.categories.iter().find(|c| c.name == "Privat").unwrap().restricted);
+        assert!(!sa.channels.iter().find(|c| c.name == "Log").unwrap().restricted);
+        let mut want = vec![log.id.clone(), secret.id.clone()];
+        want.sort();
+        assert_eq!(heads(&sa), want);
+        let sb = snapshot(&c, &b, &|_| false).unwrap();
+        assert_eq!(ids(&sb), ["Funk", "K", "Log"]);
+        assert_eq!(heads(&sb), vec![log.id.clone()], "no head of a channel it does not see");
+        assert!(sb.channels.iter().find(|c| c.name == "Funk").unwrap().restricted);
+        // Who manages channels sees everything; the members are the same for all.
+        let so = snapshot(&c, &o, &|_| false).unwrap();
+        assert_eq!(ids(&so), ["Funk", "Geheim", "K", "Log", "Privat"]);
+        assert_eq!((sa.members.len(), sb.members.len(), so.members.len()), (3, 3, 3));
+        assert_eq!(sa.roles, so.roles);
+        // A category is shown for the one channel in it that is seen.
+        set_access(&mut c, &o, &ch(&secret.id), &Access::Everyone, 2).unwrap();
+        assert_eq!(ids(&snapshot(&c, &b, &|_| false).unwrap()), ["Funk", "Geheim", "K", "Log", "Privat"]);
+        // Someone who is no member sees nothing.
+        let none = snapshot(&c, "nobody", &|_| false).unwrap();
+        assert!(none.categories.is_empty() && none.channels.is_empty() && none.text_heads.is_empty());
+    }
+
+    #[test]
+    fn the_whole_view_and_the_view_of_one_member_agree() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        new_role(&c, "r1", 0);
+        new_role(&c, "mgr", perm::MANAGE_CHANNELS);
+        let m = user(&mut c, "M").user_id;
+        give(&c, &m, "mgr");
+        give(&c, &a, "r1");
+        let k2 = create_category(&mut c, "P").unwrap();
+        let x = create_channel_with(&mut c, &k2.id, ChannelKind::Text, "x", &Access::Inherit).unwrap();
+        let y = create_channel_with(&mut c, &k2.id, ChannelKind::Voice, "y", &Access::Everyone).unwrap();
+        set_access(&mut c, &o, &cat(&k2.id), &only(&["r1"], &[]), 1).unwrap();
+        set_access(&mut c, &o, &ch(&funk.id), &only(&[], &[&b]), 1).unwrap();
+        let gone = user(&mut c, "G").user_id;
+        leave(&mut c, &gone, 2).unwrap();
+        let all = visibility(&c).unwrap();
+        for u in [&o, &a, &b, &m, &gone, &"nobody".to_string()] {
+            for id in [&log.id, &funk.id, &x.id, &y.id, &"nope".to_string()] {
+                assert_eq!(sees_channel(&c, u, id).unwrap(), all.sees_channel(u, id), "{u} {id}");
+                assert_eq!(seen_channel(&c, u, id).is_ok(), all.sees_channel(u, id));
+            }
+        }
+        assert!(all.sees_channel(&a, &x.id) && !all.sees_channel(&b, &x.id) && all.sees_channel(&b, &y.id));
+        assert!(all.sees_channel(&m, &funk.id), "a manager sees everything");
+        assert!(!all.knows(&gone) && !all.sees_channel(&gone, &log.id), "who left sees nothing");
+        assert!(matches!(seen_channel(&c, &a, &funk.id), Err(StoreError::NotFound)));
+        assert!(matches!(seen_channel(&c, &a, "nope"), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn text_of_a_channel_one_does_not_see_is_not_found() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, funk) = access_world(&mut c);
+        const MB: u64 = 1024 * 1024;
+        let pic = ready_file(&mut c, &a, &log.id, "Bild.png", 2048, Some("image/png"));
+        let (m, _) = post_message(&mut c, &a, &log.id, &nonce(1), "geheime Wache", None, std::slice::from_ref(&pic), 1).unwrap();
+        post_message(&mut c, &a, &funk.id, &nonce(2), "offene Wache", None, &[], 2).unwrap();
+        assert_eq!(text_readers(&c, &log.id).unwrap().len(), 3);
+        // From now on only B (and the owner, who manages channels) sees "Log".
+        set_access(&mut c, &o, &ch(&log.id), &only(&[], &[&b]), 3).unwrap();
+        let mut readers = vec![b.clone(), o.clone()];
+        readers.sort();
+        assert_eq!(text_readers(&c, &log.id).unwrap(), readers);
+        // Every way in answers as for a channel that does not exist ...
+        let unknown = "00000000-0000-4000-8000-000000000000";
+        for id in [log.id.as_str(), unknown] {
+            assert!(matches!(may_text(&c, &a, id, false), Err(StoreError::NotFound)));
+            assert!(matches!(history(&c, &a, id, None, 50), Err(StoreError::NotFound)));
+            assert!(matches!(post_message(&mut c, &a, id, &nonce(9), "x", None, &[], 4), Err(StoreError::NotFound)));
+            assert!(matches!(edit_message(&mut c, &a, id, &m.id, "y", 4), Err(StoreError::NotFound)));
+            assert!(matches!(delete_message(&mut c, &a, id, &m.id, 4), Err(StoreError::NotFound)));
+            assert!(matches!(search(&c, &a, "wache", Some(id), 50, 1000), Err(StoreError::NotFound)));
+            assert!(matches!(file_begin(&mut c, &a, id, "x.txt", 1, MB, MB, 4), Err(StoreError::NotFound)));
+            assert!(matches!(file_for_download(&c, &a, id, &pic), Err(StoreError::NotFound)));
+        }
+        // ... the author's own message included, and a repeated nonce too.
+        assert!(matches!(post_message(&mut c, &a, &log.id, &nonce(1), "geheime Wache", None, &[], 4), Err(StoreError::NotFound)));
+        // The search over everything leaves the channel out.
+        let texts = |r: R<(Vec<Message>, bool)>| r.unwrap().0.into_iter().map(|m| m.text.unwrap()).collect::<Vec<_>>();
+        assert_eq!(texts(search(&c, &a, "wache", None, 50, 1000)), ["offene Wache"]);
+        assert_eq!(texts(search(&c, &b, "wache", None, 50, 1000)), ["offene Wache", "geheime Wache"]);
+        // Nothing was changed by the refused commands.
+        assert_eq!(history(&c, &b, &log.id, None, 50).unwrap().0[0].text.as_deref(), Some("geheime Wache"));
+        assert!(file_for_download(&c, &b, &log.id, &pic).is_ok());
+        // A manager moderates in any channel.
+        assert!(delete_message(&mut c, &o, &log.id, &m.id, 5).is_ok());
+        // Access back: everything as before.
+        set_access(&mut c, &o, &ch(&log.id), &Access::Inherit, 6).unwrap();
+        assert!(history(&c, &a, &log.id, None, 50).is_ok());
+        assert_eq!(text_readers(&c, &log.id).unwrap().len(), 3);
+        // Rights still count beside visibility.
+        set_member_perms(&c, 0);
+        assert!(matches!(history(&c, &a, &log.id, None, 50), Err(StoreError::Forbidden)));
+        assert_eq!(text_readers(&c, &log.id).unwrap(), vec![o.clone()]);
+    }
+
+    #[test]
+    fn a_member_is_moved_only_where_both_see() {
+        let (_d, mut c) = db();
+        let (o, a, b, _log, funk) = access_world(&mut c);
+        // A moderator that does not manage channels.
+        let m = user(&mut c, "M").user_id;
+        give(&c, &m, "moderator");
+        let k = funk.category_id.clone();
+        let hidden = create_channel_with(&mut c, &k, ChannelKind::Voice, "Stab", &only(&[], &[&b])).unwrap();
+        // The moderator does not see it: as if it did not exist.
+        assert!(matches!(voice_move(&mut c, &m, &a, &hidden.id, 1), Err(StoreError::NotFound)));
+        assert!(matches!(voice_move(&mut c, &m, &a, "nope", 1), Err(StoreError::NotFound)));
+        // The owner sees it, the moved member does not.
+        assert!(matches!(voice_move(&mut c, &o, &a, &hidden.id, 1), Err(StoreError::Forbidden)));
+        voice_move(&mut c, &o, &b, &hidden.id, 1).unwrap();
+        voice_move(&mut c, &m, &a, &funk.id, 1).unwrap();
+        let before = audit_log(&c, &o).unwrap().len();
+        assert!(matches!(voice_move(&mut c, &o, &a, &hidden.id, 2), Err(StoreError::Forbidden)));
+        assert_eq!(audit_log(&c, &o).unwrap().len(), before, "a refused move is not logged");
     }
 }

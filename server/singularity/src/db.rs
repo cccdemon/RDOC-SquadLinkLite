@@ -13,7 +13,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use singularity_protocol::server_id_of;
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 const DB_FILE: &str = "singularity.db";
 /// How long a connection waits for another writer (the CLI opens a second
@@ -34,6 +34,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (8, include_str!("migrations/0008_gif.sql")),
     (9, include_str!("migrations/0009_moderation.sql")),
     (10, include_str!("migrations/0010_mute_ipban.sql")),
+    (11, include_str!("migrations/0011_visibility.sql")),
 ];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -451,6 +452,52 @@ mod tests {
         assert_eq!(e2e, 1);
         let blocks: i64 = c.query_row("SELECT count(*) FROM whisper_blocks", [], |r| r.get(0)).unwrap();
         assert_eq!(blocks, 0);
+    }
+
+    #[test]
+    fn migration_11_adds_the_access_and_drops_the_overrides() {
+        assert_eq!(SCHEMA_VERSION, 11);
+        let mut c = schema_2();
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        c.execute("INSERT INTO channel_overrides (channel_id, role_id, allow, deny) VALUES ('v1', 'member', 1, 0)", []).unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "11");
+        let has = |name: &str| c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)", [name], |r| r.get::<_, bool>(0)).unwrap();
+        assert!(!has("channel_overrides") && !has("channel_overrides_channel") && !has("channel_overrides_category"));
+        assert!(has("access_roles") && has("access_users"));
+        // What existed before is as visible as before: to everyone.
+        let access = |table: &str, id: &str| c.query_row(&format!("SELECT access FROM {table} WHERE id = ?1"), [id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(access("categories", "c1"), "everyone");
+        assert_eq!(access("channels", "v1"), "inherit");
+        // Nothing but the known states is stored, and a category never inherits.
+        assert!(c.execute("UPDATE categories SET access = 'inherit' WHERE id = 'c1'", []).is_err());
+        assert!(c.execute("UPDATE channels SET access = 'deny' WHERE id = 'v1'", []).is_err());
+        // The lists go with the role, the member and the target.
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES ('r1', 'R', 0, 0, 1)", []).unwrap();
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen) VALUES ('u1', 'U', x'00', x'00', 0, 0)", []).unwrap();
+        let fill = |c: &Connection| {
+            for (kind, id) in [("category", "c1"), ("channel", "v1")] {
+                c.execute("INSERT OR IGNORE INTO access_roles (target_kind, target_id, role_id) VALUES (?1, ?2, 'r1')", [kind, id]).unwrap();
+                c.execute("INSERT OR IGNORE INTO access_users (target_kind, target_id, user_id) VALUES (?1, ?2, 'u1')", [kind, id]).unwrap();
+            }
+        };
+        let count = |c: &Connection, table: &str| c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        fill(&c);
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (2, 2));
+        c.execute("DELETE FROM roles WHERE id = 'r1'", []).unwrap();
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (0, 2));
+        c.execute("DELETE FROM users WHERE id = 'u1'", []).unwrap();
+        assert_eq!(count(&c, "access_users"), 0);
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES ('r1', 'R', 0, 0, 1)", []).unwrap();
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen) VALUES ('u1', 'U', x'00', x'00', 0, 0)", []).unwrap();
+        fill(&c);
+        c.execute("DELETE FROM channels WHERE id = 'v1'", []).unwrap();
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (1, 1));
+        c.execute("DELETE FROM categories WHERE id = 'c1'", []).unwrap();
+        assert_eq!((count(&c, "access_roles"), count(&c, "access_users")), (0, 0));
+        assert!(c.execute("INSERT INTO access_roles (target_kind, target_id, role_id) VALUES ('server', 'x', 'r1')", []).is_err());
+        // A second run is a no-op.
+        migrate(&mut c).unwrap();
     }
 
     #[test]
