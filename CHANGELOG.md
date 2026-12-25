@@ -359,6 +359,12 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 - **Ein zweiter Verbindungsaufbau zum Mesh wartet**, bis der erste fertig
   ist, statt gleichzeitig ein zweites Mal Mikrofon und Lautsprecher zu öffnen.
 
+### Behoben
+- **„Um wie viel leiser“ steht bei einer frischen Installation auf 75 %.**
+  Bisher zeigte der Regler 0 %, solange ihn noch niemand bewegt hatte: Andere
+  Apps wurden dann gar nicht leiser, obwohl die Absenkung eingeschaltet war.
+  Wer 0 % selbst eingestellt hat, behält 0 %.
+
 ### Sicherheit
 - **Abhängigkeiten mit bekannten Lücken aktualisiert.** Singularity-Server:
   SQLite/SQLCipher über `rusqlite` 0.44 (behebt eine Lücke im mitgelieferten

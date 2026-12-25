@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   DSP_DEFAULT,
+  DUCK_AMOUNT_DEFAULT,
   RADIO_DEFAULT,
   UI_SCALES,
   UI_SCALE_DEFAULT,
+  duckAmountFromStored,
   mergeStoredConfig,
   uiScaleFromStored,
 } from "./settings";
@@ -72,5 +74,48 @@ describe("defaults", () => {
     expect(RADIO_DEFAULT.saturation).toBeLessThanOrEqual(1);
     expect(RADIO_DEFAULT.destruction).toBeGreaterThanOrEqual(0);
     expect(RADIO_DEFAULT.destruction).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("duckAmountFromStored", () => {
+  it("defaults to 75 %, the value the Rust side starts with", () => {
+    expect(DUCK_AMOUNT_DEFAULT).toBe(75);
+  });
+
+  it("gives the default when the key was never written", () => {
+    expect(duckAmountFromStored(null)).toBe(75);
+    expect(duckAmountFromStored(undefined)).toBe(75);
+  });
+
+  it("gives the default for an empty or blank string", () => {
+    expect(duckAmountFromStored("")).toBe(75);
+    expect(duckAmountFromStored("   ")).toBe(75);
+  });
+
+  it("gives the default for garbage", () => {
+    for (const raw of ["abc", "NaN", "75%", "1e999", "-Infinity", "null", "{}"]) {
+      expect(duckAmountFromStored(raw)).toBe(75);
+    }
+  });
+
+  it("keeps a 0 that was set on purpose", () => {
+    expect(duckAmountFromStored("0")).toBe(0);
+  });
+
+  it("keeps every value of the slider", () => {
+    for (const v of [1, 30, 75, 99, 100]) {
+      expect(duckAmountFromStored(String(v))).toBe(v);
+    }
+  });
+
+  it("gives the default for values out of range", () => {
+    for (const raw of ["-1", "-0.5", "101", "100.5", "1000"]) {
+      expect(duckAmountFromStored(raw)).toBe(75);
+    }
+  });
+
+  it("returns a whole number, as the Rust command takes a u32", () => {
+    expect(duckAmountFromStored("12.4")).toBe(12);
+    expect(duckAmountFromStored("99.6")).toBe(100);
   });
 });

@@ -38,9 +38,11 @@ import {
 } from "./lib/links";
 import {
   DSP_DEFAULT,
+  DUCK_AMOUNT_DEFAULT,
   RADIO_DEFAULT,
   UI_SCALES,
   UI_SCALE_DEFAULT,
+  duckAmountFromStored,
   mergeStoredConfig,
   uiScaleFromStored,
   type DspConfig,
@@ -596,10 +598,9 @@ export default function App() {
   // How much quieter other apps get while voice is active, in percent.
   const [duckAmount, setDuckAmount] = useState<number>(() => {
     try {
-      const v = Number(localStorage.getItem("sa.duckAmount"));
-      return Number.isFinite(v) && v >= 0 && v <= 100 ? v : 75;
+      return duckAmountFromStored(localStorage.getItem("sa.duckAmount"));
     } catch {
-      return 75;
+      return DUCK_AMOUNT_DEFAULT;
     }
   });
   // Local "Funk-Klick" earcon at the start of an incoming transmission, so you can
