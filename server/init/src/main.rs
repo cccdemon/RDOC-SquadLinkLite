@@ -855,12 +855,13 @@ const OG_IMAGE_PNG: &[u8] = include_bytes!("../assets/og-image.png");
 /// in the download mirror, which `pull-installer.sh` empties on every release —
 /// screenshots put there survived at most an hour. Order must match the captions
 /// in `i18n::screenshots`.
-const SHOTS: [&[u8]; 5] = [
+const SHOTS: [&[u8]; 6] = [
     include_bytes!("../assets/shot-1.png"),
     include_bytes!("../assets/shot-2.png"),
     include_bytes!("../assets/shot-3.png"),
     include_bytes!("../assets/shot-4.png"),
     include_bytes!("../assets/shot-5.png"),
+    include_bytes!("../assets/shot-6.png"),
 ];
 
 async fn shot_png(Path(n): Path<usize>) -> Response {
@@ -2065,7 +2066,7 @@ mod ws_tests {
             ("/assets/rdoc-light.svg", "image/svg+xml"),
             ("/assets/og-image.png", "image/png"),
             ("/assets/shot/1", "image/png"),
-            ("/assets/shot/5", "image/png"),
+            ("/assets/shot/6", "image/png"),
             ("/assets/fonts/mi-400.woff2", "font/woff2"),
         ] {
             let (st, headers, body) = http(&url, "GET", path, "", "").await;
@@ -2074,7 +2075,7 @@ mod ws_tests {
             assert!(headers.contains(&format!("cache-control: {ASSET_CACHE}")), "{path}: {headers}");
             assert!(!body.is_empty(), "{path}");
         }
-        for path in ["/assets/shot/0", "/assets/shot/6", "/assets/fonts/nope.woff2", "/nope"] {
+        for path in ["/assets/shot/0", "/assets/shot/7", "/assets/fonts/nope.woff2", "/nope"] {
             let (st, _, _) = http(&url, "GET", path, "", "").await;
             assert_eq!(st, 404, "{path}");
         }
