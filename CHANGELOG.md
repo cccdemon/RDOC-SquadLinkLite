@@ -365,10 +365,12 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   SQLite). Überall: `serde_json` 1.0.157 (unter anderem ein Stapelüberlauf
   beim Lesen fremder Eingaben), `tokio` 1.54, `url` 2.5.9. App: `cookie`
   0.18.3, `rustix` 1.1.6, `quick-xml` 0.42. Stream-Deck-Plugin: `ws` 8.23
-  (Speichererschöpfung durch Pong-Antworten) und `semver` 7.8.6. Noch offen,
-  weil erst eine neue Hauptversion von `webrtc` bzw. Tauri sie mitbringt:
-  `curve25519-dalek` (der Fehler betrifft nur das AVX-512-Backend, das unsere
-  Builds nicht benutzen), `crypto-bigint`, `glib` und `tao`.
+  (Speichererschöpfung durch Pong-Antworten) und `semver` 7.8.6. Tauri 2.13
+  bringt `tao` 0.38 und `glib` 0.22 mit, damit sind auch diese beiden
+  Meldungen erledigt. Noch offen, bis die Mesh-Verbindung auf die neue
+  `webrtc`-Linie umgestellt ist: `curve25519-dalek` (der Fehler steckt im
+  AVX-512-Teil, der nur mit Nightly-Rust übersetzt wird; unsere Builds
+  nutzen Stable) und `crypto-bigint`.
 - **Singularity-Server: Dateiübertragungen belegen nur noch begrenzt
   Arbeitsspeicher.** Ein Download gab seinen Platz unter den vier
   gleichzeitigen Übertragungen frei, sobald die Antwort begonnen hatte; wer
