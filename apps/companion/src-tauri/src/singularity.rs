@@ -241,6 +241,8 @@ fn valid_request(msg: &ClientMsg) -> bool {
         MsgSend { .. } | MsgEdit { .. } | MsgDelete { .. } | MsgHistory { .. } => false,
         // Reactions are text commands as well.
         MsgReact { .. } | MsgReactionRemove { .. } => false,
+        // "Read up to here" for the unread mentions: a plain request.
+        MentionsRead { channel_id, .. } => valid_id(channel_id),
         MsgSearch { .. } => false,
         // Files go through `sg_file_*` (a ticket is of no use to the webview).
         FileBegin { .. } | FileGet { .. } => false,

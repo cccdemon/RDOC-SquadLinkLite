@@ -164,6 +164,60 @@ impl TextBucket {
     }
 }
 
+/// Mentions of a role or of everyone that one sender gets honoured: at
+/// most `BROAD_BURST` at once (within `BROAD_BURST_WINDOW`) and at most
+/// `BROAD_PER_MINUTE` in any minute. Every member holds the right to
+/// mention roles and everyone until an admin takes it away, so this limit
+/// is the guard against mass mentions: do not loosen it. Beyond it the
+/// message is stored as it is and the mention is not honoured (the sender
+/// sees that in `MsgSent`).
+pub const BROAD_BURST: usize = 3;
+pub const BROAD_BURST_WINDOW: Duration = Duration::from_secs(10);
+pub const BROAD_PER_MINUTE: usize = 6;
+pub const BROAD_MINUTE: Duration = Duration::from_secs(60);
+
+/// Whether one more honoured mention fits behind those at `spent`.
+fn broad_fits(spent: &[Instant], now: Instant) -> bool {
+    let within = |window: Duration| spent.iter().filter(|t| now.saturating_duration_since(**t) < window).count();
+    within(BROAD_MINUTE) < BROAD_PER_MINUTE && within(BROAD_BURST_WINDOW) < BROAD_BURST
+}
+
+/// The limit above, kept per member and not per connection: a member that
+/// reconnects does not start afresh. (A restart of the server does.)
+#[derive(Default)]
+pub(crate) struct BroadLimit {
+    /// When each member's honoured mentions of the last minute were sent.
+    spent: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl BroadLimit {
+    /// Whether a role or everyone mention of `user` would be honoured now.
+    pub(crate) fn ready(&self, user: &str, now: Instant) -> bool {
+        self.spent.lock().unwrap().get(user).is_none_or(|spent| broad_fits(spent, now))
+    }
+
+    /// One was honoured.
+    pub(crate) fn spend(&self, user: &str, now: Instant) {
+        let mut all = self.spent.lock().unwrap();
+        // What is older than a minute counts for nothing any more.
+        all.retain(|_, spent| {
+            spent.retain(|t| now.saturating_duration_since(*t) < BROAD_MINUTE);
+            !spent.is_empty()
+        });
+        all.entry(user.to_string()).or_default().push(now);
+    }
+
+    /// Makes what `user` spent look `by` older, so a test need not wait.
+    #[cfg(test)]
+    pub(crate) fn age(&self, user: &str, by: Duration) {
+        if let Some(spent) = self.spent.lock().unwrap().get_mut(user) {
+            for t in spent.iter_mut() {
+                *t = t.checked_sub(by).expect("the clock is older than the test");
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ gate
 
 #[derive(Default)]
@@ -252,6 +306,8 @@ pub(crate) struct AppState {
     pub limits: Limits,
     /// Every authenticated connection's [`command_burst`], from the config.
     pub command_burst: f64,
+    /// The rate limit on mentions of roles and of everyone, per member.
+    pub broad: Arc<BroadLimit>,
     /// Attached files: storage, limits and the HTTP tickets.
     pub files: Arc<crate::files::Files>,
     /// The operator's key for the GIF search, handed to members.
@@ -1115,6 +1171,7 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         ClientMsg::MsgHistory { channel_id, before, limit } => msg_history(st, s, req, channel_id, before, limit).await,
         ClientMsg::MsgReact { channel_id, id, emoji, on } => msg_react(st, s, req, channel_id, id, emoji, on).await,
         ClientMsg::MsgReactionRemove { channel_id, id, emoji } => msg_reaction_remove(st, s, req, channel_id, id, emoji).await,
+        ClientMsg::MentionsRead { channel_id, upto } => mentions_read(st, s, req, channel_id, upto).await,
         msg @ (ClientMsg::SetServerPassword { .. }
         | ClientMsg::CreateRole { .. }
         | ClientMsg::UpdateRole { .. }
@@ -1470,6 +1527,7 @@ async fn mutate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::MsgHistory { .. }
         | ClientMsg::MsgReact { .. }
         | ClientMsg::MsgReactionRemove { .. }
+        | ClientMsg::MentionsRead { .. }
         | ClientMsg::MsgSearch { .. }
         | ClientMsg::FileBegin { .. }
         | ClientMsg::FileGet { .. }
@@ -1544,6 +1602,7 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<(), StoreError> {
         | ClientMsg::MsgHistory { .. }
         | ClientMsg::MsgReact { .. }
         | ClientMsg::MsgReactionRemove { .. }
+        | ClientMsg::MentionsRead { .. }
         | ClientMsg::MsgSearch { .. }
         | ClientMsg::FileBegin { .. }
         | ClientMsg::FileGet { .. }
@@ -2088,6 +2147,10 @@ async fn msg_search(st: &AppState, s: &mut Session, req: u32, query: String, cha
 /// sender gets `MsgSent`, every other member that may read the channel
 /// `MsgPosted`. Under `mutate`, so everyone sees messages in the order of
 /// their sequence numbers.
+///
+/// A member the message mentions gets `Mentioned` behind its `MsgPosted`.
+/// A mention of a role or of everyone counts only within the sender's
+/// rate ([`BroadLimit`]); the store checks the right.
 #[allow(clippy::too_many_arguments)]
 async fn msg_send(
     st: &AppState,
@@ -2113,18 +2176,33 @@ async fn msg_send(
     }
     let _order = st.mutate.lock().await;
     let author = s.user_id.clone();
+    // The limit is asked only for a text that mentions a role or everyone.
+    let tokens = singularity_protocol::mentions_in(&text);
+    let broad_allowed = (!tokens.everyone && tokens.roles.is_empty()) || st.broad.ready(&s.user_id, Instant::now());
     let stored = store_call(st, move |c| {
-        let (m, new) = store::post_message_with(c, &author, &channel_id, &nonce, &text, reply_to.as_deref(), &files, gif.as_ref(), unix_now_ms())?;
+        let p = store::post_message_with(c, &author, &channel_id, &nonce, &text, reply_to.as_deref(), &files, gif.as_ref(), broad_allowed, unix_now_ms())?;
         // A repeated nonce answers the sender only: the others have it.
-        let readers = if new { store::text_readers(c, &m.channel_id)? } else { Vec::new() };
-        Ok((m, readers))
+        let readers = if p.new { store::text_readers(c, &p.message.channel_id)? } else { Vec::new() };
+        let mut mentioned = Vec::with_capacity(p.mentioned.len());
+        for (user, broad) in p.mentioned {
+            let head = store::mention_head(c, &user, &p.message.channel_id)?;
+            mentioned.push((user, broad, head));
+        }
+        Ok((p.message, p.new, readers, mentioned))
     })
     .await;
     match stored {
-        Ok((message, readers)) => {
+        Ok((message, new, readers, mentioned)) => {
+            if new && !message.mentions.is_empty() {
+                st.broad.spend(&s.user_id, Instant::now());
+            }
             s.reply(ServerMsg::MsgSent { req, message: message.clone() });
             let others: Vec<Id> = readers.iter().filter(|u| **u != s.user_id).cloned().collect();
             st.hub.send_to_many(&others, &ServerMsg::MsgPosted { message: message.clone() });
+            // Each of them reads the channel, so it got the message just now.
+            for (user, broad, head) in mentioned {
+                st.hub.send_to(&user, ServerMsg::Mentioned { channel_id: message.channel_id.clone(), id: message.id.clone(), seq: message.seq, author: message.author.clone(), broad, head });
+            }
             // A repeated nonce has no readers: its previews exist or are on their way.
             if !readers.is_empty() {
                 queue_previews(st, &message);
@@ -2136,7 +2214,8 @@ async fn msg_send(
 
 /// `MsgEdit` (`text: Some`) and `MsgDelete` (`None`): answered with `Ok`,
 /// and announced as `MsgChanged` to everyone that may read the channel,
-/// the actor included.
+/// the actor included. A reader whose unread mention went with the change
+/// hears `MentionsChanged`.
 async fn msg_change(st: &AppState, s: &mut Session, req: u32, channel_id: Id, id: Id, text: Option<String>) {
     if text.is_some() && !s.texts.take(Instant::now()) {
         return s.reply(error(Some(req), ERR_LIMIT, "too many messages, slow down"));
@@ -2148,22 +2227,49 @@ async fn msg_change(st: &AppState, s: &mut Session, req: u32, channel_id: Id, id
     let _order = st.mutate.lock().await;
     let user = s.user_id.clone();
     let changed = store_call(st, move |c| {
-        let m = match text {
-            Some(text) => store::edit_message(c, &user, &channel_id, &id, &text, unix_now_ms())?,
-            None => store::delete_message(c, &user, &channel_id, &id, unix_now_ms())?,
+        let done = match text {
+            Some(text) => store::edit_message_told(c, &user, &channel_id, &id, &text, unix_now_ms())?,
+            None => store::delete_message_told(c, &user, &channel_id, &id, unix_now_ms())?,
         };
-        let readers = store::text_readers(c, &m.channel_id)?;
-        Ok((m, readers))
+        let readers = store::text_readers(c, &done.message.channel_id)?;
+        // Only to who reads the channel now: someone that lost sight of
+        // it since is told nothing about it.
+        let mut heads = Vec::new();
+        for user in done.unmentioned.iter().filter(|u| readers.contains(u)) {
+            heads.push((user.clone(), store::mention_head(c, user, &done.message.channel_id)?));
+        }
+        Ok((done.message, readers, heads))
     })
     .await;
     match changed {
-        Ok((message, readers)) => {
+        Ok((message, readers, heads)) => {
             s.reply(ServerMsg::Ok { req });
             st.hub.send_to_many(&readers, &ServerMsg::MsgChanged { message: message.clone() });
+            for (user, head) in heads {
+                st.hub.send_to(&user, ServerMsg::MentionsChanged { head });
+            }
             // A deleted message's files, and an edited one's preview
             // pictures, leave the disk now, not in a minute.
             st.files.sweep_now.notify_one();
             queue_previews(st, &message);
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// `MentionsRead`: I have read the channel up to `upto`. Answered with
+/// `Ok` and then `MentionsChanged` with what is left. Under `mutate`, so
+/// the answer cannot overtake the `Mentioned` of a message of this moment.
+async fn mentions_read(st: &AppState, s: &Session, req: u32, channel_id: Id, upto: u64) {
+    if !id_ok(&channel_id) {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed channel id"));
+    }
+    let _order = st.mutate.lock().await;
+    let user = s.user_id.clone();
+    match store_call(st, move |c| store::mentions_read(c, &user, &channel_id, upto)).await {
+        Ok(head) => {
+            s.reply(ServerMsg::Ok { req });
+            s.reply(ServerMsg::MentionsChanged { head });
         }
         Err(e) => s.fail(req, e),
     }
@@ -5351,7 +5457,7 @@ pub(crate) mod tests {
 
     // --- text ---
 
-    use super::{TextBucket, TextMessage};
+    use super::{broad_fits, BroadLimit, TextBucket, TextMessage, BROAD_BURST, BROAD_BURST_WINDOW, BROAD_MINUTE, BROAD_PER_MINUTE};
     use std::time::Instant;
 
     fn nonce(n: u32) -> String {
@@ -5755,6 +5861,323 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    // --- mentions ---
+
+    fn at(user: &str) -> String {
+        format!("<@{user}>")
+    }
+
+    fn at_role(role: &str) -> String {
+        format!("<@&{role}>")
+    }
+
+    fn head(channel: &str, direct: u32, broad: u32) -> MentionHead {
+        MentionHead { channel_id: channel.into(), direct, broad }
+    }
+
+    fn is_mention(m: &ServerMsg) -> bool {
+        matches!(m, ServerMsg::Mentioned { .. } | ServerMsg::MentionsChanged { .. })
+    }
+
+    /// The next message, which must be `Mentioned`: (message id, broad, head).
+    async fn mentioned(c: &mut TestClient) -> (String, bool, MentionHead) {
+        match c.next().await {
+            ServerMsg::Mentioned { id, broad, head, .. } => (id, broad, head),
+            other => panic!("expected Mentioned, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mention_by_name_is_counted_until_it_is_read() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let log = w.text.id.clone();
+        let m = say(&mut a, &log, 1, &format!("{} kommst du?", at(&b_id))).await;
+        assert!(m.mentions.is_empty(), "a name is no broad mention");
+        // The mentioned member gets the message and then the mention, with its count.
+        assert_eq!(posted(b.next().await), m);
+        assert_eq!(b.next().await, ServerMsg::Mentioned { channel_id: log.clone(), id: m.id.clone(), seq: 1, author: a_id.clone(), broad: false, head: head(&log, 1, 0) });
+        // Nobody else hears of it: not the author, not a reader that was not named.
+        assert_eq!(posted(w.o.next().await), m);
+        assert!(w.o.quiet(150).await && a.quiet(150).await);
+        let m2 = say(&mut w.o, &log, 1, &format!("{0} {0} und {1}", at(&b_id), at(&w.oid))).await;
+        posted(b.next().await);
+        assert_eq!(mentioned(&mut b).await, (m2.id.clone(), false, head(&log, 2, 0)));
+        assert!(w.o.quiet(150).await, "nobody mentions itself");
+        // It is still there after a reconnect: the snapshot carries the count.
+        let sign = b.sign.clone();
+        drop(b);
+        let (mut b, snap) = snapshot_of(&run, &sign, &b_id).await;
+        assert_eq!(snap.mentions, vec![head(&log, 2, 0)]);
+        let (_a2, snap_a) = snapshot_of(&run, &a.sign.clone(), &a_id).await;
+        assert!(snap_a.mentions.is_empty(), "the counts are nobody else's business");
+        // Read up to the first message, then all: `Ok`, then what is left.
+        let req = b.send(ClientMsg::MentionsRead { channel_id: log.clone(), upto: 1 }).await;
+        assert_eq!(b.next().await, ServerMsg::Ok { req });
+        assert_eq!(b.next().await, ServerMsg::MentionsChanged { head: head(&log, 1, 0) });
+        let req = b.send(ClientMsg::MentionsRead { channel_id: log.clone(), upto: 2 }).await;
+        assert_eq!(b.next().await, ServerMsg::Ok { req });
+        assert_eq!(b.next().await, ServerMsg::MentionsChanged { head: head(&log, 0, 0) });
+        assert!(heard(&mut w.o).await.iter().all(|m| !is_mention(m)), "reading is told to the reader only");
+        let (mut b, snap) = snapshot_of(&run, &sign, &b_id).await;
+        assert!(snap.mentions.is_empty());
+        // Bad ids.
+        assert_eq!(code(&answer(&mut b, ClientMsg::MentionsRead { channel_id: "".into(), upto: 1 }).await), ERR_INVALID);
+        assert_eq!(code(&answer(&mut b, ClientMsg::MentionsRead { channel_id: "nope".into(), upto: 1 }).await), ERR_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn roles_and_everyone_reach_who_reads_the_channel_and_nobody_else() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["W", "C", "B"]).await;
+        let (mut both, both_id) = w.m.pop().unwrap();
+        let (mut cit, cit_id) = w.m.pop().unwrap();
+        let (mut war, war_id) = w.m.pop().unwrap();
+        // The game roles carry no rights of their own.
+        let warcrafter = role_named(&mut w.o, "Warcrafter", 0).await;
+        let citizen = role_named(&mut w.o, "Citizen", 0).await;
+        give_roles(&mut w.o, &war_id, &[&warcrafter]).await;
+        give_roles(&mut w.o, &cit_id, &[&citizen]).await;
+        give_roles(&mut w.o, &both_id, &[&warcrafter, &citizen]).await;
+        let wow = category_named(&mut w.o, "World of Warcraft").await;
+        set_access(&mut w.o, of_category(&wow.id), only_roles(&[&warcrafter])).await;
+        let raid = channel_with(&mut w.o, &wow.id, ChannelKind::Text, "Raid", Access::Inherit).await;
+        for c in [&mut war, &mut cit, &mut both, &mut w.o] {
+            settle(c).await;
+        }
+        // The owner calls a role in the raid channel: its holders there hear it.
+        let m = say(&mut w.o, &raid.id, 1, &format!("{} Pull in 5", at_role(&warcrafter))).await;
+        assert_eq!(m.mentions, BroadMentions { everyone: false, roles: vec![warcrafter.clone()] });
+        for c in [&mut war, &mut both] {
+            assert_eq!(posted(c.next().await), m);
+            assert_eq!(mentioned(c).await, (m.id.clone(), true, head(&raid.id, 0, 1)));
+        }
+        // Everyone, the citizens' role and a citizen by name, in the raid
+        // channel: the citizen is never told, in no way.
+        let m = say(&mut w.o, &raid.id, 2, &format!("<@everyone> {} {} {}", at_role(&citizen), at(&cit_id), at(&both_id))).await;
+        assert_eq!(m.mentions, BroadMentions { everyone: true, roles: vec![citizen.clone()] });
+        posted(war.next().await);
+        assert_eq!(mentioned(&mut war).await, (m.id.clone(), true, head(&raid.id, 0, 2)));
+        posted(both.next().await);
+        assert_eq!(mentioned(&mut both).await, (m.id.clone(), false, head(&raid.id, 1, 1)), "named and through a role: the direct one");
+        let heard_c = heard(&mut cit).await;
+        assert_knows_nothing(&heard_c, &[&raid.id, &wow.id, "Raid", "Pull"]);
+        assert!(heard_c.is_empty(), "{heard_c:?}");
+        let (_c, snap) = snapshot_of(&run, &cit.sign.clone(), &cit_id).await;
+        assert!(snap.mentions.is_empty());
+        // Every member holds the right from the start: a plain member's
+        // everyone is honoured, and reaches the readers of that channel.
+        let m = say(&mut war, &raid.id, 1, "<@everyone> bin da").await;
+        assert!(m.mentions.everyone);
+        posted(both.next().await);
+        assert_eq!(mentioned(&mut both).await.2, head(&raid.id, 1, 2));
+        posted(w.o.next().await);
+        assert_eq!(mentioned(&mut w.o).await, (m.id.clone(), true, head(&raid.id, 0, 1)));
+        assert!(war.quiet(150).await);
+        // An admin takes the right from the members: the same text is
+        // stored as it is, honoured for nobody, and nobody is told.
+        let r = answer(&mut w.o, ClientMsg::UpdateRole { id: ROLE_MEMBER.into(), name: "Mitglied".into(), perms: perm::MEMBER_DEFAULT & !perm::MENTION_ROLES, rank: 0 }).await;
+        assert!(is_ok(&r), "{r:?}");
+        for c in [&mut war, &mut both, &mut w.o] {
+            settle(c).await;
+        }
+        let text = format!("<@everyone> {} hört mich wer?", at_role(&warcrafter));
+        let m = say(&mut war, &raid.id, 2, &text).await;
+        assert_eq!((m.text.as_deref(), m.mentions.is_empty()), (Some(text.as_str()), true));
+        assert_eq!(posted(both.next().await).mentions, BroadMentions::default());
+        assert!(both.quiet(150).await);
+        posted(w.o.next().await);
+        assert!(w.o.quiet(150).await);
+        // A name still works without the right.
+        let m = say(&mut war, &raid.id, 3, &at(&both_id)).await;
+        posted(both.next().await);
+        assert_eq!(mentioned(&mut both).await, (m.id, false, head(&raid.id, 2, 2)));
+    }
+
+    #[test]
+    fn broad_mentions_are_limited_to_three_at_once_and_six_a_minute() {
+        assert_eq!((BROAD_BURST, BROAD_PER_MINUTE, BROAD_BURST_WINDOW, BROAD_MINUTE), (3, 6, Duration::from_secs(10), Duration::from_secs(60)));
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        // Three at once, the fourth not; a different sender is not affected.
+        let limit = BroadLimit::default();
+        for _ in 0..3 {
+            assert!(limit.ready("a", at(0)));
+            limit.spend("a", at(0));
+        }
+        assert!(!limit.ready("a", at(0)) && !limit.ready("a", at(9)));
+        assert!(limit.ready("b", at(0)));
+        // Ten seconds later three more: six in this minute.
+        for _ in 0..3 {
+            assert!(limit.ready("a", at(10)));
+            limit.spend("a", at(10));
+        }
+        // The seventh within the minute is refused, however long the pause before it.
+        for secs in [10, 19, 20, 30, 45, 59] {
+            assert!(!limit.ready("a", at(secs)), "{secs}");
+        }
+        // The first three are a minute old: three fit again, and not more.
+        for _ in 0..3 {
+            assert!(limit.ready("a", at(60)));
+            limit.spend("a", at(60));
+        }
+        assert!(!limit.ready("a", at(60)) && !limit.ready("a", at(69)));
+        assert!(limit.ready("a", at(70)));
+        // One every ten seconds: never more than six in any minute.
+        let limit = BroadLimit::default();
+        let mut honoured = Vec::new();
+        for secs in 0..300 {
+            if limit.ready("a", at(secs)) {
+                limit.spend("a", at(secs));
+                honoured.push(secs);
+            }
+        }
+        for start in 0..240 {
+            assert!(honoured.iter().filter(|s| (start..start + 60).contains(*s)).count() <= BROAD_PER_MINUTE, "{start}");
+        }
+        for start in 0..290 {
+            assert!(honoured.iter().filter(|s| (start..start + 10).contains(*s)).count() <= BROAD_BURST, "{start}");
+        }
+        assert_eq!(honoured.len(), 30, "six a minute for five minutes");
+        // What a sender spent is forgotten after a minute (and takes no room).
+        limit.spend("gone", at(0));
+        limit.spend("a", at(400));
+        assert_eq!(limit.spent.lock().unwrap().keys().cloned().collect::<Vec<_>>(), vec!["a".to_string()]);
+        // The pure rule, at its edges.
+        assert!(broad_fits(&[], t0));
+        assert!(!broad_fits(&[t0, t0, t0], t0 + Duration::from_millis(9_999)));
+        assert!(broad_fits(&[t0, t0, t0], t0 + BROAD_BURST_WINDOW));
+        let six = [t0, t0, t0, at(20), at(20), at(20)];
+        assert!(!broad_fits(&six, at(59)));
+        assert!(broad_fits(&six, at(60)));
+    }
+
+    #[tokio::test]
+    async fn the_rate_of_broad_mentions_holds_across_connections() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, _b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let log = w.text.id.clone();
+        let mut n = 0;
+        let mut honoured = 0;
+        // Sends "<@everyone>", checks whether it was honoured, and that B
+        // was told exactly then.
+        macro_rules! call {
+            ($who:expr, $want:expr, $why:expr) => {{
+                n += 1;
+                let m = say($who, &log, n, "<@everyone> antreten").await;
+                assert_eq!(m.text.as_deref(), Some("<@everyone> antreten"), "stored as it was sent, honoured or not");
+                assert_eq!(m.mentions.everyone, $want, "{}", $why);
+                assert_eq!(posted(until(&mut b, |m| matches!(m, ServerMsg::MsgPosted { .. })).await), m);
+                if $want {
+                    honoured += 1;
+                    assert_eq!(mentioned(&mut b).await, (m.id.clone(), true, head(&log, 0, honoured)));
+                } else {
+                    assert!(b.quiet(100).await, "{}", $why);
+                }
+            }};
+        }
+        call!(&mut a, true, "the first");
+        call!(&mut a, true, "the second");
+        call!(&mut a, true, "the third");
+        call!(&mut a, false, "the fourth at once");
+        // Ten seconds later (the limit's clock is moved, nobody waits).
+        run.broad.age(&a_id, Duration::from_secs(11));
+        call!(&mut a, true, "the fourth of the minute");
+        // A new connection of the same member does not start afresh.
+        let sign = a.sign.clone();
+        drop(a);
+        let (mut a, _) = snapshot_of(&run, &sign, &a_id).await;
+        call!(&mut a, true, "the fifth of the minute");
+        call!(&mut a, true, "the sixth of the minute");
+        call!(&mut a, false, "three within ten seconds again");
+        run.broad.age(&a_id, Duration::from_secs(11));
+        call!(&mut a, false, "the seventh within a minute");
+        // The owner is another sender.
+        let m = say(&mut w.o, &log, 1, "<@everyone>").await;
+        assert!(m.mentions.everyone);
+        // A minute after the first ones there is room again.
+        let sign = a.sign.clone();
+        drop(a);
+        let (mut a, _) = snapshot_of(&run, &sign, &a_id).await;
+        run.broad.age(&a_id, Duration::from_secs(40));
+        honoured += 1; // the owner's, which B counted too
+        settle(&mut b).await;
+        call!(&mut a, true, "a minute later");
+        assert_eq!(honoured, 8);
+        // Only honoured mentions count against the rate, and only for a
+        // minute: the first three are forgotten, the four after them and
+        // none of the refused ones are held.
+        assert_eq!(run.broad.spent.lock().unwrap().get(&a_id).map(Vec::len), Some(4));
+    }
+
+    #[tokio::test]
+    async fn an_edit_and_a_deletion_take_the_mention_back() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, _a_id) = w.m.pop().unwrap();
+        let log = w.text.id.clone();
+        let m = say(&mut a, &log, 1, &format!("{} <@everyone>", at(&b_id))).await;
+        posted(b.next().await);
+        assert_eq!(mentioned(&mut b).await, (m.id.clone(), false, head(&log, 1, 0)));
+        posted(w.o.next().await);
+        assert_eq!(mentioned(&mut w.o).await, (m.id.clone(), true, head(&log, 0, 1)));
+        // The name goes, everyone stays: B's mention is a broad one now, the owner's is as it was.
+        assert!(is_ok(&answer(&mut a, ClientMsg::MsgEdit { channel_id: log.clone(), id: m.id.clone(), text: "<@everyone> nur noch alle".into() }).await));
+        assert!(changed(b.next().await).mentions.everyone);
+        assert_eq!(b.next().await, ServerMsg::MentionsChanged { head: head(&log, 0, 1) });
+        changed(w.o.next().await);
+        assert!(w.o.quiet(150).await, "the owner's count did not change");
+        // An edit that names someone tells nobody.
+        assert!(is_ok(&answer(&mut a, ClientMsg::MsgEdit { channel_id: log.clone(), id: m.id.clone(), text: format!("<@everyone> {} {}", at(&b_id), at(&w.oid)) }).await));
+        changed(b.next().await);
+        changed(w.o.next().await);
+        assert!(b.quiet(150).await && w.o.quiet(150).await);
+        // Deleted: both counts go back, each member hears of its own only.
+        assert!(is_ok(&answer(&mut a, ClientMsg::MsgDelete { channel_id: log.clone(), id: m.id.clone() }).await));
+        for c in [&mut b, &mut w.o] {
+            let gone = changed(c.next().await);
+            assert!(gone.text.is_none() && gone.mentions.is_empty());
+            assert_eq!(c.next().await, ServerMsg::MentionsChanged { head: head(&log, 0, 0) });
+        }
+        assert!(heard(&mut a).await.iter().all(|m| !is_mention(m)), "the author had no mention");
+    }
+
+    #[tokio::test]
+    async fn mentions_of_a_hidden_channel_are_nobodys_business() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let cat = w.text.category_id.clone();
+        let stab = channel_with(&mut w.o, &cat, ChannelKind::Text, "Stabsraum", only_users(&[&a_id, &b_id])).await;
+        for c in [&mut a, &mut b] {
+            settle(c).await;
+        }
+        let m = say(&mut a, &stab.id, 1, &format!("{} streng geheim", at(&b_id))).await;
+        posted(b.next().await);
+        assert_eq!(mentioned(&mut b).await.2, head(&stab.id, 1, 0));
+        // B loses the channel: it is gone for it, with its count.
+        set_access(&mut w.o, of_channel(&stab.id), only_users(&[&a_id])).await;
+        assert_eq!(tree(&heard(&mut b).await), [format!("-ch {}", stab.id)]);
+        // Reading it, like everything else there: no such channel.
+        assert_eq!(code(&answer(&mut b, ClientMsg::MentionsRead { channel_id: stab.id.clone(), upto: 9 }).await), ERR_NOT_FOUND);
+        // Named again, called by everyone, edited, deleted: B hears nothing of any of it.
+        say(&mut a, &stab.id, 2, &format!("{} <@everyone>", at(&b_id))).await;
+        say(&mut w.o, &stab.id, 1, &format!("{} <@everyone>", at(&b_id))).await;
+        assert!(is_ok(&answer(&mut a, ClientMsg::MsgEdit { channel_id: stab.id.clone(), id: m.id.clone(), text: "ohne Namen".into() }).await));
+        assert!(is_ok(&answer(&mut a, ClientMsg::MsgDelete { channel_id: stab.id.clone(), id: m.id.clone() }).await));
+        let b_heard = heard(&mut b).await;
+        assert!(b_heard.is_empty(), "{b_heard:?}");
+        let (_b2, snap) = snapshot_of(&run, &b.sign.clone(), &b_id).await;
+        assert!(snap.mentions.is_empty());
+        assert!(!serde_json::to_string(&snap).unwrap().contains(&stab.id));
     }
 
     // --- files ---
@@ -6188,6 +6611,7 @@ pub(crate) mod tests {
                 ClientMsg::FileBegin { channel_id: channel_id.clone(), name: "x.txt".into(), size: 1 },
                 ClientMsg::FileGet { channel_id: channel_id.clone(), file_id: m.id.clone() },
                 ClientMsg::MsgReactionRemove { channel_id: channel_id.clone(), id: m.id.clone(), emoji: "👍".into() },
+                ClientMsg::MentionsRead { channel_id: channel_id.clone(), upto: 99 },
             ] {
                 let shown = format!("{msg:?}");
                 assert_eq!(code(&answer(who, msg).await), ERR_NOT_FOUND, "{shown}");
@@ -6615,6 +7039,11 @@ pub(crate) mod tests {
         assert_eq!(senders("ServerMsg::MsgReaction {").len(), 2);
         assert_eq!((built("msg_react", "ServerMsg::MsgReaction {"), built("msg_reaction_remove", "ServerMsg::MsgReaction {")), (1, 1));
         assert_eq!((built("msg_react", "store::text_readers("), built("msg_reaction_remove", "store::text_readers(")), (1, 1));
+        // A mention is told by the command that writes one, to the member
+        // it is for; a changed count by the three that change one.
+        assert_eq!((senders("ServerMsg::Mentioned {").len(), built("msg_send", "ServerMsg::Mentioned {")), (1, 1));
+        assert_eq!(senders("ServerMsg::MentionsChanged {").len(), 2);
+        assert_eq!((built("msg_change", "ServerMsg::MentionsChanged {"), built("mentions_read", "ServerMsg::MentionsChanged {")), (1, 1));
         // What is still broadcast is for everyone (the hub checks each one again).
         for line in senders(".broadcast(") {
             assert!(

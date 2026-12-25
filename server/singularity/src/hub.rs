@@ -417,6 +417,8 @@ pub fn for_everyone(msg: &ServerMsg) -> bool {
         | ServerMsg::VoiceSource { .. }
         | ServerMsg::WhisperBlock { .. }
         | ServerMsg::MsgSent { .. }
+        | ServerMsg::Mentioned { .. }
+        | ServerMsg::MentionsChanged { .. }
         | ServerMsg::MsgFound { .. }
         | ServerMsg::FileTicket { .. }
         | ServerMsg::MsgPage { .. } => false,

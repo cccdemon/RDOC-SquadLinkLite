@@ -4543,6 +4543,7 @@ mod tests {
             voice: vec![],
             whisper_blocks: vec![],
             text_heads: vec![],
+            mentions: vec![],
             gif_key: None,
             password_set: false,
         };
@@ -5280,6 +5281,7 @@ mod tests {
             voice: vec![],
             whisper_blocks: vec![],
             text_heads: vec![],
+            mentions: vec![],
             gif_key: None,
             password_set: false,
         };

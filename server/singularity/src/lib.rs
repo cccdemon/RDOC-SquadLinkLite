@@ -92,6 +92,9 @@ pub struct Running {
     pub(crate) hooks: Arc<ws::Hooks>,
     #[cfg(test)]
     pub(crate) voice: VoiceHub,
+    /// The rate limit on broad mentions, so tests can let its time pass.
+    #[cfg(test)]
+    pub(crate) broad: Arc<ws::BroadLimit>,
     #[cfg(feature = "test-hooks")]
     voice_hooks: voice::VoiceHooks,
 }
@@ -239,6 +242,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     #[cfg(test)]
     let hooks = Arc::new(ws::Hooks::default());
     let (preview_tx, preview_rx) = mpsc::unbounded_channel();
+    let broad = Arc::new(ws::BroadLimit::default());
     let state = Arc::new(AppState {
         db: db.clone(),
         hub: hub.clone(),
@@ -256,6 +260,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         view: std::sync::Mutex::new(seen),
         limits,
         command_burst: ws::command_burst(cfg.voice_channel_max),
+        broad: broad.clone(),
         files: Arc::new(files::Files::new(&cfg.data_dir, cfg.data_key.clone(), cfg.file_max_bytes, cfg.files_max_bytes).context("creating the files directory")?),
         previews: cfg.link_preview.then_some(preview_tx),
         gif_key: cfg.gif_key.clone(),
@@ -312,6 +317,8 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         hooks,
         #[cfg(test)]
         voice,
+        #[cfg(test)]
+        broad,
         #[cfg(feature = "test-hooks")]
         voice_hooks,
     })
