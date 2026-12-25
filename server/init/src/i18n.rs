@@ -109,62 +109,96 @@ impl Lang {
     }
 }
 
+/// Screenshots per group of the gallery: the mesh first, then the server mode.
+const SHOTS_PER_GROUP: usize = 3;
+
 /// Screenshot gallery for the home page. The images ship inside the binary and
 /// are served from `/assets/shot/<n>`; `count` says how many exist. Captions
 /// describe the actual screenshots, so adding one means adding its caption here
-/// in the same position.
+/// in the same position. The pictures are the real UI rendered with sample
+/// data (invented names, no real server).
 pub fn screenshots(l: Lang, count: usize) -> String {
     if count == 0 {
         return String::new();
     }
-    let caps: [&str; 5] = match l {
-        Lang::De => [
-            "In der Session: Kanäle, Teilnehmer, Push-to-Talk, Chat",
-            "Start: Session hosten oder mit Link und PIN beitreten",
-            "Mehrere Funkkanäle, Wechsel per Hotkey",
-            "Audio: Mikrofon, Push-to-Talk, App-Ducking, Funk-Klick",
-            "Experte: Overlay, Kanal-Hotkeys, neu verschlüsseln, Selbsttest",
-        ],
-        Lang::It => [
-            "In sessione: canali, partecipanti, push-to-talk, chat",
-            "Avvio: ospita una sessione o entra con link e PIN",
-            "Più canali radio, cambio con tasto rapido",
-            "Audio: microfono, push-to-talk, abbassamento app, clic radio",
-            "Esperto: overlay, tasti canale, nuova cifratura, autotest",
-        ],
-        Lang::Es => [
-            "En sesión: canales, participantes, pulsar para hablar, chat",
-            "Inicio: alojar una sesión o entrar con enlace y PIN",
-            "Varios canales de radio, cambio por atajo",
-            "Audio: micrófono, pulsar para hablar, atenuar apps, clic de radio",
-            "Experto: superposición, atajos de canal, recifrar, autodiagnóstico",
-        ],
-        Lang::Fr => [
-            "En session: canaux, participants, push-to-talk, chat",
-            "Démarrage: héberger une session ou rejoindre avec lien et PIN",
-            "Plusieurs canaux radio, changement par raccourci",
-            "Audio: micro, push-to-talk, atténuation des apps, clic radio",
-            "Expert: overlay, raccourcis de canal, rechiffrer, autotest",
-        ],
-        Lang::En => [
-            "In a session: channels, roster, push-to-talk, chat",
-            "Start: host a session or join with link and PIN",
-            "Several radio channels, switched by hotkey",
-            "Audio: mic, push-to-talk, app ducking, radio click",
-            "Expert: overlay, channel hotkeys, re-encrypt, self-check",
-        ],
+    // Three of the mesh, then three of the server mode: `SHOTS_PER_GROUP`.
+    let (groups, caps): ([&str; 2], [&str; 6]) = match l {
+        Lang::De => (
+            ["Direktverbindung, Ende-zu-Ende: das Mesh", "Dauerhafter Server: Singularity, in Entwicklung"],
+            [
+                "Start: Session hosten oder mit Link und PIN beitreten",
+                "In der Session: Kanäle, Teilnehmer mit Fingerabdruck, Push-to-Talk, Chat",
+                "Einstellungen: Mikrofon, Ausgabe, Push-to-Talk, App-Ducking",
+                "Ein Server: Kategorien, Funk- und Textkanäle, private Kanäle, Mitglieder mit Rollen",
+                "Textkanal: Verlauf mit Markdown, Erwähnungen, Antworten und Dateien",
+                "Im Funk auf dem Server: Sprechtaste, Flüsterlisten, Führungskreis",
+            ],
+        ),
+        Lang::It => (
+            ["Connessione diretta, end-to-end: la mesh", "Server permanente: Singularity, in sviluppo"],
+            [
+                "Avvio: ospita una sessione o entra con link e PIN",
+                "In sessione: canali, partecipanti con impronta, push-to-talk, chat",
+                "Impostazioni: microfono, uscita, push-to-talk, abbassamento app",
+                "Un server: categorie, canali vocali e di testo, canali privati, membri con ruoli",
+                "Canale di testo: cronologia con Markdown, menzioni, risposte e file",
+                "In voce sul server: tasto per parlare, liste di sussurro, circolo di comando",
+            ],
+        ),
+        Lang::Es => (
+            ["Conexión directa, de extremo a extremo: la malla", "Servidor permanente: Singularity, en desarrollo"],
+            [
+                "Inicio: alojar una sesión o entrar con enlace y PIN",
+                "En sesión: canales, participantes con huella, pulsar para hablar, chat",
+                "Ajustes: micrófono, salida, pulsar para hablar, atenuar apps",
+                "Un servidor: categorías, canales de voz y de texto, canales privados, miembros con roles",
+                "Canal de texto: historial con Markdown, menciones, respuestas y archivos",
+                "En voz en el servidor: tecla de habla, listas de susurro, círculo de mando",
+            ],
+        ),
+        Lang::Fr => (
+            ["Connexion directe, de bout en bout : le maillage", "Serveur permanent : Singularity, en développement"],
+            [
+                "Démarrage : héberger une session ou rejoindre avec lien et PIN",
+                "En session : canaux, participants avec empreinte, push-to-talk, chat",
+                "Réglages : micro, sortie, push-to-talk, atténuation des apps",
+                "Un serveur : catégories, canaux vocaux et de texte, canaux privés, membres avec rôles",
+                "Canal de texte : historique avec Markdown, mentions, réponses et fichiers",
+                "En vocal sur le serveur : touche de parole, listes de chuchotement, cercle de commandement",
+            ],
+        ),
+        Lang::En => (
+            ["Direct connection, end to end: the mesh", "Persistent server: Singularity, in development"],
+            [
+                "Start: host a session or join with link and PIN",
+                "In a session: channels, roster with fingerprints, push-to-talk, chat",
+                "Settings: microphone, output, push-to-talk, app ducking",
+                "A server: categories, voice and text channels, private channels, members with roles",
+                "Text channel: history with Markdown, mentions, replies and files",
+                "In voice on the server: talk key, whisper lists, command circle",
+            ],
+        ),
     };
-    let mut grid = String::new();
-    for n in 1..=count.min(caps.len()) {
-        let cap = caps[n - 1];
-        grid.push_str(&format!(
-            // Relative on purpose: with an absolute {base} URL the CSP (img-src 'self')
-            // breaks the gallery whenever PUBLIC_BASE and the page origin differ —
-            // e.g. a proxy host or a local test rig.
-            r#"<figure class="shot"><a href="/assets/shot/{n}" target="_blank" rel="noopener"><img src="/assets/shot/{n}" alt="{cap}" loading="lazy"></a><figcaption>{cap}</figcaption></figure>"#
-        ));
+    let mut out = String::new();
+    for (g, title) in groups.iter().enumerate() {
+        let from = g * SHOTS_PER_GROUP + 1;
+        let to = ((g + 1) * SHOTS_PER_GROUP).min(count).min(caps.len());
+        if from > to {
+            break;
+        }
+        let mut grid = String::new();
+        for n in from..=to {
+            let cap = caps[n - 1];
+            grid.push_str(&format!(
+                // Relative on purpose: with an absolute base URL the CSP (img-src 'self')
+                // breaks the gallery whenever PUBLIC_BASE and the page origin differ,
+                // e.g. a proxy host or a local test rig.
+                r#"<figure class="shot"><a href="/assets/shot/{n}" target="_blank" rel="noopener"><img src="/assets/shot/{n}" alt="{cap}" loading="lazy"></a><figcaption>{cap}</figcaption></figure>"#
+            ));
+        }
+        out.push_str(&format!(r#"<h3>{title}</h3><div class="shots">{grid}</div>"#));
     }
-    format!(r#"<div class="shots">{grid}</div>"#)
+    out
 }
 
 /// Short social-share (OpenGraph) description, one line per language. No quotes
@@ -358,6 +392,7 @@ struct HomeText {
 
 pub fn home(l: Lang, base: &str, shots: usize) -> (&'static str, String) {
     let t = home_text(l);
+    let r = road_text(l);
     let lc = l.code();
     // No screenshots on disk → no gallery section at all, rather than a heading
     // over six broken images.
@@ -388,6 +423,7 @@ pub fn home(l: Lang, base: &str, shots: usize) -> (&'static str, String) {
 <p class="tagline">encrypted communication</p>
 <p class="lede">{lede}</p>
 <p class="muted prose">{renamed}</p>
+<p class="prose"><a href="{status_href}">{hero_link}</a></p>
 {diagram}
 </section>
 
@@ -420,6 +456,7 @@ pub fn home(l: Lang, base: &str, shots: usize) -> (&'static str, String) {
 <p class="announce prose">{announce}</p>
 </section>
 
+{road}
 {shots}
 <section class="sec">
 <p class="eyebrow">{links_eyebrow}</p>
@@ -434,6 +471,9 @@ pub fn home(l: Lang, base: &str, shots: usize) -> (&'static str, String) {
         eyebrow = t.eyebrow,
         lede = t.lede,
         renamed = t.renamed,
+        hero_link = r.hero_link,
+        status_href = "#status",
+        road = road_sections(&r),
         diagram = topology_svg(&t),
         planes_eyebrow = t.planes_eyebrow,
         p2p_tag = t.p2p_tag,
@@ -684,6 +724,593 @@ fn home_text(l: Lang) -> HomeText {
             l_legal: "Mentions légales",
             l_priv: "Confidentialité",
             l_lic: "Licence",
+        },
+    }
+}
+
+// ── Home page: development status and target picture ─────────────────────────
+
+/// State of each row of the status table, as an index into `RoadText::states`
+/// (released, in test, built, in progress, in design, planned). It lives here once and not per
+/// language, so a translation cannot disagree about what is released.
+const ROAD_STATE: [usize; 17] = [0, 2, 1, 1, 1, 1, 1, 1, 1, 1, 3, 4, 4, 4, 4, 5, 5];
+
+/// Every string of the two sections "development status" and "target picture"
+/// on the home page. The claims in it are bound by the project rules: voice is
+/// never called end-to-end without naming the mode, and text is never called
+/// encrypted without saying that the operator can read it.
+struct RoadText {
+    hero_link: &'static str,
+    st_eyebrow: &'static str,
+    st_h: &'static str,
+    st_intro: &'static str,
+    states: [&'static str; 6],
+    rows: [(&'static str, &'static str); 17],
+    now_h: &'static str,
+    now: [(&'static str, &'static str); 4],
+    vi_eyebrow: &'static str,
+    vi_h: &'static str,
+    vi_intro: &'static str,
+    mesh_tag: &'static str,
+    mesh_h: &'static str,
+    mesh_b: &'static str,
+    sg_tag: &'static str,
+    sg_h: &'static str,
+    sg_b: &'static str,
+    dia_alt: &'static str,
+    dia_server_sub: &'static str,
+    dia_legend_data: &'static str,
+    dia_legend_ctrl: &'static str,
+    op_h: &'static str,
+    op_intro: &'static str,
+    op_rows: [(&'static str, &'static str); 6],
+    vi_out: &'static str,
+    in_eyebrow: &'static str,
+    in_h: &'static str,
+    in_notice: &'static str,
+    in_intro: &'static str,
+    in_steps: [&'static str; 6],
+    in_notes: [(&'static str, &'static str); 4],
+    in_more: &'static str,
+}
+
+/// The schematic of the server mode, drawn with the same parts as the mesh
+/// schematic so the two can be compared: here every member has a link to the
+/// server and none to another member. Solid is voice, dashed is control and
+/// text; the two run side by side.
+fn server_svg(t: &RoadText) -> String {
+    let peers = [(80.0_f64, 176.0_f64), (268.0, 222.0), (452.0, 222.0), (640.0, 176.0)];
+    let (sx, sy) = (360.0_f64, 74.0_f64);
+    let mut voice = String::new();
+    let mut ctrl = String::new();
+    let mut dots = String::new();
+    for (x, y) in peers {
+        // Shift the two lines apart along the normal of the link.
+        let (dx, dy) = (x - sx, y - sy);
+        let len = (dx * dx + dy * dy).sqrt();
+        let (nx, ny) = (-dy / len * 5.0, dx / len * 5.0);
+        voice.push_str(&format!(
+            r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"/>"#,
+            sx + nx, sy + ny, x + nx, y + ny
+        ));
+        ctrl.push_str(&format!(
+            r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"/>"#,
+            sx - nx, sy - ny, x - nx, y - ny
+        ));
+        dots.push_str(&format!(r#"<circle cx="{x}" cy="{y}" r="9"/>"#));
+    }
+    format!(
+        r##"<figure class="diagram">
+<svg viewBox="0 0 720 250" role="img" aria-label="{alt}">
+<title>{alt}</title>
+<g stroke="var(--accent-2)" stroke-width="2.5" stroke-linecap="round">{voice}</g>
+<g stroke="var(--dim)" stroke-width="1.5" stroke-dasharray="3 7" stroke-linecap="round" opacity=".7">{ctrl}</g>
+<rect x="252" y="14" width="216" height="60" fill="var(--bg)" stroke="var(--dim)" stroke-width="1.5"/>
+<text x="360" y="40" text-anchor="middle" fill="var(--ink)" font-size="16" font-family="IBM Plex Mono,ui-monospace,monospace">Singularity</text>
+<text x="360" y="60" text-anchor="middle" fill="var(--dim)" font-size="12" font-family="IBM Plex Mono,ui-monospace,monospace">{sub}</text>
+<g fill="var(--accent-2)">{dots}</g>
+</svg>
+<figcaption>── {data} &nbsp;&nbsp; ┄┄ {ctrl_l}</figcaption>
+</figure>"##,
+        alt = t.dia_alt,
+        sub = t.dia_server_sub,
+        data = t.dia_legend_data,
+        ctrl_l = t.dia_legend_ctrl,
+    )
+}
+
+/// The branch the installation guide builds from, and the operator guide in it.
+const SERVER_BRANCH: &str = "main";
+
+/// The commands of the installation guide, one block per step. They are the
+/// same in every language and follow `deploy/singularity/README.md`.
+fn install_commands() -> [String; 6] {
+    [
+        format!("git clone {GITHUB_URL}.git\ncd RDOC-SquadLinkLite\ngit checkout {SERVER_BRANCH}"),
+        "cd deploy/singularity\ncp .env.example .env".to_string(),
+        "docker compose up -d --build".to_string(),
+        "docker compose logs singularity | grep &quot;TLS fingerprint&quot;".to_string(),
+        "docker compose exec singularity subraum-singularity invite\n\nsubraum://s/&lt;host&gt;:8443/&lt;code&gt;?fp=&lt;sha256&gt;".to_string(),
+        "docker compose exec singularity subraum-singularity owner-code".to_string(),
+    ]
+}
+
+/// The three sections (status, target picture, installation), ready to place
+/// in the home page.
+fn road_sections(t: &RoadText) -> String {
+    let rows: String = t
+        .rows
+        .iter()
+        .zip(ROAD_STATE)
+        .map(|((label, text), state)| {
+            format!(
+                r#"<div><span class="k">{label}</span><span class="st">{}</span><span class="v">{text}</span></div>"#,
+                t.states[state]
+            )
+        })
+        .collect();
+    let op: String = t
+        .op_rows
+        .iter()
+        .map(|(label, text)| format!(r#"<div><span class="k">{label}</span><span class="v">{text}</span></div>"#))
+        .collect();
+    let now: String = t
+        .now
+        .iter()
+        .map(|(label, text)| format!(r#"<div><span class="k">{label}</span><span class="v">{text}</span></div>"#))
+        .collect();
+    let steps: String = t
+        .in_steps
+        .iter()
+        .zip(install_commands())
+        .map(|(text, cmd)| format!(r#"<li>{text}<pre class="cmd">{cmd}</pre></li>"#))
+        .collect();
+    let notes: String = t
+        .in_notes
+        .iter()
+        .map(|(label, text)| format!(r#"<div><span class="k">{label}</span><span class="v">{text}</span></div>"#))
+        .collect();
+    format!(
+        r#"<section class="sec" id="status">
+<p class="eyebrow">{st_eyebrow}</p>
+<h2>{st_h}</h2>
+<p class="prose">{st_intro}</p>
+<div class="spec road">{rows}</div>
+<h3>{now_h}</h3>
+<div class="spec road">{now}</div>
+</section>
+
+<section class="sec" id="target">
+<p class="eyebrow">{vi_eyebrow}</p>
+<h2>{vi_h}</h2>
+<p class="prose">{vi_intro}</p>
+<div class="planes">
+<div class="plane"><span class="tag">{mesh_tag}</span><h3>{mesh_h}</h3><p>{mesh_b}</p></div>
+<div class="plane p2p"><span class="tag">{sg_tag}</span><h3>{sg_h}</h3><p>{sg_b}</p></div>
+</div>
+{diagram}
+<h3>{op_h}</h3>
+<p class="prose">{op_intro}</p>
+<div class="spec road">{op}</div>
+<p class="muted prose">{vi_out}</p>
+</section>
+
+<section class="sec" id="server">
+<p class="eyebrow">{in_eyebrow}</p>
+<h2>{in_h}</h2>
+<p class="prose note">{in_notice}</p>
+<p class="prose">{in_intro}</p>
+<ol class="steps">{steps}</ol>
+<div class="spec road">{notes}</div>
+<p class="prose"><a href="{GITHUB_URL}/blob/{SERVER_BRANCH}/deploy/singularity/README.md">{in_more}</a></p>
+</section>
+"#,
+        now_h = t.now_h,
+        in_eyebrow = t.in_eyebrow,
+        in_h = t.in_h,
+        in_notice = t.in_notice,
+        in_intro = t.in_intro,
+        in_more = t.in_more,
+        st_eyebrow = t.st_eyebrow,
+        st_h = t.st_h,
+        st_intro = t.st_intro,
+        vi_eyebrow = t.vi_eyebrow,
+        vi_h = t.vi_h,
+        vi_intro = t.vi_intro,
+        mesh_tag = t.mesh_tag,
+        mesh_h = t.mesh_h,
+        mesh_b = t.mesh_b,
+        sg_tag = t.sg_tag,
+        sg_h = t.sg_h,
+        sg_b = t.sg_b,
+        diagram = server_svg(t),
+        op_h = t.op_h,
+        op_intro = t.op_intro,
+        vi_out = t.vi_out,
+    )
+}
+
+fn road_text(l: Lang) -> RoadText {
+    match l {
+        Lang::En => RoadText {
+            hero_link: "In development: Singularity, a persistent server you host yourself. Status, target picture and installation ↓",
+            st_eyebrow: "Development status · <b>25 December 2026</b>",
+            st_h: "What exists and what we are building",
+            st_intro: "The released app is version 0.4.0: the serverless mesh this page describes above. Since then we have been building Singularity next to it: a community server you host yourself, with channels, roles and history that stay when everyone is offline. None of it is released yet. “In test” means: it runs on our test server and in development builds of the app (0.5.0), as an experimental mode that is off by default. Large parts of the interface have only been checked by automated tests so far, not in daily use.",
+            states: ["released", "in test", "built", "in progress", "in design", "planned"],
+            rows: [
+                ("Mesh mode", "Version 0.4.0. Voice and chat for up to 16 people on Windows, Linux, macOS and Android."),
+                ("Talk keys per channel", "In the mesh: hold a key and only the chosen channels hear you. It changes the protocol, so everyone updates together with that release."),
+                ("Server foundation", "Docker image, encrypted database, invite links, channel tree. Your identity is a key pair per server: no e-mail, no password account."),
+                ("Voice on the server", "The server routes voice itself over UDP, with a WebSocket fallback. Push-to-talk only. Measured in the lab: 100 members in one channel all sending at once, 100&nbsp;% delivered, on two CPU cores."),
+                ("Whisper and commander", "Whisper lists for persons or for channels, a commander per channel, a command circle per category. The server cannot listen in on whispers; it sees who whispers to whom."),
+                ("Text channels", "History that survives restarts, Markdown, replies, edit and delete, and a chat for every voice channel. The operator of the server can read text."),
+                ("Files, link preview, search, GIFs", "Share files in chat, also by drag and drop or paste. Previews for links, fetched by the server and never by your app. Search in the history. The GIF search goes directly to the provider KLIPY, which sees your IP address; you can switch it off per device."),
+                ("Roles and moderation", "Roles with a rank, admin and moderator built in. Mute, kick, ban by key and by address, move members, server password, moderation log. Rights per channel and reporting do not exist yet."),
+                ("Private channels", "Categories and channels only for certain roles or members. Who has no access learns nothing about them. Who may manage channels sees all of them."),
+                ("Comfort in chat", "Mentions with @ and #, emoji picker, formatting bar, coloured code blocks, channel symbols. Unsent text survives a channel change and a lost connection."),
+                ("Notifications, reactions, member column", "The next protocol step: a counter and a notice for mentions, emoji reactions, and a member column per channel, sorted by role. Its plan is being written now."),
+                ("Forum", "Topics with a title, replies and attachments, in numbered pages. The questions are decided; the design is being reworked to match."),
+                ("Community onboarding", "New members first accept the rules and choose interests that assign roles. Admins set it up in the app. Decided; the plan is missing."),
+                ("Bots", "Programs that read and answer, always marked as a bot, through an interface of their own with a token. No bot in voice. The design is being reworked."),
+                ("Screen sharing", "Share a screen or a single window into a voice channel, from 480p to 4K, with royalty-free codecs only. The operator limits quality and bandwidth. Experiments and measurements first, then the plan."),
+                ("Invite links with a chosen name", "A short link of your own choice for your server instead of a random code. Registered; design open."),
+                ("Federation", "Servers that allow each other share single text channels, and each keeps a copy. Voice stays on one server. Design open."),
+            ],
+            vi_eyebrow: "Target picture",
+            vi_h: "Two ways to talk, one app",
+            vi_intro: "subraum stays one app with two modes. The mesh is for tonight's session: no server, nothing stored. Singularity is for a community that wants a home: a server someone in the group runs, which keeps channels, roles and history.",
+            mesh_tag: "Mesh · today",
+            mesh_h: "Ad hoc",
+            mesh_b: "Up to 16 people, connected directly. No identity, no history. The mesh stays as it is; Singularity does not replace it.",
+            sg_tag: "Singularity · in development",
+            sg_h: "Permanent",
+            sg_b: "Categories with voice, text and forum channels. Up to 100 people per voice channel, and all of them may talk: there is no cap on speakers. One container, one volume. Anyone can run a server, and the app can be a member of several servers at once.",
+            dia_alt: "Four members, each connected to the Singularity server by a solid link for voice and a dashed link for control and text. They are not connected to each other.",
+            dia_server_sub: "self-hosted",
+            dia_legend_data: "voice through the server (Opus, sealed once, UDP)",
+            dia_legend_ctrl: "control + text (TLS WebSocket)",
+            op_h: "What the operator of a server can see",
+            op_intro: "With a server in the middle, less can be promised than in the mesh. So the app shows the mode of every channel, and so it is spelled out here:",
+            op_rows: [
+                ("Voice, encrypted mode", "The server cannot listen in. Each sender creates its own key, and the server passes sealed packets on."),
+                ("Voice, standard mode", "The server issues the key and could listen in, as with TeamSpeak or Mumble."),
+                ("Whisper", "Not the content. The server sees who whispers to whom."),
+                ("Text and files", "The operator can read them. They are protected in transit and on disk, not from the operator."),
+                ("Member list", "It comes from the server. Fingerprints let you check who really holds a key."),
+                ("Private channels", "Private towards members, not towards the owner, admins and the operator."),
+            ],
+            vi_out: "What it will not become: an account system with e-mail and password, a camera video service, or a replacement for the mesh.",
+            now_h: "What we are working on right now",
+            now: [
+                ("Next step", "The plan for mention notifications, reactions and the member column per channel."),
+                ("Designs", "Forum, community onboarding, bots and screen sharing are being reworked after the decisions taken; then each gets a plan."),
+                ("Hardening", "Findings from a review of architecture and security. Most recent: file transfers now use a bounded amount of memory on the server."),
+                ("Before a release", "Check the interface on screen, test voice and whisper with several people on Windows, Linux and macOS, clean up the documentation."),
+            ],
+            in_eyebrow: "Host it yourself",
+            in_h: "Set up a server with Docker",
+            in_notice: "Singularity is not released yet. The released app 0.4.0 cannot connect to a server. This guide describes the development state: server and app must speak exactly the same protocol, so both must be built from the same state. Any update may convert the database, and only in one direction: back it up first.",
+            in_intro: "You need a Linux host with Docker and Docker Compose, a public address, and port 8443 for both TCP and UDP.",
+            in_steps: [
+                "Get the source. The server is built from the repository; there is no ready-made image yet.",
+                "Create the configuration and set <code>DATA_KEY</code> in the file <code>.env</code>: the key of the database, at least 16 characters. Without it the server does not start. If it is lost, the data is lost.",
+                "Build and start the server. The data lives in the volume <code>singularity-data</code>.",
+                "Read the fingerprint of the certificate. On its first start the server creates a certificate of its own; the fingerprint goes into the invite link.",
+                "Create an invite and pass it on as a link. Joining works only with an invite.",
+                "Join with the link in the app (Settings, Expert, switch on server mode), then fetch the owner code and enter it in the server menu. The code works once and never appears in the log.",
+            ],
+            in_notes: [
+                ("Ports", "TCP 8443 for the connection, UDP 8443 for voice. UDP never passes a reverse proxy or a CDN proxy. If UDP is blocked, voice falls back to the normal connection and is slower."),
+                ("Reverse proxy", "With <code>docker-compose.proxy.yml</code> Caddy sits in front and obtains a public certificate. The link then needs no fingerprint."),
+                ("Backup", "Back up the volume and the <code>DATA_KEY</code> together. Database and files are encrypted on disk."),
+                ("Responsibility", "As the operator you can read text and files and, in standard mode, listen to voice. Tell your members."),
+            ],
+            in_more: "All settings, voice, moderation and backup: the operator guide in the repository (German)",
+        },
+        Lang::De => RoadText {
+            hero_link: "In Entwicklung: Singularity, ein dauerhafter Server zum Selbsthosten. Stand, Zielbild und Installation ↓",
+            st_eyebrow: "Entwicklungsstand · <b>25. Dezember 2026</b>",
+            st_h: "Was es gibt und woran wir bauen",
+            st_intro: "Veröffentlicht ist Version 0.4.0: das serverlose Mesh, das diese Seite oben beschreibt. Seitdem bauen wir daneben Singularity: einen Community-Server zum Selbsthosten, mit Kanälen, Rollen und Verlauf, die bleiben, wenn alle offline sind. Davon ist noch nichts veröffentlicht. „Im Test“ heißt: Es läuft auf unserem Testserver und in Entwicklungs-Builds der App (0.5.0), als experimenteller Modus, der standardmäßig aus ist. Große Teile der Oberfläche sind bisher nur automatisch geprüft, nicht im Alltag.",
+            states: ["veröffentlicht", "im Test", "gebaut", "in Arbeit", "im Entwurf", "geplant"],
+            rows: [
+                ("Mesh-Modus", "Version 0.4.0. Sprache und Chat für bis zu 16 Leute unter Windows, Linux, macOS und Android."),
+                ("Sprechtasten je Kanal", "Im Mesh: Taste halten, und nur die gewählten Kanäle hören dich. Das ändert das Protokoll, deshalb aktualisieren mit diesem Release alle gemeinsam."),
+                ("Server-Fundament", "Docker-Image, verschlüsselte Datenbank, Einladungslinks, Kanalbaum. Deine Identität ist ein Schlüsselpaar je Server: keine E-Mail, kein Passwort-Konto."),
+                ("Funk über den Server", "Der Server leitet Sprache selbst weiter, über UDP mit Rückfall auf WebSocket. Nur Push-to-Talk. Im Labor gemessen: 100 Mitglieder in einem Kanal senden alle gleichzeitig, 100&nbsp;% zugestellt, auf zwei CPU-Kernen."),
+                ("Flüstern und Commander", "Flüsterlisten für Personen oder für Kanäle, ein Commander je Kanal, ein Führungskreis je Kategorie. Flüstern kann der Server nicht mithören; er sieht, wer wem flüstert."),
+                ("Textkanäle", "Verlauf, der Neustarts übersteht, Markdown, Antworten, Bearbeiten und Löschen, dazu ein Chat an jedem Funkkanal. Text kann der Betreiber des Servers lesen."),
+                ("Dateien, Linkvorschau, Suche, GIFs", "Dateien im Chat teilen, auch per Ziehen und Einfügen. Vorschau für Links, die der Server abruft und nie deine App. Suche im Verlauf. Die GIF-Suche geht direkt an den Anbieter KLIPY, der dabei deine IP-Adresse sieht; sie lässt sich je Gerät abschalten."),
+                ("Rollen und Moderation", "Rollen mit Rang, Admin und Moderator ab Werk. Stummschalten, Kick, Bann nach Schlüssel und nach Adresse, Mitglieder verschieben, Serverpasswort, Moderationsprotokoll. Rechte je Kanal und Melden gibt es noch nicht."),
+                ("Private Kanäle", "Kategorien und Kanäle nur für bestimmte Rollen oder Mitglieder. Wer keinen Zugang hat, erfährt nichts von ihnen. Wer Kanäle verwalten darf, sieht alle."),
+                ("Komfort im Chat", "Erwähnungen mit @ und #, Emoji-Auswahl, Formatierungsleiste, farbige Codeblöcke, Kanalsymbole. Angefangener Text bleibt bei Kanalwechsel und Verbindungsabriss erhalten."),
+                ("Benachrichtigungen, Reaktionen, Mitgliederspalte", "Der nächste Protokollschritt: Zähler und Hinweis bei Erwähnungen, Reaktionen mit Emoji und eine Mitgliederspalte je Kanal, sortiert nach Rollen. Der Plan dafür entsteht gerade."),
+                ("Forum", "Themen mit Titel, Antworten und Anhängen, in nummerierten Seiten. Die Fragen sind entschieden, der Entwurf wird darauf umgestellt."),
+                ("Community-Einstieg", "Neue Mitglieder stimmen erst den Regeln zu und wählen Interessen, die Rollen vergeben. Admins stellen das in der App ein. Entschieden, der Plan fehlt."),
+                ("Bots", "Programme, die mitlesen und antworten, immer als Bot erkennbar, über eine eigene Schnittstelle mit Token. Kein Bot im Funk. Der Entwurf wird umgearbeitet."),
+                ("Bildschirmfreigabe", "Einen Bildschirm oder ein einzelnes Fenster in einen Funkkanal freigeben, von 480p bis 4K, nur mit lizenzfreien Codecs. Der Betreiber begrenzt Stufe und Bandbreite. Erst Versuche und Messung, dann der Plan."),
+                ("Einladungslinks mit eigenem Namen", "Ein kurzer, selbst gewählter Link für den eigenen Server statt eines zufälligen Codes. Aufgenommen, Entwurf offen."),
+                ("Föderation", "Server, die sich gegenseitig erlauben, teilen einzelne Textkanäle, und jeder hält eine Kopie. Funk bleibt auf einem Server. Entwurf offen."),
+            ],
+            vi_eyebrow: "Zielbild",
+            vi_h: "Zwei Wege zu reden, eine App",
+            vi_intro: "subraum bleibt eine App mit zwei Modi. Das Mesh ist für die Session heute Abend: kein Server, nichts wird gespeichert. Singularity ist für eine Community, die ein Zuhause will: ein Server, den jemand aus der Gruppe betreibt und der Kanäle, Rollen und Verlauf behält.",
+            mesh_tag: "Mesh · heute",
+            mesh_h: "Spontan",
+            mesh_b: "Bis zu 16 Leute, direkt verbunden. Keine Identität, kein Verlauf. Das Mesh bleibt, wie es ist; Singularity ersetzt es nicht.",
+            sg_tag: "Singularity · in Entwicklung",
+            sg_h: "Dauerhaft",
+            sg_b: "Kategorien mit Funk-, Text- und Forum-Kanälen. Bis zu 100 Leute je Funkkanal, und alle dürfen sprechen: Es gibt keine Obergrenze für Sprecher. Ein Container, ein Volume. Jeder kann einen Server betreiben, und die App kann in mehreren Servern zugleich Mitglied sein.",
+            dia_alt: "Vier Mitglieder, jedes mit dem Singularity-Server verbunden: durchgezogen für Funk, gestrichelt für Steuerung und Text. Untereinander sind sie nicht verbunden.",
+            dia_server_sub: "selbst gehostet",
+            dia_legend_data: "Funk über den Server (Opus, einmal versiegelt, UDP)",
+            dia_legend_ctrl: "Steuerung + Text (TLS-WebSocket)",
+            op_h: "Was der Betreiber eines Servers sehen kann",
+            op_intro: "Mit einem Server in der Mitte lässt sich weniger versprechen als im Mesh. Deshalb zeigt die App den Modus jedes Kanals an, und deshalb steht es hier genau:",
+            op_rows: [
+                ("Funk, verschlüsselter Modus", "Der Server kann nicht mithören. Jeder Sender erzeugt seinen Schlüssel selbst, und der Server reicht versiegelte Pakete durch."),
+                ("Funk, Standard-Modus", "Der Server gibt den Schlüssel aus und könnte mithören, wie bei TeamSpeak oder Mumble."),
+                ("Flüstern", "Den Inhalt nicht. Der Server sieht, wer wem flüstert."),
+                ("Text und Dateien", "Kann der Betreiber lesen. Geschützt sind sie unterwegs und auf der Platte, nicht vor dem Betreiber."),
+                ("Mitgliederliste", "Sie kommt vom Server. Über Fingerabdrücke prüfst du, wer wirklich hinter einem Schlüssel steht."),
+                ("Private Kanäle", "Privat gegenüber Mitgliedern, nicht gegenüber Besitzer, Admins und Betreiber."),
+            ],
+            vi_out: "Was daraus nicht wird: ein Kontosystem mit E-Mail und Passwort, ein Dienst für Kamera-Video oder ein Ersatz für das Mesh.",
+            now_h: "Woran wir gerade arbeiten",
+            now: [
+                ("Nächster Schritt", "Der Plan für Benachrichtigungen bei Erwähnungen, Reaktionen und die Mitgliederspalte je Kanal."),
+                ("Entwürfe", "Forum, Community-Einstieg, Bots und Bildschirmfreigabe werden nach den getroffenen Entscheidungen umgearbeitet; danach bekommt jedes einen Plan."),
+                ("Härtung", "Befunde aus einer Durchsicht von Architektur und Sicherheit. Zuletzt: Dateiübertragungen belegen auf dem Server nur noch begrenzt Arbeitsspeicher."),
+                ("Vor einem Release", "Die Oberfläche am Bildschirm prüfen, Funk und Flüstern mit mehreren Leuten unter Windows, Linux und macOS testen, die Dokumentation bereinigen."),
+            ],
+            in_eyebrow: "Selbst hosten",
+            in_h: "Einen Server mit Docker aufsetzen",
+            in_notice: "Singularity ist noch nicht veröffentlicht. Die veröffentlichte App 0.4.0 kann sich nicht mit einem Server verbinden. Diese Anleitung beschreibt den Entwicklungsstand: Server und App müssen genau dasselbe Protokoll sprechen, also aus demselben Stand gebaut sein. Jedes Update kann die Datenbank umstellen, und zwar nur in eine Richtung: vorher sichern.",
+            in_intro: "Du brauchst einen Linux-Host mit Docker und Docker Compose, eine öffentliche Adresse und den Port 8443, für TCP und für UDP.",
+            in_steps: [
+                "Quelltext holen. Der Server wird aus dem Repository gebaut; ein fertiges Image gibt es noch nicht.",
+                "Konfiguration anlegen und in der Datei <code>.env</code> den Wert <code>DATA_KEY</code> setzen: den Schlüssel der Datenbank, mindestens 16 Zeichen. Ohne ihn startet der Server nicht. Geht er verloren, sind die Daten verloren.",
+                "Server bauen und starten. Die Daten liegen im Volume <code>singularity-data</code>.",
+                "Fingerabdruck des Zertifikats ablesen. Der Server erzeugt beim ersten Start ein eigenes Zertifikat; der Fingerabdruck gehört in den Einladungslink.",
+                "Eine Einladung erzeugen und als Link weitergeben. Beitreten geht nur mit Einladung.",
+                "In der App mit dem Link beitreten (Einstellungen, Experte, Server-Modus einschalten), dann den Besitzer-Code holen und im Server-Menü eingeben. Der Code gilt einmal und steht nie im Log.",
+            ],
+            in_notes: [
+                ("Ports", "TCP 8443 für die Verbindung, UDP 8443 für Funk. UDP geht nie durch einen Reverse-Proxy und nie durch einen CDN-Proxy. Ist UDP gesperrt, läuft Funk langsamer über die normale Verbindung."),
+                ("Reverse-Proxy", "Mit <code>docker-compose.proxy.yml</code> steht Caddy davor und holt ein öffentliches Zertifikat. Der Link braucht dann keinen Fingerabdruck."),
+                ("Sicherung", "Das Volume und den <code>DATA_KEY</code> zusammen sichern. Datenbank und Dateien sind auf dem Datenträger verschlüsselt."),
+                ("Verantwortung", "Als Betreiber kannst du Text und Dateien lesen und im Standard-Modus den Funk mithören. Sag das deinen Mitgliedern."),
+            ],
+            in_more: "Alle Einstellungen, Funk, Moderation und Sicherung: die Betreiber-Anleitung im Repository",
+        },
+        Lang::It => RoadText {
+            hero_link: "In sviluppo: Singularity, un server permanente da ospitare in proprio. Stato, obiettivo e installazione ↓",
+            st_eyebrow: "Stato dello sviluppo · <b>25 dicembre 2026</b>",
+            st_h: "Cosa esiste e cosa stiamo costruendo",
+            st_intro: "La versione pubblicata è la 0.4.0: la mesh senza server descritta qui sopra. Da allora costruiamo accanto Singularity: un server per community da ospitare in proprio, con canali, ruoli e cronologia che restano quando tutti sono offline. Niente di tutto questo è ancora pubblicato. «In test» significa: gira sul nostro server di test e nelle build di sviluppo dell'app (0.5.0), come modalità sperimentale disattivata per impostazione predefinita. Gran parte dell'interfaccia è stata finora verificata solo con test automatici, non nell'uso quotidiano.",
+            states: ["pubblicato", "in test", "costruito", "in corso", "in progetto", "previsto"],
+            rows: [
+                ("Modalità mesh", "Versione 0.4.0. Voce e chat fino a 16 persone su Windows, Linux, macOS e Android."),
+                ("Tasti di trasmissione per canale", "Nella mesh: tieni premuto un tasto e ti sentono solo i canali scelti. Cambia il protocollo, quindi con quella versione aggiornano tutti insieme."),
+                ("Fondamenta del server", "Immagine Docker, database cifrato, link di invito, albero dei canali. La tua identità è una coppia di chiavi per server: niente e-mail, niente account con password."),
+                ("Voce tramite il server", "Il server instrada la voce da sé via UDP, con ripiego su WebSocket. Solo push-to-talk. Misurato in laboratorio: 100 membri in un canale trasmettono tutti insieme, 100&nbsp;% consegnato, su due core."),
+                ("Sussurro e commander", "Liste di sussurro per persone o per canali, un commander per canale, un circolo di comando per categoria. Il server non può ascoltare i sussurri; vede chi sussurra a chi."),
+                ("Canali di testo", "Cronologia che sopravvive ai riavvii, Markdown, risposte, modifica ed eliminazione, più una chat per ogni canale vocale. Il gestore del server può leggere il testo."),
+                ("File, anteprima dei link, ricerca, GIF", "Condividere file in chat, anche trascinandoli o incollandoli. Anteprime dei link, recuperate dal server e mai dalla tua app. Ricerca nella cronologia. La ricerca di GIF va direttamente al fornitore KLIPY, che vede il tuo indirizzo IP; si può disattivare per dispositivo."),
+                ("Ruoli e moderazione", "Ruoli con un rango, admin e moderatore già presenti. Silenziare, espellere, bandire per chiave e per indirizzo, spostare i membri, password del server, registro di moderazione. Diritti per canale e segnalazioni non esistono ancora."),
+                ("Canali privati", "Categorie e canali solo per certi ruoli o membri. Chi non ha accesso non ne sa nulla. Chi può gestire i canali li vede tutti."),
+                ("Comodità in chat", "Menzioni con @ e #, selettore di emoji, barra di formattazione, blocchi di codice colorati, simboli dei canali. Il testo non inviato resta al cambio di canale e alla perdita della connessione."),
+                ("Notifiche, reazioni, colonna dei membri", "Il prossimo passo del protocollo: contatore e avviso per le menzioni, reazioni con emoji e una colonna dei membri per canale, ordinata per ruolo. Il piano è in scrittura."),
+                ("Forum", "Argomenti con titolo, risposte e allegati, in pagine numerate. Le questioni sono decise; il progetto viene adeguato."),
+                ("Ingresso nella community", "I nuovi membri accettano prima le regole e scelgono interessi che assegnano ruoli. Gli admin lo impostano nell'app. Deciso; manca il piano."),
+                ("Bot", "Programmi che leggono e rispondono, sempre riconoscibili come bot, tramite un'interfaccia propria con token. Nessun bot nella voce. Il progetto viene rielaborato."),
+                ("Condivisione dello schermo", "Condividere uno schermo o una singola finestra in un canale vocale, da 480p a 4K, solo con codec senza royalty. Il gestore limita qualità e banda. Prima prove e misure, poi il piano."),
+                ("Link di invito con un nome scelto", "Un link breve scelto da te per il tuo server al posto di un codice casuale. Registrato; progetto aperto."),
+                ("Federazione", "Server che si autorizzano a vicenda condividono singoli canali di testo, e ognuno ne tiene una copia. La voce resta su un solo server. Progetto aperto."),
+            ],
+            vi_eyebrow: "Obiettivo",
+            vi_h: "Due modi di parlare, una sola app",
+            vi_intro: "subraum resta una sola app con due modalità. La mesh è per la sessione di stasera: nessun server, niente viene salvato. Singularity è per una community che vuole una casa: un server gestito da qualcuno del gruppo, che conserva canali, ruoli e cronologia.",
+            mesh_tag: "Mesh · oggi",
+            mesh_h: "Al volo",
+            mesh_b: "Fino a 16 persone, collegate direttamente. Nessuna identità, nessuna cronologia. La mesh resta com'è; Singularity non la sostituisce.",
+            sg_tag: "Singularity · in sviluppo",
+            sg_h: "Permanente",
+            sg_b: "Categorie con canali vocali, di testo e forum. Fino a 100 persone per canale vocale, e tutte possono parlare: non c'è un limite a chi parla. Un container, un volume. Chiunque può gestire un server, e l'app può essere membro di più server insieme.",
+            dia_alt: "Quattro membri, ciascuno collegato al server Singularity con una linea continua per la voce e una tratteggiata per controllo e testo. Tra loro non sono collegati.",
+            dia_server_sub: "in proprio",
+            dia_legend_data: "voce tramite il server (Opus, sigillata una volta, UDP)",
+            dia_legend_ctrl: "controllo + testo (WebSocket TLS)",
+            op_h: "Cosa può vedere il gestore di un server",
+            op_intro: "Con un server nel mezzo si può promettere meno che nella mesh. Per questo l'app mostra la modalità di ogni canale, e per questo qui è scritto con precisione:",
+            op_rows: [
+                ("Voce, modalità cifrata", "Il server non può ascoltare. Ogni mittente crea la propria chiave e il server inoltra pacchetti sigillati."),
+                ("Voce, modalità standard", "Il server rilascia la chiave e potrebbe ascoltare, come con TeamSpeak o Mumble."),
+                ("Sussurro", "Non il contenuto. Il server vede chi sussurra a chi."),
+                ("Testo e file", "Il gestore può leggerli. Sono protetti in transito e su disco, non dal gestore."),
+                ("Elenco dei membri", "Arriva dal server. Con le impronte verifichi chi possiede davvero una chiave."),
+                ("Canali privati", "Privati verso i membri, non verso il proprietario, gli admin e il gestore."),
+            ],
+            vi_out: "Cosa non diventerà: un sistema di account con e-mail e password, un servizio di video da webcam o un sostituto della mesh.",
+            now_h: "A cosa lavoriamo in questo momento",
+            now: [
+                ("Prossimo passo", "Il piano per le notifiche delle menzioni, le reazioni e la colonna dei membri per canale."),
+                ("Progetti", "Forum, ingresso nella community, bot e condivisione dello schermo vengono rielaborati secondo le decisioni prese; poi ognuno riceve un piano."),
+                ("Consolidamento", "Rilievi di una revisione di architettura e sicurezza. Il più recente: i trasferimenti di file occupano sul server una quantità limitata di memoria."),
+                ("Prima di una versione", "Verificare l'interfaccia a schermo, provare voce e sussurro con più persone su Windows, Linux e macOS, riordinare la documentazione."),
+            ],
+            in_eyebrow: "Ospitalo tu",
+            in_h: "Installare un server con Docker",
+            in_notice: "Singularity non è ancora pubblicato. L'app pubblicata 0.4.0 non può collegarsi a un server. Questa guida descrive lo stato di sviluppo: server e app devono parlare esattamente lo stesso protocollo, quindi vanno costruiti dallo stesso stato. Ogni aggiornamento può convertire il database, e in una sola direzione: prima fai una copia.",
+            in_intro: "Ti serve un host Linux con Docker e Docker Compose, un indirizzo pubblico e la porta 8443, per TCP e per UDP.",
+            in_steps: [
+                "Scarica il codice sorgente. Il server si costruisce dal repository; non esiste ancora un'immagine pronta.",
+                "Crea la configurazione e imposta <code>DATA_KEY</code> nel file <code>.env</code>: la chiave del database, almeno 16 caratteri. Senza di essa il server non parte. Se va persa, i dati sono persi.",
+                "Costruisci e avvia il server. I dati stanno nel volume <code>singularity-data</code>.",
+                "Leggi l'impronta del certificato. Al primo avvio il server crea un proprio certificato; l'impronta va nel link di invito.",
+                "Crea un invito e passalo come link. Si entra solo con un invito.",
+                "Entra con il link nell'app (Impostazioni, Esperto, attiva la modalità server), poi richiedi il codice del proprietario e inseriscilo nel menu del server. Il codice vale una volta e non compare mai nel log.",
+            ],
+            in_notes: [
+                ("Porte", "TCP 8443 per la connessione, UDP 8443 per la voce. L'UDP non passa mai da un reverse proxy né da un proxy CDN. Se l'UDP è bloccato, la voce ripiega sulla connessione normale ed è più lenta."),
+                ("Reverse proxy", "Con <code>docker-compose.proxy.yml</code> Caddy sta davanti e ottiene un certificato pubblico. Il link allora non ha bisogno dell'impronta."),
+                ("Copia di sicurezza", "Salva insieme il volume e il <code>DATA_KEY</code>. Database e file sono cifrati su disco."),
+                ("Responsabilità", "Come gestore puoi leggere testo e file e, in modalità standard, ascoltare la voce. Dillo ai tuoi membri."),
+            ],
+            in_more: "Tutte le impostazioni, voce, moderazione e copie: la guida per i gestori nel repository (in tedesco)",
+        },
+        Lang::Es => RoadText {
+            hero_link: "En desarrollo: Singularity, un servidor permanente que alojas tú mismo. Estado, objetivo e instalación ↓",
+            st_eyebrow: "Estado del desarrollo · <b>25 de diciembre de 2026</b>",
+            st_h: "Qué existe y qué estamos construyendo",
+            st_intro: "La versión publicada es la 0.4.0: la malla sin servidor que esta página describe arriba. Desde entonces construimos junto a ella Singularity: un servidor de comunidad que alojas tú mismo, con canales, roles e historial que permanecen cuando todos están desconectados. Nada de eso está publicado todavía. «En pruebas» significa: funciona en nuestro servidor de pruebas y en compilaciones de desarrollo de la app (0.5.0), como modo experimental desactivado por defecto. Gran parte de la interfaz solo se ha comprobado hasta ahora con pruebas automáticas, no en el uso diario.",
+            states: ["publicado", "en pruebas", "construido", "en curso", "en diseño", "previsto"],
+            rows: [
+                ("Modo malla", "Versión 0.4.0. Voz y chat para hasta 16 personas en Windows, Linux, macOS y Android."),
+                ("Teclas de habla por canal", "En la malla: mantén una tecla y solo te oyen los canales elegidos. Cambia el protocolo, así que con esa versión todos actualizan a la vez."),
+                ("Base del servidor", "Imagen Docker, base de datos cifrada, enlaces de invitación, árbol de canales. Tu identidad es un par de claves por servidor: sin correo, sin cuenta con contraseña."),
+                ("Voz a través del servidor", "El servidor encamina la voz él mismo por UDP, con WebSocket como respaldo. Solo pulsar para hablar. Medido en laboratorio: 100 miembros en un canal emitiendo todos a la vez, 100&nbsp;% entregado, con dos núcleos."),
+                ("Susurro y commander", "Listas de susurro para personas o para canales, un commander por canal, un círculo de mando por categoría. El servidor no puede escuchar los susurros; ve quién susurra a quién."),
+                ("Canales de texto", "Historial que sobrevive a los reinicios, Markdown, respuestas, editar y borrar, y un chat en cada canal de voz. El operador del servidor puede leer el texto."),
+                ("Archivos, vista previa de enlaces, búsqueda, GIF", "Compartir archivos en el chat, también arrastrando o pegando. Vistas previas de enlaces, que obtiene el servidor y nunca tu app. Búsqueda en el historial. La búsqueda de GIF va directamente al proveedor KLIPY, que ve tu dirección IP; se puede desactivar por dispositivo."),
+                ("Roles y moderación", "Roles con rango, admin y moderador de serie. Silenciar, expulsar, vetar por clave y por dirección, mover miembros, contraseña del servidor, registro de moderación. Los permisos por canal y las denuncias aún no existen."),
+                ("Canales privados", "Categorías y canales solo para ciertos roles o miembros. Quien no tiene acceso no sabe nada de ellos. Quien puede gestionar canales los ve todos."),
+                ("Comodidad en el chat", "Menciones con @ y #, selector de emoji, barra de formato, bloques de código en color, símbolos de canal. El texto sin enviar se conserva al cambiar de canal y al perder la conexión."),
+                ("Avisos, reacciones, columna de miembros", "El siguiente paso del protocolo: contador y aviso de menciones, reacciones con emoji y una columna de miembros por canal, ordenada por rol. Su plan se está escribiendo."),
+                ("Foro", "Temas con título, respuestas y adjuntos, en páginas numeradas. Las cuestiones están decididas; el diseño se está adaptando."),
+                ("Entrada a la comunidad", "Los miembros nuevos aceptan primero las normas y eligen intereses que asignan roles. Los admins lo configuran en la app. Decidido; falta el plan."),
+                ("Bots", "Programas que leen y responden, siempre marcados como bot, mediante una interfaz propia con token. Ningún bot en la voz. El diseño se está rehaciendo."),
+                ("Compartir pantalla", "Compartir una pantalla o una sola ventana en un canal de voz, de 480p a 4K, solo con códecs libres de regalías. El operador limita la calidad y el ancho de banda. Primero pruebas y mediciones, después el plan."),
+                ("Enlaces de invitación con nombre propio", "Un enlace corto elegido por ti para tu servidor en lugar de un código aleatorio. Registrado; diseño abierto."),
+                ("Federación", "Servidores que se autorizan entre sí comparten canales de texto concretos, y cada uno guarda una copia. La voz se queda en un servidor. Diseño abierto."),
+            ],
+            vi_eyebrow: "Objetivo",
+            vi_h: "Dos formas de hablar, una app",
+            vi_intro: "subraum sigue siendo una sola app con dos modos. La malla es para la sesión de esta noche: sin servidor, no se guarda nada. Singularity es para una comunidad que quiere un hogar: un servidor que lleva alguien del grupo y que conserva canales, roles e historial.",
+            mesh_tag: "Malla · hoy",
+            mesh_h: "Sobre la marcha",
+            mesh_b: "Hasta 16 personas, conectadas directamente. Sin identidad, sin historial. La malla se queda como está; Singularity no la sustituye.",
+            sg_tag: "Singularity · en desarrollo",
+            sg_h: "Permanente",
+            sg_b: "Categorías con canales de voz, de texto y de foro. Hasta 100 personas por canal de voz, y todas pueden hablar: no hay límite de hablantes. Un contenedor, un volumen. Cualquiera puede llevar un servidor, y la app puede ser miembro de varios a la vez.",
+            dia_alt: "Cuatro miembros, cada uno conectado al servidor Singularity con una línea continua para la voz y una discontinua para control y texto. Entre ellos no están conectados.",
+            dia_server_sub: "autoalojado",
+            dia_legend_data: "voz a través del servidor (Opus, sellada una vez, UDP)",
+            dia_legend_ctrl: "control + texto (WebSocket TLS)",
+            op_h: "Qué puede ver el operador de un servidor",
+            op_intro: "Con un servidor en medio se puede prometer menos que en la malla. Por eso la app muestra el modo de cada canal, y por eso aquí está escrito con exactitud:",
+            op_rows: [
+                ("Voz, modo cifrado", "El servidor no puede escuchar. Cada emisor crea su propia clave y el servidor reenvía paquetes sellados."),
+                ("Voz, modo estándar", "El servidor entrega la clave y podría escuchar, como en TeamSpeak o Mumble."),
+                ("Susurro", "El contenido no. El servidor ve quién susurra a quién."),
+                ("Texto y archivos", "El operador puede leerlos. Están protegidos en tránsito y en disco, no frente al operador."),
+                ("Lista de miembros", "Viene del servidor. Con las huellas compruebas quién tiene de verdad una clave."),
+                ("Canales privados", "Privados frente a los miembros, no frente al propietario, los admins y el operador."),
+            ],
+            vi_out: "En qué no se convertirá: un sistema de cuentas con correo y contraseña, un servicio de vídeo de cámara ni un sustituto de la malla.",
+            now_h: "En qué trabajamos ahora mismo",
+            now: [
+                ("Siguiente paso", "El plan para los avisos de menciones, las reacciones y la columna de miembros por canal."),
+                ("Diseños", "Foro, entrada a la comunidad, bots y compartir pantalla se rehacen según las decisiones tomadas; después cada uno recibe un plan."),
+                ("Refuerzo", "Hallazgos de una revisión de arquitectura y seguridad. El más reciente: las transferencias de archivos ocupan en el servidor una cantidad limitada de memoria."),
+                ("Antes de una versión", "Comprobar la interfaz en pantalla, probar la voz y el susurro con varias personas en Windows, Linux y macOS, ordenar la documentación."),
+            ],
+            in_eyebrow: "Alójalo tú mismo",
+            in_h: "Instalar un servidor con Docker",
+            in_notice: "Singularity aún no está publicado. La app publicada 0.4.0 no puede conectarse a un servidor. Esta guía describe el estado de desarrollo: servidor y app deben hablar exactamente el mismo protocolo, así que ambos se compilan desde el mismo estado. Cualquier actualización puede convertir la base de datos, y solo en un sentido: haz antes una copia.",
+            in_intro: "Necesitas un host Linux con Docker y Docker Compose, una dirección pública y el puerto 8443, para TCP y para UDP.",
+            in_steps: [
+                "Obtén el código fuente. El servidor se compila desde el repositorio; todavía no hay una imagen lista.",
+                "Crea la configuración y define <code>DATA_KEY</code> en el archivo <code>.env</code>: la clave de la base de datos, al menos 16 caracteres. Sin ella el servidor no arranca. Si se pierde, los datos se pierden.",
+                "Compila e inicia el servidor. Los datos están en el volumen <code>singularity-data</code>.",
+                "Lee la huella del certificado. En su primer arranque el servidor crea un certificado propio; la huella va en el enlace de invitación.",
+                "Crea una invitación y pásala como enlace. Solo se entra con invitación.",
+                "Entra con el enlace en la app (Ajustes, Experto, activa el modo servidor), luego obtén el código de propietario e introdúcelo en el menú del servidor. El código vale una vez y nunca aparece en el registro.",
+            ],
+            in_notes: [
+                ("Puertos", "TCP 8443 para la conexión, UDP 8443 para la voz. El UDP nunca pasa por un proxy inverso ni por un proxy CDN. Si el UDP está bloqueado, la voz recurre a la conexión normal y es más lenta."),
+                ("Proxy inverso", "Con <code>docker-compose.proxy.yml</code> Caddy va delante y obtiene un certificado público. El enlace ya no necesita la huella."),
+                ("Copia de seguridad", "Guarda juntos el volumen y el <code>DATA_KEY</code>. La base de datos y los archivos están cifrados en disco."),
+                ("Responsabilidad", "Como operador puedes leer el texto y los archivos y, en modo estándar, escuchar la voz. Díselo a tus miembros."),
+            ],
+            in_more: "Todos los ajustes, voz, moderación y copias: la guía del operador en el repositorio (en alemán)",
+        },
+        Lang::Fr => RoadText {
+            hero_link: "En développement : Singularity, un serveur permanent à héberger soi-même. État, objectif et installation ↓",
+            st_eyebrow: "État du développement · <b>25 décembre 2026</b>",
+            st_h: "Ce qui existe et ce que nous construisons",
+            st_intro: "La version publiée est la 0.4.0 : le maillage sans serveur que cette page décrit plus haut. Depuis, nous construisons à côté Singularity : un serveur de communauté à héberger soi-même, avec des canaux, des rôles et un historique qui restent quand tout le monde est hors ligne. Rien de cela n'est encore publié. « En test » signifie : cela tourne sur notre serveur de test et dans des builds de développement de l'app (0.5.0), comme mode expérimental désactivé par défaut. Une grande partie de l'interface n'a été vérifiée jusqu'ici que par des tests automatiques, pas dans l'usage quotidien.",
+            states: ["publié", "en test", "construit", "en cours", "en conception", "prévu"],
+            rows: [
+                ("Mode maillage", "Version 0.4.0. Voix et chat pour 16 personnes au plus, sous Windows, Linux, macOS et Android."),
+                ("Touches de parole par canal", "Dans le maillage : maintiens une touche et seuls les canaux choisis t'entendent. Cela change le protocole, donc tout le monde met à jour avec cette version."),
+                ("Socle du serveur", "Image Docker, base de données chiffrée, liens d'invitation, arbre des canaux. Ton identité est une paire de clés par serveur : pas d'e-mail, pas de compte à mot de passe."),
+                ("Voix par le serveur", "Le serveur achemine lui-même la voix en UDP, avec repli sur WebSocket. Push-to-talk uniquement. Mesuré en laboratoire : 100 membres dans un canal émettent tous en même temps, 100&nbsp;% livré, sur deux cœurs."),
+                ("Chuchotement et commander", "Listes de chuchotement pour des personnes ou pour des canaux, un commander par canal, un cercle de commandement par catégorie. Le serveur ne peut pas écouter les chuchotements ; il voit qui chuchote à qui."),
+                ("Canaux de texte", "Un historique qui survit aux redémarrages, Markdown, réponses, modification et suppression, et un chat pour chaque canal vocal. L'exploitant du serveur peut lire le texte."),
+                ("Fichiers, aperçu des liens, recherche, GIF", "Partager des fichiers dans le chat, aussi par glisser-déposer ou collage. Des aperçus de liens, récupérés par le serveur et jamais par ton app. Recherche dans l'historique. La recherche de GIF s'adresse directement au fournisseur KLIPY, qui voit ton adresse IP ; elle se désactive par appareil."),
+                ("Rôles et modération", "Des rôles avec un rang, admin et modérateur fournis. Rendre muet, expulser, bannir par clé et par adresse, déplacer des membres, mot de passe du serveur, journal de modération. Les droits par canal et les signalements n'existent pas encore."),
+                ("Canaux privés", "Des catégories et des canaux réservés à certains rôles ou membres. Qui n'y a pas accès n'en apprend rien. Qui peut gérer les canaux les voit tous."),
+                ("Confort dans le chat", "Mentions avec @ et #, sélecteur d'emoji, barre de mise en forme, blocs de code en couleur, symboles de canal. Le texte non envoyé est conservé lors d'un changement de canal et d'une perte de connexion."),
+                ("Notifications, réactions, colonne des membres", "La prochaine étape du protocole : compteur et avis pour les mentions, réactions par emoji et une colonne des membres par canal, triée par rôle. Son plan est en cours d'écriture."),
+                ("Forum", "Des sujets avec un titre, des réponses et des pièces jointes, en pages numérotées. Les questions sont tranchées ; la conception est adaptée."),
+                ("Accueil dans la communauté", "Les nouveaux membres acceptent d'abord les règles et choisissent des centres d'intérêt qui attribuent des rôles. Les admins le règlent dans l'app. Décidé ; le plan manque."),
+                ("Bots", "Des programmes qui lisent et répondent, toujours signalés comme bot, par une interface propre avec jeton. Aucun bot dans la voix. La conception est reprise."),
+                ("Partage d'écran", "Partager un écran ou une seule fenêtre dans un canal vocal, de 480p à 4K, uniquement avec des codecs libres de droits. L'exploitant limite la qualité et le débit. D'abord des essais et des mesures, puis le plan."),
+                ("Liens d'invitation au nom choisi", "Un lien court que tu choisis pour ton serveur à la place d'un code aléatoire. Enregistré ; conception ouverte."),
+                ("Fédération", "Des serveurs qui s'autorisent mutuellement partagent certains canaux de texte, et chacun en garde une copie. La voix reste sur un seul serveur. Conception ouverte."),
+            ],
+            vi_eyebrow: "Cible",
+            vi_h: "Deux façons de parler, une seule app",
+            vi_intro: "subraum reste une seule app avec deux modes. Le maillage est pour la session de ce soir : pas de serveur, rien n'est conservé. Singularity est pour une communauté qui veut un chez-soi : un serveur tenu par quelqu'un du groupe, qui garde canaux, rôles et historique.",
+            mesh_tag: "Maillage · aujourd'hui",
+            mesh_h: "À la volée",
+            mesh_b: "Jusqu'à 16 personnes, reliées directement. Pas d'identité, pas d'historique. Le maillage reste tel qu'il est ; Singularity ne le remplace pas.",
+            sg_tag: "Singularity · en développement",
+            sg_h: "Permanent",
+            sg_b: "Des catégories avec des canaux vocaux, de texte et de forum. Jusqu'à 100 personnes par canal vocal, et toutes peuvent parler : il n'y a pas de limite au nombre d'orateurs. Un conteneur, un volume. Chacun peut tenir un serveur, et l'app peut être membre de plusieurs serveurs à la fois.",
+            dia_alt: "Quatre membres, chacun relié au serveur Singularity par une liaison pleine pour la voix et une liaison en pointillés pour le contrôle et le texte. Ils ne sont pas reliés entre eux.",
+            dia_server_sub: "auto-hébergé",
+            dia_legend_data: "voix par le serveur (Opus, scellée une fois, UDP)",
+            dia_legend_ctrl: "contrôle + texte (WebSocket TLS)",
+            op_h: "Ce que l'exploitant d'un serveur peut voir",
+            op_intro: "Avec un serveur au milieu, on peut promettre moins que dans le maillage. C'est pourquoi l'app affiche le mode de chaque canal, et pourquoi c'est écrit ici précisément :",
+            op_rows: [
+                ("Voix, mode chiffré", "Le serveur ne peut pas écouter. Chaque émetteur crée sa propre clé et le serveur transmet des paquets scellés."),
+                ("Voix, mode standard", "Le serveur délivre la clé et pourrait écouter, comme avec TeamSpeak ou Mumble."),
+                ("Chuchotement", "Pas le contenu. Le serveur voit qui chuchote à qui."),
+                ("Texte et fichiers", "L'exploitant peut les lire. Ils sont protégés en transit et sur le disque, pas contre l'exploitant."),
+                ("Liste des membres", "Elle vient du serveur. Les empreintes permettent de vérifier qui détient vraiment une clé."),
+                ("Canaux privés", "Privés vis-à-vis des membres, pas vis-à-vis du propriétaire, des admins et de l'exploitant."),
+            ],
+            vi_out: "Ce que cela ne deviendra pas : un système de comptes avec e-mail et mot de passe, un service de vidéo par caméra ou un remplaçant du maillage.",
+            now_h: "Ce sur quoi nous travaillons en ce moment",
+            now: [
+                ("Prochaine étape", "Le plan pour les notifications de mentions, les réactions et la colonne des membres par canal."),
+                ("Conceptions", "Forum, accueil dans la communauté, bots et partage d'écran sont repris d'après les décisions prises ; chacun reçoit ensuite un plan."),
+                ("Durcissement", "Les constats d'une revue d'architecture et de sécurité. Le plus récent : les transferts de fichiers occupent sur le serveur une quantité de mémoire limitée."),
+                ("Avant une version", "Vérifier l'interface à l'écran, tester la voix et le chuchotement à plusieurs sous Windows, Linux et macOS, mettre de l'ordre dans la documentation."),
+            ],
+            in_eyebrow: "Héberge-le toi-même",
+            in_h: "Installer un serveur avec Docker",
+            in_notice: "Singularity n'est pas encore publié. L'app publiée 0.4.0 ne peut pas se connecter à un serveur. Ce guide décrit l'état de développement : le serveur et l'app doivent parler exactement le même protocole, donc être construits à partir du même état. Toute mise à jour peut convertir la base de données, et dans un seul sens : fais d'abord une sauvegarde.",
+            in_intro: "Il te faut un hôte Linux avec Docker et Docker Compose, une adresse publique et le port 8443, en TCP et en UDP.",
+            in_steps: [
+                "Récupère le code source. Le serveur se construit à partir du dépôt ; il n'existe pas encore d'image toute prête.",
+                "Crée la configuration et définis <code>DATA_KEY</code> dans le fichier <code>.env</code> : la clé de la base de données, 16 caractères au moins. Sans elle le serveur ne démarre pas. Si elle est perdue, les données sont perdues.",
+                "Construis et démarre le serveur. Les données sont dans le volume <code>singularity-data</code>.",
+                "Relève l'empreinte du certificat. À son premier démarrage le serveur crée son propre certificat ; l'empreinte va dans le lien d'invitation.",
+                "Crée une invitation et transmets-la sous forme de lien. On ne rejoint qu'avec une invitation.",
+                "Rejoins avec le lien dans l'app (Réglages, Expert, active le mode serveur), puis récupère le code de propriétaire et saisis-le dans le menu du serveur. Le code sert une fois et n'apparaît jamais dans le journal.",
+            ],
+            in_notes: [
+                ("Ports", "TCP 8443 pour la connexion, UDP 8443 pour la voix. L'UDP ne traverse jamais un proxy inverse ni un proxy CDN. Si l'UDP est bloqué, la voix se replie sur la connexion normale et est plus lente."),
+                ("Proxy inverse", "Avec <code>docker-compose.proxy.yml</code>, Caddy se place devant et obtient un certificat public. Le lien n'a alors plus besoin de l'empreinte."),
+                ("Sauvegarde", "Sauvegarde ensemble le volume et le <code>DATA_KEY</code>. La base de données et les fichiers sont chiffrés sur le disque."),
+                ("Responsabilité", "En tant qu'exploitant tu peux lire le texte et les fichiers et, en mode standard, écouter la voix. Dis-le à tes membres."),
+            ],
+            in_more: "Tous les réglages, voix, modération et sauvegarde : le guide de l'exploitant dans le dépôt (en allemand)",
         },
     }
 }
@@ -1296,7 +1923,7 @@ mod tests {
     #[test]
     fn home_renders_every_language_with_shared_structure() {
         for l in Lang::all() {
-            let (title, body) = home(l, "https://x.test", 5);
+            let (title, body) = home(l, "https://x.test", 6);
             assert!(!title.is_empty());
             // The structure every language must carry.
             assert!(body.contains("<h1>subraum</h1>"), "{}", l.code());
@@ -1304,11 +1931,16 @@ mod tests {
             assert!(body.contains(GITHUB_URL) && body.contains(FLEET_URL) && body.contains(RAUMDOCK_URL));
             assert!(body.contains("https://x.test/get"), "{}: downloads link uses base", l.code());
             assert!(body.contains(&format!("/privacy?lang={}", l.code())), "{}", l.code());
-            assert!(body.contains("<svg"), "{}: topology schematic missing", l.code());
-            assert_eq!(body.matches("<li>").count(), 3, "{}: three steps", l.code());
+            assert_eq!(body.matches("<figure class=\"diagram\">").count(), 2, "{}: mesh and server schematic", l.code());
+            assert!(body.contains("href=\"#status\"") && body.contains("id=\"status\"") && body.contains("id=\"target\""), "{}", l.code());
+            assert_eq!(body.matches("class=\"st\"").count(), ROAD_STATE.len(), "{}: one state per status row", l.code());
+            assert_eq!(body.matches("<li>").count(), 9, "{}: three steps to talk, six to install a server", l.code());
+            assert!(body.contains("id=\"server\"") && body.contains("docker compose up -d --build"), "{}: the installation guide", l.code());
+            assert_eq!(body.matches("<pre class=\"cmd\">").count(), 6, "{}: one command block per installation step", l.code());
             assert_eq!(body.matches("class=\"v yes\"").count(), 3, "{}: three visible spec rows", l.code());
             assert_eq!(body.matches("class=\"v no\"").count(), 3, "{}: three never-seen spec rows", l.code());
-            assert_eq!(body.matches("<figure class=\"shot\">").count(), 5, "{}", l.code());
+            assert_eq!(body.matches("<figure class=\"shot\">").count(), 6, "{}", l.code());
+            assert_eq!(body.matches("<div class=\"shots\">").count(), 2, "{}: the mesh and the server mode apart", l.code());
             assert!(!body.contains('{'), "{}: unexpanded placeholder", l.code());
         }
     }
@@ -1339,9 +1971,10 @@ mod tests {
         assert!(two.contains("src=\"/assets/shot/1\"") && two.contains("src=\"/assets/shot/2\""));
         assert!(!two.contains("/assets/shot/3"));
         let many = screenshots(Lang::En, 50);
-        assert_eq!(many.matches("<figure").count(), 5, "only five captions exist");
+        assert_eq!(many.matches("<figure").count(), 6, "only six captions exist");
+        assert_eq!(screenshots(Lang::En, 3).matches("<h3>").count(), 1, "no heading over an empty group");
         for l in Lang::all() {
-            let s = screenshots(l, 5);
+            let s = screenshots(l, 6);
             assert!(s.contains("loading=\"lazy\""));
             assert!(!s.contains("alt=\"\""), "{}: empty caption", l.code());
         }

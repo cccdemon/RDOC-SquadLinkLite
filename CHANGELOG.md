@@ -360,6 +360,16 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   ist, statt gleichzeitig ein zweites Mal Mikrofon und Lautsprecher zu öffnen.
 
 ### Sicherheit
+- **Singularity-Server: Dateiübertragungen belegen nur noch begrenzt
+  Arbeitsspeicher.** Ein Download gab seinen Platz unter den vier
+  gleichzeitigen Übertragungen frei, sobald die Antwort begonnen hatte; wer
+  langsam las und immer neue Downloads anforderte, konnte so beliebig viele
+  Dateien im Speicher des Servers halten. Jetzt behält eine Übertragung ihren
+  Platz, bis das letzte Byte übergeben ist, und wird abgebrochen, wenn der
+  Leser 20 Sekunden nichts abnimmt oder sie insgesamt zu lange dauert (30
+  Sekunden plus die Zeit der Datei bei 32 KiB/s). Dasselbe Zeitlimit gilt für
+  Uploads (Antwort 408). Beim Versiegeln und Öffnen entsteht keine dritte
+  Kopie der Datei mehr. Das Format auf dem Datenträger ist unverändert.
 - **Server-Modus: „Nur E2E senden“ sperrt im Funk selbst.** Die Sperre sitzt
   jetzt dort, wo gesendet wird, nicht mehr nur in der Oberfläche. Auch wenn
   die Oberfläche hängt oder eine Taste gehalten wird, verlässt in einem

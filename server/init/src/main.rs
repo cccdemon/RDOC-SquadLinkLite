@@ -710,6 +710,20 @@ color:var(--accent-2);flex:none;min-width:14rem}
 .spec dd,.spec .v{margin:0;color:var(--ink)}
 /* State carries the word, never colour alone. */
 .spec .no,.spec .yes{color:var(--ink)}
+/* Status and operator tables: the labels are phrases, not identifiers, so the
+   label column has a fixed width and wraps. The state is a framed word in ink:
+   Patina is not a state colour, and neither is grey. */
+.spec.road{max-width:none}
+.spec.road .k{flex:0 0 13rem}
+.spec .st{font-family:var(--mono);font-size:.75rem;line-height:1.5;letter-spacing:.07em;
+text-transform:uppercase;color:var(--ink);border:1px solid var(--dim);
+padding:.05rem .4rem;flex:0 0 9.5rem;text-align:center}
+/* A command to copy: mono on the surface, scrolls sideways instead of wrapping. */
+.cmd{font-family:var(--mono);font-size:.8125rem;line-height:1.5;background:var(--surface);
+color:var(--ink);padding:.6rem .8rem;margin:.5rem 0 0;overflow-x:auto;white-space:pre}
+/* A notice that must not be skimmed: framed, in ink. */
+.note{border:1px solid var(--dim);padding:.7rem .9rem}
+.spec.road+h3{margin-top:2rem}
 
 /* ── Steps: a real sequence, so it is numbered. ────────────────────────── */
 .steps{counter-reset:s;list-style:none;padding:0;margin:1.2rem 0;max-width:var(--prose)}
@@ -769,6 +783,8 @@ main{padding:0 1rem 3rem}
 .diagram{padding:.9rem}
 .spec div{flex-direction:column;gap:.2rem}
 .spec dt,.spec .k{min-width:0}
+.spec.road .k{flex:none}
+.spec .st{flex:none;align-self:flex-start}
 footer .rdoc{margin-left:0}
 }
 @media (prefers-reduced-motion:reduce){
@@ -842,12 +858,13 @@ const OG_IMAGE_PNG: &[u8] = include_bytes!("../assets/og-image.png");
 /// in the download mirror, which `pull-installer.sh` empties on every release —
 /// screenshots put there survived at most an hour. Order must match the captions
 /// in `i18n::screenshots`.
-const SHOTS: [&[u8]; 5] = [
+const SHOTS: [&[u8]; 6] = [
     include_bytes!("../assets/shot-1.png"),
     include_bytes!("../assets/shot-2.png"),
     include_bytes!("../assets/shot-3.png"),
     include_bytes!("../assets/shot-4.png"),
     include_bytes!("../assets/shot-5.png"),
+    include_bytes!("../assets/shot-6.png"),
 ];
 
 async fn shot_png(Path(n): Path<usize>) -> Response {
@@ -2103,7 +2120,7 @@ mod ws_tests {
             ("/assets/rdoc-light.svg", "image/svg+xml"),
             ("/assets/og-image.png", "image/png"),
             ("/assets/shot/1", "image/png"),
-            ("/assets/shot/5", "image/png"),
+            ("/assets/shot/6", "image/png"),
             ("/assets/fonts/mi-400.woff2", "font/woff2"),
         ] {
             let (st, headers, body) = http(&url, "GET", path, "", "").await;
@@ -2112,7 +2129,7 @@ mod ws_tests {
             assert!(headers.contains(&format!("cache-control: {ASSET_CACHE}")), "{path}: {headers}");
             assert!(!body.is_empty(), "{path}");
         }
-        for path in ["/assets/shot/0", "/assets/shot/6", "/assets/fonts/nope.woff2", "/nope"] {
+        for path in ["/assets/shot/0", "/assets/shot/7", "/assets/fonts/nope.woff2", "/nope"] {
             let (st, _, _) = http(&url, "GET", path, "", "").await;
             assert_eq!(st, 404, "{path}");
         }

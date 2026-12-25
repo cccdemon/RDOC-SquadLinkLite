@@ -68,7 +68,7 @@ untracked local dirs, not stray files to clean up. `docs/superpowers/` **is
 tracked**: `specs/` holds the design documents (German), `plans/` the
 implementation plans written from them. A spec there is not proof of code:
 check the plan's checkboxes. Singularity part 3 (whisper lists, channel
-commander) is implemented on branch `feat/singularity-fluestern` up to the
+commander) is implemented on `main` (merged 2026-12-25) up to the
 UI (`plans/2026-12-22-singularity-3-fluestern.md`, Tasks 1–10 and 12–14);
 it is deployed on the test server LXC 115, and `e2e/singularity.sh`,
 `e2e/whisper.sh` and `e2e/test-all.sh` passed on 2026-12-23.
@@ -79,8 +79,8 @@ Rust tests live in `#[cfg(test)]` modules inside the source files — there is
 no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
-`feat/singularity-fluestern` (2026-12-25): init 145,
-singularity-protocol 68, subraum-singularity 375 + 4 (with `test-hooks`, as
+`main` (2026-12-25): init 145,
+singularity-protocol 68, subraum-singularity 379 + 4 (with `test-hooks`, as
 `test-all.sh` runs it), singularity-client 283 + 30 (sg-load),
 src-tauri 130; companion-core 214 and protocol 18 as of part 2. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
@@ -374,11 +374,11 @@ selection and mic gain versus a webview-based client).
   `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (12 on branch `feat/singularity-fluestern`
+  `SINGULARITY_PROTOCOL_VERSION` (12
   since the visibility of categories and channels was added on 2026-12-25,
   schema 11; 11 was the mute by a moderator, address bans and the owner
   transfer; 10 was roles with a rank, kick, ban, moving members
-  and the settable server password; 2 on `main`; what the test
+  and the settable server password; what the test
   server LXC 115 runs is in the newest rollout note of
   `docs/superpowers/plans/2026-12-23-singularity-4a-text.md`. An app build
   in `test-build/` only connects to a server of exactly its protocol),
@@ -535,6 +535,10 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   everything else is download-only and never opened. On the server a file
   is sealed with a key derived from `DATA_KEY` and held in memory whole
   while it is transferred (`FILE_MAX_MB` ≤ 512, four transfers at a time).
+  A transfer keeps its place until its last byte is handed over
+  (`files::pieces`) and loses it when the reader stalls for `SEND_STALL`
+  or `transfer_time(size)` is over; do not hand a download's bytes to the
+  response in one piece again, that frees the place before they are sent.
   A file dropped onto the text view or pasted into the composer is the
   one case where content passes the webview (HTML5 `drop`/`paste`; the
   window keeps `dragDropEnabled: false`, the channel tree's drags need
