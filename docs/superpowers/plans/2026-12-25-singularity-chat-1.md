@@ -44,8 +44,12 @@ Spec: `docs/superpowers/specs/2026-12-25-singularity-chat-gestaltung-design.md` 
 
 ## Task 5: docs, checks, build
 
-- [ ] `CHANGELOG.md`, `CLAUDE.md` (text rules: new nodes, highlighter tree, emoji data; test count), register, `docs/projekt/Stand.md`.
-- [ ] `pnpm build`, `pnpm test`, `pnpm audit --audit-level moderate`; app build in `test-build/`. No server rollout (nothing changed there).
+- [x] `CHANGELOG.md`, `CLAUDE.md` (text rules: new nodes, highlighter tree, emoji data; test count), register, `docs/projekt/Stand.md`.
+- [x] `pnpm build`, `pnpm test`, `pnpm audit --audit-level moderate`; app build in `test-build/`. No server rollout (nothing changed there).
+
+**Done.** Checks (2026-12-25): `pnpm build`, vitest 386, `pnpm audit --audit-level moderate` clean. App: `test-build/0.5.0-chat-f0bb1a7` (protocol 12, fits the server on LXC 115 as rolled out for the symbols plan; no rollout for this plan).
+
+**Seen once, in a browser:** a temporary harness (not committed) rendered `TextView` with canned messages and the emoji picker in headless Chrome. Headings, struck text, a covered spoiler, coloured Rust and JSON, member and channel mentions with their symbols, the unknown wordings, the tint of a message that mentions the reader, the formatting bar and the picker's first group looked right. Not seen: the suggestion lists (they need a caret), anything in the real app, anything on Windows or Linux. The harness found a real fault: the dev server did not start with highlight.js (`optimizeDeps` target, fixed in `vite.config.ts`).
 
 ## Not in this plan
 

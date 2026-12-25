@@ -88,7 +88,7 @@ tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 368). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 386). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -481,7 +481,9 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   so it runs on rolling distros with no system webkit. `bundle.linux.deb.depends`
   declares deb runtime deps.
 - Vite `build.target` must stay `esnext` — esbuild 0.28 errors when Tauri's default
-  lower target forces it to downlevel.
+  lower target forces it to downlevel. `optimizeDeps.esbuildOptions.target`
+  is `esnext` for the same reason: without it the dev server fails on
+  highlight.js while `pnpm build` still passes.
 - The Tauri CSP is strict (no `null`, no wildcards). Adding an outbound host means
   editing the CSP in `tauri.conf.json`.
 - Loopback detection parses the URL **host**, never a substring: `ws://` is allowed
@@ -508,6 +510,14 @@ Opus encodes once per 20 ms frame regardless of peer count. Verified in
   the name shown comes from the reader's own snapshot, never from the
   message, and a name typed by hand is plain text (stage 1, UI only; the
   server does not read the token yet, and its shape must not change).
+  The same holds for coloured code: `src/lib/highlight.ts` turns the
+  highlighter's tree (lowlight, a fixed set of grammars) into its own
+  node type and the view draws React elements; never add
+  `dangerouslySetInnerHTML`. A heading needs a space after its marks
+  (`# Title`), so `#name` stays text. Emoji are Unicode characters from
+  a list that ships with the app (`src/lib/emoji-data.json`, written by
+  `scripts/gen-emoji.mjs` from Unicode and CLDR files that are not
+  committed); nothing is fetched for them.
   Messages are named `(origin server, id)` and edits and
   deletions are stored as events (`message_events`), for the federation of
   part 7; a deletion erases every stored copy of the text. Spec and plan:

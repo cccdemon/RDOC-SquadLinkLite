@@ -36,6 +36,24 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Server-Modus: Formatierungsleiste, Emoji und mehr Markdown im Chat.**
+  - Über dem Eingabefeld steht eine Leiste: Fett, Kursiv, Durchgestrichen,
+    Code, Zitat, Liste, Link, Spoiler und Emoji. Sie setzt die
+    Markdown-Zeichen um die Auswahl und nimmt sie wieder weg; Strg/Cmd+B,
+    +I und +E tun dasselbe von der Tastatur. Der Text bleibt Markdown.
+  - Neu dargestellt werden durchgestrichener Text (`~~so~~`), Spoiler
+    (`||so||`, verdeckt bis zum Klick, auch in Zitaten und Suchtreffern),
+    Überschriften (`# Titel` und `## Titel`, mit Leerzeichen nach der
+    Raute) und farbiger Code, wenn der Codeblock eine Sprache nennt
+    (```` ```rust ````; 19 gängige Sprachen).
+  - Die Emoji-Auswahl hat eine Suche mit deutschen Namen, die zuletzt
+    benutzten Emoji (je Gerät) und alle Gruppen. Beim Tippen schlägt das
+    Feld nach einem Doppelpunkt und zwei Buchstaben Emoji vor (`:he`).
+    Die Liste liegt in der App, es wird nichts aus dem Netz geladen.
+    Gezeichnet werden Emoji mit der Schrift des Betriebssystems; sie
+    sehen deshalb je System verschieden aus, und ein Linux ohne
+    Farb-Emoji-Schrift zeigt Umrisse oder Kästchen.
+  - Ein älterer Client zeigt die neuen Zeichen als normalen Text.
 - **Server-Modus: Erwähnungen mit @ und #.** Nach einem `@` oder `#` am
   Wortanfang schlägt das Eingabefeld Mitglieder oder Kanäle vor (Pfeiltasten
   und Enter, Tab oder ein Klick wählen aus). Eine gewählte Erwähnung ist im
