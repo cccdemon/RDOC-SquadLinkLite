@@ -19,7 +19,7 @@ Anforderungsliste, dann hierher.
 | --- | --- |
 | `main` (GitHub) | einziger Zweig; enthält alles unten als erledigt Markierte |
 | Produktion subraum.cc (Signaling, Website) | Tag `prod-init-2026-12-25b`, Mesh-Protokoll 2, passend zur veröffentlichten App 0.4.0 |
-| Testserver LXC 115 (Singularity) | **Leer neu aufgesetzt am 2026-12-28** (Image `fresh-3ce4a17`, Protokoll 13, Schema 12): neue Server-ID, keine Mitglieder; alte Daten samt `.env` in `/root/backups/before-fresh-20261228-211906/` |
+| Testserver LXC 115 (Singularity) | **Leer neu aufgesetzt am 2026-12-28** (Image `fresh-3ce4a17`, Protokoll 13, Schema 12): neue Server-ID, keine Mitglieder; alte Daten samt `.env` in `/root/backups/before-fresh-20261228-211905/` |
 | Veröffentlichte App | 0.4.0 (Mesh). Der Server-Modus ist nicht veröffentlicht. |
 
 ## 2. Erledigt
