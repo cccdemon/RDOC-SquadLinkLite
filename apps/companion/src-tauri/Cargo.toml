@@ -47,6 +47,10 @@ tauri-plugin-notification = "2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  # RegisterClassW / WNDCLASSW (the Raw Input message window) sit behind
+  # this feature; name it here instead of relying on another crate to
+  # switch it on.
+  "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input",
@@ -67,8 +71,8 @@ windows = { version = "0.59", features = [
 # WebView2 settings (turning off the browser accelerator keys — F3 find bar,
 # F7 caret browsing, F5 reload). Must stay on the same versions Tauri resolves,
 # or the COM interfaces we cast to are different types than the ones the
-# webview handed us: tauri 2.11 → webview2-com 0.38 → windows-core 0.61.
+# webview handed us: tauri 2.13 → webview2-com 0.39 → windows-core 0.62.
 # Note the deliberate version split with the WASAPI `windows` 0.59 above; both
 # trees coexist, they just must not be mixed in one call.
-webview2-com = "0.38"
-windows-core = "0.61"
+webview2-com = "0.39"
+windows-core = "0.62"
