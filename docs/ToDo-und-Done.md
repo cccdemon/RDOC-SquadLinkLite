@@ -1,6 +1,6 @@
 # subraum: Erledigt und offen
 
-Stand: 2026-12-25, 22:10 UTC. Diese Seite ist der Überblick. Einzelheiten
+Stand: 2026-12-28, 21:25 UTC. Diese Seite ist der Überblick. Einzelheiten
 stehen in der Anforderungsliste
 ([`superpowers/plans/2026-12-25-anforderungen.md`](superpowers/plans/2026-12-25-anforderungen.md),
 Nummern A1 bis B21) und in den einzelnen Plänen unter `superpowers/plans/`.
@@ -19,7 +19,7 @@ Anforderungsliste, dann hierher.
 | --- | --- |
 | `main` (GitHub) | einziger Zweig; enthält alles unten als erledigt Markierte |
 | Produktion subraum.cc (Signaling, Website) | Tag `prod-init-2026-12-25b`, Mesh-Protokoll 2, passend zur veröffentlichten App 0.4.0 |
-| Testserver LXC 115 (Singularity) | Image `deps2-676945c`, Protokoll 12, Schema 11 |
+| Testserver LXC 115 (Singularity) | **Leer neu aufgesetzt am 2026-12-28** (Image `fresh-3ce4a17`, Protokoll 13, Schema 12): neue Server-ID, keine Mitglieder; alte Daten samt `.env` in `/root/backups/before-fresh-20261228-211906/` |
 | Veröffentlichte App | 0.4.0 (Mesh). Der Server-Modus ist nicht veröffentlicht. |
 
 ## 2. Erledigt
@@ -45,6 +45,9 @@ Anforderungsliste, dann hierher.
 - [x] B11 Schritt 1: Bedienbarkeit, Auswahl aus der Prüfung (Plan `2026-12-25-singularity-bedienbarkeit-1.md`, 18 von 18)
 - [x] B15 Schritt 1: Chat-Gestaltung, Emoji, Formatierung, Syntaxfarben (Plan `2026-12-25-singularity-chat-1.md`, 15 von 15)
 - [x] Dateien per Ziehen-und-Ablegen und Einfügen, Chat-Knopf in der Funkleiste
+
+### Korrekturen vom 2026-12-28
+- [x] Windows-Build wieder grün: nach Tauri 2.13 passten die eigenen WebView2-Versionen nicht mehr, und ein Windows-Feature fehlte (`3ce4a17`). War seit 2026-12-25 rot, weil die Testsuite nur unter Linux baut. Windows-App 0.5.0 in `test-build/0.5.0-p13-3ce4a17/`
 
 ### Korrekturen vom 2026-12-25 abends
 - [x] Mesh-Client prüft beim festgelegten Zertifikat jetzt auch die Signatur des Handshakes (`signaling.rs`)
