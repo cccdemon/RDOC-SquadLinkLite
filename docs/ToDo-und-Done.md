@@ -1,6 +1,6 @@
 # subraum: Erledigt und offen
 
-Stand: 2026-12-29, 16:11 UTC. Diese Seite ist der Überblick. Einzelheiten
+Stand: 2026-12-29, 18:20 UTC. Diese Seite ist der Überblick. Einzelheiten
 stehen in der Anforderungsliste
 ([`superpowers/plans/2026-12-25-anforderungen.md`](superpowers/plans/2026-12-25-anforderungen.md),
 Nummern A1 bis B21) und in den einzelnen Plänen unter `superpowers/plans/`.
@@ -113,7 +113,17 @@ eine offene Zeile sie mit `prüft` nennt.
 - [ ] **B4 Forum** (Teil 5): Entwurf ist umgearbeitet, alle Punkte entschieden (Moderation bearbeitet überall). Nächster Schritt: Plan. Beginnt bei Protokoll 14. <!-- id: B4 | nach: ENTWURF-B4, P13 -->
 - [ ] **B5 Vorversuche zur Bildschirmübertragung:** vier Versuche zu Codec, Webview ohne Decoder und C-Bibliothek im Paket. Nächster Schritt. <!-- id: B5-V -->
 - [ ] **B5 Bildschirmübertragung** (Teil 8): Entwurf ist umgearbeitet; drei Punkte entschieden, drei (Pflicht-Codec, Webview ohne Decoder, C-Bibliothek im Paket) warten auf die Vorversuche. Danach Plan <!-- id: B5 | nach: E-B5 -->
-- [ ] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): Plan liegt vor (12 Aufgaben), Festlegungen entschieden (Nachweis ein Jahr nach Austritt gelöscht), nichts gebaut <!-- id: B9 | nach: PLAN-B9, B1, P13 | stand: geplant -->
+- [x] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): gebaut und geprüft am 2026-12-29 (12 Aufgaben, Schlussprüfung ohne wichtige Befunde), Zweig `worktree-b9-onboarding`, noch nicht in `main`. Protokoll 14, Schema 15. Am Bildschirm ungesehen, nicht ausgerollt <!-- id: B9 | nach: PLAN-B9, B1, P13, B9-1, B9-2, B9-START, B9-3, B9-DOC | stand: gemacht -->
+- [ ] **B9 in `main` übernehmen** (Zweig `worktree-b9-onboarding`, 21 Commits) <!-- id: B9-MERGE | nach: B9 | wer: Torsten -->
+- [ ] **B9 auf LXC 115 ausrollen** und passende App bauen (Schema 15 ist eine Einbahnstraße: vorher sichern) <!-- id: B9-ROLL | nach: B9-MERGE -->
+- [ ] **B9 am Bildschirm prüfen:** Aufnahme-Seite, Regeln, Fragen, „Kanäle & Rollen“, Startkanal, Willkommen, Frist mit Funk-Abbruch <!-- id: P-B9 | prüft: B9 | nach: B9-ROLL | wer: Torsten -->
+- [x] **B9 Teil 1:** frei wählbare Rollen, Fragen und Antworten, Seiten „Kanäle & Rollen“ und „Aufnahme“ (Aufgaben 1 bis 5, je geprüft; am Bildschirm ungesehen) <!-- id: B9-1 | nach: PLAN-B9 | stand: gemacht -->
+- [x] **B9 Teil 2:** Regeln, Wartemarke, Willkommen, Nachweis der Zustimmung (ein Jahr nach Austritt gelöscht), Aufräumen (Aufgaben 6 bis 9, je geprüft; am Bildschirm ungesehen). Der Willkommenstext erscheint auch ohne Regeln einmal nach dem ersten Beitritt <!-- id: B9-2 | nach: B9-1 | stand: gemacht -->
+- [x] **B9 Standard-Startkanal** (Torsten, 2026-12-29: „Es muss einen Default-Startkanal geben – den Startkanal muss man ändern können“): ohne Einstellung der erste Textkanal, den das Mitglied sieht; in „Aufnahme“ änderbar und auf „Standard“ zurücksetzbar (Aufgaben 7 und 9; am Bildschirm ungesehen) <!-- id: B9-START | nach: B9-1 | stand: gemacht -->
+- [x] **B9 Teil 3:** bestehende Mitglieder erneut zustimmen lassen, mit Frist; wer bei Fristablauf im Funk ist, fliegt mit Grund „Regeln“ heraus; Rückkehr mit der Zustimmung allein (Aufgaben 10, 11; am Bildschirm ungesehen) <!-- id: B9-3 | nach: B9-2 | stand: gemacht -->
+- [x] **B9 e2e, Doku, Prüfungen** (Aufgabe 12): `e2e/onboarding.sh` neu (24 Prüfungen), `singularity.sh`, `text.sh`, `whisper.sh` grün; CHANGELOG, Betreiber-README, Datenschutzerklärung <!-- id: B9-DOC | nach: B9-3 -->
+- [ ] **Datenschutzerklärung:** „Kein Benutzerkonto“ und „Keine Aufzeichnung von Nachrichten“ gelten nicht für einen Singularity-Server (Fund aus der B9-Prüfung) <!-- id: PRIV-SG | wer: Torsten -->
+- [ ] **Clippy-Fehler in `companion-core/src/pc.rs`** (`double_must_use`, neueres Rust im Testimage); bestand schon vor B9 <!-- id: CLIPPY-PC -->
 - [ ] **A2 und B6 Bots:** Entwurf ist umgearbeitet, alle Punkte entschieden (volle Moderation als zweite Lieferung, Übergangszeit bei neuer Schnittstellen-Version). Nächster Schritt: Entwurf an die Entscheidungen angleichen, dann Plan <!-- id: A2 | nach: ENTWURF-BOTS -->
 - [ ] **B11, B15:** die weiteren Schritte nach Schritt 1 <!-- id: B11 | titel: B11, B15 weitere Schritte (Bedienbarkeit, Chat) | nach: B11-1, B15-1 -->
 - [ ] **B20 Herkunftsnachweis der Pakete** (Teil A): Build-Bescheinigungen und cosign für alle Pakete; entschieden und geplant (`plans/2026-12-25-steam-signatur.md`), nichts gebaut. Kann sofort beginnen <!-- id: B20-A | stand: geplant -->
