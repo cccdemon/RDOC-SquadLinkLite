@@ -35,7 +35,10 @@ import {
   normalizeFingerprint,
   rulesProblem,
   startChannelOptions,
+  START_JOINED,
+  START_WAITED,
   startFlagKey,
+  startStep,
   waitingMember,
 } from "./onboarding";
 
@@ -348,5 +351,22 @@ describe("the admin page", () => {
 describe("the start channel flag", () => {
   it("is per server", () => {
     expect(startFlagKey("s1")).toBe("sa.sg.startchannel.s1");
+  });
+});
+
+describe("the start of a membership", () => {
+  it("owes nothing without the flag", () => {
+    expect(startStep(null, false)).toBe("none");
+  });
+  it("greets once after joining, when I do not wait", () => {
+    expect(startStep(START_JOINED, false)).toBe("welcome");
+  });
+  it("remembers that I wait, also right after joining", () => {
+    expect(startStep(START_JOINED, true)).toBe("remember");
+    expect(startStep(null, true)).toBe("remember");
+    expect(startStep(START_WAITED, true)).toBe("none");
+  });
+  it("opens the start channel after the admission, without greeting again", () => {
+    expect(startStep(START_WAITED, false)).toBe("open");
   });
 });

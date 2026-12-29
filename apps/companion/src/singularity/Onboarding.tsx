@@ -360,6 +360,23 @@ export function AdmissionPage(props: {
   );
 }
 
+/** The welcome of a server, shown once after joining to who does not wait. */
+export function WelcomeDialog(props: { serverName: string; welcome: string; snapshot: Snapshot; call: Call; onClose(): void }) {
+  return (
+    <Modal label="Willkommen" onClose={props.onClose}>
+      <h4>
+        <bdi>{props.serverName}</bdi>
+      </h4>
+      <div className="sg-onb">
+        <MarkdownText text={props.welcome} snapshot={props.snapshot} call={props.call} />
+        <button type="button" className="btn primary sg-wide" onClick={props.onClose}>
+          Weiter
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 /** "Regeln": the rules in force, to read again, and where I stand. */
 export function RulesDialog(props: { snapshot: Snapshot; request: Request; call: Call; onClose(): void }) {
   const { snapshot, request, call } = props;
@@ -447,7 +464,8 @@ export function ConsentDialog(props: { userId: string; name: string; own: boolea
       {reply && (
         <>
           <div className="sg-fp">{reply.fingerprint}</div>
-          {props.own ? <div>{consentLine(reply.consents, props.current)}</div> : <ConsentLines consents={reply.consents} />}
+          {/* "Before the rules" only says something while there are rules. */}
+          {props.own && (reply.consents.length > 0 || props.current !== null) ? <div>{consentLine(reply.consents, props.current)}</div> : <ConsentLines consents={reply.consents} />}
         </>
       )}
       <ErrorLine code={err} />

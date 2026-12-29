@@ -97,8 +97,9 @@ export function useMemberMenu(props: {
     return fp !== null && fp !== NO_FP ? fp : null;
   };
 
-  // The proof of consent: my own, and anyone's for who reads the log.
-  const mayProof = (m: Member) => !!request && snapshot.onboarding.rules_version !== null && (m.user_id === me || (permsOf(snapshot, me) & PERM.VIEW_AUDIT) !== 0);
+  // The proof of consent: my own, and anyone's for who reads the log. Also
+  // after the rules were switched off: the consents stay.
+  const mayProof = (m: Member) => !!request && (m.user_id === me || (permsOf(snapshot, me) & PERM.VIEW_AUDIT) !== 0);
 
   const onContext = (m: Member, e: ReactMouseEvent) => {
     const usable = usableFp(m);

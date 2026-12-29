@@ -42,6 +42,8 @@ export function ServerMenu(props: {
   onError(code: string): void;
   /** Opens the app's settings (audio, keys, whisper lists). */
   onSettings(): void;
+  /** The welcome is due: "Kanäle & Rollen" waits its turn. */
+  greeting: boolean;
 }) {
   const { view, vault, perms, call, request } = props;
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
@@ -59,7 +61,7 @@ export function ServerMenu(props: {
   // While I wait, the admission page asks; this one comes after it.
   const waiting = view.snapshot !== null && waitingMember(view.snapshot, view.user_id);
   useEffect(() => {
-    if (!online || !loaded || waiting) return;
+    if (!online || !loaded || waiting || props.greeting) return;
     const key = onboardingFlagKey(view.server_id);
     let flag: string | null = null;
     const done = () => {
@@ -92,7 +94,7 @@ export function ServerMenu(props: {
       current = false;
     };
     // `request` is a new function on every render and is left out on purpose.
-  }, [online, loaded, waiting, hasQuestions, view.server_id]);
+  }, [online, loaded, waiting, props.greeting, hasQuestions, view.server_id]);
 
   const items: MenuItem[] = [
     { label: "Einstellungen", onSelect: props.onSettings },

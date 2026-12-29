@@ -24,7 +24,7 @@ import {
   type Prepared,
   type ServerLink,
 } from "../lib/singularity";
-import { onboardingFlagKey, startFlagKey } from "../lib/onboarding";
+import { START_JOINED, onboardingFlagKey, startFlagKey } from "../lib/onboarding";
 import { ErrorLine, asCode, groupHex, type Call } from "./common";
 import { BAD_SERVER_LINK } from "./useServerMode";
 
@@ -313,8 +313,8 @@ export function AddServerDialog(props: {
     // The page "Kanäle & Rollen" opens once after this first join.
     try {
       localStorage.setItem(onboardingFlagKey(id), "pending");
-      // And the start channel is opened once.
-      localStorage.setItem(startFlagKey(id), "1");
+      // And the welcome is shown and the start channel opened, once.
+      localStorage.setItem(startFlagKey(id), START_JOINED);
     } catch {
       /* ignore */
     }

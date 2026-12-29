@@ -292,6 +292,22 @@ export function startFlagKey(serverId: string): string {
   return `sa.sg.startchannel.${serverId}`;
 }
 
+/** The values of that flag: just joined (the welcome is still unseen), or
+ *  waited (the admission page showed it). */
+export const START_JOINED = "join";
+export const START_WAITED = "wait";
+
+/** What is due now. "remember": write `START_WAITED`. "welcome": show the
+ *  welcome if the server has one, then as "open". "open": open the start
+ *  channel and remove the flag. */
+export type StartStep = "none" | "remember" | "welcome" | "open";
+
+export function startStep(flag: string | null, waiting: boolean): StartStep {
+  if (waiting) return flag === START_WAITED ? "none" : "remember";
+  if (flag === null) return "none";
+  return flag === START_JOINED ? "welcome" : "open";
+}
+
 // ------------------------------------------------------------------ admin page
 
 export const MAX_RULES_CHARS = 8000;

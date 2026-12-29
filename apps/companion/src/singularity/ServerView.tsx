@@ -25,8 +25,8 @@ import {
 import { topRole } from "../lib/moderation";
 import { lastReadKey, loadLastRead, markRead, unreadChannels, unreadMark, type TextAction, type TextState } from "../lib/sgtext";
 import { shownCount } from "../lib/notify";
-import { startFlagKey, waitingMember } from "../lib/onboarding";
-import { AdmissionPage } from "./Onboarding";
+import { START_WAITED, startFlagKey, startStep, waitingMember } from "../lib/onboarding";
+import { AdmissionPage, WelcomeDialog } from "./Onboarding";
 import { COLUMN_KEY, COLUMN_NARROW_PX, COLUMN_TITLE, columnOpen, columnShown, type ViewersRev } from "../lib/members";
 import { MemberColumn } from "./MemberColumn";
 import { readMentionPrefs, useMentionSwitches } from "./mentionPrefs";
@@ -127,29 +127,59 @@ export function ServerView({
   const onBlock = (userId: string, on: boolean) =>
     call<void>("sg_whisper_block", { serverId: view.server_id, userId, on }).catch((e) => setMenuErr(asCode(e)));
 
-  // Waiting for admission: only the admission page. When it is over (and
-  // once after joining) the start channel is opened; the flag survives a
-  // restart of the app.
+  // Waiting for admission: only the admission page. After joining the
+  // welcome is shown once (a waiting member reads it on that page), and
+  // then, as after an admission, the start channel is opened. The flag
+  // survives a restart of the app (`startStep`).
   const [leaving, setLeaving] = useState(false);
   const waiting = snap !== null && waitingMember(snap, view.user_id);
   const joined = me !== undefined;
-  const startChannel = snap?.onboarding.start_channel ?? null;
-  useEffect(() => {
-    if (!joined) return;
-    const key = startFlagKey(view.server_id);
+  const [startFlag, setStartFlag] = useState<string | null>(() => {
     try {
-      if (waiting) {
-        localStorage.setItem(key, "1");
-        setSelected(null);
-      } else if (localStorage.getItem(key) !== null) {
-        localStorage.removeItem(key);
-        if (startChannel !== null) setSelected(startChannel);
-      }
+      return localStorage.getItem(startFlagKey(view.server_id));
+    } catch {
+      return null;
+    }
+  });
+  const storeStartFlag = (flag: string | null) => {
+    setStartFlag(flag);
+    try {
+      if (flag === null) localStorage.removeItem(startFlagKey(view.server_id));
+      else localStorage.setItem(startFlagKey(view.server_id), flag);
     } catch {
       /* ignore */
     }
-    // The start channel is read once, at that moment.
-  }, [joined, waiting, view.server_id]);
+  };
+  const step = joined ? startStep(startFlag, waiting) : "none";
+  const [welcome, setWelcome] = useState<string | null>(null);
+  const openStart = () => {
+    setWelcome(null);
+    storeStartFlag(null);
+    const id = snap?.onboarding.start_channel;
+    if (id) setSelected(id);
+  };
+  useEffect(() => {
+    if (step === "remember") {
+      storeStartFlag(START_WAITED);
+      setSelected(null);
+      setWelcome(null);
+    } else if (step === "open") openStart();
+    else if (step === "welcome" && online && welcome === null) {
+      let current = true;
+      request({ t: "get_rules" }).then(
+        (r) => {
+          if (!current || r.t !== "rules") return;
+          if (r.welcome === "") openStart();
+          else setWelcome(r.welcome);
+        },
+        () => {}, // still owed: asked again at the next opening
+      );
+      return () => {
+        current = false;
+      };
+    }
+    // `request` and the two helpers are new on every render; left out on purpose.
+  }, [step, online, view.server_id]);
 
   // A selection whose channel was deleted falls back to the member list.
   const channel = snap?.channels.find((c) => c.id === selected) ?? null;
@@ -340,7 +370,7 @@ export function ServerView({
           )}
         </span>
         <span className="sg-statusend">
-          <ServerMenu view={view} vault={vault} perms={perms} call={call} request={request} onError={setMenuErr} onSettings={onSettings} />
+          <ServerMenu view={view} vault={vault} perms={perms} call={call} request={request} onError={setMenuErr} onSettings={onSettings} greeting={step === "welcome"} />
         </span>
       </div>
       {(!view.saved || menuErr) && (
@@ -412,6 +442,7 @@ export function ServerView({
         </div>
       )}
       <div className="encfoot">{encFooterText(funkInE2e(funk, view.server_id))}</div>
+      {snap && step === "welcome" && welcome !== null && <WelcomeDialog serverName={view.server_name} welcome={welcome} snapshot={snap} call={call} onClose={openStart} />}
       {leaving && <LeaveDialog view={view} call={call} localOnly={false} onExport={() => setExporting(true)} onClose={() => setLeaving(false)} />}
       {exporting && <ExportDialog view={view} call={call} onClose={() => setExporting(false)} />}
     </div>
