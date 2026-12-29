@@ -25,8 +25,8 @@ import {
 import { topRole } from "../lib/moderation";
 import { lastReadKey, loadLastRead, markRead, unreadChannels, unreadMark, type TextAction, type TextState } from "../lib/sgtext";
 import { shownCount } from "../lib/notify";
-import { START_WAITED, startFlagKey, startStep, waitingMember } from "../lib/onboarding";
-import { AdmissionPage, WelcomeDialog } from "./Onboarding";
+import { START_WAITED, consentDueText, startFlagKey, startStep, waitingMember } from "../lib/onboarding";
+import { AdmissionPage, RulesDialog, WelcomeDialog } from "./Onboarding";
 import { COLUMN_KEY, COLUMN_NARROW_PX, COLUMN_TITLE, columnOpen, columnShown, type ViewersRev } from "../lib/members";
 import { MemberColumn } from "./MemberColumn";
 import { readMentionPrefs, useMentionSwitches } from "./mentionPrefs";
@@ -132,6 +132,7 @@ export function ServerView({
   // then, as after an admission, the start channel is opened. The flag
   // survives a restart of the app (`startStep`).
   const [leaving, setLeaving] = useState(false);
+  const [readingRules, setReadingRules] = useState(false);
   const waiting = snap !== null && waitingMember(snap, view.user_id);
   const joined = me !== undefined;
   const [startFlag, setStartFlag] = useState<string | null>(() => {
@@ -373,8 +374,16 @@ export function ServerView({
           <ServerMenu view={view} vault={vault} perms={perms} call={call} request={request} onError={setMenuErr} onSettings={onSettings} greeting={step === "welcome"} />
         </span>
       </div>
-      {(!view.saved || menuErr) && (
+      {(!view.saved || menuErr || (snap?.consent_due != null && !waiting)) && (
         <div className="sg-notices">
+          {snap?.consent_due != null && !waiting && (
+            <div className="sg-notice warn">
+              <span>{consentDueText(snap.consent_due)}</span>{" "}
+              <button type="button" className="btn alt sm" onClick={() => setReadingRules(true)}>
+                Regeln lesen
+              </button>
+            </div>
+          )}
           {!view.saved && (
             <UnsavedNotice
               exportSlot={
@@ -445,6 +454,7 @@ export function ServerView({
       {snap && step === "welcome" && welcome !== null && <WelcomeDialog serverName={view.server_name} welcome={welcome} snapshot={snap} call={call} onClose={openStart} />}
       {leaving && <LeaveDialog view={view} call={call} localOnly={false} onExport={() => setExporting(true)} onClose={() => setLeaving(false)} />}
       {exporting && <ExportDialog view={view} call={call} onClose={() => setExporting(false)} />}
+      {readingRules && snap && <RulesDialog snapshot={snap} request={request} call={call} onClose={() => setReadingRules(false)} />}
     </div>
   );
 }

@@ -1280,7 +1280,7 @@ fn current_due(c: &Connection) -> R<Option<(u32, i64)>> {
 /// Until when `user` must consent to the rules in force: `None` when they
 /// set no deadline, it consented already, it waits or it is an owner (an
 /// owner never waits).
-fn consent_due(c: &Connection, user: &str) -> R<Option<i64>> {
+pub fn consent_due(c: &Connection, user: &str) -> R<Option<i64>> {
     let Some((version, due)) = current_due(c)? else { return Ok(None) };
     if is_pending(c, user)? || holds_owner(c, user)? || membership_consents(c, user)?.iter().any(|x| x.version == version) {
         return Ok(None);

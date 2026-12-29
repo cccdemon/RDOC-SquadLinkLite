@@ -31,7 +31,7 @@ use singularity_protocol::{
     is_terminal, login_payload, perm, register_payload, Access, AccessTarget, ChannelKind, ClientFrame, ClientMsg, Id, Member, ServerMsg,
     QuestionDraft, VoiceKeyOut, VoiceStateInfo, MAX_ACCESS_USERS, MAX_ANSWERS, MAX_ANSWER_ROLES, MAX_QUESTIONS, MAX_ROLES, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_BANNED, ERR_INVALID, ERR_KICKED, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE, ERR_PENDING,
     ERR_COMMANDER_TAKEN, ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER, KEM_PUB_LEN, MAX_LIST_CHANNELS,
-    MAX_LIST_USERS, NONCE_LEN, SIGN_PUB_LEN, OnboardingInfo, Snapshot,
+    MAX_LIST_USERS, NONCE_LEN, SIGN_PUB_LEN, OnboardingInfo, RulesAsk, Snapshot,
     SINGULARITY_PROTOCOL_VERSION,
 };
 use singularity_protocol::{page_limit, Message as TextMessage};
@@ -43,7 +43,7 @@ use crate::store::{self, ServerMeta, StoreError};
 use crate::throttle::{Throttle, CONN_MAX_FAILURES};
 use crate::view::{self, Visibility};
 use crate::voice::{
-    CommanderError, LeaveOutcome, Perms, Renewal, TargetNews, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_MOVED, ENDED_NO_ACCESS, ENDED_RESET, ENDED_SUPERSEDED,
+    CommanderError, LeaveOutcome, Perms, Renewal, TargetNews, VoiceHub, ENDED_CHANNEL_DELETED, ENDED_MOVED, ENDED_NO_ACCESS, ENDED_RESET, ENDED_RULES, ENDED_SUPERSEDED,
 };
 use crate::voice_targets::ListSpec;
 use crate::voice_udp::{VoiceQueue, WS_SEND_BATCH};
@@ -988,9 +988,9 @@ impl Extras {
 }
 
 /// THE snapshot of `user_id`, read inside a database job: for its
-/// `Welcome` ([`welcome_snapshot`]) and when it is let in ([`admit`]).
-/// One function for both, so the two cannot drift. `None`: the user has
-/// left.
+/// `Welcome` ([`welcome_snapshot`]), when it is let in ([`admit`]) and
+/// when it starts to wait again ([`enforce`]). One function for all, so
+/// they cannot drift. `None`: the user has left.
 ///
 /// `hold`: set the hub's waiting mark from the database before the
 /// snapshot is read (the `Welcome`): a change committed before the job is
@@ -1683,19 +1683,37 @@ async fn moderate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
                 Err(e) => s.fail(req, e),
             }
         }
-        ClientMsg::AcceptRules { version } => match store_call(st, move |c| store::accept_rules(c, &me, version, now)).await {
-            Ok((m, admitted)) => {
-                s.reply(ServerMsg::Ok { req });
-                if admitted {
-                    admit(st, m).await;
+        ClientMsg::AcceptRules { version } => {
+            let who = me.clone();
+            // Whether a deadline was open for it, read in the same job.
+            let accept = move |c: &mut rusqlite::Connection| Ok((store::consent_due(c, &me)?.is_some(), store::accept_rules(c, &me, version, now)?));
+            match store_call(st, accept).await {
+                Ok((due, (m, admitted))) => {
+                    s.reply(ServerMsg::Ok { req });
+                    if admitted {
+                        admit(st, m).await;
+                    } else if due {
+                        st.hub.send_to(&who, ServerMsg::ConsentDue { version, due_at: None });
+                    }
                 }
+                Err(e) => s.fail(req, e),
             }
-            Err(e) => s.fail(req, e),
-        },
+        }
         ClientMsg::PublishRules { text, ask } => match store_call(st, move |c| store::publish_rules(c, &me, &text, ask, now)).await {
-            Ok(_) => {
+            Ok((version, tell)) => {
                 s.reply(ServerMsg::Ok { req });
+                // The new version first: it clears an older deadline.
                 tell_onboarding(st).await;
+                match ask {
+                    RulesAsk::Everyone { days: 0 } => enforce(st, now).await,
+                    RulesAsk::Everyone { days } => {
+                        let due_at = Some(now + i64::from(days) * 86400);
+                        for user in &tell {
+                            st.hub.send_to(user, ServerMsg::ConsentDue { version, due_at });
+                        }
+                    }
+                    RulesAsk::NewMembers => {}
+                }
             }
             Err(e) => s.fail(req, e),
         },
@@ -2960,17 +2978,83 @@ async fn set_voice_encryption(st: &AppState, s: &Session, req: u32, channel_id: 
 /// How often waiting members who waited too long, and old proofs of
 /// consent, are cleared away.
 pub const ONBOARDING_SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
+/// How often the deadline of the rules is looked at: a member waits at
+/// most this long past it.
+pub const RULES_CLOCK_EVERY: Duration = Duration::from_secs(60);
 
-/// Runs [`onboarding_sweep`] at start and every [`ONBOARDING_SWEEP_EVERY`]
+/// Runs [`rules_clock`] at start and every [`RULES_CLOCK_EVERY`], and
+/// [`onboarding_sweep`] at start and every [`ONBOARDING_SWEEP_EVERY`],
 /// until shutdown.
 pub(crate) async fn onboarding_loop(st: Arc<AppState>) {
     let mut stop = st.shutdown.clone();
+    let mut swept: Option<tokio::time::Instant> = None;
     loop {
-        onboarding_sweep(&st, unix_now()).await;
+        rules_clock(&st, unix_now()).await;
+        if swept.is_none_or(|t| t.elapsed() >= ONBOARDING_SWEEP_EVERY) {
+            onboarding_sweep(&st, unix_now()).await;
+            swept = Some(tokio::time::Instant::now());
+        }
         tokio::select! {
             // Shutdown, or the sender is gone: either way this is over.
             _ = stop.changed() => break,
-            _ = tokio::time::sleep(ONBOARDING_SWEEP_EVERY) => {}
+            _ = tokio::time::sleep(RULES_CLOCK_EVERY) => {}
+        }
+    }
+}
+
+/// The clock of the rules' deadline at time `now` (seconds): [`enforce`]
+/// under `st.mutate`.
+pub(crate) async fn rules_clock(st: &AppState, now: i64) {
+    let _order = st.mutate.lock().await;
+    enforce(st, now).await;
+}
+
+/// Carries out a deadline of the rules that is reached
+/// ([`store::enforce_rules`]). Caller holds `st.mutate`.
+///
+/// For every member that starts to wait, in this order: its voice session
+/// ends with `rules` (before the view changes, or [`resync`] would end it
+/// with `no-access`); the hub holds its connection back like a newcomer's
+/// (nothing meant for others reaches it any more); the view is brought up
+/// to date once, without it; it gets its bare snapshot, which takes the
+/// place of everything it knew; and everyone hears it with `pending`.
+async fn enforce(st: &AppState, now: i64) {
+    let started = match store_call(st, move |c| store::enforce_rules(c, now)).await {
+        Ok(started) => started,
+        Err(e) => return tracing::warn!("carrying out the deadline of the rules: {e}"),
+    };
+    if started.is_empty() {
+        return;
+    }
+    tracing::info!("{} members wait for their consent to the rules", started.len());
+    let mut left = Vec::new();
+    for user in &started {
+        if let Some(out) = st.voice.leave(user) {
+            tracing::debug!(user = %user, channel = %out.channel_id, "voice end: {ENDED_RULES}");
+            st.hub.send_to(user, ServerMsg::VoiceEnded { reason: ENDED_RULES.into() });
+            left.push((user.clone(), out));
+        }
+    }
+    for user in &started {
+        st.hub.set_pending(user, true);
+    }
+    view(st).await;
+    for (user, out) in &left {
+        voice_left(st, user, out).await;
+    }
+    for user in started {
+        let (hub, x, uid) = (st.hub.clone(), Extras::of(st), user.clone());
+        let read = st.db.call(move |c| Ok(read_snapshot(c, &hub, &x, &uid, false)?.map(|s| (s, store::member(c, &uid)))))
+            .await;
+        match read {
+            Ok(Some((snapshot, Ok(member)))) => {
+                st.hub.send_to(&user, ServerMsg::Snapshot { snapshot });
+                st.hub.broadcast_member(member);
+            }
+            // Gone in the meantime: its departure is told by whoever made it.
+            Ok(None) => {}
+            Ok(Some((_, Err(e)))) => tracing::warn!(user = %user, "the member that starts to wait: {e}"),
+            Err(e) => tracing::warn!(user = %user, "snapshot of the member that starts to wait: {e:#}"),
         }
     }
 }
@@ -8132,6 +8216,146 @@ pub(crate) mod tests {
         assert!(is_ok(&answer(&mut w.o, ClientMsg::RetireRules).await));
     }
 
+    /// `msgs` as their tags, for an order check.
+    fn kinds(msgs: &[ServerMsg]) -> Vec<String> {
+        msgs.iter().map(|m| serde_json::to_value(m).unwrap()["t"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn existing_members_consent_again_by_the_deadline() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A", "B"]).await;
+        let (mut b, b_id) = w.m.pop().unwrap();
+        let (mut a, a_id) = w.m.pop().unwrap();
+        // A has a role given by hand and an answer of its own.
+        let pilot = interest_role(&mut w.o, "Pilot").await;
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::SetQuestions { rev: 0, questions: one_question(&[("Fliegen", &pilot)]) }).await));
+        let staffel = role_named(&mut w.o, "Staffel", 0).await;
+        give_roles(&mut w.o, &a_id, &[&staffel]).await;
+        let (_, questions, _) = get_questions(&mut a).await;
+        let fliegen = questions[0].answers[0].id.clone();
+        assert!(is_ok(&answer(&mut a, ClientMsg::SetAnswers { answers: vec![fliegen.clone()] }).await));
+        joined(voice_join(&mut a, &w.v1.id).await);
+        joined(voice_join(&mut b, &w.v1.id).await);
+        for c in [&mut w.o, &mut a, &mut b] {
+            settle(c).await;
+        }
+
+        // Everyone is asked, with 14 days.
+        let start = crate::unix_now();
+        let r = answer(&mut w.o, ClientMsg::PublishRules { text: "Neue Regeln.".into(), ask: RulesAsk::Everyone { days: 14 } }).await;
+        assert!(is_ok(&r), "{r:?}");
+        for c in [&mut a, &mut b] {
+            let got = heard(c).await;
+            let due = got.iter().find_map(|m| match m {
+                ServerMsg::ConsentDue { version: 1, due_at } => *due_at,
+                _ => None,
+            });
+            let due = due.unwrap_or_else(|| panic!("no deadline in {got:?}"));
+            assert!((due - start - 14 * 86400).abs() <= 2, "{due}");
+            // The admission state first: its new version would clear the deadline.
+            assert_eq!(kinds(&got), ["onboarding_changed", "consent_due"]);
+        }
+        // The owner who published it is asked nothing.
+        assert!(!heard(&mut w.o).await.iter().any(|m| matches!(m, ServerMsg::ConsentDue { .. })));
+        // B consents in time: nothing is due for it any more.
+        assert!(is_ok(&answer(&mut b, ClientMsg::AcceptRules { version: 1 }).await));
+        assert_eq!(heard(&mut b).await, [ServerMsg::ConsentDue { version: 1, due_at: None }]);
+        settle(&mut a).await;
+        settle(&mut w.o).await;
+
+        // Thirteen days: everything as it was.
+        run.rules_clock(start + 13 * 86400).await;
+        assert!(heard(&mut a).await.is_empty());
+        // Fifteen: A leaves voice for the rules, then loses the tree and the members.
+        run.rules_clock(start + 15 * 86400).await;
+        let got = heard(&mut a).await;
+        assert_eq!(got.first(), Some(&ServerMsg::VoiceEnded { reason: "rules".into() }), "{got:?}");
+        assert!(!got.iter().any(|m| matches!(m, ServerMsg::VoiceEnded { reason } if reason == "no-access")), "{got:?}");
+        assert!(!got.iter().any(|m| matches!(m, ServerMsg::ChannelDeleted { .. } | ServerMsg::CategoryDeleted { .. })), "{got:?}");
+        let snap = got
+            .iter()
+            .find_map(|m| match m {
+                ServerMsg::Snapshot { snapshot } => Some(snapshot.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no snapshot in {got:?}"));
+        assert!(snap.channels.is_empty() && snap.categories.is_empty() && snap.roles.is_empty() && snap.voice.is_empty(), "{snap:?}");
+        assert_eq!(snap.members.iter().map(|m| m.user_id.clone()).collect::<Vec<_>>(), vec![a_id.clone()]);
+        assert!(me_in(&snap).pending && snap.consent_due.is_none());
+        // B: its peer left, A waits. Nothing else happens to B.
+        let got = heard(&mut b).await;
+        assert!(got.contains(&ServerMsg::VoicePeerLeft { user_id: a_id.clone() }), "{got:?}");
+        assert!(heard_pending(&got, &a_id, true), "{got:?}");
+        assert!(!got.iter().any(|m| matches!(m, ServerMsg::Snapshot { .. } | ServerMsg::VoiceEnded { .. } | ServerMsg::ChannelDeleted { .. })), "{got:?}");
+        assert!(heard_pending(&heard(&mut w.o).await, &a_id, true));
+        // A hears nothing about the others any more.
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::SetServerName { name: "Basis".into() }).await));
+        say(&mut b, &w.text.id, 1, "hallo").await;
+        let (_late, _) = member(&run, "Spät").await;
+        settle(&mut w.o).await;
+        let got = heard(&mut a).await;
+        assert!(got.is_empty(), "the waiting member heard: {got:?}");
+        assert_eq!(code(&answer(&mut a, ClientMsg::ListInvites).await), ERR_PENDING);
+        settle(&mut b).await;
+        // The clock again: done once.
+        run.rules_clock(start + 16 * 86400).await;
+        assert!(heard(&mut a).await.is_empty() && heard(&mut b).await.is_empty());
+
+        // Its consent lets it in again, with its roles and answers.
+        assert!(is_ok(&answer(&mut a, ClientMsg::AcceptRules { version: 1 }).await));
+        let snap = next_snapshot(&mut a).await;
+        assert_eq!(names(&snap), ["Brücke", "Einsatz", "Hangar", "Log"]);
+        let me = me_in(&snap);
+        assert!(!me.pending && me.roles.contains(&staffel) && me.roles.contains(&pilot), "{me:?}");
+        assert!(snap.members.iter().any(|m| m.user_id == b_id) && snap.consent_due.is_none());
+        let (_, _, chosen) = get_questions(&mut a).await;
+        assert_eq!(chosen, [fliegen]);
+        let (history, _) = page(&mut a, &w.text.id, None, 5).await;
+        assert_eq!(history.iter().map(|m| m.text.as_deref()).collect::<Vec<_>>(), [Some("hallo")]);
+        assert!(heard_pending(&heard(&mut b).await, &a_id, false));
+    }
+
+    #[tokio::test]
+    async fn asking_everyone_at_once_takes_effect_at_the_publication() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (mut a, a_id) = w.m.pop().unwrap();
+        joined(voice_join(&mut a, &w.v1.id).await);
+        settle(&mut a).await;
+        settle(&mut w.o).await;
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::PublishRules { text: "Sofort.".into(), ask: RulesAsk::Everyone { days: 0 } }).await));
+        let got = heard(&mut a).await;
+        assert!(got.contains(&ServerMsg::VoiceEnded { reason: "rules".into() }), "{got:?}");
+        let ended = got.iter().position(|m| matches!(m, ServerMsg::VoiceEnded { .. })).unwrap();
+        let snap = got.iter().position(|m| matches!(m, ServerMsg::Snapshot { .. })).expect("a snapshot");
+        assert!(ended < snap, "{got:?}");
+        // No deadline that is over already.
+        assert!(!got.iter().any(|m| matches!(m, ServerMsg::ConsentDue { .. })), "{got:?}");
+        match &got[snap] {
+            ServerMsg::Snapshot { snapshot } => assert!(me_in(snapshot).pending && snapshot.channels.is_empty()),
+            _ => unreachable!(),
+        }
+        assert!(heard_pending(&heard(&mut w.o).await, &a_id, true));
+        assert!(is_ok(&answer(&mut a, ClientMsg::AcceptRules { version: 1 }).await));
+        assert!(!me_in(&next_snapshot(&mut a).await).pending);
+    }
+
+    #[tokio::test]
+    async fn rules_for_new_members_ask_no_member() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (mut a, _) = w.m.pop().unwrap();
+        publish_rules(&mut w.o, "Nur neu.").await;
+        let got = heard(&mut a).await;
+        assert_eq!(kinds(&got), ["onboarding_changed"]);
+        run.rules_clock(crate::unix_now() + 100 * 86400).await;
+        assert!(heard(&mut a).await.is_empty());
+        // Consenting without a deadline: no word about one.
+        assert!(is_ok(&answer(&mut a, ClientMsg::AcceptRules { version: 1 }).await));
+        assert!(heard(&mut a).await.is_empty());
+    }
+
     #[tokio::test]
     async fn a_required_question_that_goes_lets_in_who_lacked_its_answer() {
         let (run, _d) = spawn(None).await;
@@ -8253,10 +8477,11 @@ pub(crate) mod tests {
         // member by `tell_onboarding`, never broadcast.
         assert_eq!((senders("ServerMsg::OnboardingChanged {").len(), built("onboarding_for", "ServerMsg::OnboardingChanged {")), (1, 1));
         assert!(fn_body("onboarding_for").contains("seen.start_channel("));
-        // The whole snapshot is read in one place, for `Welcome` and admission alike.
+        // The whole snapshot is read in one place, for `Welcome`, admission
+        // and a member that waits again alike.
         assert_eq!(code.matches("store::snapshot(").count(), 1);
         assert!(fn_body("read_snapshot").contains("store::snapshot("));
-        assert_eq!(code.matches("read_snapshot(c,").count(), 2, "Welcome and admission");
+        assert_eq!(code.matches("read_snapshot(c,").count(), 3, "Welcome, admission and waiting again");
         // What is still broadcast is for everyone (the hub checks each one again).
         for line in senders(".broadcast(") {
             assert!(

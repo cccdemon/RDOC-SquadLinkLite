@@ -188,7 +188,13 @@ export interface RulesVersion {
   version: number;
   at: number;
   by_name: string;
+  /** Until when every member must consent to it; null: new members only. */
+  due_at: number | null;
 }
+
+/** Whom a new version of the rules asks: new members only, or every member
+ *  too, who waits again unless it consents within `days` (0: at once). */
+export type RulesAsk = { kind: "new_members" } | { kind: "everyone"; days: number };
 
 /** A banned key; the name is what the member was called. */
 export interface Ban {
@@ -258,6 +264,9 @@ export interface Snapshot {
   /** My unread mentions, only for channels that have any. */
   mentions: MentionHead[];
   onboarding: OnboardingInfo;
+  /** Until when I must consent to the rules in force (seconds); null when
+   *  they set no deadline, I consented already or I wait. */
+  consent_due: number | null;
 }
 
 /** My unread mentions in one channel: by name (`direct`), and through a
@@ -341,6 +350,9 @@ export type ServerMsg =
   | { t: "onboarding"; req: number; welcome: string; start_channel: string | null; pending_days: number; versions: RulesVersion[]; accepted: number; waiting: number; members: number }
   /** Answer to `get_consents` and `find_consents`, oldest first. */
   | { t: "consents"; req: number; fingerprint: string; consents: Consent[] }
+  /** To me: consent to `version` by `due_at`, or I wait again; null:
+   *  nothing is due any more (I consented). */
+  | { t: "consent_due"; version: number; due_at: number | null }
   /** My whole state is replaced (I was admitted, or wait again). The shell
    *  turns it into a `view` event. */
   | { t: "snapshot"; snapshot: Snapshot };
@@ -405,7 +417,7 @@ export type ClientMsg =
   | { t: "drop_self_role"; role_id: string }
   | { t: "get_rules" }
   | { t: "accept_rules"; version: number }
-  | { t: "publish_rules"; text: string }
+  | { t: "publish_rules"; text: string; ask: RulesAsk }
   | { t: "retire_rules" }
   | { t: "get_onboarding" }
   | { t: "set_onboarding"; welcome: string; start_channel: string | null; pending_days: number }
@@ -549,7 +561,11 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "server_password_changed":
       return { ...s, password_set: msg.set };
     case "onboarding_changed":
-      return { ...s, onboarding: msg.info };
+      // Another version of the rules (or none): a deadline of the old one
+      // is over; a new one follows as `consent_due`.
+      return msg.info.rules_version === s.onboarding.rules_version ? { ...s, onboarding: msg.info } : { ...s, onboarding: msg.info, consent_due: null };
+    case "consent_due":
+      return { ...s, consent_due: msg.due_at };
     case "category_upserted":
       return { ...s, categories: upsert(s.categories, msg.category, (c) => c.id) };
     case "category_deleted":
@@ -1037,6 +1053,8 @@ export function voiceLeftText(reason: string): string | null {
       return "Du wurdest in einen anderen Kanal verschoben.";
     case "no-access":
       return "Du hast keinen Zugang mehr zu diesem Kanal.";
+    case "rules":
+      return "Bitte stimme zuerst den Regeln zu.";
     default:
       return errorText(reason);
   }

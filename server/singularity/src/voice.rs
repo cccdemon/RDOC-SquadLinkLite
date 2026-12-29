@@ -57,6 +57,9 @@ pub const ENDED_RESET: &str = "reset";
 pub const ENDED_NO_ACCESS: &str = "no-access";
 /// A moderator moved the member; `VoiceMoved` follows.
 pub const ENDED_MOVED: &str = "moved";
+/// The member has to consent to the rules again and waits for its
+/// admission from now on.
+pub const ENDED_RULES: &str = "rules";
 
 /// A 32-byte key, wiped on drop.
 pub type Key = Zeroizing<[u8; 32]>;

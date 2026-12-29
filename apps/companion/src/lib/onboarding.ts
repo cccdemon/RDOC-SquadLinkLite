@@ -3,7 +3,7 @@
 // mirrors its rules so the UI does not offer what it would refuse.
 
 import { rankOf, rolesByRank } from "./moderation";
-import { PERM, buildTree, cleanName, type Channel, type Consent, type Question, type QuestionDraft, type Role, type RulesText, type Snapshot } from "./singularity";
+import { PERM, buildTree, cleanName, type Channel, type Consent, type Question, type QuestionDraft, type Role, type RulesAsk, type RulesText, type Snapshot } from "./singularity";
 
 export const MAX_QUESTIONS = 10;
 export const MAX_ANSWERS = 12;
@@ -313,6 +313,44 @@ export function startStep(flag: string | null, waiting: boolean): StartStep {
 export const MAX_RULES_CHARS = 8000;
 export const MAX_WELCOME_CHARS = 1000;
 export const MAX_PENDING_DAYS = 365;
+/** Days a member may be given to consent to a new version (`MAX_CONSENT_DAYS`). */
+export const MAX_CONSENT_DAYS = 90;
+export const CONSENT_DAYS_DEFAULT = 14;
+
+/** Whom a new version of the rules asks, as the publish dialog offers it. */
+export type AskChoice = "new" | "deadline" | "now";
+export const ASK_CHOICES: { value: AskChoice; label: string }[] = [
+  { value: "new", label: "Gilt für neue Mitglieder" },
+  { value: "deadline", label: "Alle fragen, mit Frist" },
+  { value: "now", label: "Alle fragen, sofort" },
+];
+
+/** The `ask` of `publish_rules`; null while the days of a deadline are not
+ *  a whole number from 1 to `MAX_CONSENT_DAYS` (0 is "at once"). */
+export function rulesAsk(choice: AskChoice, days: string): RulesAsk | null {
+  if (choice === "new") return { kind: "new_members" };
+  if (choice === "now") return { kind: "everyone", days: 0 };
+  if (!/^\d+$/.test(days)) return null;
+  const n = Number(days);
+  return n >= 1 && n <= MAX_CONSENT_DAYS ? { kind: "everyone", days: n } : null;
+}
+
+/** What a choice does; the one at once is the warning. */
+export function askNote(choice: AskChoice): string {
+  switch (choice) {
+    case "new":
+      return "Wer schon Mitglied ist, wird nicht gefragt. Für Tippfehler und Ergänzungen.";
+    case "deadline":
+      return "Alle bekommen einen Hinweis und behalten ihre Rechte bis zum Ablauf der Frist. Wer bis dahin nicht zustimmt, wartet wieder auf die Aufnahme.";
+    case "now":
+      return "Wer nicht zugestimmt hat, wartet sofort wieder auf die Aufnahme. Wer gerade im Funk ist, fliegt heraus.";
+  }
+}
+
+/** The line above the channel tree while my consent is due (`due` in seconds). */
+export function consentDueText(due: number): string {
+  return `Die Regeln wurden geändert. Bitte stimme bis zum ${isoDay(due)} zu.`;
+}
 
 export function textLength(raw: string): number {
   return [...raw.replace(/\r\n?/g, "\n").trim()].length;

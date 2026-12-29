@@ -53,6 +53,9 @@ pub const ERR_SERVER_ID_CHANGED: &str = "server-id-changed";
 pub const VOICE_LEFT: &str = "left";
 /// `VoiceEvent::Left` reason when the connection stopped on a certificate change.
 pub const VOICE_CERT_CHANGED: &str = "cert-changed";
+/// `VoiceEvent::Left` reason when I have to consent to the rules again
+/// (the server's `VoiceEnded`, or a new snapshot while in voice).
+pub const VOICE_RULES: &str = "rules";
 /// `ConnState::Stopped` code when a stored identity cannot be decoded.
 pub const ERR_BAD_IDENTITY: &str = "bad-identity";
 /// Delay before reconnecting after the server answered `too-many-attempts`
@@ -2197,6 +2200,14 @@ fn sign_pub_in(shared: &Shared, user_id: &str) -> Option<[u8; 32]> {
 /// must not reach the snapshot or the UI). Control messages the session
 /// needs sent are pushed to `outbox`.
 fn voice_message(msg: &ServerMsg, voice: &mut Voice, shared: &Shared, outbox: &mut Vec<ClientMsg>) -> bool {
+    // A whole snapshot in the middle of a connection while in voice: a
+    // waiting member is never in voice, so this one waits again (for the
+    // rules). The server ended the session before; should that word be
+    // missing, it ends here all the same. The snapshot goes on to the view.
+    if matches!(msg, ServerMsg::Snapshot { .. }) {
+        end_voice(voice, shared, VOICE_RULES);
+        return false;
+    }
     let only = voice_only(msg);
     let Voice::Active(a) = voice else { return only };
     let Some((join_req, _)) = &a.join else {
@@ -4184,6 +4195,63 @@ mod tests {
         // The owner still has the channel, with its lock.
         assert!(f.a.m.state()[0].snapshot.as_ref().unwrap().channels.iter().any(|c| c.id == f.chans[0] && c.restricted));
         f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rules_for_everyone_set_a_deadline_and_end_the_voice_session() {
+        use singularity_protocol::RulesAsk;
+        let (mut f, _sd) = funk().await;
+        let publish = |text: &str, days| ClientMsg::PublishRules { text: text.into(), ask: RulesAsk::Everyone { days } };
+        // With a deadline: B is told until when, and its consent clears it.
+        f.a.m.request(&f.id, publish("Erste Fassung.", 14)).await.unwrap();
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::ConsentDue { due_at: Some(_), .. }, .. })).await;
+        assert!(f.b.m.state()[0].snapshot.as_ref().unwrap().consent_due.is_some());
+        f.b.m.request(&f.id, ClientMsg::AcceptRules { version: 1 }).await.unwrap();
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::ConsentDue { due_at: None, .. }, .. })).await;
+        assert_eq!(f.b.m.state()[0].snapshot.as_ref().unwrap().consent_due, None);
+
+        // At once: B, in voice, leaves it for the rules and waits.
+        let (io_b, _au_b) = audio();
+        f.b.m.voice_join(&f.id, &f.chans[0], io_b).await.unwrap();
+        wait_voice(&mut f.b.rx, 5, &f.id, joined).await;
+        f.a.m.request(&f.id, publish("Zweite Fassung.", 0)).await.unwrap();
+        match wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Voice { ev: VoiceEvent::Left { .. }, .. })).await {
+            ClientEvent::Voice { ev: VoiceEvent::Left { reason }, .. } => assert_eq!(reason, VOICE_RULES),
+            _ => unreachable!(),
+        }
+        assert_eq!(f.b.m.voice_channel(), None);
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::View { view } if view.snapshot.as_ref().is_some_and(|s| s.channels.is_empty()))).await;
+        let snapshot = f.b.m.state()[0].snapshot.clone().unwrap();
+        assert!(snapshot.members.iter().all(|m| m.user_id == f.b_id) && snapshot.members.iter().all(|m| m.pending), "{snapshot:?}");
+        // Its consent lets it in again.
+        f.b.m.request(&f.id, ClientMsg::AcceptRules { version: 2 }).await.unwrap();
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::View { view } if view.snapshot.as_ref().is_some_and(|s| !s.channels.is_empty()))).await;
+        let (io, _au) = audio();
+        f.b.m.voice_join(&f.id, &f.chans[0], io).await.unwrap();
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_snapshot_ends_a_live_voice_session() {
+        let t = unlocked().await;
+        let (shared, mut events) = bare_shared(&t);
+        let (mut voice, joined) = pending_session(None, (false, false));
+        let mut outbox = Vec::new();
+        assert!(voice_message(&joined, &mut voice, &shared, &mut outbox));
+        while events.try_recv().is_ok() {}
+        // The server's own `VoiceEnded` was lost or is still to come: the
+        // snapshot of a member that waits again ends the session all the same.
+        let mut bare = lock(&shared.view).snapshot.clone().unwrap();
+        bare.channels.clear();
+        let snapshot = ServerMsg::Snapshot { snapshot: bare };
+        assert!(!voice_message(&snapshot, &mut voice, &shared, &mut outbox), "the snapshot itself reaches the view");
+        assert!(matches!(voice, Voice::None));
+        let got: Vec<ClientEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(got.iter().any(|e| matches!(e, ClientEvent::Voice { ev: VoiceEvent::Left { reason }, .. } if reason == VOICE_RULES)), "{got:?}");
+        assert!(outbox.is_empty());
+        // Without a session it is just a snapshot.
+        assert!(!voice_message(&snapshot, &mut voice, &shared, &mut outbox));
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

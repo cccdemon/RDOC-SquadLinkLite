@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PERM, applyDelta, errorText, permsOf, type Question, type Role, type Snapshot } from "./singularity";
+import { PERM, applyDelta, errorText, permsOf, voiceLeftText, type Question, type Role, type Snapshot } from "./singularity";
 import { PERM_LIST, auditText, mayShapeRole, rankOf } from "./moderation";
 import {
   MAX_ANSWERS,
@@ -40,6 +40,12 @@ import {
   startFlagKey,
   startStep,
   waitingMember,
+  ASK_CHOICES,
+  CONSENT_DAYS_DEFAULT,
+  MAX_CONSENT_DAYS,
+  askNote,
+  consentDueText,
+  rulesAsk,
 } from "./onboarding";
 
 const role = (id: string, more: Partial<Role> = {}): Role => ({ id, name: id, perms: 1, builtin: false, rank: 0, self_assign: true, ...more });
@@ -65,6 +71,7 @@ function snap(mine: string[]): Snapshot {
     categories: [{ id: "k", name: "World of Warcraft", position: 0, restricted: true }],
     channels: [{ id: "c", category_id: "k", kind: "text", name: "raid-planung", position: 0, e2e: false, restricted: true }],
     onboarding: { questions_rev: 1, has_questions: false, rules_version: null, start_channel: null },
+    consent_due: null,
   } as unknown as Snapshot;
 }
 
@@ -368,5 +375,44 @@ describe("the start of a membership", () => {
   });
   it("opens the start channel after the admission, without greeting again", () => {
     expect(startStep(START_WAITED, false)).toBe("open");
+  });
+});
+
+describe("existing members consent again", () => {
+  const info = (rules_version: number | null, questions_rev = 1) => ({ questions_rev, has_questions: false, rules_version, start_channel: null });
+  it("keeps my deadline as the server tells it", () => {
+    let s = applyDelta(snap([]), { t: "onboarding_changed", info: info(2) });
+    s = applyDelta(s, { t: "consent_due", version: 2, due_at: noon("2027-01-08") });
+    expect(s.consent_due).toBe(noon("2027-01-08"));
+    // Another question: the deadline stays.
+    expect(applyDelta(s, { t: "onboarding_changed", info: info(2, 7) }).consent_due).toBe(noon("2027-01-08"));
+    // My consent in time.
+    expect(applyDelta(s, { t: "consent_due", version: 2, due_at: null }).consent_due).toBeNull();
+    // A newer version, or no rules: the old deadline is over.
+    expect(applyDelta(s, { t: "onboarding_changed", info: info(3) }).consent_due).toBeNull();
+    expect(applyDelta(s, { t: "onboarding_changed", info: info(null) }).consent_due).toBeNull();
+  });
+  it("says until when", () => {
+    expect(consentDueText(noon("2027-01-08"))).toBe("Die Regeln wurden geändert. Bitte stimme bis zum 2027-01-08 zu.");
+  });
+  it("tells why voice ended", () => {
+    expect(voiceLeftText("rules")).toBe("Bitte stimme zuerst den Regeln zu.");
+  });
+  it("offers the three choices of a publication", () => {
+    expect(ASK_CHOICES.map((c) => c.label)).toEqual(["Gilt für neue Mitglieder", "Alle fragen, mit Frist", "Alle fragen, sofort"]);
+    expect(ASK_CHOICES[0].value).toBe("new");
+    expect(CONSENT_DAYS_DEFAULT).toBe(14);
+    expect(MAX_CONSENT_DAYS).toBe(90);
+    expect(rulesAsk("new", "")).toEqual({ kind: "new_members" });
+    expect(rulesAsk("deadline", "14")).toEqual({ kind: "everyone", days: 14 });
+    expect(rulesAsk("deadline", "90")).toEqual({ kind: "everyone", days: 90 });
+    // "With a deadline" has one: 0 is "at once".
+    for (const bad of ["0", "91", "", "1.5", "x", "-3"]) expect(rulesAsk("deadline", bad)).toBeNull();
+    expect(rulesAsk("now", "whatever")).toEqual({ kind: "everyone", days: 0 });
+  });
+  it("explains each choice and warns of the one at once", () => {
+    expect(askNote("new")).toBe("Wer schon Mitglied ist, wird nicht gefragt. Für Tippfehler und Ergänzungen.");
+    expect(askNote("deadline")).toBe("Alle bekommen einen Hinweis und behalten ihre Rechte bis zum Ablauf der Frist. Wer bis dahin nicht zustimmt, wartet wieder auf die Aufnahme.");
+    expect(askNote("now")).toBe("Wer nicht zugestimmt hat, wartet sofort wieder auf die Aufnahme. Wer gerade im Funk ist, fliegt heraus.");
   });
 });

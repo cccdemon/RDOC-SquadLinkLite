@@ -8,18 +8,23 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
+  ASK_CHOICES,
+  CONSENT_DAYS_DEFAULT,
   CONSENT_NOTE,
   MAX_ANSWERS,
+  MAX_CONSENT_DAYS,
   MAX_PENDING_DAYS,
   MAX_QUESTIONS,
   MAX_RULES_CHARS,
   MAX_WELCOME_CHARS,
   SELF_ASSIGN_NOTE,
   admissionSteps,
+  askNote,
   consentLine,
   countsLine,
   isoDay,
   onboardingFlagKey,
+  rulesAsk,
   rulesProblem,
   startChannelOptions,
   textLength,
@@ -42,6 +47,7 @@ import {
   removeAnswer,
   removeQuestion,
   toggleAnswerRole,
+  type AskChoice,
   type EditorQuestion,
 } from "../lib/onboarding";
 import type { ClientMsg, Consent, Question, RulesText, ServerMsg, Snapshot } from "../lib/singularity";
@@ -382,6 +388,10 @@ export function RulesDialog(props: { snapshot: Snapshot; request: Request; call:
   const { snapshot, request, call } = props;
   const [loaded, setLoaded] = useState<AdmissionContent | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [ticked, setTicked] = useState<number | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const alive = useAlive();
   const version = snapshot.onboarding.rules_version;
   useEffect(() => {
     let current = true;
@@ -397,6 +407,31 @@ export function RulesDialog(props: { snapshot: Snapshot; request: Request; call:
       current = false;
     };
   }, [version]);
+  // Asked to consent again before a deadline: the same step as on the
+  // admission page.
+  const steps = admissionSteps(loaded?.rules ?? null, [], { mine: loaded?.mine ?? [], ticked: ticked !== null && ticked === loaded?.rules?.version, chosen: [] });
+  const asking = snapshot.consent_due !== null && steps.rules === "ask";
+  const accept = async () => {
+    if (working || !loaded?.rules) return;
+    setErr(null);
+    setNote(null);
+    setWorking(true);
+    try {
+      await request({ t: "accept_rules", version: loaded.rules.version });
+    } catch (e) {
+      if (!alive.current) return;
+      if (asCode(e) === "stale") setNote(RULES_CHANGED);
+      else setErr(asCode(e));
+    }
+    try {
+      const r = await getRules(request);
+      if (alive.current) setLoaded(r);
+    } catch (e) {
+      if (alive.current) setErr(asCode(e));
+    } finally {
+      if (alive.current) setWorking(false);
+    }
+  };
   return (
     <Modal label="Regeln" onClose={props.onClose}>
       <h4>Regeln</h4>
@@ -406,8 +441,20 @@ export function RulesDialog(props: { snapshot: Snapshot; request: Request; call:
         {loaded?.rules && (
           <>
             <RulesBlock rules={loaded.rules} snapshot={snapshot} call={call} />
+            {note && <div className="sg-notice warn">{note}</div>}
             <div className="sg-dim">{consentLine(loaded.mine, loaded.rules.version)}</div>
             <div className="sg-dim">{CONSENT_NOTE}</div>
+            {asking && (
+              <>
+                <label className="sg-check">
+                  <input type="checkbox" checked={ticked !== null && ticked === loaded.rules.version} onChange={(e) => setTicked(e.target.checked ? (loaded.rules?.version ?? null) : null)} />
+                  Ich habe die Regeln gelesen und stimme zu
+                </label>
+                <button type="button" className="btn primary sg-wide" disabled={!steps.canAccept || working} onClick={() => void accept()}>
+                  Zustimmen
+                </button>
+              </>
+            )}
           </>
         )}
         <ErrorLine code={err} />
@@ -598,6 +645,9 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
   const [rulesDraft, setRulesDraft] = useState<string | null>(null);
   const [drafting, setDrafting] = useState(false);
   const [askOff, setAskOff] = useState(false);
+  // Whom the next version asks; "for new members" is the default.
+  const [ask, setAsk] = useState<AskChoice>("new");
+  const [askDays, setAskDays] = useState(String(CONSENT_DAYS_DEFAULT));
   const [changed, setChanged] = useState<{ welcome?: string; start?: string; days?: string }>({});
   const version = snapshot.onboarding.rules_version;
 
@@ -663,12 +713,16 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
   const rulesText = rulesDraft ?? inForce?.text ?? "";
   const rulesBad = rulesOn ? rulesProblem(rulesText) : null;
   const rulesNew = inForce === null || rulesText.trim() !== inForce.text;
+  const asked = rulesAsk(ask, askDays);
   const publish = () =>
     run(async () => {
-      await request({ t: "publish_rules", text: rulesText });
+      if (asked === null) return;
+      await request({ t: "publish_rules", text: rulesText, ask: asked });
       if (!alive.current) return;
       setRulesDraft(null);
       setDrafting(false);
+      setAsk("new");
+      setAskDays(String(CONSENT_DAYS_DEFAULT));
       await loadSettings();
     });
   const retire = () =>
@@ -776,8 +830,23 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
                     </>
                   )}
                   {rulesBad && rulesDraft !== null && <div className="sg-notice warn">{rulesBad}</div>}
-                  <div className="sg-dim">Eine neue Fassung gilt für neue Mitglieder. Wer schon Mitglied ist, wird nicht gefragt.</div>
-                  <button type="button" className="btn primary sg-wide" disabled={working || rulesBad !== null || !rulesNew} onClick={() => void publish()}>
+                  <fieldset className="sg-kinds">
+                    <legend>Wen die neue Fassung fragt</legend>
+                    {ASK_CHOICES.map((c) => (
+                      <label key={c.value} className="sg-ck">
+                        <input type="radio" name="sg-rules-ask" checked={ask === c.value} onChange={() => setAsk(c.value)} /> {c.label}
+                      </label>
+                    ))}
+                  </fieldset>
+                  {ask === "deadline" && (
+                    <>
+                      <label htmlFor="sg-ask-days">Frist in Tagen</label>
+                      <input id="sg-ask-days" type="number" min={1} max={MAX_CONSENT_DAYS} value={askDays} onChange={(e) => setAskDays(e.target.value)} />
+                      {asked === null && <div className="sg-notice warn">Gib eine Zahl von 1 bis {MAX_CONSENT_DAYS} an.</div>}
+                    </>
+                  )}
+                  <div className={ask === "now" ? "sg-notice warn" : "sg-dim"}>{askNote(ask)}</div>
+                  <button type="button" className="btn primary sg-wide" disabled={working || rulesBad !== null || !rulesNew || asked === null} onClick={() => void publish()}>
                     Veröffentlichen
                   </button>
                 </>
@@ -786,6 +855,7 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
               {settings.versions.map((v) => (
                 <div key={v.version} className="sg-dim">
                   Fassung {v.version} · {isoDay(v.at)} · <bdi>{v.by_name}</bdi>
+                  {v.due_at !== null && <> · alle gefragt, Frist {isoDay(v.due_at)}</>}
                 </div>
               ))}
 

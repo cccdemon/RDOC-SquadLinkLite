@@ -37,6 +37,7 @@ function snap(): Snapshot {
     gif_key: null,
     password_set: false,
     onboarding: { questions_rev: 0, has_questions: false, rules_version: null, start_channel: null },
+    consent_due: null,
     mentions: [],
   } as unknown as Snapshot;
 }

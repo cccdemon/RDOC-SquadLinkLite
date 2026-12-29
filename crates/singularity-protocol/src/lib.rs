@@ -912,7 +912,7 @@ pub struct Snapshot {
     pub onboarding: OnboardingInfo,
     /// Until when I must consent to the rules in force; `None` when they
     /// set no deadline, I consented already or I wait for my admission.
-    /// Set by `ConsentDue`.
+    /// Kept current by `apply` (`ConsentDue`, `OnboardingChanged`).
     pub consent_due: Option<i64>,
 }
 
@@ -1204,8 +1204,10 @@ pub enum ServerMsg {
     /// with `fingerprint`, oldest first.
     Consents { req: u32, fingerprint: String, consents: Vec<Consent> },
     /// To one member: it must consent to version `version` of the rules by
-    /// `due_at`, or it waits for its admission again.
-    ConsentDue { version: u32, due_at: i64 },
+    /// `due_at`, or it waits for its admission again. `None`: nothing is
+    /// due any more (it consented in time). A new version or rules switched
+    /// off clear the deadline without it (`OnboardingChanged`).
+    ConsentDue { version: u32, due_at: Option<i64> },
     /// My whole state is replaced: sent when I am admitted (and when I
     /// start to wait again).
     Snapshot { snapshot: Snapshot },
@@ -1218,8 +1220,15 @@ impl Snapshot {
         match ev {
             ServerMsg::ServerRenamed { name } => self.server_name = name.clone(),
             ServerMsg::ServerPasswordChanged { set } => self.password_set = *set,
-            ServerMsg::OnboardingChanged { info } => self.onboarding = info.clone(),
-            ServerMsg::ConsentDue { due_at, .. } => self.consent_due = Some(*due_at),
+            ServerMsg::OnboardingChanged { info } => {
+                // Another version of the rules (or none): a deadline of the
+                // old one is over. A new one follows as `ConsentDue`.
+                if info.rules_version != self.onboarding.rules_version {
+                    self.consent_due = None;
+                }
+                self.onboarding = info.clone();
+            }
+            ServerMsg::ConsentDue { due_at, .. } => self.consent_due = *due_at,
             ServerMsg::CategoryUpserted { category } => upsert(&mut self.categories, category, |c| &c.id),
             ServerMsg::CategoryDeleted { id } => self.categories.retain(|c| &c.id != id),
             ServerMsg::ChannelUpserted { channel } => upsert(&mut self.channels, channel, |c| &c.id),
@@ -1752,7 +1761,8 @@ mod tests {
             ServerMsg::Onboarding { req: 13, welcome: "W".into(), start_channel: Some("c".into()), pending_days: 7, versions: vec![], accepted: 0, waiting: 0, members: 1 },
             ServerMsg::Consents { req: 14, fingerprint: "AAAA".into(), consents: vec![Consent { version: 1, at: 2 }] },
             ServerMsg::Snapshot { snapshot: snap() },
-            ServerMsg::ConsentDue { version: 2, due_at: 99 },
+            ServerMsg::ConsentDue { version: 2, due_at: Some(99) },
+            ServerMsg::ConsentDue { version: 2, due_at: None },
         ];
         for msg in server {
             let s = serde_json::to_string(&msg).unwrap();
@@ -2517,8 +2527,31 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
     #[test]
     fn apply_sets_my_consent_deadline() {
         let mut s = snap();
-        assert!(s.apply(&ServerMsg::ConsentDue { version: 2, due_at: 99 }));
+        assert!(s.apply(&ServerMsg::ConsentDue { version: 2, due_at: Some(99) }));
         assert_eq!(s.consent_due, Some(99));
+        // My consent in time: nothing is due any more.
+        assert!(s.apply(&ServerMsg::ConsentDue { version: 2, due_at: None }));
+        assert_eq!(s.consent_due, None);
+    }
+
+    #[test]
+    fn another_version_of_the_rules_clears_my_deadline() {
+        let mut s = snap();
+        let info = |v| OnboardingInfo { questions_rev: 1, has_questions: false, rules_version: v, start_channel: None };
+        s.apply(&ServerMsg::OnboardingChanged { info: info(Some(2)) });
+        s.apply(&ServerMsg::ConsentDue { version: 2, due_at: Some(99) });
+        // Questions or the start channel changed: the deadline stays.
+        let mut same = info(Some(2));
+        same.questions_rev = 5;
+        s.apply(&ServerMsg::OnboardingChanged { info: same });
+        assert_eq!(s.consent_due, Some(99));
+        // A newer version (its own deadline, if any, follows as `ConsentDue`).
+        s.apply(&ServerMsg::OnboardingChanged { info: info(Some(3)) });
+        assert_eq!(s.consent_due, None);
+        s.apply(&ServerMsg::ConsentDue { version: 3, due_at: Some(120) });
+        // The rules switched off.
+        s.apply(&ServerMsg::OnboardingChanged { info: info(None) });
+        assert_eq!(s.consent_due, None);
     }
 
     #[test]
@@ -2936,7 +2969,11 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         );
         // No default: a publication without `ask` does not parse.
         assert!(serde_json::from_str::<ClientFrame>(r#"{"req":1,"t":"publish_rules","text":"R"}"#).is_err());
-        assert_eq!(serde_json::to_string(&ServerMsg::ConsentDue { version: 2, due_at: 99 }).unwrap(), r#"{"t":"consent_due","version":2,"due_at":99}"#);
+        assert_eq!(serde_json::to_string(&ServerMsg::ConsentDue { version: 2, due_at: Some(99) }).unwrap(), r#"{"t":"consent_due","version":2,"due_at":99}"#);
+        assert_eq!(serde_json::to_string(&ServerMsg::ConsentDue { version: 2, due_at: None }).unwrap(), r#"{"t":"consent_due","version":2,"due_at":null}"#);
+        // `version` is required; a missing `due_at` reads as `None`, as for
+        // every optional field here.
+        assert!(serde_json::from_str::<ServerMsg>(r#"{"t":"consent_due","due_at":9}"#).is_err());
         assert_eq!(frame(ClientMsg::RetireRules), r#"{"req":1,"t":"retire_rules"}"#);
         assert_eq!(frame(ClientMsg::GetOnboarding), r#"{"req":1,"t":"get_onboarding"}"#);
         assert_eq!(

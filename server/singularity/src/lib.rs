@@ -150,6 +150,13 @@ impl Running {
         ws::onboarding_sweep(&st, now).await;
     }
 
+    /// The clock of the rules' deadline as if it were `now` (seconds).
+    #[cfg(test)]
+    pub(crate) async fn rules_clock(&self, now: i64) {
+        let st = self.state.upgrade().expect("the server is running");
+        ws::rules_clock(&st, now).await;
+    }
+
     /// Resolves if the server can no longer serve voice (a voice task ended
     /// before shutdown), with the reason; the caller must shut it down and
     /// exit with an error. Never resolves otherwise.
