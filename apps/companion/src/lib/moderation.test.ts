@@ -200,6 +200,10 @@ describe("moderation", () => {
     expect(auditText({ ...e, detail: "" })).toBe("hat B entfernt");
     expect(auditText({ ...e, action: "voice-move", detail: "Hangar" })).toBe("hat B nach Hangar verschoben");
     expect(auditText({ ...e, action: "reaction-remove", target: "Log", detail: "💩" })).toBe("hat eine Reaktion 💩 in Log entfernt");
+    expect(auditText({ ...e, actor_name: "Server", action: "rules-enforced", target: "Regeln", detail: "3" })).toBe("hat die Frist der Regeln durchgesetzt (3 Mitglieder warten auf die Zustimmung)");
+    expect(auditText({ ...e, action: "rules-enforced", target: "Regeln", detail: "1" })).toBe("hat die Frist der Regeln durchgesetzt (ein Mitglied wartet auf die Zustimmung)");
+    expect(auditText({ ...e, action: "rules-publish", target: "Regeln", detail: "2" })).toBe("hat Fassung 2 der Regeln veröffentlicht");
+    expect(auditText({ ...e, action: "pending-removed", detail: "" })).toBe("hat B entfernt (nie aufgenommen)");
     expect(auditText({ ...e, action: "neu", detail: "" })).toBe("neu: B");
     expect(auditText({ ...e, action: "constructor" })).toBe("constructor: B Spam");
   });

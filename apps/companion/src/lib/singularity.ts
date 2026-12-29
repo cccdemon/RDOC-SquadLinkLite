@@ -342,7 +342,9 @@ export type ServerMsg =
   /** Answer to `role_opens`: what names the role in its access, as far as I
    *  see it; `more`: it is also named somewhere I do not see. */
   | { t: "role_opens"; req: number; categories: string[]; channels: string[]; more: boolean }
-  /** The questions changed (to every member). */
+  /** The state of the admission changed: the questions, the rules, the
+   *  welcome or the start channel. To every member, waiting ones too,
+   *  each with its own start channel (none while it waits). */
   | { t: "onboarding_changed"; info: OnboardingInfo }
   /** Answer to `get_rules`; `mine`: my consents as this member. */
   | { t: "rules"; req: number; welcome: string; rules: RulesText | null; mine: Consent[] }

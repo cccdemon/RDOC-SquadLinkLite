@@ -1191,7 +1191,9 @@ pub enum ServerMsg {
     /// Answer to `RoleOpens`: what names the role in its access, as far as
     /// I see it. `more`: it is also named somewhere I do not see.
     RoleOpens { req: u32, categories: Vec<Id>, channels: Vec<Id>, more: bool },
-    /// The questions changed. To every member.
+    /// The state of the admission changed: the questions, the rules, the
+    /// welcome or the start channel. To every member, waiting ones too,
+    /// each with its own start channel (none while it waits).
     OnboardingChanged { info: OnboardingInfo },
     /// Answer to `GetRules`. `rules`: `None` when the server has none.
     /// `mine`: my consents as this member, oldest first.

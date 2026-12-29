@@ -324,6 +324,9 @@ pub(crate) struct AppState {
     /// The server password in force: read on every challenge and
     /// registration, replaced by `SetServerPassword`.
     pub password: std::sync::RwLock<Option<crate::codes::Password>>,
+    /// Whether the start configuration sets a password (`SERVER_PASSWORD`):
+    /// in force until one is set or removed from the app.
+    pub start_password_set: bool,
     /// Peers (besides loopback) whose `X-Forwarded-For` is believed.
     pub trusted_proxies: Vec<IpNet>,
     /// Held across "write to the DB, then broadcast" of every mutating
@@ -978,12 +981,15 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
 struct Extras {
     voice: VoiceHub,
     gif_key: Option<String>,
-    password_set: bool,
+    /// See [`AppState::start_password_set`]. Whether a password is set is
+    /// read inside the job, from the database: a change committed after
+    /// the job reaches the member as `ServerPasswordChanged`.
+    start_password_set: bool,
 }
 
 impl Extras {
     fn of(st: &AppState) -> Self {
-        Extras { voice: st.voice.clone(), gif_key: st.gif_key.clone(), password_set: st.password.read().unwrap().is_some() }
+        Extras { voice: st.voice.clone(), gif_key: st.gif_key.clone(), start_password_set: st.start_password_set }
     }
 }
 
@@ -1014,7 +1020,10 @@ fn read_snapshot(c: &rusqlite::Connection, hub: &Hub, x: &Extras, uid: &str, hol
         snapshot.voice = x.voice.states().into_iter().filter(|v| snapshot.channels.iter().any(|c| c.id == v.channel_id)).collect();
         // Only a member that is logged in and let in learns the operator's key.
         snapshot.gif_key = x.gif_key.clone();
-        snapshot.password_set = x.password_set;
+        snapshot.password_set = match store::stored_password(c)? {
+            Some(from_app) => from_app.is_some(),
+            None => x.start_password_set,
+        };
     }
     Ok(Some(snapshot))
 }
@@ -8337,6 +8346,46 @@ pub(crate) mod tests {
             _ => unreachable!(),
         }
         assert!(heard_pending(&heard(&mut w.o).await, &a_id, true));
+        assert!(is_ok(&answer(&mut a, ClientMsg::AcceptRules { version: 1 }).await));
+        assert!(!me_in(&next_snapshot(&mut a).await).pending);
+    }
+
+    #[tokio::test]
+    async fn an_owner_that_hands_its_role_over_after_the_deadline_waits_from_the_next_tick() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (mut a, a_id) = w.m.pop().unwrap();
+        // The owner asks everyone, then makes A the owner: A never consents.
+        let start = crate::unix_now();
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::PublishRules { text: "Neu.".into(), ask: RulesAsk::Everyone { days: 14 } }).await));
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::TransferOwner { user_id: a_id.clone() }).await));
+        joined(voice_join(&mut a, &w.v1.id).await);
+        for c in [&mut w.o, &mut a] {
+            settle(c).await;
+        }
+        // The deadline passes: an owner never waits.
+        run.rules_clock(start + 15 * 86400).await;
+        assert!(heard(&mut a).await.is_empty());
+        // A hands the role back: from the next tick on it waits like the others.
+        assert!(is_ok(&answer(&mut a, ClientMsg::TransferOwner { user_id: w.oid.clone() }).await));
+        for c in [&mut w.o, &mut a] {
+            settle(c).await;
+        }
+        run.rules_clock(start + 15 * 86400 + 60).await;
+        let got = heard(&mut a).await;
+        assert_eq!(got.first(), Some(&ServerMsg::VoiceEnded { reason: "rules".into() }), "{got:?}");
+        let snap = got
+            .iter()
+            .find_map(|m| match m {
+                ServerMsg::Snapshot { snapshot } => Some(snapshot.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no snapshot in {got:?}"));
+        assert!(me_in(&snap).pending && snap.channels.is_empty() && snap.consent_due.is_none(), "{snap:?}");
+        assert!(heard_pending(&heard(&mut w.o).await, &a_id, true));
+        // Another tick: nothing.
+        run.rules_clock(start + 16 * 86400).await;
+        assert!(heard(&mut a).await.is_empty() && heard(&mut w.o).await.is_empty());
         assert!(is_ok(&answer(&mut a, ClientMsg::AcceptRules { version: 1 }).await));
         assert!(!me_in(&next_snapshot(&mut a).await).pending);
     }

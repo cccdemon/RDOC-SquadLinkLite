@@ -204,6 +204,7 @@ const ACTIONS: Record<string, (e: AuditEntry) => string> = {
   questions: (e) => `hat die Fragen geändert${e.detail ? ` (${e.detail})` : ""}`,
   "rules-publish": (e) => `hat Fassung ${e.detail} der Regeln veröffentlicht`,
   "rules-off": () => "hat die Regeln ausgeschaltet",
+  "rules-enforced": (e) => `hat die Frist der Regeln durchgesetzt (${e.detail === "1" ? "ein Mitglied wartet" : `${e.detail} Mitglieder warten`} auf die Zustimmung)`,
   onboarding: (e) => `hat Willkommen und Aufräumen geändert (Wartende ${e.detail === "0" ? "nie" : `nach ${e.detail} Tagen`} entfernen)`,
   "pending-removed": (e) => `hat ${e.target} entfernt (nie aufgenommen)`,
   "member-roles": (e) => `hat die Rollen von ${e.target} geändert: ${e.detail}`,

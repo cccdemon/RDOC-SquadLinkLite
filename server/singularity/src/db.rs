@@ -683,10 +683,9 @@ mod tests {
         c.execute("INSERT INTO meta (key, value) VALUES ('rules_current', '1')", []).unwrap();
         migrate(&mut c).unwrap();
         assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "15");
-        // A version of before asks new members only, and nothing was carried out.
+        // A version of before asks new members only.
         let due: Option<i64> = c.query_row("SELECT due_at FROM rule_versions WHERE version = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(due, None);
-        assert_eq!(meta_get(&c, "rules_enforced").unwrap(), None);
         // A second run is a no-op.
         migrate(&mut c).unwrap();
         assert_eq!(meta_get(&c, "rules_current").unwrap().unwrap(), "1");

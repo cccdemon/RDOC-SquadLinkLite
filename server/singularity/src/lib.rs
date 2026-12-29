@@ -273,6 +273,7 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
             Some(from_app) => from_app,
             None => cfg.server_password.clone().map(codes::Password::Plain),
         }),
+        start_password_set: cfg.server_password.is_some(),
         trusted_proxies: cfg.trusted_proxies.clone(),
         mutate: tokio::sync::Mutex::new(()),
         view: std::sync::Mutex::new(seen),

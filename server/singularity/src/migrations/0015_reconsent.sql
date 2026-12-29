@@ -2,6 +2,6 @@
 -- with a deadline.
 
 -- Until when every member must consent to this version; NULL: it asks
--- new members only. `meta.rules_enforced` (absent until the first time)
--- is the version whose deadline the server carried out.
+-- new members only. The server carries a reached deadline out on every
+-- tick of its clock; nothing records that it did.
 ALTER TABLE rule_versions ADD COLUMN due_at INTEGER;

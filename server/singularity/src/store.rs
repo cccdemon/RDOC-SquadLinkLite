@@ -1109,8 +1109,6 @@ const RULES_CURRENT_KEY: &str = "rules_current";
 const WELCOME_KEY: &str = "welcome_text";
 const START_CHANNEL_KEY: &str = "start_channel";
 const PENDING_DAYS_KEY: &str = "pending_days";
-/// The version whose deadline [`enforce_rules`] carried out.
-const RULES_ENFORCED_KEY: &str = "rules_enforced";
 /// How long the proof of consent is kept after the key's last membership
 /// ended (owner decision: one year).
 pub const CONSENT_KEEP_SECS: i64 = 365 * 86400;
@@ -1336,24 +1334,27 @@ pub fn publish_rules(c: &mut Connection, actor_id: &str, text: &str, ask: RulesA
 }
 
 /// Carries out the deadline of the rules in force once it is reached
-/// (`due_at <= now`) and was not carried out yet: every live member that
-/// is no owner and has not consented to them as a member waits from now
-/// on. Its roles and answers stay and count again once it is admitted
-/// ([`accept_rules`]). Writes the line "rules-enforced" in the name of
-/// "Server" with the count. Returns who started to wait; a second run
-/// changes nothing.
+/// (`due_at <= now`): every live member that is no owner, is admitted and
+/// has not consented to them as a member waits from now on. It runs on
+/// every tick of the clock after the deadline, not once per version, so a
+/// member that stops being an owner later (`TransferOwner`) waits from
+/// the next tick on; who waits already is skipped. Its roles and answers
+/// stay and count again once it is admitted ([`accept_rules`]). Writes
+/// the line "rules-enforced" in the name of "Server" with the count when
+/// anyone started to wait. Returns who started to wait.
 pub fn enforce_rules(c: &mut Connection, now: i64) -> R<Vec<String>> {
     let tx = begin(c)?;
     let Some((version, due)) = current_due(&tx)? else { return Ok(Vec::new()) };
-    let done: Option<u32> = meta_get(&tx, RULES_ENFORCED_KEY)?.map(|v| v.parse().map_err(|_| bad_value("rules_enforced is not a number"))).transpose()?;
-    if due > now || done.is_some_and(|d| d >= version) {
+    if due > now {
         return Ok(Vec::new());
     }
     let wait = lacking_consent(&tx, version)?;
+    if wait.is_empty() {
+        return Ok(wait);
+    }
     for id in &wait {
         tx.execute("UPDATE users SET pending = 1 WHERE id = ?1", params![id])?;
     }
-    meta_set(&tx, RULES_ENFORCED_KEY, &version.to_string())?;
     audit_as(&tx, "Server", "rules-enforced", "Regeln", &wait.len().to_string(), now)?;
     tx.commit()?;
     Ok(wait)
@@ -5624,6 +5625,39 @@ mod tests {
         let n = keyed(&mut c, "N", 20, 6);
         assert!(!accept_rules(&mut c, &n.user_id, 2, 7).unwrap().1);
         assert!(is_pending(&c, &n.user_id));
+    }
+
+    #[test]
+    fn a_former_owner_waits_from_the_next_tick_after_the_deadline() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        let b = c.query_row("SELECT id FROM users WHERE name = 'B'", [], |r| r.get::<_, String>(0)).unwrap();
+        // A second owner that never consents.
+        let x = keyed(&mut c, "X", 13, 1).user_id;
+        give(&c, &x, "owner");
+        let at = 100;
+        let due = at + 14 * DAY;
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 14 }, at).unwrap();
+        accept_rules(&mut c, &b, 1, at + 1).unwrap();
+        assert_eq!(enforce_rules(&mut c, due).unwrap(), vec![a.clone()]);
+        assert!(!is_pending(&c, &x));
+        // After the deadline X hands its role to B and becomes an admin.
+        transfer_owner(&mut c, &x, &b, due + 10).unwrap();
+        assert_eq!(due_of(&c, &x), Some(due), "past, until the next tick");
+        assert_eq!(enforce_rules(&mut c, due + 11).unwrap(), vec![x.clone()]);
+        assert!(is_pending(&c, &x) && !is_pending(&c, &b));
+        assert_eq!(perms_of(&c, &x).unwrap(), 0);
+        assert_eq!(due_of(&c, &x), None);
+        let enforced = |c: &Connection| actions(c, &o).iter().filter(|(a, ..)| a == "rules-enforced").count();
+        assert_eq!(enforced(&c), 2);
+        // Further ticks change nothing and write no line.
+        for t in [due + 12, due + DAY, due + 30 * DAY] {
+            assert!(enforce_rules(&mut c, t).unwrap().is_empty());
+        }
+        assert_eq!(enforced(&c), 2);
+        // Its consent lets it in again, as an admin.
+        assert!(accept_rules(&mut c, &x, 1, due + 31 * DAY).unwrap().1);
+        assert!(!is_pending(&c, &x) && perms_of(&c, &x).unwrap() != 0);
     }
 
     #[test]
