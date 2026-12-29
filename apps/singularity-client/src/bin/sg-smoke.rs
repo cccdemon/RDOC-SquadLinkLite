@@ -88,6 +88,18 @@ commands:
                   revision is asked for first. Prints {\"ok\":true}
   set-answers     --answer <answer id>[,<answer id>…] [--answer …]
                   my whole choice (an empty value: none); prints {\"ok\":true}
+  rules           print {welcome,rules,mine}: the welcome text, the rules in
+                  force (null without any) and my consents
+  accept-rules    [--version <n>]
+                  agree to the rules; without --version to the ones in force.
+                  Prints {\"ok\":true}
+  publish-rules   --file <path>
+                  publish the text of the file as the new rules; prints
+                  {\"ok\":true}
+  consents        --user <user id> | --fp <fingerprint>
+                  print {fingerprint,consents}: the proof of consent of a
+                  member, or of a key by its fingerprint (\"XXXX XXXX XXXX
+                  XXXX XXXX\", former members too)
   watch           --secs <S>
                   stay connected for S seconds and print {events:[…]}: every
                   message the server sent me in that time, as it came
@@ -100,7 +112,10 @@ commands:
   viewers         --channel <channel name>
                   print {channel_id,users,names}: who sees the channel (ids
                   sorted; names from my snapshot, in the same order)
-  snapshot        print the snapshot of the single server in the vault
+  snapshot        print the snapshot of the single server in the vault, with
+                  pending (whether I wait for my admission) and
+                  start_channel (its name, null without one) added; join and
+                  the commands that print the snapshot do the same
   leave           leave the single server in the vault (removes this member on the
                   server and the vault entry); prints {\"left\":\"<server_id>\"}
   voice           --channel <voice channel name> --secs <S>
@@ -202,6 +217,10 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "questions" => &[],
         "set-questions" => &["file", "rev"],
         "set-answers" => &["answer"],
+        "rules" => &[],
+        "accept-rules" => &["version"],
+        "publish-rules" => &["file"],
+        "consents" => &["user", "fp"],
         "mentions" => &[],
         "mentions-read" => &["channel", "upto"],
         "viewers" => &["channel"],
@@ -292,6 +311,29 @@ async fn send(m: &Manager, server_id: &str, msg: ClientMsg) -> Result<(), Failur
 fn print_json<T: serde::Serialize>(v: &T) -> Result<(), Failure> {
     println!("{}", serde_json::to_string(v)?);
     Ok(())
+}
+
+/// The snapshot as `snapshot` prints it: its own fields in their order, and
+/// behind them what a script would otherwise have to dig out.
+#[derive(serde::Serialize)]
+struct SnapshotOut<'a> {
+    #[serde(flatten)]
+    snapshot: &'a Snapshot,
+    /// I wait for my admission.
+    pending: bool,
+    /// The name of the start channel.
+    start_channel: Option<&'a str>,
+}
+
+impl<'a> SnapshotOut<'a> {
+    fn of(s: &'a Snapshot) -> SnapshotOut<'a> {
+        let start = s.onboarding.start_channel.as_ref();
+        SnapshotOut {
+            snapshot: s,
+            pending: s.members.iter().any(|x| x.user_id == s.me && x.pending),
+            start_channel: s.channels.iter().find(|c| Some(&c.id) == start).map(|c| c.name.as_str()),
+        }
+    }
 }
 
 /// What `voice --send` transmits to.
@@ -862,6 +904,43 @@ async fn run(args: Args) -> Result<(), Failure> {
             send(&m, &sid, ClientMsg::SetAnswers { answers }).await?;
             return print_json(&serde_json::json!({ "ok": true }));
         }
+        "rules" => {
+            return match m.request(&sid, ClientMsg::GetRules).await {
+                Ok(ServerMsg::Rules { welcome, rules, mine, .. }) => print_json(&serde_json::json!({ "welcome": welcome, "rules": rules, "mine": mine })),
+                Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(server_err(e)),
+            };
+        }
+        "accept-rules" => {
+            let version = match args.opt("version") {
+                Some(n) => n.parse().map_err(|_| Failure::Usage(format!("--version must be a number, not {n:?}")))?,
+                None => match m.request(&sid, ClientMsg::GetRules).await.map_err(server_err)? {
+                    ServerMsg::Rules { rules: Some(rules), .. } => rules.version,
+                    ServerMsg::Rules { rules: None, .. } => return run_err("the server has no rules"),
+                    other => return run_err(format!("unexpected reply: {other:?}")),
+                },
+            };
+            send(&m, &sid, ClientMsg::AcceptRules { version }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "publish-rules" => {
+            let path = args.need("file")?;
+            let text = std::fs::read_to_string(path).map_err(|e| Failure::Run(format!("reading {path}: {e}")))?;
+            send(&m, &sid, ClientMsg::PublishRules { text }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "consents" => {
+            let msg = match (args.opt("user"), args.opt("fp")) {
+                (Some(user), None) => ClientMsg::GetConsents { user_id: user.to_string() },
+                (None, Some(fp)) => ClientMsg::FindConsents { fingerprint: fp.to_string() },
+                _ => return usage("consents needs exactly one of --user and --fp"),
+            };
+            return match m.request(&sid, msg).await {
+                Ok(ServerMsg::Consents { fingerprint, consents, .. }) => print_json(&serde_json::json!({ "fingerprint": fingerprint, "consents": consents })),
+                Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(server_err(e)),
+            };
+        }
         "watch" => {
             let secs = args.need("secs")?;
             let secs: u64 = secs.parse().ok().filter(|s| (1..=600).contains(s)).ok_or_else(|| Failure::Usage(format!("--secs must be 1..=600, not {secs:?}")))?;
@@ -937,7 +1016,7 @@ async fn run(args: Args) -> Result<(), Failure> {
         _ => unreachable!("validated in parse"),
     }
     let v = m.state().into_iter().next().ok_or_else(|| Failure::Run("server vanished".into()))?;
-    print_json(snap(&v))
+    print_json(&SnapshotOut::of(snap(&v)))
 }
 
 #[tokio::main]

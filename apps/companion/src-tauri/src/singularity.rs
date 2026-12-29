@@ -280,9 +280,27 @@ fn valid_request(msg: &ClientMsg) -> bool {
         GetQuestions => true,
         SetQuestions { questions, .. } => questions_ok(questions),
         SetAnswers { answers } => answers.len() <= singularity_protocol::MAX_QUESTIONS * singularity_protocol::MAX_ANSWERS && ids_ok(answers),
-        // Rules and the admission settings: not offered to the webview yet.
-        GetRules | AcceptRules { .. } | PublishRules { .. } | RetireRules | GetOnboarding | SetOnboarding { .. } | GetConsents { .. } | FindConsents { .. } => false,
+        // Rules and the admission settings: the server decides who may;
+        // here only the shape. Versions of the rules start at 1.
+        GetRules | RetireRules | GetOnboarding => true,
+        AcceptRules { version } => *version > 0,
+        PublishRules { text } => singularity_protocol::clean_rules(text).is_some(),
+        SetOnboarding { welcome, start_channel, pending_days } => {
+            singularity_protocol::clean_welcome(welcome).is_some()
+                && start_channel.as_deref().is_none_or(valid_id)
+                && *pending_days <= singularity_protocol::MAX_PENDING_DAYS
+        }
+        GetConsents { user_id } => valid_id(user_id),
+        FindConsents { fingerprint } => fingerprint_ok(fingerprint),
     }
+}
+
+/// A fingerprint as `member_fingerprint` writes it (five groups of four hex
+/// digits, one space between), in either case and with space around it, as
+/// the server takes it.
+fn fingerprint_ok(s: &str) -> bool {
+    let groups: Vec<&str> = s.trim().split(' ').collect();
+    s.len() <= 128 && groups.len() == 5 && groups.iter().all(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn target_ok(target: &singularity_protocol::AccessTarget) -> bool {
@@ -1890,6 +1908,38 @@ mod tests {
         assert!(!set(vec![with("a"), with("a")]), "an answer id is unique across the draft");
         // A role may carry the onboarding right.
         assert!(ok(ClientMsg::CreateRole { name: "R".into(), perms: perm::MANAGE_ONBOARDING, rank: 10 }));
+    }
+
+    #[test]
+    fn admission_request_validation() {
+        use singularity_protocol::{member_fingerprint, MAX_PENDING_DAYS, MAX_RULES_CHARS, MAX_WELCOME_CHARS};
+        let ok = |m: ClientMsg| valid_request(&m);
+        let long = "x".repeat(65);
+        assert!(ok(ClientMsg::GetRules) && ok(ClientMsg::RetireRules) && ok(ClientMsg::GetOnboarding));
+        assert!(ok(ClientMsg::AcceptRules { version: 1 }) && ok(ClientMsg::AcceptRules { version: u32::MAX }));
+        assert!(!ok(ClientMsg::AcceptRules { version: 0 }));
+        let publish = |text: String| ok(ClientMsg::PublishRules { text });
+        assert!(publish("Sei nett.\n\nWirklich.".into()) && publish("ä".repeat(MAX_RULES_CHARS)));
+        assert!(!publish("".into()) && !publish("  \n ".into()));
+        assert!(!publish("x".repeat(MAX_RULES_CHARS + 1)));
+        assert!(!publish("a\0b".into()));
+        let set = |welcome: String, start_channel: Option<&str>, pending_days: u32| ok(ClientMsg::SetOnboarding { welcome, start_channel: start_channel.map(str::to_string), pending_days });
+        assert!(set("".into(), None, 0) && set("Hallo\nihr".into(), Some("c"), MAX_PENDING_DAYS));
+        assert!(set("ä".repeat(MAX_WELCOME_CHARS), None, 0));
+        assert!(!set("x".repeat(MAX_WELCOME_CHARS + 1), None, 0));
+        assert!(!set("a\0b".into(), None, 0));
+        assert!(!set("".into(), Some(""), 0) && !set("".into(), Some(&long), 0));
+        assert!(!set("".into(), None, MAX_PENDING_DAYS + 1));
+        assert!(ok(ClientMsg::GetConsents { user_id: "u".into() }));
+        assert!(!ok(ClientMsg::GetConsents { user_id: "".into() }) && !ok(ClientMsg::GetConsents { user_id: long.clone() }));
+        let find = |f: &str| ok(ClientMsg::FindConsents { fingerprint: f.into() });
+        let real = member_fingerprint(b"sign", b"kem");
+        assert!(find(&real) && find(&real.to_lowercase()) && find(&format!(" {real}\n")), "as the server takes it");
+        assert!(find("4F2A 91C0 77DE B318 0A5C"));
+        for bad in ["", "4F2A", "4F2A91C077DEB3180A5C", "4F2A 91C0 77DE B318", "4F2A 91C0 77DE B318 0A5C 0000", "4F2A  91C0 77DE B318 0A5C", "4F2A-91C0-77DE-B318-0A5C", "4F2G 91C0 77DE B318 0A5C", "4F2A9 1C0 77DE B318 0A5C"] {
+            assert!(!find(bad), "{bad:?}");
+        }
+        assert!(!find(&format!("{}{real}", " ".repeat(200))), "the server's length limit");
     }
 
     fn wl(slot: u8, channels: usize, users: usize) -> WhisperListIn {

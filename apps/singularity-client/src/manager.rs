@@ -1729,7 +1729,39 @@ impl Shared {
         }
     }
 
+    /// A whole snapshot in the middle of a connection (the admission, or a
+    /// second one right after `Welcome`): it takes the place of the stored
+    /// one. The members' keys first seen on this connection stay, so it is
+    /// no way around [`keep_member_keys`].
+    fn replace_snapshot(&self, mut snapshot: Snapshot) {
+        let renamed = {
+            let mut v = lock(&self.view);
+            let name = display_name(&snapshot.server_name, &v.url);
+            snapshot.server_name = name.clone();
+            let mut keys = lock(&self.member_keys);
+            for member in &mut snapshot.members {
+                if keep_member_keys(&mut keys, member) && lock(&self.key_warned).insert(member.user_id.clone()) {
+                    tracing::warn!("server sent new identity keys for member {}: ignored", member.user_id);
+                }
+            }
+            drop(keys);
+            v.snapshot = Some(snapshot);
+            (v.server_name != name).then(|| {
+                v.server_name = name.clone();
+                name
+            })
+        };
+        self.emit_view();
+        if let Some(name) = renamed {
+            self.persist_name(name);
+        }
+    }
+
     fn apply(&self, mut msg: ServerMsg) {
+        // Not a change to the snapshot but a new one: the UI gets it as a view.
+        if let ServerMsg::Snapshot { snapshot } = msg {
+            return self.replace_snapshot(snapshot);
+        }
         // The server's name passes `clean_name` before it reaches the view,
         // the UI (the Delta carries the cleaned name) or the vault.
         if let ServerMsg::ServerRenamed { name } = &mut msg {
@@ -2529,6 +2561,9 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
         | ServerMsg::Access { req, .. }
         | ServerMsg::Questions { req, .. }
         | ServerMsg::RoleOpens { req, .. }
+        | ServerMsg::Rules { req, .. }
+        | ServerMsg::Onboarding { req, .. }
+        | ServerMsg::Consents { req, .. }
         | ServerMsg::Pong { req }
         | ServerMsg::WhisperBlock { req, .. }
         | ServerMsg::MsgSent { req, .. }
@@ -3192,6 +3227,36 @@ mod tests {
         assert!(matches!(t.m.request(&id, ClientMsg::SetAnswers { answers: picked.clone() }).await, Ok(ServerMsg::Ok { .. })));
         let Ok(ServerMsg::Questions { chosen, .. }) = t.m.request(&id, ClientMsg::GetQuestions).await else { panic!("no questions") };
         assert_eq!(chosen, picked);
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admission_replaces_the_snapshot_and_the_rules_commands_answer() {
+        let (run, _sd) = server(false).await;
+        let mut a = unlocked().await;
+        let id = join(&mut a, &run, "A").await;
+        a.m.request(&id, ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await.unwrap();
+        a.m.request(&id, ClientMsg::CreateCategory { name: "Einsatz".into() }).await.unwrap();
+        assert!(matches!(a.m.request(&id, ClientMsg::PublishRules { text: "Sei nett.".into() }).await, Ok(ServerMsg::Ok { .. })));
+        let mut b = unlocked().await;
+        join(&mut b, &run, "B").await;
+        assert!(snapshot_of(&b.m, &id).categories.is_empty(), "a waiting member sees no tree");
+        let Ok(ServerMsg::Rules { rules: Some(rules), mine, .. }) = b.m.request(&id, ClientMsg::GetRules).await else { panic!("no rules") };
+        assert!(mine.is_empty());
+        assert!(matches!(b.m.request(&id, ClientMsg::AcceptRules { version: rules.version }).await, Ok(ServerMsg::Ok { .. })));
+        let ev = wait_for(&mut b.rx, 5, |e| matches!(e, ClientEvent::View { view } if view.snapshot.as_ref().is_some_and(|s| !s.categories.is_empty()))).await;
+        let ClientEvent::View { view } = ev else { unreachable!() };
+        assert_eq!(view.conn, ConnState::Online);
+        let snap = view.snapshot.unwrap();
+        assert!(snap.members.iter().all(|m| !m.pending));
+        assert_eq!(snap, snapshot_of(&b.m, &id));
+        // The admin's side of the same commands.
+        let Ok(ServerMsg::Onboarding { versions, members, .. }) = a.m.request(&id, ClientMsg::GetOnboarding).await else { panic!("no onboarding") };
+        assert_eq!((versions.len(), members), (1, 2));
+        let Ok(ServerMsg::Consents { fingerprint, consents, .. }) = a.m.request(&id, ClientMsg::GetConsents { user_id: snap.me.clone() }).await else { panic!("no consents") };
+        assert_eq!(consents.len(), 1);
+        let Ok(ServerMsg::Consents { consents: found, .. }) = a.m.request(&id, ClientMsg::FindConsents { fingerprint }).await else { panic!("no consents") };
+        assert_eq!(found, consents);
         run.shutdown().await;
     }
 
@@ -4626,6 +4691,45 @@ mod tests {
             voice_liveness: (VOICE_PING_EVERY, VOICE_SILENCE_DROP),
         };
         (shared, events)
+    }
+
+    #[tokio::test]
+    async fn a_replaced_snapshot_takes_the_place_of_the_stored_one() {
+        use singularity_protocol::{Category, Member};
+        let t = unlocked().await;
+        let (shared, mut events) = bare_shared(&t);
+        let member = |id: &Identity| Member {
+            user_id: "kira".into(),
+            name: "Kira".into(),
+            sign_pub: B64.encode(id.sign_pub()),
+            kem_pub: B64.encode(id.kem_pub()),
+            online: true,
+            roles: vec![],
+            server_muted: false,
+            pending: false,
+        };
+        let kira = Identity::generate();
+        shared.apply(ServerMsg::MemberUpserted { member: member(&kira) });
+        let _ = events.try_recv();
+        let mut next = lock(&shared.view).snapshot.clone().unwrap();
+        next.channels.clear();
+        next.categories = vec![Category { id: "new".into(), name: "Neu".into(), position: 0, restricted: false }];
+        // Kira with swapped keys, and a server name that does not pass.
+        next.members = vec![member(&Identity::generate())];
+        next.server_name = "a\nb".into();
+        for _ in 0..2 {
+            shared.apply(ServerMsg::Snapshot { snapshot: next.clone() });
+            let ev = events.try_recv().unwrap();
+            let ClientEvent::View { view } = ev else { panic!("{ev:?}") };
+            let stored = view.snapshot.clone().unwrap();
+            assert!(stored.channels.is_empty());
+            assert_eq!(stored.categories, next.categories);
+            assert_eq!(stored.members, vec![member(&kira)], "a member's keys never change within a connection");
+            assert_eq!((stored.server_name.as_str(), view.server_name.as_str()), ("127.0.0.1", "127.0.0.1"));
+            assert_eq!(view.conn, ConnState::Online);
+            assert!(events.try_recv().is_err(), "one view and no delta");
+        }
+        assert_eq!(sign_pub_in(&shared, "kira"), Some(kira.sign_pub()));
     }
 
     #[tokio::test]
