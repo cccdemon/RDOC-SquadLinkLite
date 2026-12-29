@@ -406,10 +406,12 @@ selection and mic gain versus a webview-based client).
   `crates/protocol` — bumping one never implies the other. Same no-shims rule:
   no `#[serde(default)]` on wire types.
 - **`server/singularity`** — `subraum-singularity`, the persistent self-hosted
-  server (EXPERIMENTAL, "Singularity" parts 1-2: members, roles, channel tree,
-  invites, owner code, voice "Funk"; no text yet). axum WS, SQLCipher DB
-  (`db.rs`, `store.rs`), own self-signed TLS (`tls.rs`), per-IP throttling
-  (`throttle.rs`). `view.rs` is who sees which category and channel
+  server (EXPERIMENTAL, behind the app's `sa.servermode` switch: members,
+  roles and moderation, channel tree and visibility, invites, owner code,
+  voice "Funk" with whisper, text, files, link previews). axum WS, SQLCipher
+  DB (`db.rs`, `store.rs`), own self-signed TLS (`tls.rs`), per-IP throttling
+  (`throttle.rs`), connected members (`hub.rs`), files and their tickets
+  (`files.rs`), link previews (`preview.rs`). `view.rs` is who sees which category and channel
   (`Visibility`, see "Singularity visibility rules"). `voice.rs` is the voice control plane (occupancy, modes,
   key relay, WS-fallback frames, commander per channel), `voice_targets.rs`
   the whisper targets (per sender and slot a maintained recipient set;
@@ -495,6 +497,16 @@ filter without repeating that measurement.
 
 ## Conventions and gotchas
 
+- **The Windows app is compiled only by `build-companion.yml`.** The test
+  suite (`test-all.sh`, `test.yml`) builds src-tauri on Linux, so a green
+  suite says nothing about Windows: after the Tauri 2.13 bump the Windows
+  build was red for three days unnoticed. Check that workflow after any
+  change to src-tauri's dependencies or `#[cfg(windows)]` code. Two traps:
+  `webview2-com` and `windows-core` in `src-tauri/Cargo.toml` must be the
+  versions Tauri itself resolves (`cargo tree -i webview2-com --target
+  x86_64-pc-windows-msvc`), or the COM cast in `disable_browser_accelerators`
+  no longer compiles; and every `windows-sys` item needs its feature named
+  in our own `Cargo.toml`, not switched on by some other crate.
 - Windows-only code is gated `#[cfg(windows)]` and **must** have a Linux fallback —
   global PTT is Windows-only, but the in-app PTT button works everywhere.
   Off Windows the webview feeds its own key events to the same key handling
