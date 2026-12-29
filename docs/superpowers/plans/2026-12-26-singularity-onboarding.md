@@ -32,8 +32,8 @@ The decisions leave these open; the plan needs an answer to be buildable. Each c
 
 1. **A waiting member gets no member list, no roles and no presence** (decision 2 taken literally: "nichts außer den Regeln"). The spec's earlier text let it see the member list. This costs Task 7. If the lenient reading was meant, Task 7 shrinks to the command list and the snapshot stays whole.
 2. **The mark "frei wählbar" is set with the new right alone** (`MANAGE_ONBOARDING` and a higher rank than the role), without `MANAGE_ROLES` (decision 6: "getrennt vergebbar", rank rule stays).
-3. **The proof of consent:** seen by the member itself and by holders of `VIEW_AUDIT`; kept without expiry; stored by signing key and fingerprint, never by name or user id (decision 8 asked the plan to settle these three).
-4. **The fixed sentence on the consent page:** "Der Server merkt sich, dass und wann du zugestimmt hast, auch wenn du ihn später verlässt."
+3. **The proof of consent:** seen by the member itself and by holders of `VIEW_AUDIT`; ~~kept without expiry~~ (superseded: deleted one year after leaving, owner decision); stored by signing key and fingerprint, never by name or user id (decision 8 asked the plan to settle these three).
+4. **The fixed sentence on the consent page:** "Der Server merkt sich, dass und wann du zugestimmt hast, auch wenn du ihn später verlässt." (Superseded by the owner's sentence, see Task 9.)
 5. **`RoleOpens` tells one bit about hidden channels** (`more`) to a holder of `MANAGE_ONBOARDING` that does not manage channels (Task 1). Without it the app cannot warn before a role that opens a private channel is made self-assignable.
 
 ---
@@ -210,6 +210,7 @@ Commit: `feat(ui): the admission page, rules and the proof of consent`
 
 - **The welcome is shown once after the first join, also without rules** (spec part 3; the first build showed it only on the admission page, where nobody without rules ever is): a one-time flag per server, then the start channel opens.
 - The admission page is sequential: rules first, the questions after "Zustimmen".
+- With rules and only optional join questions, "Zustimmen" admits at once (nothing required is missing), so the interests step of the admission page never shows; the questions appear afterwards on the one-time page "Kanäle & Rollen".
 - The proof is a context-menu entry of a member (there is no member dialog), always on my own row, for others with `VIEW_AUDIT`; also after the rules were switched off.
 - One link rule (`useLinkOpener`) for the rules text and the channel view. The fixed sentence is the owner's: "Der Server merkt sich, dass und wann du zugestimmt hast, und bewahrt das noch ein Jahr auf, nachdem du ihn verlassen hast."
 
@@ -234,6 +235,8 @@ Commit: `feat(singularity): rules with a deadline for existing members`
 
 **Done (67898e8, fix bc01781).** Migration `0015_reconsent.sql`, schema 15. Deviation: **a member admitted before is re-admitted on its consent alone**, without answers to required questions added since (spec, against this plan's wording; `admit_if_done` checks the questions only for who was never admitted). `sg-smoke publish-rules --ask-days n`.
 
+**Changed after the final review:** `meta.rules_enforced` is gone, `enforce_rules` runs on every tick after the deadline (who waits already is skipped, owners stay exempt), so an owner that hands its role over after the deadline and never consented waits from the next tick; the line `rules-enforced` is written only when someone started to wait. A newer `NewMembers` version still cancels the deadline, rules switched off enforce nothing.
+
 ## Task 11: the clock, voice and the app
 
 - [x] `ws.rs::onboarding_loop` also calls `enforce` every minute, and `PublishRules` with `days: 0` calls it at once. Under `st.mutate`, for each member that starts to wait, **in this order**: end its voice session (`st.voice.leave`, `VoiceEnded { reason: ENDED_RULES }`, `voice_left`) **before** `view` runs, or `resync` would end it with `no-access`; `hub.set_pending(true)`; then once `view(st)`; then to each `ServerMsg::Snapshot` (the bare one) and `broadcast_member`. `ENDED_RULES = "rules"` in `voice.rs`.
@@ -254,7 +257,7 @@ Commit: `feat(singularity): existing members consent again after a deadline`
 - [x] `e2e/onboarding.sh` (new, modelled on `e2e/text.sh`, not part of `test-all.sh`): a server, an admin and two headless members. Part 1: mark two roles, one question, the Warcrafter / Citizen example through `sg-smoke set-answers` and `snapshot`. Part 2: publish rules, a new member's snapshot is bare and `say` answers `pending`, `accept-rules`, then it reads and writes; restart the server, the state holds; the proof is found by fingerprint after the member left. Part 3: `--ask-days 0` makes the second member wait.
 - [x] The existing scripts (`e2e/singularity.sh`, `e2e/text.sh`, `e2e/whisper.sh`) run unchanged: their servers have no rules.
 - [x] CHANGELOG under "Unveröffentlicht" (Breaking: the protocol and schema numbers taken; Neu).
-- [x] `deploy/singularity/README.md`: update note (schema is one-way, back up first), and a paragraph for operators: **the proof of consent is kept about former members too (key, fingerprint, version, time), without expiry; the operator's privacy statement must name it**; how to delete it by hand.
+- [x] `deploy/singularity/README.md`: update note (schema is one-way, back up first), and a paragraph for operators: **the proof of consent is kept about former members too (key, fingerprint, version, time), ~~without expiry~~ (superseded: one year after leaving, owner decision); the operator's privacy statement must name it**; how to delete it by hand.
 - [x] `docs/PRIVACY-POLICY.md`: one paragraph on what a Singularity server stores when its rules are accepted.
 - [x] CLAUDE.md: protocol number and test counts; a rules paragraph "Singularity admission rules": the mask and its four readers, `allowed_while_pending`, "everyone" in `for_everyone` means admitted members, the allow list of `may_self_assign` and the test over `perm::ALL`, the proof outlives the member, what `MANAGE_ONBOARDING` amounts to.
 - [ ] `server/init/src/i18n.rs` (`road_text`, `ROAD_STATE`): only when a part is rolled out.
