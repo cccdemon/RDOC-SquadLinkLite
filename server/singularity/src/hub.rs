@@ -126,6 +126,11 @@ struct Entry {
     announced: bool,
     /// The address this connection came from, once its task has said so.
     ip: Option<String>,
+    /// The member waits for its admission: it gets nothing that is meant
+    /// for everyone (no broadcast, no other member's arrival, departure or
+    /// presence), only what is sent to it alone and its own
+    /// `MemberUpserted`.
+    pending: bool,
 }
 
 #[derive(Default)]
@@ -139,9 +144,10 @@ impl Inner {
         self.conns.get(user_id).is_some_and(|e| e.announced)
     }
 
+    /// To every admitted connection but `user_id`'s.
     fn send_except(&self, user_id: &str, msg: &ServerMsg) {
         for (uid, e) in &self.conns {
-            if uid != user_id {
+            if uid != user_id && !e.pending {
                 e.tx.send(msg.clone());
             }
         }
@@ -178,13 +184,41 @@ impl Hub {
     /// Registers a connection; returns the previous connection's kill handle if one existed.
     /// Nothing is announced here: the new connection calls [`Hub::announce`]
     /// after its Welcome, so it never sees an event before its Welcome.
+    #[cfg(test)]
     pub fn attach(&self, user_id: &str, tx: Tx) -> (ConnId, Option<Tx>) {
+        self.attach_as(user_id, tx, false)
+    }
+
+    /// Like `attach`, but the connection starts as waiting
+    /// ([`Hub::set_pending`]): it receives nothing meant for everyone
+    /// until the job that reads its snapshot has set the mark from the
+    /// database. A connection never gets an event about others before it
+    /// is known to be admitted.
+    pub fn attach_held(&self, user_id: &str, tx: Tx) -> (ConnId, Option<Tx>) {
+        self.attach_as(user_id, tx, true)
+    }
+
+    fn attach_as(&self, user_id: &str, tx: Tx, pending: bool) -> (ConnId, Option<Tx>) {
         let mut g = self.inner.lock().unwrap();
         g.next += 1;
         let id = g.next;
         let announced = g.conns.get(user_id).is_some_and(|e| e.announced);
-        let old = g.conns.insert(user_id.to_string(), Entry { id, tx, announced, ip: None }).map(|e| e.tx);
+        let old = g.conns.insert(user_id.to_string(), Entry { id, tx, announced, ip: None, pending }).map(|e| e.tx);
         (id, old)
+    }
+
+    /// Marks the user's connection as waiting for its admission (`on`) or
+    /// as admitted.
+    pub fn set_pending(&self, user_id: &str, on: bool) {
+        if let Some(e) = self.inner.lock().unwrap().conns.get_mut(user_id) {
+            e.pending = on;
+        }
+    }
+
+    /// Whether the user's connection waits for its admission; false when
+    /// it is not connected.
+    pub fn is_pending(&self, user_id: &str) -> bool {
+        self.inner.lock().unwrap().conns.get(user_id).is_some_and(|e| e.pending)
     }
 
     /// Notes the address connection `id` came from, if it is still current.
@@ -240,15 +274,18 @@ impl Hub {
         g.send_except(&user_id, &ServerMsg::MemberUpserted { member });
     }
 
-    /// Sends `MemberUpserted` to every attached connection, the member's own
-    /// included, with `online` = [`Hub::is_online`] read under the same lock
-    /// (never a value the hub has not announced).
+    /// Sends `MemberUpserted` to every admitted connection and to the
+    /// member's own (waiting or not), with `online` = [`Hub::is_online`]
+    /// read under the same lock (never a value the hub has not announced).
     pub fn broadcast_member(&self, mut member: Member) {
         let g = self.inner.lock().unwrap();
         member.online = g.online(&member.user_id);
+        let own = member.user_id.clone();
         let msg = ServerMsg::MemberUpserted { member };
-        for e in g.conns.values() {
-            e.tx.send(msg.clone());
+        for (uid, e) in &g.conns {
+            if !e.pending || *uid == own {
+                e.tx.send(msg.clone());
+            }
         }
     }
 
@@ -317,20 +354,20 @@ impl Hub {
         }
     }
 
-    /// To every attached connection. Only for what every member may know
-    /// ([`for_everyone`]): anything else is refused here, so a message
-    /// about a channel can never reach someone who does not see it by
-    /// this way.
+    /// To every admitted connection (a waiting one gets nothing of it).
+    /// Only for what every member may know ([`for_everyone`]): anything
+    /// else is refused here, so a message about a channel can never reach
+    /// someone who does not see it by this way.
     pub fn broadcast(&self, msg: &ServerMsg) {
         if !for_everyone(msg) {
             return refuse(msg);
         }
-        for e in self.inner.lock().unwrap().conns.values() {
+        for e in self.inner.lock().unwrap().conns.values().filter(|e| !e.pending) {
             e.tx.send(msg.clone());
         }
     }
 
-    /// To every attached connection except `user_id`'s; like `broadcast`.
+    /// To every admitted connection except `user_id`'s; like `broadcast`.
     pub fn broadcast_except(&self, user_id: &str, msg: &ServerMsg) {
         if !for_everyone(msg) {
             return refuse(msg);
@@ -371,6 +408,9 @@ fn refuse(msg: &ServerMsg) {
 /// members, the roles. Everything that names a channel or a category, and
 /// every reply, goes to chosen recipients only and is `false` here.
 ///
+/// "Everyone" means every **admitted** member: a member that waits for
+/// its admission gets none of these ([`Hub::broadcast`] skips it).
+///
 /// No catch-all on purpose: a new `ServerMsg` is a compile error here
 /// until someone has decided where it belongs.
 pub fn for_everyone(msg: &ServerMsg) -> bool {
@@ -381,8 +421,7 @@ pub fn for_everyone(msg: &ServerMsg) -> bool {
         | ServerMsg::MemberLeft { .. }
         | ServerMsg::RoleUpserted { .. }
         | ServerMsg::RoleDeleted { .. }
-        | ServerMsg::Presence { .. }
-        | ServerMsg::OnboardingChanged { .. } => true,
+        | ServerMsg::Presence { .. } => true,
         // The tree and what happens in a channel: to who sees it.
         ServerMsg::CategoryUpserted { .. }
         | ServerMsg::CategoryDeleted { .. }
@@ -392,7 +431,9 @@ pub fn for_everyone(msg: &ServerMsg) -> bool {
         | ServerMsg::VoiceModeChanged { .. }
         | ServerMsg::MsgPosted { .. }
         | ServerMsg::MsgChanged { .. }
-        | ServerMsg::MsgReaction { .. } => false,
+        | ServerMsg::MsgReaction { .. }
+        // Names the start channel: per member, with what it sees.
+        | ServerMsg::OnboardingChanged { .. } => false,
         // To one member, or to the members of one voice session.
         ServerMsg::Challenge { .. }
         | ServerMsg::Welcome { .. }
@@ -576,6 +617,8 @@ mod tests {
             ServerMsg::Pong { req: 1 },
             ServerMsg::Questions { req: 1, rev: 0, questions: vec![], chosen: vec![] },
             ServerMsg::RoleOpens { req: 1, categories: vec!["k".into()], channels: vec![], more: false },
+            // Names the start channel, which not every member sees.
+            ServerMsg::OnboardingChanged { info: singularity_protocol::OnboardingInfo { questions_rev: 1, has_questions: true, rules_version: None, start_channel: Some("c".into()) } },
         ]
     }
 
@@ -584,7 +627,7 @@ mod tests {
         for msg in not_for_everyone() {
             assert!(!for_everyone(&msg), "{msg:?}");
         }
-        for msg in [renamed(1), ServerMsg::ServerPasswordChanged { set: true }, ServerMsg::MemberLeft { user_id: "u".into() }, ServerMsg::RoleDeleted { id: "r".into() }, online("u"), ServerMsg::OnboardingChanged { info: singularity_protocol::OnboardingInfo { questions_rev: 1, has_questions: true, rules_version: None, start_channel: None } }] {
+        for msg in [renamed(1), ServerMsg::ServerPasswordChanged { set: true }, ServerMsg::MemberLeft { user_id: "u".into() }, ServerMsg::RoleDeleted { id: "r".into() }, online("u")] {
             assert!(for_everyone(&msg), "{msg:?}");
         }
     }
@@ -862,6 +905,49 @@ mod tests {
         assert!(r2.try_recv().is_err(), "no broadcast reaches the successor");
         assert_eq!(w.try_recv().unwrap(), renamed(5));
         assert!(w.try_recv().is_err(), "the watcher saw exactly one MemberLeft and nothing more about a");
+    }
+
+    /// A waiting member's connection gets nothing about the others: no
+    /// broadcast, no arrival, no departure, no presence, no other member.
+    /// What is meant for it alone (`send_to`) and its own `MemberUpserted`
+    /// still reach it; once let in, everything does.
+    #[test]
+    fn a_waiting_connection_is_skipped_by_everything_meant_for_everyone() {
+        let hub = Hub::new();
+        let (tw, mut w) = chan();
+        let (wid, _) = hub.attach("w", tw);
+        let (tp, mut p) = chan();
+        let (pid, _) = hub.attach_held("p", tp);
+        assert!(hub.is_pending("p"), "a connection starts held until its snapshot job decides");
+        assert!(!hub.is_pending("w") && !hub.is_pending("nobody"));
+        hub.broadcast(&renamed(1));
+        hub.broadcast_except("w", &renamed(2));
+        hub.broadcast_member(member("w"));
+        hub.upsert_member(member("w"));
+        let (tx, _x) = chan();
+        let (xid, _) = hub.attach("x", tx);
+        assert!(hub.announce("x", xid, &online("x")));
+        hub.announce_member(xid, member("x"));
+        assert!(hub.detach_offline("x", xid));
+        hub.member_removed("gone", ERR_LEFT, "x");
+        hub.member_left("gone2", 0);
+        assert!(p.try_recv().is_err(), "the waiting connection heard of others");
+        // The others hear the waiting member arrive, as anyone.
+        while w.try_recv().is_ok() {}
+        assert!(hub.announce("p", pid, &online("p")));
+        assert_eq!(w.try_recv().unwrap(), online("p"));
+        // Its own MemberUpserted and what is sent to it alone reach it.
+        hub.broadcast_member(member("p"));
+        assert!(matches!(p.try_recv().unwrap(), ServerMsg::MemberUpserted { member } if member.user_id == "p"));
+        assert!(matches!(w.try_recv().unwrap(), ServerMsg::MemberUpserted { .. }));
+        hub.send_to("p", ServerMsg::Pong { req: 3 });
+        assert_eq!(p.try_recv().unwrap(), ServerMsg::Pong { req: 3 });
+        // Let in: from now on it is one of everyone.
+        hub.set_pending("p", false);
+        assert!(!hub.is_pending("p"));
+        hub.broadcast(&renamed(4));
+        assert_eq!(p.try_recv().unwrap(), renamed(4));
+        let _ = wid;
     }
 
     #[test]

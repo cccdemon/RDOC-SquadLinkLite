@@ -95,6 +95,10 @@ pub struct Running {
     /// The rate limit on broad mentions, so tests can let its time pass.
     #[cfg(test)]
     pub(crate) broad: Arc<ws::BroadLimit>,
+    /// The shared state, not kept alive (shutdown waits for it to go), so
+    /// tests can run the admission clean-up at a time of their choosing.
+    #[cfg(test)]
+    state: std::sync::Weak<AppState>,
     #[cfg(feature = "test-hooks")]
     voice_hooks: voice::VoiceHooks,
 }
@@ -137,6 +141,13 @@ impl Running {
     #[cfg(test)]
     pub(crate) fn db(&self) -> &Db {
         &self.db
+    }
+
+    /// One round of the admission clean-up as if it were `now` (seconds).
+    #[cfg(test)]
+    pub(crate) async fn onboarding_sweep(&self, now: i64) {
+        let st = self.state.upgrade().expect("the server is running");
+        ws::onboarding_sweep(&st, now).await;
     }
 
     /// Resolves if the server can no longer serve voice (a voice task ended
@@ -272,6 +283,10 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
     spawn_rotation(state.clone());
     // Ends with the shutdown signal; holds the state only that long.
     tokio::spawn(files::sweep_loop(state.clone()));
+    // Waiting members who waited too long, old proofs of consent.
+    tokio::spawn(ws::onboarding_loop(state.clone()));
+    #[cfg(test)]
+    let weak = Arc::downgrade(&state);
     if cfg.link_preview {
         // The unit tests of this crate fetch from local test pages; the
         // running server only ever fetches public addresses.
@@ -319,6 +334,8 @@ async fn serve(cfg: &Config, limits: Limits, db: &Db) -> Result<Running> {
         voice,
         #[cfg(test)]
         broad,
+        #[cfg(test)]
+        state: weak,
         #[cfg(feature = "test-hooks")]
         voice_hooks,
     })

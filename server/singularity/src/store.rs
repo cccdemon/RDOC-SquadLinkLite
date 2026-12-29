@@ -175,7 +175,7 @@ fn member_from(c: &Connection, (id, name, sign, kem, server_muted, pending): Mem
 }
 
 /// Whether `user_id` waits for its admission; false for an unknown user.
-fn is_pending(c: &Connection, user_id: &str) -> R<bool> {
+pub fn is_pending(c: &Connection, user_id: &str) -> R<bool> {
     Ok(c.query_row("SELECT pending FROM users WHERE id = ?1", params![user_id], |r| r.get(0)).optional()?.unwrap_or(false))
 }
 
@@ -212,7 +212,8 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
             onboarding,
         });
     }
-    let (categories, channels) = visibility(c)?.visible(me);
+    let seen = visibility(c)?;
+    let (categories, channels) = seen.visible(me);
     let roles = {
         roles(c)?
     };
@@ -232,8 +233,11 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
     let mut text_heads = if perms_of(c, me).is_ok_and(|p| p & perm::SEE_CHANNEL != 0) { text_heads(c)? } else { Vec::new() };
     text_heads.retain(|h| channels.iter().any(|ch| ch.id == h.channel_id));
     let mentions = mention_heads(c, me, &channels)?;
+    // The start channel as this member sees it: never one it does not see.
+    let mut onboarding = onboarding_info(c)?;
+    onboarding.start_channel = seen.start_channel(me, start_channel_setting(c)?.as_deref());
     // `gif_key` is the caller's to fill in: it comes from the configuration.
-    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, mentions, gif_key: None, password_set: false, onboarding: onboarding_info(c)? })
+    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, mentions, gif_key: None, password_set: false, onboarding })
 }
 
 /// (id, expires_at, max_uses, uses, revoked)
@@ -731,7 +735,9 @@ fn questions_rev(c: &Connection) -> R<u64> {
 }
 
 /// What every member knows about the admission (the snapshot's part). A
-/// start channel that is gone, or no text channel, is none.
+/// start channel that is gone, or no text channel, is none. This is the
+/// setting, not what a member is told: that is
+/// [`Visibility::start_channel`] (the snapshot, `ws::onboarding_for`).
 pub fn onboarding_info(c: &Connection) -> R<OnboardingInfo> {
     let has_questions = c.query_row("SELECT EXISTS(SELECT 1 FROM questions)", [], |r| r.get(0))?;
     Ok(OnboardingInfo { questions_rev: questions_rev(c)?, has_questions, rules_version: rules_current(c)?, start_channel: start_channel(c)? })
@@ -1128,6 +1134,13 @@ fn pending_days(c: &Connection) -> R<u32> {
     meta_get(c, PENDING_DAYS_KEY)?.map_or(Ok(7), |v| v.parse().map_err(|_| bad_value("pending_days is not a number")))
 }
 
+/// The start channel as it is set (`None`: the default), whether or not
+/// the channel still exists: [`Visibility::start_channel`] resolves it
+/// for each member.
+pub fn start_channel_setting(c: &Connection) -> R<Option<String>> {
+    meta_get(c, START_CHANNEL_KEY)
+}
+
 /// The start channel, if it is set and still a text channel.
 fn start_channel(c: &Connection) -> R<Option<String>> {
     let Some(id) = meta_get(c, START_CHANNEL_KEY)? else { return Ok(None) };
@@ -1314,9 +1327,18 @@ pub fn onboarding(c: &Connection, actor_id: &str) -> R<OnboardingSettings> {
         )?,
     };
     let (waiting, members): (i64, i64) = c.query_row("SELECT COALESCE(SUM(pending), 0), count(*) FROM users WHERE left_at IS NULL", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    // A start channel the actor does not see is not named to it.
+    let start = match start_channel(c)? {
+        Some(id) => match seen_channel(c, actor_id, &id) {
+            Ok(_) => Some(id),
+            Err(StoreError::NotFound) => None,
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
     Ok(OnboardingSettings {
         welcome: welcome_text(c)?,
-        start_channel: start_channel(c)?,
+        start_channel: start,
         pending_days: pending_days(c)?,
         versions,
         accepted: accepted as u32,
@@ -4707,12 +4729,13 @@ mod tests {
     #[test]
     fn questions_are_replaced_whole_and_checked() {
         let (_d, mut c) = db();
-        let (o, a, _b, _log, _funk) = access_world(&mut c);
+        let (o, a, _b, log, _funk) = access_world(&mut c);
         marked(&mut c, &o, "g1");
         marked(&mut c, &o, "g2");
         free_role(&c, "plain");
         assert_eq!(questions(&c).unwrap(), (0, vec![]));
-        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: 0, has_questions: false, rules_version: None, start_channel: None });
+        // No start channel set: the first text channel the member sees.
+        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: 0, has_questions: false, rules_version: None, start_channel: Some(log.id.clone()) });
         let draft = || vec![qd(None, "Spiel", false, vec![ad(None, "WoW", &["g1"]), ad(None, "EVE", &["g2", "g1"])]), qd(None, "Zeit", true, vec![ad(None, "Abends", &[])])];
         // Only with the right, and only from the stored revision.
         assert!(matches!(set_questions(&mut c, &a, 0, &draft(), 1), Err(StoreError::Forbidden)));
@@ -4733,7 +4756,7 @@ mod tests {
             ]
         );
         assert!(!qs[0].multi && qs[1].multi && qs[0].at_join);
-        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: 1, has_questions: true, rules_version: None, start_channel: None });
+        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: 1, has_questions: true, rules_version: None, start_channel: Some(log.id.clone()) });
         // The same draft again is stale now.
         assert!(matches!(set_questions(&mut c, &o, 0, &draft(), 2), Err(StoreError::Stale)));
         // A role that is not marked, or not there.
@@ -4790,7 +4813,7 @@ mod tests {
         assert_eq!(questions(&c).unwrap().0, rev);
         // Emptied, the server has no questions.
         assert_eq!(set_questions(&mut c, &o, rev, &[], 6).unwrap().0, rev + 1);
-        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: rev + 1, has_questions: false, rules_version: None, start_channel: None });
+        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: rev + 1, has_questions: false, rules_version: None, start_channel: Some(log.id.clone()) });
         assert_eq!((count(&c, "questions"), count(&c, "answers"), count(&c, "answer_roles")), (0, 0, 0));
         let lines: Vec<_> = actions(&c, &o).into_iter().filter(|l| l.0 == "questions").collect();
         assert_eq!(lines.len(), 5, "one line per save");
