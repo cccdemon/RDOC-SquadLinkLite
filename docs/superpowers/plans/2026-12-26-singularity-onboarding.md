@@ -266,14 +266,14 @@ Commit per part: `docs: admission of new members, part N` and `test(e2e): admiss
 **Done (2026-12-29), for all three parts at once** (no rollout between them). Two commits: `test(e2e): admission of new members` and `docs: admission of new members`.
 
 - `e2e/onboarding.sh`, 24 checks. Beyond the plan it covers the start channel (default, set, fallback for who does not see it, reset to "Standard", kept across the restart). `sg-smoke` gained `create-role`, `onboarding` and `set-onboarding` for it. On Git Bash the script hands docker a Windows path for the vault dirs (`cygpath -m`); `text.sh` needs `TMPDIR=C:/…` there for its file checks (noted in CLAUDE.md).
-- Docs: CHANGELOG (Breaking: protocol 14, schema 15; Neu), deploy README (update note, section "Aufnahme" with the proof kept **one year after leaving**, the operator's privacy statement, deletion by hand with `sqlcipher`), `docs/PRIVACY-POLICY.md` (one paragraph), CLAUDE.md (protocol number, counts, "Singularity admission rules"), a one-line note in the forum spec that it takes the number after 14. `i18n.rs` waits for the rollout.
+- Docs: CHANGELOG (Breaking: protocol 14, schema 15; Neu), deploy README (update note, section "Aufnahme" with the proof kept **one year after leaving**, readable by the operator in the database, the operator's privacy statement, deletion by hand with `sqlcipher`), `docs/PRIVACY-POLICY.md` (one paragraph), CLAUDE.md (protocol number, counts, "Singularity admission rules"), a one-line note in the forum spec that it takes the number after 14. `i18n.rs` waits for the rollout.
 - Checks, all in the `subraum-test` image on the final state:
   - `cargo test -p singularity-protocol -p singularity-client`: protocol 87, client 292, sg-load 30, passed.
   - `cargo test -p subraum-singularity --features test-hooks`: 453 + 4, passed.
   - `cargo clippy -p singularity-protocol -p subraum-singularity -p singularity-client --all-targets --features subraum-singularity/test-hooks -- -D warnings`: clean. The whole workspace fails only in `apps/companion-core/src/pc.rs` (`double_must_use`, newer rustc in the image; not this branch).
   - src-tauri: `cargo test` 135 passed; `cargo clippy --all-targets -- -D warnings` clean.
   - Frontend: `pnpm build` passes, `pnpm test` 503 passed in 23 files.
-  - `bash e2e/onboarding.sh` PASS (24 checks); `TMPDIR=C:/… bash e2e/text.sh` PASS (47 checks); `TMPDIR=C:/… bash e2e/whisper.sh` PASS. `e2e/singularity.sh` not run.
+  - `bash e2e/onboarding.sh` PASS (24 checks); `TMPDIR=C:/… bash e2e/text.sh` PASS (47 checks); `TMPDIR=C:/… bash e2e/whisper.sh` PASS; `CARGO_VOL=subraum-cargo TMPDIR=C:/… bash e2e/singularity.sh` OK (join, owner, structure, restart, wrong `DATA_KEY`, voice in both modes over UDP and the fallback, whisper runs).
 
 ## Rollout
 

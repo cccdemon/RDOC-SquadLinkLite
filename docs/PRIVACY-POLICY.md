@@ -36,7 +36,8 @@ Raumdock (RDOC) — Kontakt: <kontakt@raumdock.org>
   Nachweis bleibt, solange du Mitglied bist, und noch ein Jahr, nachdem du
   den Server verlassen hast oder entfernt wurdest; dann löscht der Server
   ihn. Sehen können ihn du selbst und wer auf diesem Server das
-  Moderationsprotokoll lesen darf.
+  Moderationsprotokoll lesen darf, sowie der Betreiber des Servers (in seiner
+  Datenbank).
 - **Update-Prüfung**: die App fragt die öffentliche GitHub-Releases-API ab, um auf
   neue Versionen hinzuweisen. Dabei werden keine personenbezogenen Daten übertragen.
 

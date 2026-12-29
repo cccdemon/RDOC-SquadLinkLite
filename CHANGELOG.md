@@ -64,7 +64,7 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
     Fragen) und wartet, bis es zugestimmt hat: keine Kanäle, keine
     Mitglieder, keine Rollen. Eine Pflichtfrage muss es zusätzlich
     beantworten. Wer nach einer einstellbaren Zahl von Tagen (Standard 7)
-    nie zugestimmt hat, wird entfernt.
+    noch nie aufgenommen wurde, wird entfernt.
   - **Neue Fassung für alle.** Eine neue Fassung der Regeln gilt für neue
     Mitglieder, oder alle werden gefragt: mit Frist (vorgeschlagen 14 Tage,
     höchstens 90) oder sofort. Über dem Kanalbaum steht dann „Die Regeln
@@ -77,7 +77,8 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
     und bewahrt das noch ein Jahr auf, nachdem du ihn verlassen hast.
     Gespeichert werden Schlüssel, Fingerabdruck, Fassung und Zeit. Sehen
     kann das das Mitglied selbst und wer das Moderationsprotokoll lesen
-    darf, dort auch über den Fingerabdruck.
+    darf, dort auch über den Fingerabdruck, sowie der Betreiber des Servers
+    (in seiner Datenbank).
   - **Willkommen und Startkanal.** Nach dem ersten Beitritt zeigt die App
     einmal den Willkommenstext, auch auf einem Server ohne Regeln, und
     öffnet den Startkanal: von Haus aus den ersten Textkanal, den das

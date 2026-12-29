@@ -590,15 +590,21 @@ Mitglieds, dessen Fingerabdruck, die Fassung und die Zeit, nichts weiter
 und **noch ein Jahr, nachdem das Mitglied den Server verlassen hat oder
 entfernt wurde**; danach löscht der Server ihn von selbst. Lesen dürfen ihn
 das Mitglied selbst und wer das Moderationsprotokoll lesen darf, auch über
-den Fingerabdruck eines früheren Mitglieds. **Deine Datenschutzerklärung als
+den Fingerabdruck eines früheren Mitglieds; du als Betreiber liest ihn
+ohnehin in der Datenbank (Tabelle `rule_consents`). **Deine Datenschutzerklärung als
 Betreiber muss diesen Nachweis und die Frist von einem Jahr nennen.**
 
 Früher löschen geht nur von Hand, in der Datenbank:
 
 1. Sichern wie unter [Sicherung](#sicherung) und den Server angehalten
    lassen.
-2. Die Datei mit dem Werkzeug `sqlcipher` öffnen (nicht im Image, etwa
-   `apt install sqlcipher` auf dem Host): `sqlcipher singularity.db`, dann
+2. Die Datei `singularity.db` im Volume `singularity-data` (im Container
+   `/data/singularity.db`; auf dem Host etwa unter
+   `docker volume inspect <projekt>_singularity-data`, Feld `Mountpoint`;
+   Compose setzt den Projektnamen davor, `docker volume ls` zeigt ihn) mit dem
+   Werkzeug `sqlcipher` öffnen. Nötig ist **SQLCipher 4** (nicht im Image);
+   ältere Pakete mancher Distributionen bringen 3.x mit und antworten dann
+   „file is not a database“. `sqlcipher singularity.db`, dann
    `PRAGMA key = '<DATA_KEY>';`
 3. `DELETE FROM rule_consents WHERE fingerprint = 'XXXX XXXX XXXX XXXX XXXX';`
    (der Fingerabdruck in Großbuchstaben, wie die App ihn zeigt), dann
