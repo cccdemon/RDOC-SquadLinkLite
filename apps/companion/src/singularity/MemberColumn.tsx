@@ -15,7 +15,7 @@ import { LOCK_LABEL } from "../lib/access";
 import { COLUMN_RESTRICTED_NOTE, COLUMN_TITLE, columnCount, columnGroups, columnMembers, needsViewers } from "../lib/members";
 import { TRUST_BADGE, type Channel, type ClientMsg, type Confirmed, type ServerMsg, type Snapshot } from "../lib/singularity";
 import { asCode } from "./common";
-import { MEMBER_MENU_TIP, useMemberMenu } from "./MemberActions";
+import { useMemberMenu } from "./MemberActions";
 
 export function MemberColumn(props: {
   snapshot: Snapshot;
@@ -98,7 +98,7 @@ export function MemberColumn(props: {
                 <div
                   key={m.user_id}
                   className={`sg-colrow${m.online ? "" : " off"}`}
-                  title={m.user_id === me ? `Fingerabdruck: ${fp}` : `Fingerabdruck: ${fp}\n${MEMBER_MENU_TIP}`}
+                  title={[`Fingerabdruck: ${fp}`, actions.tip(m)].filter(Boolean).join("\n")}
                   onContextMenu={(e) => actions.onContext(m, e)}
                 >
                   <span className={`talk${m.online ? " on" : ""}`} aria-label={m.online ? "Online" : "Offline"} />

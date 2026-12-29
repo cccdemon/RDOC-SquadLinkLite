@@ -115,6 +115,7 @@ const member = (user_id: string, roles: string[], online: boolean): Member => ({
   online,
   roles,
   server_muted: false,
+  pending: false,
 });
 const snap = (): Snapshot => ({
   server_id: "sid",
@@ -132,7 +133,7 @@ const snap = (): Snapshot => ({
   text_heads: [],
   gif_key: null,
   password_set: false,
-  onboarding: { questions_rev: 0, has_questions: false },
+  onboarding: { questions_rev: 0, has_questions: false, rules_version: null, start_channel: null },
   mentions: [],
 });
 const view = (s: Snapshot | null = snap(), conn: ServerView["conn"] = { state: "online" }): ServerView => ({

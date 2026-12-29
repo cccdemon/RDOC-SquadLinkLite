@@ -9,7 +9,7 @@ const roles: Role[] = [
   { id: "r1", name: "Raidlead", perms: 0, builtin: false, rank: 300, self_assign: false },
   { id: "member", name: "Mitglied", perms: 0, builtin: true, rank: 0, self_assign: false },
 ];
-const m = (id: string, name: string, online: boolean, ...r: string[]): Member => ({ user_id: id, name, sign_pub: "", kem_pub: "", online, roles: ["member", ...r], server_muted: false });
+const m = (id: string, name: string, online: boolean, ...r: string[]): Member => ({ user_id: id, name, sign_pub: "", kem_pub: "", online, roles: ["member", ...r], server_muted: false, pending: false });
 const members = [m("o", "Olga", true, "owner"), m("a", "Anton", false, "admin"), m("m1", "Zoe", true, "moderator"), m("m2", "Ben", true, "moderator", "r1"), m("u1", "Kira", true), m("u2", "Kira", true), m("u3", "Uwe", false), m("rl", "Rita", true, "r1")];
 const snap = { roles, members } as unknown as Snapshot;
 
@@ -26,6 +26,12 @@ describe("who is in the column", () => {
     expect(columnMembers(snap, { restricted: true }, null)).toBeNull();
     expect(columnMembers(snap, { restricted: true }, ["o", "u1", "gone"])?.map((x) => x.user_id)).toEqual(["o", "u1"]);
     expect(columnMembers(snap, { restricted: true }, [])).toEqual([]);
+  });
+
+  it("never lists a member that waits for its admission", () => {
+    const waiting = { ...snap, members: snap.members.map((m) => (m.user_id === "u1" ? { ...m, pending: true } : m)) };
+    expect(columnMembers(waiting, { restricted: false }, null)?.some((m) => m.user_id === "u1")).toBe(false);
+    expect(columnMembers(waiting, { restricted: true }, ["o", "u1"])?.map((m) => m.user_id)).toEqual(["o"]);
   });
 
   it("asks again when the server says the set changed, for that channel only", () => {

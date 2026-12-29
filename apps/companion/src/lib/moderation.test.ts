@@ -15,7 +15,7 @@ const roles: Role[] = [
 ];
 
 function member(id: string, ...r: string[]): Member {
-  return { user_id: id, name: id, sign_pub: "", kem_pub: "", online: true, roles: ["member", ...r], server_muted: false };
+  return { user_id: id, name: id, sign_pub: "", kem_pub: "", online: true, roles: ["member", ...r], server_muted: false, pending: false };
 }
 
 function snap(): Snapshot {
@@ -31,12 +31,12 @@ function snap(): Snapshot {
     ],
     roles,
     members: [member("o", "owner"), member("a", "admin"), member("m1", "moderator"), member("m2", "moderator"), member("u"), member("rl", "r1")],
-    voice: [{ user_id: "u", channel_id: "v1", muted: false, deafened: false, commander: false, server_muted: false }],
+    voice: [{ user_id: "u", channel_id: "v1", muted: false, deafened: false, commander: false, server_muted: false, pending: false }],
     whisper_blocks: [],
     text_heads: [],
     gif_key: null,
     password_set: false,
-    onboarding: { questions_rev: 0, has_questions: false },
+    onboarding: { questions_rev: 0, has_questions: false, rules_version: null, start_channel: null },
     mentions: [],
   } as unknown as Snapshot;
 }

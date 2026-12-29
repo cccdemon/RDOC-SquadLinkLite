@@ -29,7 +29,7 @@ const roles: Role[] = [
 ];
 
 function member(id: string, name: string): Member {
-  return { user_id: id, name, sign_pub: "", kem_pub: "", online: true, roles: ["member"], server_muted: false };
+  return { user_id: id, name, sign_pub: "", kem_pub: "", online: true, roles: ["member"], server_muted: false, pending: false };
 }
 
 function snap(): Snapshot {
@@ -46,7 +46,7 @@ function snap(): Snapshot {
     text_heads: [],
     gif_key: null,
     password_set: false,
-    onboarding: { questions_rev: 0, has_questions: false },
+    onboarding: { questions_rev: 0, has_questions: false, rules_version: null, start_channel: null },
     mentions: [],
   };
 }

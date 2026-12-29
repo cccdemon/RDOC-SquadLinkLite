@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { PERM, applyDelta, errorText, type Question, type Role, type Snapshot } from "./singularity";
-import { PERM_LIST, auditText, mayShapeRole } from "./moderation";
+import { PERM, applyDelta, errorText, permsOf, type Question, type Role, type Snapshot } from "./singularity";
+import { PERM_LIST, auditText, mayShapeRole, rankOf } from "./moderation";
 import {
   MAX_ANSWERS,
   MAX_QUESTIONS,
@@ -27,6 +27,16 @@ import {
   removeQuestion,
   toggleAnswerRole,
   type EditorQuestion,
+  CONSENT_NOTE,
+  admissionSteps,
+  consentLine,
+  countsLine,
+  isoDay,
+  normalizeFingerprint,
+  rulesProblem,
+  startChannelOptions,
+  startFlagKey,
+  waitingMember,
 } from "./onboarding";
 
 const role = (id: string, more: Partial<Role> = {}): Role => ({ id, name: id, perms: 1, builtin: false, rank: 0, self_assign: true, ...more });
@@ -39,19 +49,19 @@ const roles: Role[] = [
 ];
 
 function question(id: string, multi: boolean, answers: string[], at_join = true): Question {
-  return { id, title: id, hint: "", multi, at_join, answers: answers.map((a) => ({ id: a, title: a, hint: "", roles: ["wow"] })) };
+  return { id, title: id, hint: "", multi, at_join, required: false, answers: answers.map((a) => ({ id: a, title: a, hint: "", roles: ["wow"] })) };
 }
 
 function snap(mine: string[]): Snapshot {
   return {
     roles,
     members: [
-      { user_id: "o", name: "o", sign_pub: "", kem_pub: "", online: true, roles: ["owner"], server_muted: false },
-      { user_id: "u", name: "u", sign_pub: "", kem_pub: "", online: true, roles: ["member", ...mine], server_muted: false },
+      { user_id: "o", name: "o", sign_pub: "", kem_pub: "", online: true, roles: ["owner"], server_muted: false, pending: false },
+      { user_id: "u", name: "u", sign_pub: "", kem_pub: "", online: true, roles: ["member", ...mine], server_muted: false, pending: false },
     ],
     categories: [{ id: "k", name: "World of Warcraft", position: 0, restricted: true }],
     channels: [{ id: "c", category_id: "k", kind: "text", name: "raid-planung", position: 0, e2e: false, restricted: true }],
-    onboarding: { questions_rev: 1, has_questions: false },
+    onboarding: { questions_rev: 1, has_questions: false, rules_version: null, start_channel: null },
   } as unknown as Snapshot;
 }
 
@@ -87,7 +97,7 @@ describe("the editor's draft", () => {
     d = changeAnswer(d, d[0].key, d[0].answers[0].key, { title: " PvP " });
     d = toggleAnswerRole(d, d[0].key, d[0].answers[0].key, "wow", true);
     expect(questionsToSend(d)).toEqual([
-      { id: null, title: "Was?", hint: "x", multi: false, at_join: true, answers: [{ id: null, title: "PvP", hint: "", roles: ["wow"] }] },
+      { id: null, title: "Was?", hint: "x", multi: false, at_join: true, required: false, answers: [{ id: null, title: "PvP", hint: "", roles: ["wow"] }] },
     ]);
     d = toggleAnswerRole(d, d[0].key, d[0].answers[0].key, "wow", false);
     expect(d[0].answers[0].roles).toEqual([]);
@@ -196,7 +206,147 @@ describe("what the rest of the app learns", () => {
     expect(errorText("stale")).toBe("Jemand anderes hat inzwischen gespeichert. Die Seite wurde neu geladen.");
   });
   it("applies onboarding_changed", () => {
-    const s = applyDelta(snap([]), { t: "onboarding_changed", info: { questions_rev: 2, has_questions: true } });
-    expect(s.onboarding).toEqual({ questions_rev: 2, has_questions: true });
+    const s = applyDelta(snap([]), { t: "onboarding_changed", info: { questions_rev: 2, has_questions: true, rules_version: null, start_channel: null } });
+    expect(s.onboarding).toEqual({ questions_rev: 2, has_questions: true, rules_version: null, start_channel: null });
+  });
+});
+
+// Noon UTC, so the local day is the same in every test time zone.
+const noon = (day: string) => Date.parse(`${day}T12:00:00Z`) / 1000;
+
+describe("waiting for admission", () => {
+  const waiting = (): Snapshot => {
+    const s = snap(["wow"]);
+    return { ...s, members: s.members.map((m) => ({ ...m, pending: true })) };
+  };
+  it("counts no role: no rights, rank 0", () => {
+    expect(permsOf(waiting(), "o")).toBe(0);
+    expect(rankOf(waiting(), "o")).toBe(0);
+    expect(permsOf(snap(["wow"]), "o")).not.toBe(0);
+  });
+  it("is known from my own row", () => {
+    expect(waitingMember(waiting(), "u")).toBe(true);
+    expect(waitingMember(snap([]), "u")).toBe(false);
+    expect(waitingMember(snap([]), "gone")).toBe(false);
+  });
+  it("has its sentence", () => {
+    expect(errorText("pending")).toBe("Bitte stimme zuerst den Regeln zu.");
+  });
+  it("is replaced by the snapshot of the admission", () => {
+    const next = snap(["eve"]);
+    expect(applyDelta(waiting(), { t: "snapshot", snapshot: next })).toBe(next);
+  });
+});
+
+describe("admissionSteps", () => {
+  const rules = { version: 2, text: "Seid nett.", at: 0 };
+  const req = (q: Question, required = true): Question => ({ ...q, required });
+  const qs = [req(question("q1", false, ["a", "b"])), question("q2", true, ["c"]), req(question("later", false, ["d"], false))];
+  const me = (more: Partial<Parameters<typeof admissionSteps>[2]> = {}) => ({ mine: [], ticked: false, chosen: [], ...more });
+
+  it("asks for the consent first and shows no question yet", () => {
+    const s = admissionSteps(rules, qs, me());
+    expect(s.rules).toBe("ask");
+    expect(s.canAccept).toBe(false);
+    expect(s.questions).toEqual([]);
+    expect(admissionSteps(rules, qs, me({ ticked: true })).canAccept).toBe(true);
+  });
+  it("asks again for another version", () => {
+    expect(admissionSteps(rules, qs, me({ mine: [{ version: 1, at: 0 }] })).rules).toBe("ask");
+  });
+  it("then asks the questions of joining, and Fertig needs the required ones", () => {
+    const mine = [{ version: 2, at: 0 }];
+    const s = admissionSteps(rules, qs, me({ mine }));
+    expect(s.rules).toBe("done");
+    expect(s.canAccept).toBe(false);
+    expect(s.questions.map((q) => q.id)).toEqual(["q1", "q2"]);
+    expect(s.canFinish).toBe(false);
+    expect(admissionSteps(rules, qs, me({ mine, chosen: ["c"] })).canFinish).toBe(false);
+    expect(admissionSteps(rules, qs, me({ mine, chosen: ["a"] })).canFinish).toBe(true);
+  });
+  it("goes straight to the questions without rules", () => {
+    const s = admissionSteps(null, qs, me({ chosen: ["b"] }));
+    expect(s.rules).toBe("none");
+    expect(s.questions.map((q) => q.id)).toEqual(["q1", "q2"]);
+    expect(s.canFinish).toBe(true);
+  });
+  it("has nothing to finish without questions", () => {
+    expect(admissionSteps(null, [], me()).canFinish).toBe(false);
+  });
+});
+
+describe("what the consent says", () => {
+  it("is the owner's sentence", () => {
+    expect(CONSENT_NOTE).toBe("Der Server merkt sich, dass und wann du zugestimmt hast, und bewahrt das noch ein Jahr auf, nachdem du ihn verlassen hast.");
+  });
+  it("writes a day", () => {
+    expect(isoDay(noon("2026-11-03"))).toBe("2026-11-03");
+  });
+  it("names my newest consent", () => {
+    const mine = [
+      { version: 1, at: noon("2026-10-01") },
+      { version: 2, at: noon("2026-11-03") },
+    ];
+    expect(consentLine(mine, 2)).toBe("Du hast Fassung 2 am 2026-11-03 zugestimmt.");
+    expect(consentLine(mine, null)).toBe("Du hast Fassung 2 am 2026-11-03 zugestimmt.");
+    expect(consentLine(mine, 3)).toBe("Du hast Fassung 2 am 2026-11-03 zugestimmt. Der aktuellen Fassung 3 hast du nicht zugestimmt.");
+  });
+  it("says so for a member from before the rules", () => {
+    expect(consentLine([], 1)).toBe("Mitglied seit vor den Regeln: Du hast keiner Fassung zugestimmt.");
+  });
+  it("counts", () => {
+    expect(countsLine({ accepted: 41, members: 48, waiting: 3 })).toBe("41 von 48 Mitgliedern haben der aktuellen Fassung zugestimmt, 3 warten.");
+    expect(countsLine({ accepted: 1, members: 2, waiting: 1 })).toBe("1 von 2 Mitgliedern haben der aktuellen Fassung zugestimmt, 1 wartet.");
+  });
+});
+
+describe("the admin page", () => {
+  it("checks a text like the server", () => {
+    expect(rulesProblem("  ")).not.toBeNull();
+    expect(rulesProblem("x".repeat(8000))).toBeNull();
+    expect(rulesProblem(`  ${"x".repeat(8000)}  `)).toBeNull();
+    expect(rulesProblem("x".repeat(8001))).toContain("8000");
+  });
+  it("offers the text channels as start channel, in tree order", () => {
+    const s = {
+      categories: [
+        { id: "k2", name: "B", position: 1, restricted: false },
+        { id: "k1", name: "A", position: 0, restricted: false },
+      ],
+      channels: [
+        { id: "t2", category_id: "k2", kind: "text", name: "zwei", position: 0, e2e: false, restricted: false },
+        { id: "v", category_id: "k1", kind: "voice", name: "funk", position: 0, e2e: false, restricted: false },
+        { id: "t1", category_id: "k1", kind: "text", name: "eins", position: 1, e2e: false, restricted: false },
+      ],
+    } as unknown as Snapshot;
+    expect(startChannelOptions(s).map((c) => c.id)).toEqual(["t1", "t2"]);
+  });
+  it("requires an answer for a required question", () => {
+    const d = draftOfQuestions([{ ...question("q", false, []), required: true }]);
+    expect(draftProblem(d, roles)).toBe("Frage 1: Eine Pflichtfrage braucht mindestens eine Antwort.");
+  });
+  it("sends Pflicht only for a question asked at join", () => {
+    const d = draftOfQuestions([{ ...question("q", false, ["a"], false), required: true }]);
+    expect(questionsToSend(d)[0].required).toBe(false);
+    expect(questionsToSend(changeQuestion(d, "q", { at_join: true }))[0].required).toBe(true);
+  });
+  it("takes a fingerprint as typed", () => {
+    expect(normalizeFingerprint(" ab12 cd34ef56 7890 abcd ")).toBe("AB12 CD34 EF56 7890 ABCD");
+    expect(normalizeFingerprint("AB12 CD34")).toBeNull();
+    expect(normalizeFingerprint("zz12 CD34 EF56 7890 ABCD")).toBeNull();
+  });
+  it("names its log lines", () => {
+    const e = (action: string, target: string, detail: string) => auditText({ id: 1, at: 0, actor_name: "a", action, target, detail });
+    expect(e("rules-publish", "Regeln", "2")).toBe("hat Fassung 2 der Regeln veröffentlicht");
+    expect(e("rules-off", "Regeln", "")).toBe("hat die Regeln ausgeschaltet");
+    expect(e("onboarding", "Aufnahme", "7")).toBe("hat Willkommen und Aufräumen geändert (Wartende nach 7 Tagen entfernen)");
+    expect(e("onboarding", "Aufnahme", "0")).toBe("hat Willkommen und Aufräumen geändert (Wartende nie entfernen)");
+    expect(e("pending-removed", "Bob", "")).toBe("hat Bob entfernt (nie aufgenommen)");
+  });
+});
+
+describe("the start channel flag", () => {
+  it("is per server", () => {
+    expect(startFlagKey("s1")).toBe("sa.sg.startchannel.s1");
   });
 });

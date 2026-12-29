@@ -128,6 +128,8 @@ export interface Question {
   multi: boolean;
   /** Asked when a member joins. */
   at_join: boolean;
+  /** Must be answered before a new member is admitted (only with `at_join`). */
+  required: boolean;
   answers: Answer[];
 }
 
@@ -146,6 +148,7 @@ export interface QuestionDraft {
   hint: string;
   multi: boolean;
   at_join: boolean;
+  required: boolean;
   answers: AnswerDraft[];
 }
 
@@ -161,6 +164,30 @@ export interface OnboardingInfo {
    *  draft was made from. */
   questions_rev: number;
   has_questions: boolean;
+  /** The version of the rules in force; null: the server has none. */
+  rules_version: number | null;
+  /** The text channel I am shown first after my admission. */
+  start_channel: string | null;
+}
+
+/** One version of the rules, as a member reads it. */
+export interface RulesText {
+  version: number;
+  text: string;
+  at: number;
+}
+
+/** A consent to a version of the rules. */
+export interface Consent {
+  version: number;
+  at: number;
+}
+
+/** A published version of the rules, as the admins list it. */
+export interface RulesVersion {
+  version: number;
+  at: number;
+  by_name: string;
 }
 
 /** A banned key; the name is what the member was called. */
@@ -196,6 +223,8 @@ export interface Member {
   roles: string[];
   /** Muted by a moderator, in voice or not, until a moderator lifts it. */
   server_muted: boolean;
+  /** Waits for its admission: none of its roles counts. */
+  pending: boolean;
 }
 
 export interface Invite {
@@ -305,7 +334,16 @@ export type ServerMsg =
    *  see it; `more`: it is also named somewhere I do not see. */
   | { t: "role_opens"; req: number; categories: string[]; channels: string[]; more: boolean }
   /** The questions changed (to every member). */
-  | { t: "onboarding_changed"; info: OnboardingInfo };
+  | { t: "onboarding_changed"; info: OnboardingInfo }
+  /** Answer to `get_rules`; `mine`: my consents as this member. */
+  | { t: "rules"; req: number; welcome: string; rules: RulesText | null; mine: Consent[] }
+  /** Answer to `get_onboarding`; `versions` newest first. */
+  | { t: "onboarding"; req: number; welcome: string; start_channel: string | null; pending_days: number; versions: RulesVersion[]; accepted: number; waiting: number; members: number }
+  /** Answer to `get_consents` and `find_consents`, oldest first. */
+  | { t: "consents"; req: number; fingerprint: string; consents: Consent[] }
+  /** My whole state is replaced (I was admitted, or wait again). The shell
+   *  turns it into a `view` event. */
+  | { t: "snapshot"; snapshot: Snapshot };
 
 /** Client -> server, tagged by "t" (the shell adds `req`). */
 export type ClientMsg =
@@ -364,7 +402,15 @@ export type ClientMsg =
   | { t: "set_questions"; rev: number; questions: QuestionDraft[] }
   /** My whole choice. */
   | { t: "set_answers"; answers: string[] }
-  | { t: "drop_self_role"; role_id: string };
+  | { t: "drop_self_role"; role_id: string }
+  | { t: "get_rules" }
+  | { t: "accept_rules"; version: number }
+  | { t: "publish_rules"; text: string }
+  | { t: "retire_rules" }
+  | { t: "get_onboarding" }
+  | { t: "set_onboarding"; welcome: string; start_channel: string | null; pending_days: number }
+  | { t: "get_consents"; user_id: string }
+  | { t: "find_consents"; fingerprint: string };
 
 // --------------------------------------------------------------- client types
 
@@ -599,7 +645,12 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "viewers_changed":
     case "questions":
     case "role_opens":
+    case "rules":
+    case "onboarding":
+    case "consents":
       return s;
+    case "snapshot":
+      return msg.snapshot;
     default: {
       const _never: never = msg;
       return _never;
@@ -641,10 +692,11 @@ export function reduce(views: Views, ev: ClientEvent): Views {
 
 // ----------------------------------------------------------------------- perms
 
-/** OR of the perms of the user's roles; 0 for an unknown user. */
+/** OR of the perms of the user's roles; 0 for an unknown user and for one
+ *  that waits for its admission. */
 export function permsOf(s: Snapshot, userId: string): number {
   const m = s.members.find((x) => x.user_id === userId);
-  if (!m) return 0;
+  if (!m || m.pending) return 0;
   return s.roles.filter((r) => m.roles.includes(r.id)).reduce((acc, r) => acc | r.perms, 0);
 }
 
@@ -772,6 +824,7 @@ const ERROR_TEXTS: Record<string, string> = {
   "not-found": "Das Element gibt es nicht mehr.",
   "not-empty": "Das lässt sich nicht löschen, solange noch etwas darin ist.",
   "last-owner": "Das geht nicht: Du bist der letzte Besitzer des Servers.",
+  pending: "Bitte stimme zuerst den Regeln zu.",
   stale: "Jemand anderes hat inzwischen gespeichert. Die Seite wurde neu geladen.",
   // vault
   locked: "Der Schlüsselbund ist gesperrt. Entsperre ihn zuerst.",

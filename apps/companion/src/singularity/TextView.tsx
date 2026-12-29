@@ -81,7 +81,7 @@ import {
   type TextMessage,
 } from "../lib/sgtext";
 import { PERM, shortId, type Channel, type Snapshot } from "../lib/singularity";
-import { ChannelIcon, Menu, asCode, type Call, type MenuItem } from "./common";
+import { ChannelIcon, ErrorLine, Menu, asCode, type Call, type MenuItem } from "./common";
 import { EmojiPicker } from "./EmojiPicker";
 import { MentionInput } from "./MentionInput";
 
@@ -243,6 +243,58 @@ function Markdown({ text, onLink, mv }: { text: string; onLink: OnLink; mv: Ment
           }
         }
       })}
+    </div>
+  );
+}
+
+/** Untrusted text outside a channel (the rules and the welcome of a
+ *  server): the same tree as a message, no HTML, nothing fetched, links
+ *  through `open_link`. It mentions nobody and names no channel. */
+export function MarkdownText({ text, snapshot, call }: { text: string; snapshot: Snapshot; call: Call }) {
+  const [linkAsk, setLinkAsk] = useState<{ href: string; shown: string } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const openLink = (href: string) => {
+    setLinkAsk(null);
+    setErr(null);
+    call<void>("open_link", { url: href }).catch((e: unknown) => setErr(asCode(e)));
+  };
+  const onLink: OnLink = (href, shown) => {
+    if (shown.trim() === href || `${shown.trim()}/` === href) openLink(href);
+    else setLinkAsk({ href, shown });
+  };
+  const mv: MentionView = {
+    snapshot: { ...snapshot, channels: [] },
+    names: namesOf({ ...snapshot, members: [], channels: [], roles: [] }),
+    me: snapshot.me,
+    myRoles: NO_ROLES,
+    honoured: NOT_HONOURED,
+    marks: () => false,
+    onChannel: () => {},
+  };
+  return (
+    <>
+      <Markdown text={text} onLink={onLink} mv={mv} />
+      {linkAsk && <LinkAsk href={linkAsk.href} onOpen={() => openLink(linkAsk.href)} onCancel={() => setLinkAsk(null)} />}
+      <ErrorLine code={err} />
+    </>
+  );
+}
+
+/** A link whose text is not its address: show where it goes first. */
+function LinkAsk(props: { href: string; onOpen(): void; onCancel(): void }) {
+  return (
+    <div className="sg-notice sg-notice-row" role="alertdialog" aria-label="Link öffnen">
+      <span>
+        Dieser Link führt zu <bdi className="sg-mono sg-tlinkaddr">{props.href}</bdi>
+      </span>
+      <span className="sg-btnrow">
+        <button type="button" className="btn sm" onClick={props.onOpen}>
+          Im Browser öffnen
+        </button>
+        <button type="button" className="btn alt sm" onClick={props.onCancel}>
+          Abbrechen
+        </button>
+      </span>
     </div>
   );
 }
@@ -1227,21 +1279,7 @@ export function TextView(props: {
         </div>
       )}
       {reactMenu && <Menu at={reactMenu.at} items={reactMenu.items} label={reactMenu.label} onClose={() => setReactMenu(null)} />}
-      {linkAsk && (
-        <div className="sg-notice sg-notice-row" role="alertdialog" aria-label="Link öffnen">
-          <span>
-            Dieser Link führt zu <bdi className="sg-mono sg-tlinkaddr">{linkAsk.href}</bdi>
-          </span>
-          <span className="sg-btnrow">
-            <button type="button" className="btn sm" onClick={() => openLink(linkAsk.href)}>
-              Im Browser öffnen
-            </button>
-            <button type="button" className="btn alt sm" onClick={() => setLinkAsk(null)}>
-              Abbrechen
-            </button>
-          </span>
-        </div>
-      )}
+      {linkAsk && <LinkAsk href={linkAsk.href} onOpen={() => openLink(linkAsk.href)} onCancel={() => setLinkAsk(null)} />}
       {picking && gifKey !== null && <GifPicker gifKey={gifKey} onPick={sendGif} onClose={() => setPicking(false)} />}
       {canWrite ? (
         <div className="sg-tcompose">

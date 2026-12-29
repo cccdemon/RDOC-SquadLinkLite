@@ -8,8 +8,8 @@
 import { broadMuteKey, muteKey } from "../lib/notify";
 import { readMentionPrefs, setMentionSwitch, useMentionSwitches } from "./mentionPrefs";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { interestsDue, onboardingFlagKey } from "../lib/onboarding";
-import { InterestsPage, OnboardingDialog } from "./Onboarding";
+import { interestsDue, onboardingFlagKey, waitingMember } from "../lib/onboarding";
+import { InterestsPage, OnboardingDialog, RulesDialog } from "./Onboarding";
 import { PERM, type ClientMsg, type ServerMsg, type ServerView, type VaultStatus } from "../lib/singularity";
 import { ErrorLine, LOCAL_REMOVE_TEXT, Menu, Modal, NameDialog, asCode, isBusy, useAlive, type Call, type MenuItem } from "./common";
 import { InvitesDialog } from "./InvitesDialog";
@@ -18,7 +18,7 @@ import { VaultDialog } from "./VaultDialog";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 
-type Dialog = "interests" | "onboarding" | "name" | "server-name" | "invites" | "password" | "roles" | "bans" | "audit" | "owner" | "export" | "passphrase" | "leave" | "remove-local";
+type Dialog = "rules" | "interests" | "onboarding" | "name" | "server-name" | "invites" | "password" | "roles" | "bans" | "audit" | "owner" | "export" | "passphrase" | "leave" | "remove-local";
 
 const MIN_PASS = 8;
 // Leaving is final in Part 1: the server answers every later login of this
@@ -56,8 +56,10 @@ export function ServerMenu(props: {
   // Once after joining: the page opens by itself if a question is asked then.
   const loaded = view.snapshot !== null;
   const hasQuestions = view.snapshot?.onboarding.has_questions === true;
+  // While I wait, the admission page asks; this one comes after it.
+  const waiting = view.snapshot !== null && waitingMember(view.snapshot, view.user_id);
   useEffect(() => {
-    if (!online || !loaded) return;
+    if (!online || !loaded || waiting) return;
     const key = onboardingFlagKey(view.server_id);
     let flag: string | null = null;
     const done = () => {
@@ -90,13 +92,14 @@ export function ServerMenu(props: {
       current = false;
     };
     // `request` is a new function on every render and is left out on purpose.
-  }, [online, loaded, hasQuestions, view.server_id]);
+  }, [online, loaded, waiting, hasQuestions, view.server_id]);
 
   const items: MenuItem[] = [
     { label: "Einstellungen", onSelect: props.onSettings },
     { label: "Anzeigename ändern", onSelect: () => setDialog("name") },
   ];
-  if (hasQuestions) items.push({ label: "Kanäle & Rollen", onSelect: () => setDialog("interests") });
+  if (!waiting && view.snapshot && view.snapshot.onboarding.rules_version !== null) items.push({ label: "Regeln", onSelect: () => setDialog("rules") });
+  if (!waiting && hasQuestions) items.push({ label: "Kanäle & Rollen", onSelect: () => setDialog("interests") });
   if (perms & PERM.MANAGE_ONBOARDING) items.push({ label: "Aufnahme", onSelect: () => setDialog("onboarding") });
   if (perms & PERM.MANAGE_SERVER) items.push({ label: "Servername ändern", onSelect: () => setDialog("server-name") });
   if (perms & PERM.MANAGE_SERVER) items.push({ label: "Serverpasswort", onSelect: () => setDialog("password") });
@@ -165,8 +168,11 @@ export function ServerMenu(props: {
         </Modal>
       ) : null;
       break;
+    case "rules":
+      dialogEl = view.snapshot ? <RulesDialog snapshot={view.snapshot} request={request} call={call} onClose={close} /> : null;
+      break;
     case "onboarding":
-      dialogEl = view.snapshot ? <OnboardingDialog snapshot={view.snapshot} me={view.user_id} request={request} onClose={close} /> : null;
+      dialogEl = view.snapshot ? <OnboardingDialog snapshot={view.snapshot} me={view.user_id} request={request} call={call} onClose={close} /> : null;
       break;
     case "name":
       dialogEl = (
@@ -447,7 +453,7 @@ export function ExportDialog(props: { view: ServerView; call: Call; onClose(): v
  *  that directly (the menu entry while the server is offline); only there is
  *  "Vorher exportieren" offered, because the membership survives and an
  *  exported identity works. Focus starts on "Abbrechen". */
-function LeaveDialog(props: { view: ServerView; call: Call; localOnly: boolean; onExport(): void; onClose(): void }) {
+export function LeaveDialog(props: { view: ServerView; call: Call; localOnly: boolean; onExport(): void; onClose(): void }) {
   const { view, call } = props;
   const [err, setErr] = useState<string | null>(null);
   // Only after an sg_leave attempt really failed with offline/timeout.

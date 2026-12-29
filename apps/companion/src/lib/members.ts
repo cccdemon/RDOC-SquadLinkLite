@@ -18,13 +18,15 @@ export function needsViewers(channel: Pick<Channel, "restricted">): boolean {
 }
 
 /** Who has access to the channel: every member if it is not restricted,
- *  else those of the server's list that my snapshot knows. `null` while
- *  that list is not loaded. */
+ *  else those of the server's list that my snapshot knows; never one that
+ *  waits for its admission. `null` while that list is not loaded. */
 export function columnMembers(snapshot: Pick<Snapshot, "members">, channel: Pick<Channel, "restricted">, viewers: string[] | null): Member[] | null {
-  if (!needsViewers(channel)) return snapshot.members;
+  // The very same list while nobody waits.
+  const admitted = snapshot.members.some((m) => m.pending) ? snapshot.members.filter((m) => !m.pending) : snapshot.members;
+  if (!needsViewers(channel)) return admitted;
   if (viewers === null) return null;
   const set = new Set(viewers);
-  return snapshot.members.filter((m) => set.has(m.user_id));
+  return admitted.filter((m) => set.has(m.user_id));
 }
 
 export interface ColumnGroup {

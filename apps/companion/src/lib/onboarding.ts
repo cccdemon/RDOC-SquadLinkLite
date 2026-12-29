@@ -3,7 +3,7 @@
 // mirrors its rules so the UI does not offer what it would refuse.
 
 import { rankOf, rolesByRank } from "./moderation";
-import { PERM, cleanName, type Question, type QuestionDraft, type Role, type Snapshot } from "./singularity";
+import { PERM, buildTree, cleanName, type Channel, type Consent, type Question, type QuestionDraft, type Role, type RulesText, type Snapshot } from "./singularity";
 
 export const MAX_QUESTIONS = 10;
 export const MAX_ANSWERS = 12;
@@ -71,6 +71,7 @@ export interface EditorQuestion {
   hint: string;
   multi: boolean;
   at_join: boolean;
+  required: boolean;
   answers: EditorAnswer[];
 }
 
@@ -82,10 +83,10 @@ export function draftOfQuestions(questions: Question[]): EditorQuestion[] {
 }
 
 export function addQuestion(d: EditorQuestion[]): EditorQuestion[] {
-  return [...d, { key: newKey(), id: null, title: "", hint: "", multi: false, at_join: true, answers: [] }];
+  return [...d, { key: newKey(), id: null, title: "", hint: "", multi: false, at_join: true, required: false, answers: [] }];
 }
 
-export function changeQuestion(d: EditorQuestion[], key: string, change: Partial<Pick<EditorQuestion, "title" | "hint" | "multi" | "at_join" | "answers">>): EditorQuestion[] {
+export function changeQuestion(d: EditorQuestion[], key: string, change: Partial<Pick<EditorQuestion, "title" | "hint" | "multi" | "at_join" | "required" | "answers">>): EditorQuestion[] {
   return d.map((q) => (q.key === key ? { ...q, ...change } : q));
 }
 
@@ -141,6 +142,7 @@ export function questionsToSend(d: EditorQuestion[]): QuestionDraft[] {
     hint: q.hint.trim(),
     multi: q.multi,
     at_join: q.at_join,
+    required: q.at_join && q.required,
     answers: q.answers.map((a) => ({ id: a.id, title: a.title.trim(), hint: a.hint.trim(), roles: a.roles })),
   }));
 }
@@ -163,6 +165,7 @@ export function draftProblem(d: EditorQuestion[], roles: Role[]): string | null 
     const where = `Frage ${i + 1}`;
     if (cleanName(q.title) === null) return `${where}: Der Titel braucht 1 bis 64 Zeichen.`;
     if (!hintOk(q.hint)) return `${where}: ${badHint}`;
+    if (q.required && q.at_join && q.answers.length === 0) return `${where}: Eine Pflichtfrage braucht mindestens eine Antwort.`;
     if (q.answers.length > MAX_ANSWERS) return `${where}: höchstens ${MAX_ANSWERS} Antworten.`;
     for (const [j, a] of q.answers.entries()) {
       const at = `${where}, Antwort ${j + 1}`;
@@ -227,4 +230,93 @@ export function onboardingFlagKey(serverId: string): string {
 
 export function interestsDue(flag: string | null, questions: Question[]): boolean {
   return flag === "pending" && questions.some((q) => q.at_join);
+}
+
+// ------------------------------------------------------------------- admission
+
+export function waitingMember(s: Snapshot, me: string): boolean {
+  return s.members.some((m) => m.user_id === me && m.pending);
+}
+
+export interface Admission {
+  /** "none": no rules; "ask": I have not consented to the version in force. */
+  rules: "none" | "ask" | "done";
+  canAccept: boolean;
+  /** The questions on the page now: those of joining, after the rules. */
+  questions: Question[];
+  canFinish: boolean;
+}
+
+/** What the admission page shows and offers. The server admits by itself
+ *  once the consent and the required answers are there. */
+export function admissionSteps(
+  rules: RulesText | null,
+  questions: Question[],
+  me: { mine: Consent[]; ticked: boolean; chosen: string[] },
+): Admission {
+  const state = rules === null ? "none" : me.mine.some((c) => c.version === rules.version) ? "done" : "ask";
+  const shown = state === "ask" ? [] : questions.filter((q) => q.at_join);
+  return {
+    rules: state,
+    canAccept: state === "ask" && me.ticked,
+    questions: shown,
+    canFinish: shown.length > 0 && shown.every((q) => !q.required || q.answers.some((a) => me.chosen.includes(a.id))),
+  };
+}
+
+export const CONSENT_NOTE =
+  "Der Server merkt sich, dass und wann du zugestimmt hast, und bewahrt das noch ein Jahr auf, nachdem du ihn verlassen hast.";
+
+/** `at` in seconds -> "2026-11-03", local time. */
+export function isoDay(at: number): string {
+  const d = new Date(at * 1000);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
+
+/** My own state, from my consents and the version in force (null: none). */
+export function consentLine(consents: Consent[], current: number | null): string {
+  const last = consents.reduce<Consent | null>((a, c) => (a === null || c.version > a.version ? c : a), null);
+  if (last === null) return "Mitglied seit vor den Regeln: Du hast keiner Fassung zugestimmt.";
+  const line = `Du hast Fassung ${last.version} am ${isoDay(last.at)} zugestimmt.`;
+  return current === null || last.version >= current ? line : `${line} Der aktuellen Fassung ${current} hast du nicht zugestimmt.`;
+}
+
+export function countsLine(o: { accepted: number; members: number; waiting: number }): string {
+  return `${o.accepted} von ${o.members} Mitgliedern haben der aktuellen Fassung zugestimmt, ${o.waiting} ${o.waiting === 1 ? "wartet" : "warten"}.`;
+}
+
+/** localStorage: set while a server still owes me its start channel (after
+ *  joining, and while I wait for admission). */
+export function startFlagKey(serverId: string): string {
+  return `sa.sg.startchannel.${serverId}`;
+}
+
+// ------------------------------------------------------------------ admin page
+
+export const MAX_RULES_CHARS = 8000;
+export const MAX_WELCOME_CHARS = 1000;
+export const MAX_PENDING_DAYS = 365;
+
+export function textLength(raw: string): number {
+  return [...raw.replace(/\r\n?/g, "\n").trim()].length;
+}
+
+/** Why the server would refuse these rules, or null. */
+export function rulesProblem(raw: string): string | null {
+  const n = textLength(raw);
+  if (n === 0) return "Die Regeln brauchen einen Text.";
+  return n > MAX_RULES_CHARS ? `Die Regeln dürfen höchstens ${MAX_RULES_CHARS} Zeichen haben.` : null;
+}
+
+/** The text channels I see, in the order of the tree. */
+export function startChannelOptions(s: Snapshot): Channel[] {
+  return buildTree(s).flatMap((c) => c.channels.filter((ch) => ch.kind === "text"));
+}
+
+/** Five groups of four hex digits, as the server writes a fingerprint;
+ *  null if `raw` is none. */
+export function normalizeFingerprint(raw: string): string | null {
+  const hex = raw.replace(/\s/g, "").toUpperCase();
+  return /^[0-9A-F]{20}$/.test(hex) ? hex.match(/.{4}/g)!.join(" ") : null;
 }

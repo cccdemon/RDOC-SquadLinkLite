@@ -22,6 +22,7 @@ import {
   type VoiceCurrent,
   type Views,
 } from "../lib/singularity";
+import { waitingMember } from "../lib/onboarding";
 import { textReducer, type TextAction, type TextState } from "../lib/sgtext";
 import { recentPut, recentText, type RecentText } from "../lib/notify";
 import { bumpViewers, type ViewersRev } from "../lib/members";
@@ -281,6 +282,9 @@ export function useSingularity(enabled: boolean, onRestored?: () => void, onMent
       }
       seeding.current?.push(ev);
       setViews((v) => reduce(v, ev));
+      // Waiting for admission (again): the history I loaded is not mine to
+      // keep; it is loaded afresh afterwards.
+      if (ev.t === "view" && ev.view.snapshot && waitingMember(ev.view.snapshot, ev.view.user_id)) textDispatch(ev.view.server_id, { t: "reset" });
       if (ev.t === "voice") {
         if (ev.ev.t === "left") endFunk(ev.server_id, ev.ev.reason);
         else dispatchFunk({ t: "voice", serverId: ev.server_id, ev: ev.ev });

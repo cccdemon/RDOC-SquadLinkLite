@@ -1,14 +1,28 @@
-// Interests and self-assignable roles. `InterestsPage` is the member's page
-// "Kanäle & Rollen": the questions with my choice, and "Weitere".
-// `OnboardingDialog` is the admin page "Aufnahme": which roles are free to
-// choose, and the questions. What is offered follows `lib/onboarding.ts`;
-// the server decides on every command.
+// The admission of a server. `AdmissionPage` is all a waiting member sees:
+// welcome, rules, consent, the questions of joining. `InterestsPage` is the
+// member's page "Kanäle & Rollen": the questions with my choice, and
+// "Weitere". `RulesDialog` shows the rules to read again, `ConsentDialog`
+// the proof of consent, `OnboardingDialog` is the admin page "Aufnahme".
+// What is offered follows `lib/onboarding.ts`; the server decides on every
+// command. Rules and welcome are untrusted text (`MarkdownText`).
 
 import { useEffect, useRef, useState } from "react";
 import {
+  CONSENT_NOTE,
   MAX_ANSWERS,
+  MAX_PENDING_DAYS,
   MAX_QUESTIONS,
+  MAX_RULES_CHARS,
+  MAX_WELCOME_CHARS,
   SELF_ASSIGN_NOTE,
+  admissionSteps,
+  consentLine,
+  countsLine,
+  isoDay,
+  onboardingFlagKey,
+  rulesProblem,
+  startChannelOptions,
+  textLength,
   addAnswer,
   addQuestion,
   answerRoles,
@@ -30,8 +44,9 @@ import {
   toggleAnswerRole,
   type EditorQuestion,
 } from "../lib/onboarding";
-import type { ClientMsg, Question, ServerMsg, Snapshot } from "../lib/singularity";
-import { ErrorLine, Modal, asCode, useAlive } from "./common";
+import type { ClientMsg, Consent, Question, RulesText, ServerMsg, Snapshot } from "../lib/singularity";
+import { ErrorLine, Modal, asCode, useAlive, type Call } from "./common";
+import { MarkdownText } from "./TextView";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 
@@ -41,64 +56,16 @@ async function getQuestions(request: Request) {
   return r;
 }
 
-/** `preview`: show these questions as a new member is asked them; nothing is
- *  loaded or saved. `atJoin`: only those asked when joining. */
-export function InterestsPage(props: { snapshot: Snapshot; me: string; request: Request; preview?: Question[]; atJoin?: boolean; onSaved?(): void }) {
-  const { snapshot, me, request, preview } = props;
-  const [loaded, setLoaded] = useState<Question[] | null>(null);
-  const [chosen, setChosen] = useState<string[]>([]);
-  const [err, setErr] = useState<string | null>(null);
-  const [working, setWorking] = useState(false);
-  const alive = useAlive();
-  const rev = snapshot.onboarding.questions_rev;
-  const isPreview = preview !== undefined;
-
-  useEffect(() => {
-    if (isPreview) return;
-    let current = true;
-    getQuestions(request).then(
-      (r) => {
-        if (!current) return;
-        setLoaded(r.questions);
-        setChosen(r.chosen);
-      },
-      (e) => {
-        if (current) setErr(asCode(e));
-      },
-    );
-    return () => {
-      current = false;
-    };
-    // Again when the questions change; `request` is new on every render and
-    // is left out on purpose.
-  }, [rev, isPreview]);
-
-  const questions = preview ?? loaded;
-  const shown = questions?.filter((q) => !props.atJoin || q.at_join) ?? null;
-  const toggle = (id: string) => setChosen((c) => answersToSend(questions ?? [], c, id));
-  const run = async (msg: ClientMsg, done?: () => void) => {
-    if (working) return;
-    setErr(null);
-    setWorking(true);
-    try {
-      await request(msg);
-      if (alive.current) done?.();
-    } catch (e) {
-      if (alive.current) setErr(asCode(e));
-    } finally {
-      if (alive.current) setWorking(false);
-    }
-  };
-  const others = !isPreview && loaded ? otherSelfRoles(snapshot, loaded, me) : [];
-
+/** The questions with their answers. */
+function QuestionList(props: { questions: Question[]; chosen: string[]; toggle(id: string): void; markRequired?: boolean }) {
+  const { chosen, toggle } = props;
   return (
-    <div className="sg-onb">
-      {shown === null && !err && <div className="sg-dim">Lade …</div>}
-      {shown !== null && shown.length === 0 && <div className="sg-dim">Es gibt keine Fragen.</div>}
-      {shown?.map((q) => (
+    <>
+      {props.questions.map((q) => (
         <fieldset key={q.id} className="sg-q">
           <legend>
             <bdi>{q.title}</bdi>
+            {props.markRequired && q.required && <span className="badge sg-role">Pflicht</span>}
           </legend>
           {q.hint && (
             <div className="sg-dim">
@@ -125,6 +92,59 @@ export function InterestsPage(props: { snapshot: Snapshot; me: string; request: 
           )}
         </fieldset>
       ))}
+    </>
+  );
+}
+
+export function InterestsPage(props: { snapshot: Snapshot; me: string; request: Request; onSaved?(): void }) {
+  const { snapshot, me, request } = props;
+  const [loaded, setLoaded] = useState<Question[] | null>(null);
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [err, setErr] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const alive = useAlive();
+  const rev = snapshot.onboarding.questions_rev;
+
+  useEffect(() => {
+    let current = true;
+    getQuestions(request).then(
+      (r) => {
+        if (!current) return;
+        setLoaded(r.questions);
+        setChosen(r.chosen);
+      },
+      (e) => {
+        if (current) setErr(asCode(e));
+      },
+    );
+    return () => {
+      current = false;
+    };
+    // Again when the questions change; `request` is new on every render and
+    // is left out on purpose.
+  }, [rev]);
+
+  const toggle = (id: string) => setChosen((c) => answersToSend(loaded ?? [], c, id));
+  const run = async (msg: ClientMsg, done?: () => void) => {
+    if (working) return;
+    setErr(null);
+    setWorking(true);
+    try {
+      await request(msg);
+      if (alive.current) done?.();
+    } catch (e) {
+      if (alive.current) setErr(asCode(e));
+    } finally {
+      if (alive.current) setWorking(false);
+    }
+  };
+  const others = loaded ? otherSelfRoles(snapshot, loaded, me) : [];
+
+  return (
+    <div className="sg-onb">
+      {loaded === null && !err && <div className="sg-dim">Lade …</div>}
+      {loaded !== null && loaded.length === 0 && <div className="sg-dim">Es gibt keine Fragen.</div>}
+      <QuestionList questions={loaded ?? []} chosen={chosen} toggle={toggle} />
       {others.length > 0 && (
         <>
           <div className="hsec">Weitere</div>
@@ -143,19 +163,300 @@ export function InterestsPage(props: { snapshot: Snapshot; me: string; request: 
         </>
       )}
       <ErrorLine code={err} />
+      <button
+        type="button"
+        className="btn primary sg-wide"
+        disabled={working || loaded === null || loaded.length === 0}
+        onClick={() => void run({ t: "set_answers", answers: answersToSend(loaded ?? [], chosen, null) }, props.onSaved)}
+      >
+        Speichern
+      </button>
+    </div>
+  );
+}
+
+async function getRules(request: Request) {
+  const r = await request({ t: "get_rules" });
+  if (r.t !== "rules") throw `error:unerwartete Antwort (${r.t})`;
+  return r;
+}
+
+const RULES_CHANGED = "Die Regeln wurden gerade geändert. Bitte lies die neue Fassung.";
+
+function RulesBlock({ rules, snapshot, call }: { rules: RulesText; snapshot: Snapshot; call: Call }) {
+  return (
+    <section>
+      <div className="hsec">
+        Regeln dieses Servers · Fassung {rules.version} vom {isoDay(rules.at)}
+      </div>
+      <div className="sg-rules">
+        <MarkdownText text={rules.text} snapshot={snapshot} call={call} />
+      </div>
+    </section>
+  );
+}
+
+interface AdmissionContent {
+  welcome: string;
+  rules: RulesText | null;
+  mine: Consent[];
+}
+
+/** All a waiting member sees. The server admits by itself once the consent
+ *  and the required answers are there; the replaced snapshot then takes this
+ *  page away. `preview`: show this content as a new member sees it, nothing
+ *  is loaded or sent. */
+export function AdmissionPage(props: {
+  serverId: string;
+  serverName: string;
+  snapshot: Snapshot;
+  request: Request;
+  call: Call;
+  online: boolean;
+  onLeave?(): void;
+  preview?: { welcome: string; rules: RulesText | null; questions: Question[] };
+}) {
+  const { snapshot, request, call, preview } = props;
+  const [loaded, setLoaded] = useState<AdmissionContent | null>(null);
+  const [asked, setAsked] = useState<Question[] | null>(null);
+  const [chosen, setChosen] = useState<string[]>([]);
+  // The version I ticked: a new version is not ticked.
+  const [ticked, setTicked] = useState<number | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const alive = useAlive();
+  const version = snapshot.onboarding.rules_version;
+  const rev = snapshot.onboarding.questions_rev;
+  const isPreview = preview !== undefined;
+  const live = !isPreview && props.online;
+
+  const loadRules = async () => {
+    const r = await getRules(request);
+    if (alive.current) setLoaded({ welcome: r.welcome, rules: r.rules, mine: r.mine });
+  };
+  const fail = (e: unknown) => {
+    if (alive.current) setErr(asCode(e));
+  };
+  useEffect(() => {
+    if (!live) return;
+    setErr(null);
+    loadRules().catch(fail);
+    // `request` is new on every render and is left out on purpose.
+  }, [version, live]);
+  useEffect(() => {
+    if (!live) return;
+    let current = true;
+    getQuestions(request).then(
+      (r) => {
+        if (!current) return;
+        setAsked(r.questions);
+        setChosen(r.chosen);
+      },
+      (e) => {
+        if (current) fail(e);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [rev, live]);
+
+  const content = preview ? { welcome: preview.welcome, rules: preview.rules, mine: [] } : loaded;
+  const questions = preview ? preview.questions : asked;
+  const ready = content !== null && questions !== null;
+  const steps = admissionSteps(content?.rules ?? null, questions ?? [], {
+    mine: content?.mine ?? [],
+    ticked: ticked !== null && ticked === content?.rules?.version,
+    chosen,
+  });
+  // The preview shows both steps at once.
+  const shown = preview ? preview.questions.filter((q) => q.at_join) : steps.questions;
+  const toggle = (id: string) => setChosen((c) => answersToSend(questions ?? [], c, id));
+
+  const run = async (f: () => Promise<void>) => {
+    if (working) return;
+    setErr(null);
+    setNote(null);
+    setWorking(true);
+    try {
+      await f();
+    } catch (e) {
+      fail(e);
+    } finally {
+      if (alive.current) setWorking(false);
+    }
+  };
+  const accept = () =>
+    run(async () => {
+      if (!content?.rules) return;
+      try {
+        await request({ t: "accept_rules", version: content.rules.version });
+      } catch (e) {
+        if (asCode(e) !== "stale") throw e;
+        if (alive.current) setNote(RULES_CHANGED);
+      }
+      if (alive.current) await loadRules();
+    });
+  const finish = () =>
+    run(async () => {
+      // Asked here: "Kanäle & Rollen" need not open by itself afterwards.
+      try {
+        localStorage.setItem(onboardingFlagKey(props.serverId), "done");
+      } catch {
+        /* ignore */
+      }
+      await request({ t: "set_answers", answers: answersToSend(questions ?? [], chosen, null) });
+    });
+
+  return (
+    <div className="sg-onb sg-admission">
+      <h4>
+        <bdi>{props.serverName}</bdi>
+      </h4>
+      {!ready && !err && props.online && <div className="sg-dim">Lade …</div>}
+      {content && content.welcome !== "" && <MarkdownText text={content.welcome} snapshot={snapshot} call={call} />}
+      {content?.rules && <RulesBlock rules={content.rules} snapshot={snapshot} call={call} />}
+      {note && <div className="sg-notice warn">{note}</div>}
+      {ready && steps.rules === "ask" && (
+        <>
+          <div className="sg-dim">{CONSENT_NOTE}</div>
+          <label className="sg-check">
+            <input
+              type="checkbox"
+              checked={ticked !== null && ticked === content.rules?.version}
+              disabled={isPreview}
+              onChange={(e) => setTicked(e.target.checked ? (content.rules?.version ?? null) : null)}
+            />
+            Ich habe die Regeln gelesen und stimme zu
+          </label>
+          <button type="button" className="btn primary sg-wide" disabled={!steps.canAccept || working || !live} onClick={() => void accept()}>
+            Zustimmen
+          </button>
+        </>
+      )}
+      {!preview && ready && steps.rules === "done" && <div className="sg-dim">{consentLine(content.mine, version)}</div>}
+      {ready && shown.length > 0 && (
+        <section>
+          <div className="hsec">Was interessiert dich?</div>
+          <QuestionList questions={shown} chosen={chosen} toggle={toggle} markRequired />
+          <div className="sg-dim">Du kannst das später unter „Kanäle & Rollen“ ändern.</div>
+          <button type="button" className="btn primary sg-wide" disabled={!steps.canFinish || working || !live} onClick={() => void finish()}>
+            Fertig
+          </button>
+        </section>
+      )}
+      <ErrorLine code={err} />
       {isPreview ? (
         <div className="sg-dim">Vorschau: Nichts wird gespeichert.</div>
       ) : (
-        <button
-          type="button"
-          className="btn primary sg-wide"
-          disabled={working || loaded === null || loaded.length === 0}
-          onClick={() => void run({ t: "set_answers", answers: answersToSend(loaded ?? [], chosen, null) }, props.onSaved)}
-        >
-          Speichern
-        </button>
+        <div className="sg-row">
+          <button type="button" className="sg-link sg-danger" onClick={props.onLeave}>
+            Server verlassen
+          </button>
+        </div>
       )}
     </div>
+  );
+}
+
+/** "Regeln": the rules in force, to read again, and where I stand. */
+export function RulesDialog(props: { snapshot: Snapshot; request: Request; call: Call; onClose(): void }) {
+  const { snapshot, request, call } = props;
+  const [loaded, setLoaded] = useState<AdmissionContent | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const version = snapshot.onboarding.rules_version;
+  useEffect(() => {
+    let current = true;
+    getRules(request).then(
+      (r) => {
+        if (current) setLoaded(r);
+      },
+      (e) => {
+        if (current) setErr(asCode(e));
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [version]);
+  return (
+    <Modal label="Regeln" onClose={props.onClose}>
+      <h4>Regeln</h4>
+      <div className="sg-onb">
+        {loaded === null && !err && <div className="sg-dim">Lade …</div>}
+        {loaded && loaded.rules === null && <div className="sg-dim">Dieser Server hat keine Regeln.</div>}
+        {loaded?.rules && (
+          <>
+            <RulesBlock rules={loaded.rules} snapshot={snapshot} call={call} />
+            <div className="sg-dim">{consentLine(loaded.mine, loaded.rules.version)}</div>
+            <div className="sg-dim">{CONSENT_NOTE}</div>
+          </>
+        )}
+        <ErrorLine code={err} />
+        <div className="sg-row">
+          <button type="button" className="sg-link" onClick={props.onClose}>
+            Schließen
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/** The consents of one key, one line each. */
+export function ConsentLines({ consents }: { consents: Consent[] }) {
+  if (consents.length === 0) return <div className="sg-dim">Keine Zustimmung gespeichert.</div>;
+  return (
+    <>
+      {consents.map((c, i) => (
+        <div key={i}>
+          Fassung {c.version} zugestimmt am {isoDay(c.at)}.
+        </div>
+      ))}
+    </>
+  );
+}
+
+/** The proof of consent of a member: my own, or anyone's for who may read
+ *  the moderation log. */
+export function ConsentDialog(props: { userId: string; name: string; own: boolean; current: number | null; request: Request; onClose(): void }) {
+  const [reply, setReply] = useState<{ fingerprint: string; consents: Consent[] } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    let current = true;
+    props.request({ t: "get_consents", user_id: props.userId }).then(
+      (r) => {
+        if (current && r.t === "consents") setReply(r);
+      },
+      (e) => {
+        if (current) setErr(asCode(e));
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [props.userId]);
+  return (
+    <Modal label="Zustimmung zu den Regeln" onClose={props.onClose}>
+      <h4>Zustimmung zu den Regeln</h4>
+      <div className="sg-s sg-s0">
+        <bdi>{props.name}</bdi>
+      </div>
+      {reply === null && !err && <div className="sg-dim">Lade …</div>}
+      {reply && (
+        <>
+          <div className="sg-fp">{reply.fingerprint}</div>
+          {props.own ? <div>{consentLine(reply.consents, props.current)}</div> : <ConsentLines consents={reply.consents} />}
+        </>
+      )}
+      <ErrorLine code={err} />
+      <div className="sg-row">
+        <button type="button" className="sg-link" onClick={props.onClose}>
+          Schließen
+        </button>
+      </div>
+    </Modal>
   );
 }
 
@@ -260,8 +561,11 @@ function FreeRoles(props: { snapshot: Snapshot; me: string; request: Request }) 
   );
 }
 
-export function OnboardingDialog(props: { snapshot: Snapshot; me: string; request: Request; onClose(): void }) {
-  const { snapshot, me, request } = props;
+/** What the admin page shows of the server's settings. */
+type Settings = Extract<ServerMsg, { t: "onboarding" }>;
+
+export function OnboardingDialog(props: { snapshot: Snapshot; me: string; request: Request; call: Call; onClose(): void }) {
+  const { snapshot, me, request, call } = props;
   const [draft, setDraft] = useState<EditorQuestion[] | null>(null);
   const [dirty, setDirty] = useState(false);
   const [preview, setPreview] = useState(false);
@@ -269,6 +573,15 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
   const [working, setWorking] = useState(false);
   const rev = useRef(0);
   const alive = useAlive();
+  // The settings as the server has them; what I changed is kept apart, so a
+  // reload does not overwrite it.
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [inForce, setInForce] = useState<RulesText | null>(null);
+  const [rulesDraft, setRulesDraft] = useState<string | null>(null);
+  const [drafting, setDrafting] = useState(false);
+  const [askOff, setAskOff] = useState(false);
+  const [changed, setChanged] = useState<{ welcome?: string; start?: string; days?: string }>({});
+  const version = snapshot.onboarding.rules_version;
 
   const load = async () => {
     const r = await getQuestions(request);
@@ -277,44 +590,130 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
     setDraft(draftOfQuestions(r.questions));
     setDirty(false);
   };
+  const loadSettings = async () => {
+    const o = await request({ t: "get_onboarding" });
+    if (o.t !== "onboarding") throw `error:unerwartete Antwort (${o.t})`;
+    const r = await getRules(request);
+    if (!alive.current) return;
+    setSettings(o);
+    setInForce(r.rules);
+  };
+  const fail = (e: unknown) => {
+    if (alive.current) setErr(asCode(e));
+  };
   useEffect(() => {
-    load().catch((e) => {
-      if (alive.current) setErr(asCode(e));
-    });
+    load().catch(fail);
   }, []); // once per opening
+  useEffect(() => {
+    loadSettings().catch(fail);
+    // Again when the rules change.
+  }, [version]);
 
   const edit = (next: EditorQuestion[]) => {
     setDraft(next);
     setDirty(true);
   };
-  const problem = draft ? draftProblem(draft, snapshot.roles) : null;
-  const save = async () => {
-    if (!draft || working || problem) return;
+  const run = async (f: () => Promise<void>) => {
+    if (working) return;
     setErr(null);
     setWorking(true);
     try {
-      await request({ t: "set_questions", rev: rev.current, questions: questionsToSend(draft) });
-      await load();
+      await f();
     } catch (e) {
-      const code = asCode(e);
-      // Somebody else saved first: show theirs.
-      if (code === "stale") await load().catch(() => {});
-      if (alive.current) setErr(code);
+      fail(e);
     } finally {
       if (alive.current) setWorking(false);
     }
   };
+  const problem = draft ? draftProblem(draft, snapshot.roles) : null;
+  const save = () => {
+    if (!draft || problem) return;
+    void run(async () => {
+      try {
+        await request({ t: "set_questions", rev: rev.current, questions: questionsToSend(draft) });
+      } catch (e) {
+        // Somebody else saved first: show theirs.
+        if (asCode(e) === "stale") await load().catch(() => {});
+        throw e;
+      }
+      await load();
+    });
+  };
+
+  // ----- rules
+  const rulesOn = inForce !== null || drafting;
+  const rulesText = rulesDraft ?? inForce?.text ?? "";
+  const rulesBad = rulesOn ? rulesProblem(rulesText) : null;
+  const rulesNew = inForce === null || rulesText.trim() !== inForce.text;
+  const publish = () =>
+    run(async () => {
+      await request({ t: "publish_rules", text: rulesText });
+      if (!alive.current) return;
+      setRulesDraft(null);
+      setDrafting(false);
+      await loadSettings();
+    });
+  const retire = () =>
+    run(async () => {
+      await request({ t: "retire_rules" });
+      if (!alive.current) return;
+      setAskOff(false);
+      setRulesDraft(null);
+      setDrafting(false);
+      await loadSettings();
+    });
+  const toggleRules = (on: boolean) => {
+    if (on) {
+      setAskOff(false);
+      setDrafting(true);
+    } else if (inForce !== null) setAskOff(true);
+    else {
+      setDrafting(false);
+      setRulesDraft(null);
+    }
+  };
+
+  // ----- welcome and clean-up
+  const textChannels = startChannelOptions(snapshot);
+  const welcome = changed.welcome ?? settings?.welcome ?? "";
+  const startWanted = changed.start ?? settings?.start_channel ?? "";
+  // A channel that is gone counts as the default.
+  const start = textChannels.some((c) => c.id === startWanted) ? startWanted : "";
+  const days = changed.days ?? String(settings?.pending_days ?? "");
+  const welcomeBad = textLength(welcome) > MAX_WELCOME_CHARS ? `Der Willkommenstext darf höchstens ${MAX_WELCOME_CHARS} Zeichen haben.` : null;
+  const daysBad = /^\d+$/.test(days) && Number(days) <= MAX_PENDING_DAYS ? null : `Gib eine Zahl von 0 bis ${MAX_PENDING_DAYS} an.`;
+  const settingsDirty = Object.keys(changed).length > 0;
+  const saveSettings = () =>
+    run(async () => {
+      await request({ t: "set_onboarding", welcome, start_channel: start === "" ? null : start, pending_days: Number(days) });
+      if (!alive.current) return;
+      await loadSettings();
+      if (alive.current) setChanged({});
+    });
+
   const offered = answerRoles(snapshot.roles);
   const nameOf = (id: string) => snapshot.roles.find((r) => r.id === id)?.name ?? "gelöschte Rolle";
 
   return (
     // With unsaved changes only "Schließen" closes, not Escape or a stray click.
-    <Modal label="Aufnahme" onClose={props.onClose} dismissable={!dirty}>
+    <Modal label="Aufnahme" onClose={props.onClose} dismissable={!dirty && !settingsDirty && rulesDraft === null}>
       <h4>Aufnahme</h4>
       {preview && draft ? (
         <>
           <div className="hsec">So sieht es ein neues Mitglied</div>
-          <InterestsPage snapshot={snapshot} me={me} request={request} preview={previewQuestions(draft)} atJoin />
+          <AdmissionPage
+            serverId={snapshot.server_id}
+            serverName={snapshot.server_name}
+            snapshot={snapshot}
+            request={request}
+            call={call}
+            online
+            preview={{
+              welcome,
+              rules: rulesOn && !rulesProblem(rulesText) ? { version: rulesNew ? (version ?? 0) + 1 : (version ?? 1), text: rulesText.trim(), at: rulesNew || !inForce ? Date.now() / 1000 : inForce.at } : null,
+              questions: previewQuestions(draft),
+            }}
+          />
           <div className="sg-row">
             <button type="button" className="sg-link" onClick={() => setPreview(false)}>
               Zurück
@@ -323,6 +722,78 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
         </>
       ) : (
         <div className="sg-onb">
+          <div className="hsec">Regeln</div>
+          {settings === null && !err && <div className="sg-dim">Lade …</div>}
+          {settings !== null && (
+            <>
+              <label className="sg-check">
+                <input type="checkbox" checked={rulesOn && !askOff} disabled={working} onChange={(e) => toggleRules(e.target.checked)} />
+                Neue Mitglieder müssen den Regeln zustimmen
+              </label>
+              {askOff && (
+                <div className="sg-notice warn">
+                  <div>Die Regeln ausschalten? Wem nur die Zustimmung fehlt, wird sofort aufgenommen. Die gespeicherten Zustimmungen bleiben.</div>
+                  <div className="sg-qtools">
+                    <button type="button" className="sg-link" onClick={() => setAskOff(false)}>
+                      Abbrechen
+                    </button>
+                    <button type="button" className="btn alt sm" disabled={working} onClick={() => void retire()}>
+                      Ausschalten
+                    </button>
+                  </div>
+                </div>
+              )}
+              {rulesOn && !askOff && (
+                <>
+                  <textarea aria-label="Regeltext" rows={8} placeholder="Regeltext" value={rulesText} onChange={(e) => setRulesDraft(e.target.value)} />
+                  <div className={`sg-dim${textLength(rulesText) > MAX_RULES_CHARS ? " bad" : ""}`}>
+                    {textLength(rulesText)} / {MAX_RULES_CHARS} Zeichen
+                  </div>
+                  {textLength(rulesText) > 0 && (
+                    <>
+                      <div className="sg-dim">Vorschau</div>
+                      <div className="sg-rules">
+                        <MarkdownText text={rulesText.trim()} snapshot={snapshot} call={call} />
+                      </div>
+                    </>
+                  )}
+                  {rulesBad && rulesDraft !== null && <div className="sg-notice warn">{rulesBad}</div>}
+                  <div className="sg-dim">Eine neue Fassung gilt für neue Mitglieder. Wer schon Mitglied ist, wird nicht gefragt.</div>
+                  <button type="button" className="btn primary sg-wide" disabled={working || rulesBad !== null || !rulesNew} onClick={() => void publish()}>
+                    Veröffentlichen
+                  </button>
+                </>
+              )}
+              {inForce !== null && <div>{countsLine(settings)}</div>}
+              {settings.versions.map((v) => (
+                <div key={v.version} className="sg-dim">
+                  Fassung {v.version} · {isoDay(v.at)} · <bdi>{v.by_name}</bdi>
+                </div>
+              ))}
+
+              <div className="hsec">Willkommen</div>
+              <textarea aria-label="Willkommenstext" rows={4} placeholder="Willkommenstext (optional)" value={welcome} onChange={(e) => setChanged((c) => ({ ...c, welcome: e.target.value }))} />
+              {welcomeBad && <div className="sg-notice warn">{welcomeBad}</div>}
+              <label htmlFor="sg-start">Startkanal</label>
+              <select id="sg-start" value={start} onChange={(e) => setChanged((c) => ({ ...c, start: e.target.value }))}>
+                <option value="">Standard (erster Textkanal)</option>
+                {textChannels.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+
+              <div className="hsec">Aufräumen</div>
+              <label htmlFor="sg-days">Wartende nach … Tagen entfernen</label>
+              <input id="sg-days" type="number" min={0} max={MAX_PENDING_DAYS} value={days} onChange={(e) => setChanged((c) => ({ ...c, days: e.target.value }))} />
+              <div className="sg-dim">0 = nie. Gilt für neue Mitglieder, die nie aufgenommen wurden.</div>
+              {daysBad && <div className="sg-notice warn">{daysBad}</div>}
+              <button type="button" className="btn primary sg-wide" disabled={!settingsDirty || working || welcomeBad !== null || daysBad !== null} onClick={() => void saveSettings()}>
+                Willkommen und Aufräumen speichern
+              </button>
+            </>
+          )}
           <FreeRoles snapshot={snapshot} me={me} request={request} />
           <div className="hsec">Fragen</div>
           {offered.length === 0 && <div className="sg-dim">Markiere zuerst oben unter „Frei wählbare Rollen“ eine Rolle.</div>}
@@ -339,6 +810,10 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
               <label className="sg-check">
                 <input type="checkbox" checked={q.at_join} onChange={(e) => edit(changeQuestion(draft, q.key, { at_join: e.target.checked }))} />
                 Beim Beitritt fragen
+              </label>
+              <label className={`sg-check${q.at_join ? "" : " off"}`} title="Ein neues Mitglied wartet, bis es eine Antwort gewählt hat. Gilt nur für Fragen beim Beitritt.">
+                <input type="checkbox" checked={q.at_join && q.required} disabled={!q.at_join} onChange={(e) => edit(changeQuestion(draft, q.key, { required: e.target.checked }))} />
+                Pflicht
               </label>
               {q.answers.map((a, j) => {
                 const bad = badRoles(a.roles, snapshot.roles);
@@ -404,10 +879,10 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
           {problem && <div className="sg-notice warn">{problem}</div>}
           <ErrorLine code={err} />
           <button type="button" className="btn primary sg-wide" disabled={!dirty || working || problem !== null} onClick={() => void save()}>
-            {working ? "Bitte warten …" : "Speichern"}
+            {working ? "Bitte warten …" : "Fragen speichern"}
           </button>
           <div className="sg-row">
-            <button type="button" className="sg-link" disabled={draft === null} onClick={() => setPreview(true)}>
+            <button type="button" className="sg-link" disabled={draft === null || settings === null} onClick={() => setPreview(true)}>
               So sieht es ein neues Mitglied
             </button>
             <button type="button" className="sg-link" onClick={props.onClose}>

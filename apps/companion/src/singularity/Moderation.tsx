@@ -4,7 +4,7 @@
 // allowed is decided by the server on every command.
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { permsOf, type AuditEntry, type Ban, type ClientMsg, type Member, type Role, type ServerMsg, type Snapshot } from "../lib/singularity";
+import { permsOf, type AuditEntry, type Ban, type ClientMsg, type Consent, type Member, type Role, type ServerMsg, type Snapshot } from "../lib/singularity";
 import {
   BAN_ADDRESS_HINT,
   BAN_ADDRESS_LABEL,
@@ -24,7 +24,8 @@ import {
   rolesByRank,
   rolesToSet,
 } from "../lib/moderation";
-import { SELF_ASSIGN_ALLOWED } from "../lib/onboarding";
+import { SELF_ASSIGN_ALLOWED, normalizeFingerprint } from "../lib/onboarding";
+import { ConsentLines } from "./Onboarding";
 import { ChannelIcon, ErrorLine, Modal, asCode, useAlive } from "./common";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
@@ -513,6 +514,45 @@ export function BansDialog(props: { request: Request; onClose(): void }) {
   );
 }
 
+/** The proof of consent of a key, also of a former member. */
+function ConsentLookup({ request }: { request: Request }) {
+  const [raw, setRaw] = useState("");
+  const [found, setFound] = useState<{ fingerprint: string; consents: Consent[] } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const alive = useAlive();
+  const fingerprint = normalizeFingerprint(raw);
+  const search = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!fingerprint) return;
+    setErr(null);
+    setFound(null);
+    try {
+      const r = await request({ t: "find_consents", fingerprint });
+      if (alive.current && r.t === "consents") setFound(r);
+    } catch (e2) {
+      if (alive.current) setErr(asCode(e2));
+    }
+  };
+  return (
+    <form onSubmit={search}>
+      <label htmlFor="sg-consent-fp">Zustimmung zu den Regeln: Fingerabdruck</label>
+      <input id="sg-consent-fp" className="mono" autoComplete="off" spellCheck={false} placeholder="AB12 CD34 EF56 7890 ABCD" value={raw} onChange={(e) => setRaw(e.target.value)} />
+      <div className="sg-btnrow sg-gap">
+        <button type="submit" className="btn alt sm" disabled={!fingerprint}>
+          Nachweis suchen
+        </button>
+      </div>
+      {found && (
+        <>
+          <div className="sg-dim mono">{found.fingerprint}</div>
+          <ConsentLines consents={found.consents} />
+        </>
+      )}
+      <ErrorLine code={err} />
+    </form>
+  );
+}
+
 export function AuditDialog(props: { request: Request; onClose(): void }) {
   const { request } = props;
   const list = useLoaded<AuditEntry[]>(async () => {
@@ -524,6 +564,7 @@ export function AuditDialog(props: { request: Request; onClose(): void }) {
     <Modal label="Moderationsprotokoll" onClose={props.onClose}>
       <h4>Moderationsprotokoll</h4>
       <div className="sg-dim">Die letzten 200 Einträge, neueste zuerst. Namen stehen so da, wie sie zum Zeitpunkt lauteten.</div>
+      <ConsentLookup request={request} />
       <ErrorLine code={list.err} />
       {list.data === null && !list.err && <div className="sg-dim">Lade …</div>}
       {list.data !== null && list.data.length === 0 && <div className="sg-dim">Noch keine Einträge.</div>}
