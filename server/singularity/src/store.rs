@@ -801,13 +801,41 @@ fn fit_roles(tx: &Connection, user: &str, candidates: &std::collections::HashSet
     Ok(changed)
 }
 
+/// The marked roles some answer names: the only ones answers give and take.
+fn answer_roles_named(c: &Connection) -> R<std::collections::HashSet<String>> {
+    let mut s = c.prepare("SELECT DISTINCT role_id FROM answer_roles")?;
+    let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// The one rule for roles from answers, as it stands now: of the marked
+/// roles some answer names, `user` holds exactly those its chosen answers
+/// name. A role no answer names is never touched.
+fn fit_answer_roles(tx: &Connection, user: &str) -> R<bool> {
+    fit_roles(tx, user, &answer_roles_named(tx)?)
+}
+
+/// Characters of the log line of a save of the questions, like a reason
+/// ([`singularity_protocol::REASON_MAX`]), so the log stays small.
+const QUESTIONS_DETAIL_MAX: usize = singularity_protocol::REASON_MAX;
+
+/// `detail` cut to [`QUESTIONS_DETAIL_MAX`] characters, ending in "…" when cut.
+fn capped_detail(detail: &str) -> String {
+    if detail.chars().count() <= QUESTIONS_DETAIL_MAX {
+        return detail.to_string();
+    }
+    let mut out: String = detail.chars().take(QUESTIONS_DETAIL_MAX - 1).collect();
+    out.push('…');
+    out
+}
+
 /// Replaces every question (`MANAGE_ONBOARDING`). `rev` is the revision
 /// the drafts were made from (`Stale` otherwise). A kept id keeps its
 /// question or answer and the members' choice of it; an answer stays under
 /// its question. Every role an answer names is marked. The choice of an
 /// answer that is gone goes with it, the roles stay with who holds them.
 /// Who chose a kept answer whose roles changed has its roles worked out
-/// again for those roles. Returns the new revision and the members whose
+/// again by the rule of [`set_answers`] ([`fit_answer_roles`]). Returns the new revision and the members whose
 /// roles changed.
 pub fn set_questions(c: &mut Connection, actor_id: &str, rev: u64, drafts: &[QuestionDraft], at: i64) -> R<(u64, Vec<Member>)> {
     use std::collections::{BTreeSet, HashMap, HashSet};
@@ -909,7 +937,6 @@ pub fn set_questions(c: &mut Connection, actor_id: &str, rev: u64, drafts: &[Que
         format!("{title}: {}", parts.join(" "))
     };
     let mut details = Vec::new();
-    let mut touched: HashSet<String> = HashSet::new();
     let mut changed_answers = Vec::new();
     for a in new.iter().flat_map(|q| &q.answers) {
         let before = old_answers.get(a.id.as_str()).map_or(&[][..], |o| o.roles.as_slice());
@@ -921,7 +948,6 @@ pub fn set_questions(c: &mut Connection, actor_id: &str, rev: u64, drafts: &[Que
         details.push(diff(&a.title, &added, &removed));
         if old_answers.contains_key(a.id.as_str()) {
             changed_answers.push(a.id.as_str());
-            touched.extend(added.into_iter().chain(removed).cloned());
         }
     }
     for a in old.iter().flat_map(|q| &q.answers).filter(|a| !new_answers.contains(a.id.as_str()) && !a.roles.is_empty()) {
@@ -935,14 +961,14 @@ pub fn set_questions(c: &mut Connection, actor_id: &str, rev: u64, drafts: &[Que
     }
     let mut members = Vec::new();
     for user in &choosers {
-        if fit_roles(&tx, user, &touched)? {
+        if fit_answer_roles(&tx, user)? {
             members.push(member(&tx, user)?);
         }
     }
 
     let next = stored + 1;
     tx.execute("UPDATE meta SET value = ?2 WHERE key = ?1", params![QUESTIONS_REV_KEY, next.to_string()])?;
-    audit(&tx, actor_id, "questions", "Fragen", &details.join("; "), at)?;
+    audit(&tx, actor_id, "questions", "Fragen", &capped_detail(&details.join("; ")), at)?;
     tx.commit()?;
     Ok((next, members))
 }
@@ -977,12 +1003,7 @@ pub fn set_answers(c: &mut Connection, user: &str, answers: &[String]) -> R<Memb
     for id in &ids {
         tx.execute("INSERT INTO user_answers (user_id, answer_id) VALUES (?1, ?2)", params![user, id])?;
     }
-    let named: std::collections::HashSet<String> = {
-        let mut s = tx.prepare("SELECT DISTINCT role_id FROM answer_roles")?;
-        let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
-        rows
-    };
-    fit_roles(&tx, user, &named)?;
+    fit_answer_roles(&tx, user)?;
     let m = member(&tx, user)?;
     tx.commit()?;
     Ok(m)
@@ -4476,7 +4497,9 @@ mod tests {
         assert_eq!(rev, 3);
         assert_eq!(changed.iter().map(|m| m.user_id.clone()).collect::<Vec<_>>(), vec![b.clone()]);
         assert_eq!(changed[0].roles, roles_of(&c, &b));
-        assert!(roles_of(&c, &b).contains(&"g3".to_string()) && !roles_of(&c, &b).contains(&"g2".to_string()));
+        // g2 is named by no answer now: b keeps it (decision 7) and may drop it.
+        assert!(roles_of(&c, &b).contains(&"g3".to_string()) && roles_of(&c, &b).contains(&"g2".to_string()));
+        assert!(!drop_self_role(&mut c, &b, "g2").unwrap().roles.contains(&"g2".to_string()));
         assert_eq!(chosen(&c, &b).unwrap(), vec![eve.clone()]);
         let last = actions(&c, &o).into_iter().rfind(|l| l.0 == "questions").unwrap();
         assert_eq!(last.2, "EVE: +g3 -g2");
@@ -4488,6 +4511,45 @@ mod tests {
         set_answers(&mut c, &a, std::slice::from_ref(&eve)).unwrap();
         set_questions(&mut c, &o, 3, &[], 5).unwrap();
         assert_eq!(count(&c, "user_answers"), 0);
+    }
+
+    #[test]
+    fn a_change_to_an_answer_i_did_not_choose_takes_nothing_from_me() {
+        let (_d, mut c) = db();
+        let (o, a, _b, _log, _funk) = access_world(&mut c);
+        for r in ["s", "r", "t"] {
+            marked(&mut c, &o, r);
+        }
+        set_questions(&mut c, &o, 0, &[qd(None, "Spiel", true, vec![ad(None, "A", &[]), ad(None, "C", &["r"]), ad(None, "D", &["t"])])], 1).unwrap();
+        let (q, ans_a, ans_c, ans_d) = (question_id(&c, "Spiel"), answer_id(&c, "A"), answer_id(&c, "C"), answer_id(&c, "D"));
+        // a chose A and D, and holds r without choosing C (given by hand after its choice).
+        set_answers(&mut c, &a, &[ans_a.clone(), ans_d.clone()]).unwrap();
+        give(&c, &a, "r");
+        // One save: A gains s, C (not chosen by a) drops r, D drops t.
+        let draft = [qd(Some(&q), "Spiel", true, vec![ad(Some(&ans_a), "A", &["s"]), ad(Some(&ans_c), "C", &[]), ad(Some(&ans_d), "D", &[])])];
+        let (_, changed) = set_questions(&mut c, &o, 1, &draft, 2).unwrap();
+        assert_eq!(changed.len(), 1);
+        let roles = roles_of(&c, &a);
+        assert!(roles.contains(&"s".to_string()), "the new role of a chosen answer");
+        assert!(roles.contains(&"r".to_string()), "a role no answer names is not touched");
+        assert!(roles.contains(&"t".to_string()), "nor is one only the chosen answer named");
+    }
+
+    #[test]
+    fn the_log_line_of_a_save_stays_short() {
+        let (_d, mut c) = db();
+        let (o, _a, _b, _log, _funk) = access_world(&mut c);
+        let ids: Vec<String> = (0..MAX_ANSWER_ROLES).map(|i| format!("{i}{}", "x".repeat(60))).collect();
+        for id in &ids {
+            marked(&mut c, &o, id);
+        }
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let answers = (0..MAX_ANSWERS).map(|j| ad(None, &format!("{j}{}", "y".repeat(60)), &refs)).collect();
+        set_questions(&mut c, &o, 0, &[qd(None, "Q", true, answers)], 1).unwrap();
+        let line = actions(&c, &o).into_iter().rfind(|l| l.0 == "questions").unwrap();
+        assert_eq!(line.2.chars().count(), QUESTIONS_DETAIL_MAX);
+        assert!(line.2.ends_with('…'));
+        assert_eq!(capped_detail("kurz"), "kurz");
     }
 
     #[test]
