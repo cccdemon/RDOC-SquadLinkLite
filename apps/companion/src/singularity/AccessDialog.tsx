@@ -81,6 +81,7 @@ export function AccessFields(props: { kind: "category" | "channel"; snapshot: Sn
               <label key={r.id} className="sg-ck">
                 <input type="checkbox" checked={draft.roles.includes(r.id)} onChange={(e) => onChange({ ...draft, roles: toggled(draft.roles, r.id, e.target.checked) })} />{" "}
                 <bdi>{r.name}</bdi>
+                {r.self_assign && <span className="sg-invstate"> FREI WÄHLBAR</span>}
                 {seesAll(r) && <span className="sg-wl-dim"> sieht ohnehin jeden Kanal</span>}
               </label>
             ))}

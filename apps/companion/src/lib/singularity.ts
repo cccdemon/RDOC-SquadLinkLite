@@ -114,6 +114,53 @@ export interface Role {
   builtin: boolean;
   /** Who stands above whom; the owner role has 1000. */
   rank: number;
+  /** Members give it to themselves by answering a question, and drop it
+   *  themselves. */
+  self_assign: boolean;
+}
+
+/** A question a member answers to pick roles. */
+export interface Question {
+  id: string;
+  title: string;
+  hint: string;
+  /** More than one answer may be chosen. */
+  multi: boolean;
+  /** Asked when a member joins. */
+  at_join: boolean;
+  answers: Answer[];
+}
+
+export interface Answer {
+  id: string;
+  title: string;
+  hint: string;
+  /** The self-assignable roles choosing it gives. */
+  roles: string[];
+}
+
+/** A question as the editor sends it; `id: null` = new. */
+export interface QuestionDraft {
+  id: string | null;
+  title: string;
+  hint: string;
+  multi: boolean;
+  at_join: boolean;
+  answers: AnswerDraft[];
+}
+
+export interface AnswerDraft {
+  id: string | null;
+  title: string;
+  hint: string;
+  roles: string[];
+}
+
+export interface OnboardingInfo {
+  /** Counts the changes of the questions; `set_questions` names the one its
+   *  draft was made from. */
+  questions_rev: number;
+  has_questions: boolean;
 }
 
 /** A banned key; the name is what the member was called. */
@@ -181,6 +228,7 @@ export interface Snapshot {
   password_set: boolean;
   /** My unread mentions, only for channels that have any. */
   mentions: MentionHead[];
+  onboarding: OnboardingInfo;
 }
 
 /** My unread mentions in one channel: by name (`direct`), and through a
@@ -250,7 +298,14 @@ export type ServerMsg =
   | { t: "viewers"; req: number; channel_id: string; users: string[] }
   /** Who sees a restricted channel changed; ask again if the list is shown. */
   | { t: "viewers_changed"; channel_id: string }
-  | { t: "file_ticket"; req: number; file_id: string; token: string };
+  | { t: "file_ticket"; req: number; file_id: string; token: string }
+  /** Answer to `get_questions`; `chosen`: the ids of my answers. */
+  | { t: "questions"; req: number; rev: number; questions: Question[]; chosen: string[] }
+  /** Answer to `role_opens`: what names the role in its access, as far as I
+   *  see it; `more`: it is also named somewhere I do not see. */
+  | { t: "role_opens"; req: number; categories: string[]; channels: string[]; more: boolean }
+  /** The questions changed (to every member). */
+  | { t: "onboarding_changed"; info: OnboardingInfo };
 
 /** Client -> server, tagged by "t" (the shell adds `req`). */
 export type ClientMsg =
@@ -302,7 +357,14 @@ export type ClientMsg =
   | { t: "msg_react"; channel_id: string; id: string; emoji: string; on: boolean }
   | { t: "msg_reaction_remove"; channel_id: string; id: string; emoji: string }
   | { t: "mentions_read"; channel_id: string; upto: number }
-  | { t: "get_viewers"; channel_id: string };
+  | { t: "get_viewers"; channel_id: string }
+  | { t: "set_role_self_assign"; id: string; on: boolean }
+  | { t: "role_opens"; id: string }
+  | { t: "get_questions" }
+  | { t: "set_questions"; rev: number; questions: QuestionDraft[] }
+  /** My whole choice. */
+  | { t: "set_answers"; answers: string[] }
+  | { t: "drop_self_role"; role_id: string };
 
 // --------------------------------------------------------------- client types
 
@@ -392,7 +454,7 @@ export type ClientEvent =
 
 /** Permission bitfield. Persisted on the server — never renumber.
  *  Note: Rust holds these in a u64; JS `|` works on 32-bit ints, so combining
- *  with `|` is only safe below bit 31 (today the highest bit is 20). */
+ *  with `|` is only safe below bit 31 (today the highest bit is 21). */
 export const PERM = {
   SEE_CHANNEL: 1,
   JOIN: 2,
@@ -415,6 +477,7 @@ export const PERM = {
   MOVE_MEMBERS: 262144,
   VIEW_AUDIT: 524288,
   MENTION_ROLES: 1048576,
+  MANAGE_ONBOARDING: 2097152,
 } as const;
 
 export const NAME_MAX = 64;
@@ -439,6 +502,8 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
       return { ...s, server_name: msg.name };
     case "server_password_changed":
       return { ...s, password_set: msg.set };
+    case "onboarding_changed":
+      return { ...s, onboarding: msg.info };
     case "category_upserted":
       return { ...s, categories: upsert(s.categories, msg.category, (c) => c.id) };
     case "category_deleted":
@@ -532,6 +597,8 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "msg_reaction":
     case "viewers":
     case "viewers_changed":
+    case "questions":
+    case "role_opens":
       return s;
     default: {
       const _never: never = msg;
@@ -705,6 +772,7 @@ const ERROR_TEXTS: Record<string, string> = {
   "not-found": "Das Element gibt es nicht mehr.",
   "not-empty": "Das lässt sich nicht löschen, solange noch etwas darin ist.",
   "last-owner": "Das geht nicht: Du bist der letzte Besitzer des Servers.",
+  stale: "Jemand anderes hat inzwischen gespeichert. Die Seite wurde neu geladen.",
   // vault
   locked: "Der Schlüsselbund ist gesperrt. Entsperre ihn zuerst.",
   "wrong-passphrase": "Die Passphrase ist falsch.",

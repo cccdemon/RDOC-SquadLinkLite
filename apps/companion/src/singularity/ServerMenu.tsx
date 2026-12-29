@@ -7,7 +7,9 @@
 
 import { broadMuteKey, muteKey } from "../lib/notify";
 import { readMentionPrefs, setMentionSwitch, useMentionSwitches } from "./mentionPrefs";
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { interestsDue, onboardingFlagKey } from "../lib/onboarding";
+import { InterestsPage, OnboardingDialog } from "./Onboarding";
 import { PERM, type ClientMsg, type ServerMsg, type ServerView, type VaultStatus } from "../lib/singularity";
 import { ErrorLine, LOCAL_REMOVE_TEXT, Menu, Modal, NameDialog, asCode, isBusy, useAlive, type Call, type MenuItem } from "./common";
 import { InvitesDialog } from "./InvitesDialog";
@@ -16,7 +18,7 @@ import { VaultDialog } from "./VaultDialog";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 
-type Dialog = "name" | "server-name" | "invites" | "password" | "roles" | "bans" | "audit" | "owner" | "export" | "passphrase" | "leave" | "remove-local";
+type Dialog = "interests" | "onboarding" | "name" | "server-name" | "invites" | "password" | "roles" | "bans" | "audit" | "owner" | "export" | "passphrase" | "leave" | "remove-local";
 
 const MIN_PASS = 8;
 // Leaving is final in Part 1: the server answers every later login of this
@@ -51,10 +53,51 @@ export function ServerMenu(props: {
   const online = view.conn.state === "online";
   const myName = view.snapshot?.members.find((m) => m.user_id === view.user_id)?.name ?? "";
 
+  // Once after joining: the page opens by itself if a question is asked then.
+  const loaded = view.snapshot !== null;
+  const hasQuestions = view.snapshot?.onboarding.has_questions === true;
+  useEffect(() => {
+    if (!online || !loaded) return;
+    const key = onboardingFlagKey(view.server_id);
+    let flag: string | null = null;
+    const done = () => {
+      try {
+        localStorage.setItem(key, "done");
+      } catch {
+        /* ignore */
+      }
+    };
+    try {
+      flag = localStorage.getItem(key);
+    } catch {
+      return;
+    }
+    if (flag !== "pending") return;
+    if (!hasQuestions) {
+      done();
+      return;
+    }
+    let current = true;
+    request({ t: "get_questions" }).then(
+      (m) => {
+        if (!current || m.t !== "questions") return;
+        done();
+        if (interestsDue(flag, m.questions)) setDialog((d) => d ?? "interests");
+      },
+      () => {}, // still pending: tried again at the next opening
+    );
+    return () => {
+      current = false;
+    };
+    // `request` is a new function on every render and is left out on purpose.
+  }, [online, loaded, hasQuestions, view.server_id]);
+
   const items: MenuItem[] = [
     { label: "Einstellungen", onSelect: props.onSettings },
     { label: "Anzeigename ändern", onSelect: () => setDialog("name") },
   ];
+  if (hasQuestions) items.push({ label: "Kanäle & Rollen", onSelect: () => setDialog("interests") });
+  if (perms & PERM.MANAGE_ONBOARDING) items.push({ label: "Aufnahme", onSelect: () => setDialog("onboarding") });
   if (perms & PERM.MANAGE_SERVER) items.push({ label: "Servername ändern", onSelect: () => setDialog("server-name") });
   if (perms & PERM.MANAGE_SERVER) items.push({ label: "Serverpasswort", onSelect: () => setDialog("password") });
   if (perms & PERM.MANAGE_INVITES) items.push({ label: "Einladungen", onSelect: () => setDialog("invites") });
@@ -109,6 +152,22 @@ export function ServerMenu(props: {
 
   let dialogEl: JSX.Element | null = null;
   switch (dialog) {
+    case "interests":
+      dialogEl = view.snapshot ? (
+        <Modal label="Kanäle & Rollen" onClose={close}>
+          <h4>Kanäle & Rollen</h4>
+          <InterestsPage snapshot={view.snapshot} me={view.user_id} request={request} onSaved={close} />
+          <div className="sg-row">
+            <button type="button" className="sg-link" onClick={close}>
+              Schließen
+            </button>
+          </div>
+        </Modal>
+      ) : null;
+      break;
+    case "onboarding":
+      dialogEl = view.snapshot ? <OnboardingDialog snapshot={view.snapshot} me={view.user_id} request={request} onClose={close} /> : null;
+      break;
     case "name":
       dialogEl = (
         <NameDialog

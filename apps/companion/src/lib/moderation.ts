@@ -8,7 +8,7 @@ export const RANK_OWNER = 1000;
 /** The highest rank a role other than the owner role can have. */
 export const RANK_MAX = 999;
 export const REASON_MAX = 200;
-const ALL_PERMS = 2 ** 21 - 1;
+const ALL_PERMS = 2 ** 22 - 1;
 
 /** The highest rank of the member's roles; 0 for an unknown member. */
 export function rankOf(s: Snapshot, userId: string): number {
@@ -182,6 +182,7 @@ export const PERM_LIST: PermInfo[] = [
   { bit: PERM.MANAGE_INVITES, label: "Einladungen verwalten" },
   { bit: PERM.MANAGE_CHANNELS, label: "Kanäle anlegen, ändern, löschen" },
   { bit: PERM.MANAGE_VOICE_ENCRYPTION, label: "Verschlüsselung der Funkkanäle schalten" },
+  { bit: PERM.MANAGE_ONBOARDING, label: "Einstieg verwalten" },
   { bit: PERM.MANAGE_ROLES, label: "Rollen verwalten" },
   { bit: PERM.MANAGE_SERVER, label: "Server verwalten" },
 ];
@@ -197,6 +198,9 @@ const ACTIONS: Record<string, (e: AuditEntry) => string> = {
   "role-create": (e) => `hat die Rolle ${e.target} angelegt`,
   "role-update": (e) => `hat die Rolle ${e.target} geändert`,
   "role-delete": (e) => `hat die Rolle ${e.target} gelöscht`,
+  "role-self-assign": (e) => `hat die Rolle ${e.target} als frei wählbar markiert`,
+  "role-self-assign-off": (e) => `hat der Rolle ${e.target} die Marke „frei wählbar“ genommen`,
+  questions: (e) => `hat die Fragen geändert${e.detail ? ` (${e.detail})` : ""}`,
   "member-roles": (e) => `hat die Rollen von ${e.target} geändert: ${e.detail}`,
   "voice-move": (e) => `hat ${e.target} nach ${e.detail} verschoben`,
   "server-password": (e) => `hat das Serverpasswort ${e.target === "entfernt" ? "entfernt" : "gesetzt"}`,

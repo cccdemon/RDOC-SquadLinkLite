@@ -502,3 +502,11 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-colname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .sg-colrow.off .sg-colname { color: var(--dim); font-weight: 400; }
 .sg-colrow .badge { margin-left: 0; padding: 1px 4px; font-size: 9px; flex: none; max-width: none; }
+
+/* "Kanäle & Rollen" and "Aufnahme". */
+.sg-q { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 8px 0; min-width: 0; }
+.sg-q legend { font-size: 13px; padding: 0 4px; }
+.sg-a { border-left: 2px solid var(--line); padding-left: 8px; margin: 10px 0; }
+.sg-qhint { display: block; color: var(--dim); font-size: 11px; }
+.sg-qtools { display: flex; gap: 12px; justify-content: flex-end; }
+.sg-dlg .hsec { margin: 14px 0 6px; }

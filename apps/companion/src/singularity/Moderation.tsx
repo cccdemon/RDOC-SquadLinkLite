@@ -24,6 +24,7 @@ import {
   rolesByRank,
   rolesToSet,
 } from "../lib/moderation";
+import { SELF_ASSIGN_ALLOWED } from "../lib/onboarding";
 import { ChannelIcon, ErrorLine, Modal, asCode, useAlive } from "./common";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
@@ -80,6 +81,7 @@ export function MemberRolesDialog(props: { snapshot: Snapshot; me: string; targe
               />
               <bdi>{r.name}</bdi>
               <span className="sg-dim">Rang {r.rank}</span>
+              {r.self_assign && <span className="sg-dim">frei wählbar</span>}
             </label>
           ))}
         </div>
@@ -274,10 +276,11 @@ interface Draft {
   rank: string;
   perms: number;
   builtin: boolean;
+  selfAssign: boolean;
 }
 
 function draftOf(r: Role): Draft {
-  return { id: r.id, name: r.name, rank: String(r.rank), perms: r.perms, builtin: r.builtin };
+  return { id: r.id, name: r.name, rank: String(r.rank), perms: r.perms, builtin: r.builtin, selfAssign: r.self_assign };
 }
 
 export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Request; onClose(): void }) {
@@ -334,6 +337,7 @@ export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Re
                     <span>
                       <bdi>{r.name}</bdi>
                       {r.builtin && <span className="sg-dim"> · fest eingebaut</span>}
+                      {r.self_assign && <span className="sg-invstate"> FREI WÄHLBAR</span>}
                     </span>
                     <span className="sg-dim">
                       Rang {r.rank} · {holders} {holders === 1 ? "Mitglied" : "Mitglieder"}
@@ -348,7 +352,7 @@ export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Re
               );
             })}
           </div>
-          <button type="button" className="btn primary sg-wide" onClick={() => open({ id: null, name: "", rank: "100", perms: 31 & myPerms, builtin: false })}>
+          <button type="button" className="btn primary sg-wide" onClick={() => open({ id: null, name: "", rank: "100", perms: 31 & myPerms, builtin: false, selfAssign: false })}>
             Neue Rolle
           </button>
         </>
@@ -362,20 +366,27 @@ export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Re
             inputMode="numeric"
             autoComplete="off"
             value={draft.rank}
-            disabled={draft.builtin}
+            disabled={draft.builtin || draft.selfAssign}
             onChange={(e) => setDraft({ ...draft, rank: e.target.value })}
           />
           {draft.builtin && <div className="sg-dim">Der Rang einer fest eingebauten Rolle ist fest.</div>}
+          {draft.selfAssign && (
+            <div className="sg-notice">
+              Diese Rolle ist frei wählbar: Ihr Rang und die weiteren Rechte sind gesperrt. Nimm zuerst unter „Aufnahme“ die Marke weg.
+            </div>
+          )}
           <div className="hsec">Rechte</div>
           <div className="sg-checks">
             {PERM_LIST.map((p) => {
               const mineToo = (myPerms & p.bit) !== 0;
+              const locked = draft.selfAssign && (SELF_ASSIGN_ALLOWED & p.bit) === 0;
+              const why = !mineToo ? "Dieses Recht hast du selbst nicht." : locked ? "Nicht für eine frei wählbare Rolle." : undefined;
               return (
-                <label key={p.bit} className={`sg-check${mineToo ? "" : " off"}`} title={mineToo ? undefined : "Dieses Recht hast du selbst nicht."}>
+                <label key={p.bit} className={`sg-check${why ? " off" : ""}`} title={why}>
                   <input
                     type="checkbox"
                     checked={(draft.perms & p.bit) !== 0}
-                    disabled={!mineToo}
+                    disabled={!mineToo || locked}
                     onChange={(e) => setDraft({ ...draft, perms: e.target.checked ? draft.perms | p.bit : draft.perms & ~p.bit })}
                   />
                   {p.label}

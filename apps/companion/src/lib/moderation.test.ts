@@ -3,15 +3,15 @@ import { PERM, applyDelta, type Member, type Role, type Snapshot } from "./singu
 import { banAddressText, mayDeleteMessage, mayRemoveReaction, passwordProblem } from "./moderation";
 import { PERM_LIST, assignableRoles, auditText, cleanReason, editableRoles, mayShapeRole, memberActions, moveTargets, rankOf, rolesToSet, topRole } from "./moderation";
 
-const ALL = 2 ** 21 - 1;
+const ALL = 2 ** 22 - 1;
 const MOD = 31 | PERM.MUTE_MEMBERS | PERM.KICK_MEMBERS | PERM.BAN_MEMBERS | PERM.MANAGE_INVITES | PERM.MANAGE_MESSAGES | PERM.MOVE_MEMBERS | PERM.VIEW_AUDIT;
 
 const roles: Role[] = [
-  { id: "owner", name: "Besitzer", perms: ALL, builtin: true, rank: 1000 },
-  { id: "admin", name: "Admin", perms: ALL, builtin: true, rank: 900 },
-  { id: "moderator", name: "Moderator", perms: MOD, builtin: true, rank: 500 },
-  { id: "r1", name: "Raidlead", perms: PERM.MOVE_MEMBERS, builtin: false, rank: 300 },
-  { id: "member", name: "Mitglied", perms: 31, builtin: true, rank: 0 },
+  { id: "owner", name: "Besitzer", perms: ALL, builtin: true, rank: 1000, self_assign: false },
+  { id: "admin", name: "Admin", perms: ALL, builtin: true, rank: 900, self_assign: false },
+  { id: "moderator", name: "Moderator", perms: MOD, builtin: true, rank: 500, self_assign: false },
+  { id: "r1", name: "Raidlead", perms: PERM.MOVE_MEMBERS, builtin: false, rank: 300, self_assign: false },
+  { id: "member", name: "Mitglied", perms: 31, builtin: true, rank: 0, self_assign: false },
 ];
 
 function member(id: string, ...r: string[]): Member {
@@ -36,6 +36,7 @@ function snap(): Snapshot {
     text_heads: [],
     gif_key: null,
     password_set: false,
+    onboarding: { questions_rev: 0, has_questions: false },
     mentions: [],
   } as unknown as Snapshot;
 }
@@ -218,7 +219,7 @@ describe("moderation", () => {
 
   it("applies role events", () => {
     let s = snap();
-    s = applyDelta(s, { t: "role_upserted", role: { id: "r2", name: "Neu", perms: 0, builtin: false, rank: 5 } });
+    s = applyDelta(s, { t: "role_upserted", role: { id: "r2", name: "Neu", perms: 0, builtin: false, rank: 5, self_assign: false } });
     expect(s.roles.some((r) => r.id === "r2")).toBe(true);
     s = applyDelta(s, { t: "role_deleted", id: "r1" });
     expect(s.roles.some((r) => r.id === "r1")).toBe(false);

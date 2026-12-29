@@ -1,0 +1,230 @@
+// Interests and self-assignable roles, the pure part: what is offered and
+// what is sent. The server decides (store.rs, inside the transaction); this
+// mirrors its rules so the UI does not offer what it would refuse.
+
+import { rankOf, rolesByRank } from "./moderation";
+import { PERM, cleanName, type Question, type QuestionDraft, type Role, type Snapshot } from "./singularity";
+
+export const MAX_QUESTIONS = 10;
+export const MAX_ANSWERS = 12;
+export const MAX_ANSWER_ROLES = 5;
+export const HINT_MAX = 140;
+/** All questions together, serialized, stay below this. */
+export const MAX_QUESTIONS_BYTES = 48 * 1024;
+
+/** The only rights a self-assignable role may carry. */
+export const SELF_ASSIGN_ALLOWED = PERM.SEE_CHANNEL | PERM.JOIN | PERM.SPEAK | PERM.WRITE | PERM.ATTACH | PERM.OPEN_THREAD;
+
+export const SELF_ASSIGN_NOTE =
+  "Frei wählbar kann nur eine eigene Rolle mit Rang 0 sein, die höchstens Kanäle sehen, Funkkanäle betreten, sprechen, schreiben, Dateien anhängen und Forum-Themen eröffnen darf. Wer sie wählt, sieht alle Kanäle, die sie öffnet.";
+
+/** The rule of `may_self_assign` in Rust. */
+export function maySelfAssign(role: Role): boolean {
+  // The bound first: `&` only sees the low 32 bits.
+  return !role.builtin && role.rank === 0 && role.perms < 2 ** 31 && (role.perms & ~SELF_ASSIGN_ALLOWED) === 0;
+}
+
+/** The roles an answer may give. */
+export function answerRoles(roles: Role[]): Role[] {
+  return rolesByRank(roles.filter((r) => r.self_assign && maySelfAssign(r)));
+}
+
+/** Those of an answer's roles the server would refuse: gone, not marked any
+ *  more, or not harmless. */
+export function badRoles(ids: string[], roles: Role[]): string[] {
+  const ok = new Set(answerRoles(roles).map((r) => r.id));
+  return ids.filter((id) => !ok.has(id));
+}
+
+export interface Markable {
+  role: Role;
+  /** Why I may not change the mark; null: I may. */
+  why: string | null;
+}
+
+/** The custom roles, each with whether I may mark it or take the mark away. */
+export function markableRoles(s: Snapshot, me: string): Markable[] {
+  const mine = rankOf(s, me);
+  return rolesByRank(s.roles.filter((r) => !r.builtin)).map((role) => {
+    let why: string | null = null;
+    if (role.rank >= mine) why = "Die Rolle steht nicht unter deinem Rang.";
+    else if (!role.self_assign && !maySelfAssign(role)) why = "Dafür braucht die Rolle Rang 0 und nur erlaubte Rechte.";
+    return { role, why };
+  });
+}
+
+// ---------------------------------------------------------------------- editor
+
+/** A question in the editor. `key` names it while it has no id. */
+export interface EditorAnswer {
+  key: string;
+  id: string | null;
+  title: string;
+  hint: string;
+  roles: string[];
+}
+
+export interface EditorQuestion {
+  key: string;
+  id: string | null;
+  title: string;
+  hint: string;
+  multi: boolean;
+  at_join: boolean;
+  answers: EditorAnswer[];
+}
+
+let lastKey = 0;
+const newKey = () => `neu-${++lastKey}`;
+
+export function draftOfQuestions(questions: Question[]): EditorQuestion[] {
+  return questions.map((q) => ({ ...q, key: q.id, answers: q.answers.map((a) => ({ ...a, key: a.id, roles: [...a.roles] })) }));
+}
+
+export function addQuestion(d: EditorQuestion[]): EditorQuestion[] {
+  return [...d, { key: newKey(), id: null, title: "", hint: "", multi: false, at_join: true, answers: [] }];
+}
+
+export function changeQuestion(d: EditorQuestion[], key: string, change: Partial<Pick<EditorQuestion, "title" | "hint" | "multi" | "at_join" | "answers">>): EditorQuestion[] {
+  return d.map((q) => (q.key === key ? { ...q, ...change } : q));
+}
+
+export function removeQuestion(d: EditorQuestion[], key: string): EditorQuestion[] {
+  return d.filter((q) => q.key !== key);
+}
+
+/** The same list if there is nowhere to go. */
+function moved<T extends { key: string }>(list: T[], key: string, by: -1 | 1): T[] {
+  const i = list.findIndex((x) => x.key === key);
+  const j = i + by;
+  if (i < 0 || j < 0 || j >= list.length) return list;
+  const out = [...list];
+  [out[i], out[j]] = [out[j], out[i]];
+  return out;
+}
+
+export function moveQuestion(d: EditorQuestion[], key: string, by: -1 | 1): EditorQuestion[] {
+  return moved(d, key, by);
+}
+
+function withAnswers(d: EditorQuestion[], question: string, f: (a: EditorAnswer[]) => EditorAnswer[]): EditorQuestion[] {
+  return d.map((q) => (q.key === question ? { ...q, answers: f(q.answers) } : q));
+}
+
+export function addAnswer(d: EditorQuestion[], question: string): EditorQuestion[] {
+  return withAnswers(d, question, (a) => [...a, { key: newKey(), id: null, title: "", hint: "", roles: [] }]);
+}
+
+export function changeAnswer(d: EditorQuestion[], question: string, key: string, change: Partial<Pick<EditorAnswer, "title" | "hint" | "roles">>): EditorQuestion[] {
+  return withAnswers(d, question, (list) => list.map((a) => (a.key === key ? { ...a, ...change } : a)));
+}
+
+export function toggleAnswerRole(d: EditorQuestion[], question: string, key: string, role: string, on: boolean): EditorQuestion[] {
+  return withAnswers(d, question, (list) =>
+    list.map((a) => (a.key === key ? { ...a, roles: on ? [...a.roles.filter((r) => r !== role), role] : a.roles.filter((r) => r !== role) } : a)),
+  );
+}
+
+export function removeAnswer(d: EditorQuestion[], question: string, key: string): EditorQuestion[] {
+  return withAnswers(d, question, (list) => list.filter((a) => a.key !== key));
+}
+
+export function moveAnswer(d: EditorQuestion[], question: string, key: string, by: -1 | 1): EditorQuestion[] {
+  return withAnswers(d, question, (list) => moved(list, key, by));
+}
+
+/** What `set_questions` gets. */
+export function questionsToSend(d: EditorQuestion[]): QuestionDraft[] {
+  return d.map((q) => ({
+    id: q.id,
+    title: q.title.trim(),
+    hint: q.hint.trim(),
+    multi: q.multi,
+    at_join: q.at_join,
+    answers: q.answers.map((a) => ({ id: a.id, title: a.title.trim(), hint: a.hint.trim(), roles: a.roles })),
+  }));
+}
+
+/** The draft as a member would be asked it, for the preview. */
+export function previewQuestions(d: EditorQuestion[]): Question[] {
+  return questionsToSend(d).map((q, i) => ({ ...q, id: q.id ?? d[i].key, answers: q.answers.map((a, j) => ({ ...a, id: a.id ?? d[i].answers[j].key })) }));
+}
+
+function hintOk(raw: string): boolean {
+  const t = raw.trim();
+  return [...t].length <= HINT_MAX && !/[\p{Cc}\u202A-\u202E\u2066-\u2069]/u.test(t);
+}
+
+/** Why the server would refuse this draft, or null. */
+export function draftProblem(d: EditorQuestion[], roles: Role[]): string | null {
+  if (d.length > MAX_QUESTIONS) return `Höchstens ${MAX_QUESTIONS} Fragen.`;
+  const badHint = `Der Hinweis darf höchstens ${HINT_MAX} Zeichen in einer Zeile haben.`;
+  for (const [i, q] of d.entries()) {
+    const where = `Frage ${i + 1}`;
+    if (cleanName(q.title) === null) return `${where}: Der Titel braucht 1 bis 64 Zeichen.`;
+    if (!hintOk(q.hint)) return `${where}: ${badHint}`;
+    if (q.answers.length > MAX_ANSWERS) return `${where}: höchstens ${MAX_ANSWERS} Antworten.`;
+    for (const [j, a] of q.answers.entries()) {
+      const at = `${where}, Antwort ${j + 1}`;
+      if (cleanName(a.title) === null) return `${at}: Der Titel braucht 1 bis 64 Zeichen.`;
+      if (!hintOk(a.hint)) return `${at}: ${badHint}`;
+      if (a.roles.length > MAX_ANSWER_ROLES) return `${at}: höchstens ${MAX_ANSWER_ROLES} Rollen.`;
+      if (badRoles(a.roles, roles).length > 0) return `${at}: Eine Rolle ist nicht (mehr) frei wählbar. Entferne sie.`;
+    }
+  }
+  // As the server measures it: new entries get an id of 36 characters.
+  const id = "0".repeat(36);
+  const stored = questionsToSend(d).map((q) => ({ ...q, id: q.id ?? id, answers: q.answers.map((a) => ({ ...a, id: a.id ?? id })) }));
+  if (new TextEncoder().encode(JSON.stringify(stored)).length > MAX_QUESTIONS_BYTES) return "Die Fragen sind zusammen zu groß. Kürze Hinweise oder lösche Antworten.";
+  return null;
+}
+
+// -------------------------------------------------------------------- choosing
+
+/** The whole choice after clicking answer `toggled` (null: nothing clicked),
+ *  as `set_answers` takes it: only answers that exist, in the order of the
+ *  questions, at most one of a single-choice question. */
+export function answersToSend(questions: Question[], chosen: string[], toggled: string | null): string[] {
+  const out: string[] = [];
+  for (const q of questions) {
+    const here = q.answers.map((a) => a.id);
+    let mine = here.filter((id) => chosen.includes(id));
+    if (toggled !== null && here.includes(toggled)) {
+      if (mine.includes(toggled)) mine = mine.filter((id) => id !== toggled);
+      else mine = q.multi ? here.filter((id) => mine.includes(id) || id === toggled) : [toggled];
+    }
+    out.push(...(q.multi ? mine : mine.slice(0, 1)));
+  }
+  return out;
+}
+
+/** "Weitere": my self-assignable roles that no answer gives. */
+export function otherSelfRoles(s: Snapshot, questions: Question[], me: string): Role[] {
+  const mine = s.members.find((m) => m.user_id === me)?.roles ?? [];
+  const named = new Set(questions.flatMap((q) => q.answers.flatMap((a) => a.roles)));
+  return rolesByRank(s.roles.filter((r) => r.self_assign && mine.includes(r.id) && !named.has(r.id)));
+}
+
+/** The hint at a marked role, from the server's answer to `role_opens`. */
+export function opensText(reply: { categories: string[]; channels: string[]; more: boolean }, s: Snapshot): string {
+  const names = [
+    ...reply.categories.flatMap((id) => s.categories.filter((c) => c.id === id).map((c) => `${c.name} (Kategorie)`)),
+    ...reply.channels.flatMap((id) => s.channels.filter((c) => c.id === id).map((c) => c.name)),
+  ];
+  if (names.length === 0) {
+    return reply.more ? "Diese Rolle öffnet nur Kategorien oder Kanäle, die du nicht siehst." : "Diese Rolle öffnet keine Kategorie und keinen Kanal.";
+  }
+  return `Diese Rolle öffnet: ${names.join(", ")}${reply.more ? " und weitere, die du nicht siehst" : ""}`;
+}
+
+// ------------------------------------------------------------------ first join
+
+/** localStorage: "pending" from joining a server until the page "Kanäle &
+ *  Rollen" had its one chance to open, then "done". */
+export function onboardingFlagKey(serverId: string): string {
+  return `sa.sg.onboarding.${serverId}`;
+}
+
+export function interestsDue(flag: string | null, questions: Question[]): boolean {
+  return flag === "pending" && questions.some((q) => q.at_join);
+}

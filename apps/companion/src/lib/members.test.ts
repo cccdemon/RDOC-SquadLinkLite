@@ -3,11 +3,11 @@ import { bumpViewers, columnCount, columnGroups, columnMembers, columnOpen, colu
 import type { Member, Role, Snapshot } from "./singularity";
 
 const roles: Role[] = [
-  { id: "owner", name: "Besitzer", perms: 0, builtin: true, rank: 1000 },
-  { id: "admin", name: "Admin", perms: 0, builtin: true, rank: 900 },
-  { id: "moderator", name: "Moderator", perms: 0, builtin: true, rank: 500 },
-  { id: "r1", name: "Raidlead", perms: 0, builtin: false, rank: 300 },
-  { id: "member", name: "Mitglied", perms: 0, builtin: true, rank: 0 },
+  { id: "owner", name: "Besitzer", perms: 0, builtin: true, rank: 1000, self_assign: false },
+  { id: "admin", name: "Admin", perms: 0, builtin: true, rank: 900, self_assign: false },
+  { id: "moderator", name: "Moderator", perms: 0, builtin: true, rank: 500, self_assign: false },
+  { id: "r1", name: "Raidlead", perms: 0, builtin: false, rank: 300, self_assign: false },
+  { id: "member", name: "Mitglied", perms: 0, builtin: true, rank: 0, self_assign: false },
 ];
 const m = (id: string, name: string, online: boolean, ...r: string[]): Member => ({ user_id: id, name, sign_pub: "", kem_pub: "", online, roles: ["member", ...r], server_muted: false });
 const members = [m("o", "Olga", true, "owner"), m("a", "Anton", false, "admin"), m("m1", "Zoe", true, "moderator"), m("m2", "Ben", true, "moderator", "r1"), m("u1", "Kira", true), m("u2", "Kira", true), m("u3", "Uwe", false), m("rl", "Rita", true, "r1")];
