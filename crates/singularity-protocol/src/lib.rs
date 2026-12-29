@@ -90,6 +90,9 @@ pub const ERR_BAD_KEM_SIGNATURE: &str = "bad-kem-signature";
 pub const ERR_COMMANDER_TAKEN: &str = "commander-taken";
 /// A draft was made from an older state than the stored one.
 pub const ERR_STALE: &str = "stale";
+/// To a member that waits for its admission: it may send only what the
+/// admission needs (rules, questions, its name, leaving). Not terminal.
+pub const ERR_PENDING: &str = "pending";
 
 /// True for error codes after which the server closes the socket (after
 /// sending the error). It does not by itself mean "stop for good": the client
@@ -390,6 +393,9 @@ pub struct Question {
     pub multi: bool,
     /// Asked when a member joins.
     pub at_join: bool,
+    /// Asked when a member joins and must be answered before it is
+    /// admitted (counts only with `at_join`).
+    pub required: bool,
     pub answers: Vec<Answer>,
 }
 
@@ -411,6 +417,7 @@ pub struct QuestionDraft {
     pub hint: String,
     pub multi: bool,
     pub at_join: bool,
+    pub required: bool,
     pub answers: Vec<AnswerDraft>,
 }
 
@@ -430,6 +437,42 @@ pub struct OnboardingInfo {
     /// its draft was made from.
     pub questions_rev: u64,
     pub has_questions: bool,
+    /// The version of the rules in force; `None`: the server has no rules.
+    pub rules_version: Option<u32>,
+    /// The text channel a member is shown first after its admission.
+    pub start_channel: Option<Id>,
+}
+
+/// Characters of the rules of a server.
+pub const MAX_RULES_CHARS: usize = 8000;
+/// Characters of the welcome text shown above the rules and questions.
+pub const MAX_WELCOME_CHARS: usize = 1000;
+/// The most days a member may wait for its admission before the server
+/// removes it (0: never).
+pub const MAX_PENDING_DAYS: u32 = 365;
+
+/// One version of the rules, as a member reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesText {
+    pub version: u32,
+    pub text: String,
+    pub at: i64,
+}
+
+/// A consent to version `version` of the rules, given at `at`. It belongs
+/// to a key, not to a name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Consent {
+    pub version: u32,
+    pub at: i64,
+}
+
+/// A published version of the rules, as the admins list it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesVersion {
+    pub version: u32,
+    pub at: i64,
+    pub by_name: String,
 }
 
 pub const PASSWORD_MIN: usize = 4;
@@ -478,7 +521,9 @@ pub struct AuditEntry {
     /// "kick", "ban", "unban", "role-create", "role-update", "role-delete",
     /// "member-roles", "voice-move", "message-delete", "voice-mute",
     /// "voice-unmute", "owner-transfer", "access", "reaction-remove",
-    /// "role-self-assign", "role-self-assign-off", "questions".
+    /// "role-self-assign", "role-self-assign-off", "questions",
+    /// "rules-publish", "rules-off", "onboarding", "pending-removed" (by
+    /// "Server").
     pub action: String,
     pub target: String,
     pub detail: String,
@@ -496,6 +541,9 @@ pub struct Member {
     /// Muted by a moderator (`VoiceServerMute`), in voice or not. It lasts
     /// until a moderator lifts it.
     pub server_muted: bool,
+    /// Waits for its admission (rules, required questions): none of its
+    /// roles counts, it has no rights and rank 0 and sees nothing.
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -985,6 +1033,29 @@ pub enum ClientMsg {
     SetAnswers { answers: Vec<Id> },
     /// Takes a self-assignable role from myself.
     DropSelfRole { role_id: Id },
+    /// Asks for the welcome, the rules in force and my consents. Answered
+    /// with `Rules`.
+    GetRules,
+    /// I consent to version `version` of the rules; it must be the one in
+    /// force (`stale` otherwise). Answered with `Ok`.
+    AcceptRules { version: u32 },
+    /// Publishes a new version of the rules (`MANAGE_ONBOARDING`). It asks
+    /// new members only. Answered with `Ok`.
+    PublishRules { text: String },
+    /// Switches the rules off (`MANAGE_ONBOARDING`); the consents stay.
+    RetireRules,
+    /// Asks for the settings of the admission (`MANAGE_ONBOARDING`).
+    /// Answered with `Onboarding`.
+    GetOnboarding,
+    /// Sets the welcome, the start channel (a text channel) and the days a
+    /// member may wait (0: never removed) (`MANAGE_ONBOARDING`).
+    SetOnboarding { welcome: String, start_channel: Option<Id>, pending_days: u32 },
+    /// Asks for the consents of a member: my own, or anyone's with
+    /// `VIEW_AUDIT`. Answered with `Consents`.
+    GetConsents { user_id: Id },
+    /// Asks for the consents a key gave, by its `member_fingerprint`, also
+    /// of a former member (`VIEW_AUDIT`). Answered with `Consents`.
+    FindConsents { fingerprint: String },
 }
 
 /// Every client frame: `{"req":7,"t":"create_category","name":"Einsatz"}`.
@@ -1098,6 +1169,19 @@ pub enum ServerMsg {
     RoleOpens { req: u32, categories: Vec<Id>, channels: Vec<Id>, more: bool },
     /// The questions changed. To every member.
     OnboardingChanged { info: OnboardingInfo },
+    /// Answer to `GetRules`. `rules`: `None` when the server has none.
+    /// `mine`: my consents as this member, oldest first.
+    Rules { req: u32, welcome: String, rules: Option<RulesText>, mine: Vec<Consent> },
+    /// Answer to `GetOnboarding`. `versions`: every published version,
+    /// newest first. `accepted`: members that consented to the version in
+    /// force; `waiting`: members waiting for admission; `members`: all.
+    Onboarding { req: u32, welcome: String, start_channel: Option<Id>, pending_days: u32, versions: Vec<RulesVersion>, accepted: u32, waiting: u32, members: u32 },
+    /// Answer to `GetConsents` and `FindConsents`: the consents of the key
+    /// with `fingerprint`, oldest first.
+    Consents { req: u32, fingerprint: String, consents: Vec<Consent> },
+    /// My whole state is replaced: sent when I am admitted (and when I
+    /// start to wait again).
+    Snapshot { snapshot: Snapshot },
 }
 
 impl Snapshot {
@@ -1162,17 +1246,19 @@ impl Snapshot {
         true
     }
 
-    /// OR of the perms of `user`'s roles; 0 for an unknown user.
+    /// OR of the perms of `user`'s roles; 0 for an unknown user and for one
+    /// that waits for its admission.
     pub fn perms_of(&self, user: &str) -> u64 {
-        let Some(m) = self.members.iter().find(|m| m.user_id == user) else {
+        let Some(m) = self.members.iter().find(|m| m.user_id == user && !m.pending) else {
             return 0;
         };
         self.roles.iter().filter(|r| m.roles.contains(&r.id)).fold(0, |acc, r| acc | r.perms)
     }
 
-    /// The highest rank of `user`'s roles; 0 for an unknown user.
+    /// The highest rank of `user`'s roles; 0 for an unknown user and for one
+    /// that waits for its admission.
     pub fn rank_of(&self, user: &str) -> u32 {
-        self.members.iter().find(|m| m.user_id == user).map_or(0, |m| rank_of(&self.roles, &m.roles))
+        self.members.iter().find(|m| m.user_id == user && !m.pending).map_or(0, |m| rank_of(&self.roles, &m.roles))
     }
 
     /// Any member holding `ROLE_OWNER`.
@@ -1197,6 +1283,34 @@ pub fn clean_hint(raw: &str) -> Option<String> {
         return Some(String::new());
     }
     clean_name_max(t, HINT_MAX)
+}
+
+/// Text over several lines as it is stored: line endings as `\n`, trimmed,
+/// at most `max` characters, no control characters but `\n` and `\t`, no
+/// bidi override or isolate characters. May be empty.
+fn clean_long(raw: &str, max: usize) -> Option<String> {
+    let t = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let t = t.trim();
+    if t.chars().count() > max {
+        return None;
+    }
+    let bad = |c: char| (c.is_control() && c != '\n' && c != '\t') || ('\u{202A}'..='\u{202E}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c);
+    if t.chars().any(bad) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// The rules of a server as they are stored: 1..=[`MAX_RULES_CHARS`]
+/// characters under the rules of [`clean_text`]. `None` otherwise.
+pub fn clean_rules(raw: &str) -> Option<String> {
+    clean_long(raw, MAX_RULES_CHARS).filter(|t| !t.is_empty())
+}
+
+/// The welcome text as it is stored: like [`clean_rules`], at most
+/// [`MAX_WELCOME_CHARS`] characters, and it may be empty.
+pub fn clean_welcome(raw: &str) -> Option<String> {
+    clean_long(raw, MAX_WELCOME_CHARS)
 }
 
 /// Trimmed name if it is 1..=NAME_MAX chars and has no control characters
@@ -1406,7 +1520,7 @@ mod tests {
         Channel { id: id.into(), category_id: cat_id.into(), kind: ChannelKind::Voice, name: format!("ch-{id}"), position: 0, e2e: false, restricted: false }
     }
     fn member(id: &str, roles: &[&str], online: bool) -> Member {
-        Member { user_id: id.into(), name: id.into(), sign_pub: "c2ln".into(), kem_pub: "a2Vt".into(), online, roles: roles.iter().map(|r| r.to_string()).collect(), server_muted: false }
+        Member { user_id: id.into(), name: id.into(), sign_pub: "c2ln".into(), kem_pub: "a2Vt".into(), online, roles: roles.iter().map(|r| r.to_string()).collect(), server_muted: false, pending: false }
     }
     fn snap() -> Snapshot {
         Snapshot {
@@ -1426,7 +1540,7 @@ mod tests {
             mentions: vec![],
             gif_key: None,
             password_set: false,
-            onboarding: OnboardingInfo { questions_rev: 0, has_questions: false },
+            onboarding: OnboardingInfo { questions_rev: 0, has_questions: false, rules_version: None, start_channel: None },
         }
     }
     fn voice_state(user: &str, ch: &str) -> VoiceStateInfo {
@@ -1460,6 +1574,7 @@ mod tests {
             hint: String::new(),
             multi: true,
             at_join: false,
+            required: false,
             answers: vec![Answer { id: "a1".into(), title: "WoW".into(), hint: "h".into(), roles: vec!["r".into()] }],
         }
     }
@@ -1470,6 +1585,7 @@ mod tests {
             hint: String::new(),
             multi: false,
             at_join: true,
+            required: true,
             answers: vec![AnswerDraft { id: Some("a1".into()), title: "WoW".into(), hint: String::new(), roles: vec!["r".into()] }],
         }
     }
@@ -1543,6 +1659,14 @@ mod tests {
             ClientMsg::SetQuestions { rev: 3, questions: vec![question_draft()] },
             ClientMsg::SetAnswers { answers: vec!["a1".into()] },
             ClientMsg::DropSelfRole { role_id: "r".into() },
+            ClientMsg::GetRules,
+            ClientMsg::AcceptRules { version: 1 },
+            ClientMsg::PublishRules { text: "R".into() },
+            ClientMsg::RetireRules,
+            ClientMsg::GetOnboarding,
+            ClientMsg::SetOnboarding { welcome: String::new(), start_channel: None, pending_days: 0 },
+            ClientMsg::GetConsents { user_id: "u".into() },
+            ClientMsg::FindConsents { fingerprint: "AAAA".into() },
         ];
         for (i, msg) in client.into_iter().enumerate() {
             let f = ClientFrame { req: i as u32, msg };
@@ -1593,7 +1717,11 @@ mod tests {
             ServerMsg::VoiceEnded { reason: "superseded".into() },
             ServerMsg::Questions { req: 10, rev: 3, questions: vec![question()], chosen: vec!["a1".into()] },
             ServerMsg::RoleOpens { req: 11, categories: vec!["k".into()], channels: vec![], more: true },
-            ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 4, has_questions: true } },
+            ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 4, has_questions: true, rules_version: None, start_channel: None } },
+            ServerMsg::Rules { req: 12, welcome: String::new(), rules: None, mine: vec![] },
+            ServerMsg::Onboarding { req: 13, welcome: "W".into(), start_channel: Some("c".into()), pending_days: 7, versions: vec![], accepted: 0, waiting: 0, members: 1 },
+            ServerMsg::Consents { req: 14, fingerprint: "AAAA".into(), consents: vec![Consent { version: 1, at: 2 }] },
+            ServerMsg::Snapshot { snapshot: snap() },
         ];
         for msg in server {
             let s = serde_json::to_string(&msg).unwrap();
@@ -2684,21 +2812,21 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         );
         assert_eq!(
             frame(ClientMsg::SetQuestions { rev: 3, questions: vec![question_draft()] }),
-            r#"{"req":1,"t":"set_questions","rev":3,"questions":[{"id":null,"title":"Spiel","hint":"","multi":false,"at_join":true,"answers":[{"id":"a1","title":"WoW","hint":"","roles":["r"]}]}]}"#
+            r#"{"req":1,"t":"set_questions","rev":3,"questions":[{"id":null,"title":"Spiel","hint":"","multi":false,"at_join":true,"required":true,"answers":[{"id":"a1","title":"WoW","hint":"","roles":["r"]}]}]}"#
         );
         assert_eq!(frame(ClientMsg::SetAnswers { answers: vec!["a1".into()] }), r#"{"req":1,"t":"set_answers","answers":["a1"]}"#);
         assert_eq!(frame(ClientMsg::DropSelfRole { role_id: "r".into() }), r#"{"req":1,"t":"drop_self_role","role_id":"r"}"#);
         assert_eq!(
             serde_json::to_string(&ServerMsg::Questions { req: 2, rev: 3, questions: vec![question()], chosen: vec![] }).unwrap(),
-            r#"{"t":"questions","req":2,"rev":3,"questions":[{"id":"q1","title":"Spiel","hint":"","multi":true,"at_join":false,"answers":[{"id":"a1","title":"WoW","hint":"h","roles":["r"]}]}],"chosen":[]}"#
+            r#"{"t":"questions","req":2,"rev":3,"questions":[{"id":"q1","title":"Spiel","hint":"","multi":true,"at_join":false,"required":false,"answers":[{"id":"a1","title":"WoW","hint":"h","roles":["r"]}]}],"chosen":[]}"#
         );
         assert_eq!(
             serde_json::to_string(&ServerMsg::RoleOpens { req: 2, categories: vec!["k".into()], channels: vec!["c".into()], more: false }).unwrap(),
             r#"{"t":"role_opens","req":2,"categories":["k"],"channels":["c"],"more":false}"#
         );
         assert_eq!(
-            serde_json::to_string(&ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 4, has_questions: true } }).unwrap(),
-            r#"{"t":"onboarding_changed","info":{"questions_rev":4,"has_questions":true}}"#
+            serde_json::to_string(&ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 4, has_questions: true, rules_version: None, start_channel: None } }).unwrap(),
+            r#"{"t":"onboarding_changed","info":{"questions_rev":4,"has_questions":true,"rules_version":null,"start_channel":null}}"#
         );
     }
 
@@ -2714,9 +2842,99 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
     #[test]
     fn onboarding_changes_apply() {
         let mut s = snap();
-        let info = OnboardingInfo { questions_rev: 7, has_questions: true };
+        let info = OnboardingInfo { questions_rev: 7, has_questions: true, rules_version: Some(1), start_channel: None };
         assert!(s.apply(&ServerMsg::OnboardingChanged { info: info.clone() }));
         assert_eq!(s.onboarding, info);
         assert!(!s.apply(&ServerMsg::RoleOpens { req: 1, categories: vec![], channels: vec![], more: false }));
+    }
+
+    #[test]
+    fn rules_limits_and_cleaning() {
+        assert_eq!((MAX_RULES_CHARS, MAX_WELCOME_CHARS, MAX_PENDING_DAYS), (8000, 1000, 365));
+        assert_eq!(clean_rules("  # Regeln\r\n\r\n1. Nett sein  "), Some("# Regeln\n\n1. Nett sein".into()));
+        assert_eq!(clean_rules("   "), None, "rules are never empty");
+        assert_eq!(clean_rules(&"ä".repeat(MAX_RULES_CHARS)), Some("ä".repeat(MAX_RULES_CHARS)));
+        assert_eq!(clean_rules(&"x".repeat(MAX_RULES_CHARS + 1)), None);
+        assert_eq!(clean_rules("a\u{202E}b"), None);
+        assert_eq!(clean_rules("a\u{7}b"), None);
+        assert_eq!(clean_rules("a\tb"), Some("a\tb".into()));
+        assert_eq!(clean_welcome("  "), Some(String::new()), "a welcome is optional");
+        assert_eq!(clean_welcome(" Hallo\r\nda "), Some("Hallo\nda".into()));
+        assert_eq!(clean_welcome(&"x".repeat(MAX_WELCOME_CHARS)), Some("x".repeat(MAX_WELCOME_CHARS)));
+        assert_eq!(clean_welcome(&"x".repeat(MAX_WELCOME_CHARS + 1)), None);
+        assert_eq!(clean_welcome("a\u{2066}b"), None);
+        assert_eq!(ERR_PENDING, "pending");
+        assert!(!is_terminal(ERR_PENDING));
+    }
+
+    #[test]
+    fn a_pending_member_has_no_rights_and_no_rank() {
+        let mut s = snap();
+        let admin = Role { id: ROLE_ADMIN.into(), name: "Admin".into(), perms: perm::ALL, builtin: true, rank: RANK_ADMIN, self_assign: false };
+        s.roles.push(admin);
+        let mut m = member("w", &[ROLE_MEMBER, ROLE_ADMIN], true);
+        s.members.push(m.clone());
+        assert_eq!((s.perms_of("w"), s.rank_of("w")), (perm::ALL, RANK_ADMIN));
+        m.pending = true;
+        s.members.retain(|x| x.user_id != "w");
+        s.members.push(m);
+        assert_eq!((s.perms_of("w"), s.rank_of("w")), (0, 0));
+    }
+
+    #[test]
+    fn rules_wire_shapes() {
+        fn frame(msg: ClientMsg) -> String {
+            serde_json::to_string(&ClientFrame { req: 1, msg }).unwrap()
+        }
+        assert_eq!(frame(ClientMsg::GetRules), r#"{"req":1,"t":"get_rules"}"#);
+        assert_eq!(frame(ClientMsg::AcceptRules { version: 2 }), r#"{"req":1,"t":"accept_rules","version":2}"#);
+        assert_eq!(frame(ClientMsg::PublishRules { text: "R".into() }), r#"{"req":1,"t":"publish_rules","text":"R"}"#);
+        assert_eq!(frame(ClientMsg::RetireRules), r#"{"req":1,"t":"retire_rules"}"#);
+        assert_eq!(frame(ClientMsg::GetOnboarding), r#"{"req":1,"t":"get_onboarding"}"#);
+        assert_eq!(
+            frame(ClientMsg::SetOnboarding { welcome: "Hi".into(), start_channel: Some("c".into()), pending_days: 7 }),
+            r#"{"req":1,"t":"set_onboarding","welcome":"Hi","start_channel":"c","pending_days":7}"#
+        );
+        assert_eq!(frame(ClientMsg::GetConsents { user_id: "u".into() }), r#"{"req":1,"t":"get_consents","user_id":"u"}"#);
+        assert_eq!(frame(ClientMsg::FindConsents { fingerprint: "AAAA".into() }), r#"{"req":1,"t":"find_consents","fingerprint":"AAAA"}"#);
+        assert_eq!(
+            serde_json::to_string(&ServerMsg::Rules { req: 2, welcome: "W".into(), rules: Some(RulesText { version: 3, text: "T".into(), at: 9 }), mine: vec![Consent { version: 3, at: 10 }] }).unwrap(),
+            r#"{"t":"rules","req":2,"welcome":"W","rules":{"version":3,"text":"T","at":9},"mine":[{"version":3,"at":10}]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ServerMsg::Onboarding {
+                req: 2,
+                welcome: "W".into(),
+                start_channel: None,
+                pending_days: 7,
+                versions: vec![RulesVersion { version: 1, at: 5, by_name: "O".into() }],
+                accepted: 1,
+                waiting: 2,
+                members: 3,
+            })
+            .unwrap(),
+            r#"{"t":"onboarding","req":2,"welcome":"W","start_channel":null,"pending_days":7,"versions":[{"version":1,"at":5,"by_name":"O"}],"accepted":1,"waiting":2,"members":3}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ServerMsg::Consents { req: 2, fingerprint: "AAAA".into(), consents: vec![] }).unwrap(),
+            r#"{"t":"consents","req":2,"fingerprint":"AAAA","consents":[]}"#
+        );
+        assert!(serde_json::to_string(&ServerMsg::Snapshot { snapshot: snap() }).unwrap().starts_with(r#"{"t":"snapshot","snapshot":{"#));
+        assert_eq!(
+            serde_json::to_string(&OnboardingInfo { questions_rev: 1, has_questions: false, rules_version: Some(2), start_channel: Some("c".into()) }).unwrap(),
+            r#"{"questions_rev":1,"has_questions":false,"rules_version":2,"start_channel":"c"}"#
+        );
+        // No defaults: a member, a question or the info of before does not parse.
+        let mut m = serde_json::to_value(member("a", &[], true)).unwrap();
+        assert_eq!(m["pending"], false);
+        m.as_object_mut().unwrap().remove("pending").unwrap();
+        assert!(serde_json::from_value::<Member>(m).is_err());
+        let mut q = serde_json::to_value(question()).unwrap();
+        q.as_object_mut().unwrap().remove("required").unwrap();
+        assert!(serde_json::from_value::<Question>(q).is_err());
+        let mut d = serde_json::to_value(question_draft()).unwrap();
+        d.as_object_mut().unwrap().remove("required").unwrap();
+        assert!(serde_json::from_value::<QuestionDraft>(d).is_err());
+        // (serde reads a missing `Option` as `None`, as for every optional field here.)
     }
 }

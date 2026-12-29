@@ -280,6 +280,8 @@ fn valid_request(msg: &ClientMsg) -> bool {
         GetQuestions => true,
         SetQuestions { questions, .. } => questions_ok(questions),
         SetAnswers { answers } => answers.len() <= singularity_protocol::MAX_QUESTIONS * singularity_protocol::MAX_ANSWERS && ids_ok(answers),
+        // Rules and the admission settings: not offered to the webview yet.
+        GetRules | AcceptRules { .. } | PublishRules { .. } | RetireRules | GetOnboarding | SetOnboarding { .. } | GetConsents { .. } | FindConsents { .. } => false,
     }
 }
 
@@ -1848,7 +1850,7 @@ mod tests {
         assert!(!choose(vec!["".into()]) && !choose(vec![long.clone()]));
         // The draft of the questions.
         let answer = |id: Option<&str>| AnswerDraft { id: id.map(str::to_string), title: "PvP".into(), hint: "".into(), roles: vec!["r".into()] };
-        let question = |id: Option<&str>| QuestionDraft { id: id.map(str::to_string), title: "Was spielst du?".into(), hint: "".into(), multi: true, at_join: true, answers: vec![answer(None)] };
+        let question = |id: Option<&str>| QuestionDraft { id: id.map(str::to_string), title: "Was spielst du?".into(), hint: "".into(), multi: true, at_join: true, required: false, answers: vec![answer(None)] };
         let set = |questions: Vec<QuestionDraft>| ok(ClientMsg::SetQuestions { rev: 0, questions });
         let one = |f: &dyn Fn(&mut QuestionDraft)| {
             let mut q = question(None);

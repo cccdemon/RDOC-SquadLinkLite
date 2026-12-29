@@ -426,7 +426,11 @@ pub fn for_everyone(msg: &ServerMsg) -> bool {
         | ServerMsg::FileTicket { .. }
         | ServerMsg::MsgPage { .. }
         | ServerMsg::Questions { .. }
-        | ServerMsg::RoleOpens { .. } => false,
+        | ServerMsg::RoleOpens { .. }
+        | ServerMsg::Rules { .. }
+        | ServerMsg::Onboarding { .. }
+        | ServerMsg::Consents { .. }
+        | ServerMsg::Snapshot { .. } => false,
     }
 }
 
@@ -580,7 +584,7 @@ mod tests {
         for msg in not_for_everyone() {
             assert!(!for_everyone(&msg), "{msg:?}");
         }
-        for msg in [renamed(1), ServerMsg::ServerPasswordChanged { set: true }, ServerMsg::MemberLeft { user_id: "u".into() }, ServerMsg::RoleDeleted { id: "r".into() }, online("u"), ServerMsg::OnboardingChanged { info: singularity_protocol::OnboardingInfo { questions_rev: 1, has_questions: true } }] {
+        for msg in [renamed(1), ServerMsg::ServerPasswordChanged { set: true }, ServerMsg::MemberLeft { user_id: "u".into() }, ServerMsg::RoleDeleted { id: "r".into() }, online("u"), ServerMsg::OnboardingChanged { info: singularity_protocol::OnboardingInfo { questions_rev: 1, has_questions: true, rules_version: None, start_channel: None } }] {
             assert!(for_everyone(&msg), "{msg:?}");
         }
     }
@@ -653,7 +657,7 @@ mod tests {
     }
 
     fn member(id: &str) -> Member {
-        Member { user_id: id.into(), name: id.into(), sign_pub: String::new(), kem_pub: String::new(), online: false, roles: vec![], server_muted: false }
+        Member { user_id: id.into(), name: id.into(), sign_pub: String::new(), kem_pub: String::new(), online: false, roles: vec![], server_muted: false, pending: false }
     }
 
     fn upserted_online(rx: &mut Inbox) -> bool {
@@ -781,7 +785,7 @@ mod tests {
         let (tx_a, mut a_rx) = chan();
         hub.attach("w", tx_w);
         let (a1, _) = hub.attach("a", tx_a);
-        let member = |online| Member { user_id: "a".into(), name: "A".into(), sign_pub: String::new(), kem_pub: String::new(), online, roles: vec![], server_muted: false };
+        let member = |online| Member { user_id: "a".into(), name: "A".into(), sign_pub: String::new(), kem_pub: String::new(), online, roles: vec![], server_muted: false, pending: false };
         let online_of = |m: ServerMsg| match m {
             ServerMsg::MemberUpserted { member } => member.online,
             other => panic!("{other:?}"),

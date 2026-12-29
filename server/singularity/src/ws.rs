@@ -1328,7 +1328,7 @@ async fn moderate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         ClientMsg::TransferOwner { user_id } => {
             let target = user_id.clone();
             match store_call(st, move |c| store::transfer_owner(c, &me, &user_id, now)).await {
-                Ok((old, new)) => {
+                Ok((old, new, _admitted)) => {
                     s.reply(ServerMsg::Ok { req });
                     st.hub.broadcast_member(new);
                     st.hub.broadcast_member(old);
@@ -1390,7 +1390,7 @@ async fn moderate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
                 return s.reply(error(Some(req), ERR_INVALID, "malformed questions"));
             }
             let saved = store_call(st, move |c| {
-                let (_, members) = store::set_questions(c, &me, rev, &questions, now)?;
+                let (_, members, _admitted) = store::set_questions(c, &me, rev, &questions, now)?;
                 Ok((store::onboarding_info(c)?, members))
             })
             .await;
@@ -1411,7 +1411,7 @@ async fn moderate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             if answers.len() > 2 * MAX_QUESTIONS * MAX_ANSWERS || !answers.iter().all(id_ok) {
                 return s.reply(error(Some(req), ERR_INVALID, "malformed answers"));
             }
-            own_roles_changed(st, s, req, store_call(st, move |c| store::set_answers(c, &me, &answers)).await).await;
+            own_roles_changed(st, s, req, store_call(st, move |c| store::set_answers(c, &me, &answers, now).map(|(m, _admitted)| m)).await).await;
         }
         ClientMsg::DropSelfRole { role_id } => {
             if !id_ok(&role_id) {
@@ -1701,6 +1701,15 @@ async fn mutate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::SetQuestions { .. }
         | ClientMsg::SetAnswers { .. }
         | ClientMsg::DropSelfRole { .. }
+        // Built with the waiting connection (Task 7); refused until then.
+        | ClientMsg::GetRules
+        | ClientMsg::AcceptRules { .. }
+        | ClientMsg::PublishRules { .. }
+        | ClientMsg::RetireRules
+        | ClientMsg::GetOnboarding
+        | ClientMsg::SetOnboarding { .. }
+        | ClientMsg::GetConsents { .. }
+        | ClientMsg::FindConsents { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     };
@@ -1783,6 +1792,15 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<(), StoreError> {
         | ClientMsg::SetQuestions { .. }
         | ClientMsg::SetAnswers { .. }
         | ClientMsg::DropSelfRole { .. }
+        // Built with the waiting connection (Task 7); refused until then.
+        | ClientMsg::GetRules
+        | ClientMsg::AcceptRules { .. }
+        | ClientMsg::PublishRules { .. }
+        | ClientMsg::RetireRules
+        | ClientMsg::GetOnboarding
+        | ClientMsg::SetOnboarding { .. }
+        | ClientMsg::GetConsents { .. }
+        | ClientMsg::FindConsents { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     }
@@ -1799,8 +1817,9 @@ async fn claim_owner(st: &AppState, s: &mut Session, req: u32, code: String) -> 
     }
     let _order = st.mutate.lock().await;
     let uid = s.user_id.clone();
-    match store_call(st, move |c| store::claim_owner(c, &uid, &code)).await {
-        Ok(member) => {
+    match store_call(st, move |c| store::claim_owner(c, &uid, &code, unix_now())).await {
+        // Whether it stopped waiting is the waiting connection's (Task 7).
+        Ok((member, _admitted)) => {
             refresh_voice_perms(st, &s.user_id).await;
             s.reply(ServerMsg::Ok { req });
             st.hub.broadcast_member(member);
@@ -7327,6 +7346,7 @@ pub(crate) mod tests {
             hint: String::new(),
             multi: false,
             at_join: true,
+            required: false,
             answers: answers.iter().map(|(title, role)| AnswerDraft { id: None, title: (*title).into(), hint: String::new(), roles: vec![(*role).into()] }).collect(),
         }]
     }
@@ -7381,7 +7401,7 @@ pub(crate) mod tests {
         assert!(is_ok(&answer(&mut w.o, ClientMsg::SetQuestions { rev: 0, questions: draft.clone() }).await));
         assert_eq!(code(&answer(&mut w.o, ClientMsg::SetQuestions { rev: 0, questions: draft }).await), ERR_STALE);
         let a_heard = heard(&mut a).await;
-        assert!(a_heard.contains(&ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 1, has_questions: true } }), "{a_heard:?}");
+        assert!(a_heard.contains(&ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 1, has_questions: true, rules_version: None, start_channel: None } }), "{a_heard:?}");
         let (rev, questions, chosen) = get_questions(&mut a).await;
         assert_eq!((rev, questions.len(), chosen.len()), (1, 1, 0));
         let (wow_answer, sc_answer) = (questions[0].answers[0].id.clone(), questions[0].answers[1].id.clone());
@@ -7408,7 +7428,7 @@ pub(crate) mod tests {
         assert!(is_ok(&answer(&mut w.o, ClientMsg::SetQuestions { rev: 1, questions: draft }).await));
         let got = heard(&mut a).await;
         assert_eq!(sorted(roles_in(&got, &a_id).unwrap()), sorted(vec![warcrafter.clone(), citizen.clone()]));
-        assert!(got.contains(&ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 2, has_questions: true } }), "{got:?}");
+        assert!(got.contains(&ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 2, has_questions: true, rules_version: None, start_channel: None } }), "{got:?}");
         // (Star Citizen moves down one place for A: positions count per viewer.)
         assert_eq!(sorted(tree(&got)), ["+cat Star Citizen", "+cat World of Warcraft", "+ch Gilde", "+ch Raid"]);
         // Standing in a voice channel of a category it deselects: out of voice first.

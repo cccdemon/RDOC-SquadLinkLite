@@ -3184,7 +3184,7 @@ mod tests {
         assert!(matches!(t.m.request(&id, ClientMsg::RoleOpens { id: role.id.clone() }).await, Ok(ServerMsg::RoleOpens { .. })));
 
         let answer = AnswerDraft { id: None, title: "PvP".into(), hint: "".into(), roles: vec![role.id.clone()] };
-        let question = QuestionDraft { id: None, title: "Was spielst du?".into(), hint: "".into(), multi: true, at_join: true, answers: vec![answer] };
+        let question = QuestionDraft { id: None, title: "Was spielst du?".into(), hint: "".into(), multi: true, at_join: true, required: false, answers: vec![answer] };
         assert!(matches!(t.m.request(&id, ClientMsg::SetQuestions { rev: 0, questions: vec![question] }).await, Ok(ServerMsg::Ok { .. })));
         let Ok(ServerMsg::Questions { questions, chosen, .. }) = t.m.request(&id, ClientMsg::GetQuestions).await else { panic!("no questions") };
         assert!(chosen.is_empty());
@@ -4589,7 +4589,7 @@ mod tests {
             restricted: false,
         };
         let snapshot = Snapshot {
-            onboarding: singularity_protocol::OnboardingInfo { questions_rev: 0, has_questions: false },
+            onboarding: singularity_protocol::OnboardingInfo { questions_rev: 0, has_questions: false, rules_version: None, start_channel: None },
             server_id: "sid".into(),
             server_name: "S".into(),
             me: "u".into(),
@@ -4644,6 +4644,7 @@ mod tests {
             online: true,
             roles: vec![],
             server_muted: false,
+            pending: false,
         };
         shared.apply(ServerMsg::MemberUpserted { member: member(&kira, "Kira") });
         // The server swaps her identity keys under her name.
@@ -4695,6 +4696,7 @@ mod tests {
             online: true,
             roles: vec![],
             server_muted: false,
+            pending: false,
         };
         // Kira comes with the Welcome snapshot.
         let mut welcome = lock(&shared.view).snapshot.clone().unwrap();
@@ -5326,9 +5328,9 @@ mod tests {
         let x = Identity::generate();
         let y = Identity::generate();
         let fp = |i: &Identity| member_fingerprint(&i.sign_pub(), &i.kem_pub());
-        let m = |id: &str, i: &Identity| singularity_protocol::Member { user_id: id.into(), name: "same name".into(), sign_pub: B64.encode(i.sign_pub()), kem_pub: B64.encode(i.kem_pub()), online: true, roles: vec![], server_muted: false };
+        let m = |id: &str, i: &Identity| singularity_protocol::Member { user_id: id.into(), name: "same name".into(), sign_pub: B64.encode(i.sign_pub()), kem_pub: B64.encode(i.kem_pub()), online: true, roles: vec![], server_muted: false, pending: false };
         let mut snap = Snapshot {
-            onboarding: singularity_protocol::OnboardingInfo { questions_rev: 0, has_questions: false },
+            onboarding: singularity_protocol::OnboardingInfo { questions_rev: 0, has_questions: false, rules_version: None, start_channel: None },
             server_id: "sid".into(),
             server_name: "S".into(),
             me: "u".into(),

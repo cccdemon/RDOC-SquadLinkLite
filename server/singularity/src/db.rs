@@ -13,7 +13,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use singularity_protocol::server_id_of;
 
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 const DB_FILE: &str = "singularity.db";
 /// How long a connection waits for another writer (the CLI opens a second
@@ -37,6 +37,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (11, include_str!("migrations/0011_visibility.sql")),
     (12, include_str!("migrations/0012_reactions_mentions.sql")),
     (13, include_str!("migrations/0013_interests.sql")),
+    (14, include_str!("migrations/0014_rules.sql")),
 ];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -567,7 +568,6 @@ mod tests {
 
     #[test]
     fn migration_13_adds_the_questions_and_the_onboarding_right() {
-        assert_eq!(SCHEMA_VERSION, 13);
         // A schema-12 database with a role an operator made and a member.
         let mut c = Connection::open_in_memory().unwrap();
         for (_, sql) in &MIGRATIONS[..12] {
@@ -580,7 +580,7 @@ mod tests {
         let before = |id: &str| role_perms(&c, id);
         let (owner, admin, moderator, member) = (before("owner"), before("admin"), before("moderator"), before("member"));
         migrate(&mut c).unwrap();
-        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "13");
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
         use singularity_protocol::perm;
         let bit = perm::MANAGE_ONBOARDING as i64;
         assert_eq!(bit, 2097152, "the migration writes this number");
@@ -627,6 +627,47 @@ mod tests {
         // A second run is a no-op.
         migrate(&mut c).unwrap();
         assert_eq!(role_perms(&c, "owner"), perm::ALL as i64);
+    }
+
+    #[test]
+    fn migration_14_adds_the_rules_and_nobody_waits() {
+        assert_eq!(SCHEMA_VERSION, 14);
+        // A schema-13 database with two members, one of them gone, and a question.
+        let mut c = Connection::open_in_memory().unwrap();
+        for (_, sql) in &MIGRATIONS[..13] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '13')", []).unwrap();
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen) VALUES ('u1', 'U', x'00', x'00', 5, 5)", []).unwrap();
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen, left_at) VALUES ('u2', 'V', x'01', x'01', 7, 7, 8)", []).unwrap();
+        c.execute("INSERT INTO questions (id, position, title, hint, multi, at_join) VALUES ('q1', 0, 'Spiel', '', 1, 1)", []).unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "14");
+        // Nobody waits, everyone counts as admitted when it came.
+        let rows: Vec<(String, i64, Option<i64>)> = {
+            let mut s = c.prepare("SELECT id, pending, admitted_at FROM users ORDER BY id").unwrap();
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap();
+            rows
+        };
+        assert_eq!(rows, vec![("u1".into(), 0, Some(5)), ("u2".into(), 0, Some(7))]);
+        let required: i64 = c.query_row("SELECT required FROM questions WHERE id = 'q1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(required, 0);
+        // The rules are off, the clean-up waits 7 days.
+        assert_eq!(meta_get(&c, "rules_current").unwrap(), None);
+        assert_eq!(meta_get(&c, "pending_days").unwrap().unwrap(), "7");
+        let count = |c: &Connection, table: &str| c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((count(&c, "rule_versions"), count(&c, "rule_consents")), (0, 0));
+        // A consent names no member: it outlives the users row.
+        c.execute("INSERT INTO rule_consents (sign_pub, fingerprint, version, at) VALUES (x'00', 'AAAA', 1, 9)", []).unwrap();
+        c.execute("DELETE FROM users WHERE id = 'u1'", []).unwrap();
+        assert_eq!(count(&c, "rule_consents"), 1);
+        assert!(c.execute("UPDATE users SET pending = 2 WHERE id = 'u2'", []).is_err());
+        let has = |kind: &str, name: &str| c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)", [kind, name], |r| r.get::<_, bool>(0)).unwrap();
+        assert!(has("index", "rule_consents_fingerprint"));
+        // A second run is a no-op.
+        migrate(&mut c).unwrap();
+        assert_eq!(count(&c, "rule_consents"), 1);
     }
 
     #[test]
