@@ -1,6 +1,6 @@
 # subraum: Erledigt und offen
 
-Stand: 2026-12-29, 18:20 UTC. Diese Seite ist der Überblick. Einzelheiten
+Stand: 2026-12-29, 18:52 UTC. Diese Seite ist der Überblick. Einzelheiten
 stehen in der Anforderungsliste
 ([`superpowers/plans/2026-12-25-anforderungen.md`](superpowers/plans/2026-12-25-anforderungen.md),
 Nummern A1 bis B21) und in den einzelnen Plänen unter `superpowers/plans/`.
@@ -28,7 +28,7 @@ eine offene Zeile sie mit `prüft` nennt.
 | --- | --- |
 | `main` (GitHub) | einziger Zweig; enthält alles unten als erledigt Markierte |
 | Produktion subraum.cc (Signaling, Website) | Tag `prod-init-2026-12-25b`, Mesh-Protokoll 2, passend zur veröffentlichten App 0.4.0 |
-| Testserver LXC 115 (Singularity) | **Leer neu aufgesetzt am 2026-12-28** (Image `fresh-3ce4a17`, Protokoll 13, Schema 12): neue Server-ID, keine Mitglieder; alte Daten samt `.env` in `/root/backups/before-fresh-20261228-211905/` |
+| Testserver LXC 115 (Singularity) | **B9 ausgerollt am 2026-12-29** (Image `b9-fb65b61`, Protokoll 14, Schema 15), Daten des Neuaufsatzes vom 2026-12-28 behalten; Sicherung davor in `/root/backups/before-b9-20261229-184527/`. Passende App: `test-build/0.5.0-p14-fb65b61/` |
 | Veröffentlichte App | 0.4.0 (Mesh). Der Server-Modus ist nicht veröffentlicht. |
 
 ## 2. Erledigt
@@ -113,9 +113,9 @@ eine offene Zeile sie mit `prüft` nennt.
 - [ ] **B4 Forum** (Teil 5): Entwurf ist umgearbeitet, alle Punkte entschieden (Moderation bearbeitet überall). Nächster Schritt: Plan. Beginnt bei Protokoll 14. <!-- id: B4 | nach: ENTWURF-B4, P13 -->
 - [ ] **B5 Vorversuche zur Bildschirmübertragung:** vier Versuche zu Codec, Webview ohne Decoder und C-Bibliothek im Paket. Nächster Schritt. <!-- id: B5-V -->
 - [ ] **B5 Bildschirmübertragung** (Teil 8): Entwurf ist umgearbeitet; drei Punkte entschieden, drei (Pflicht-Codec, Webview ohne Decoder, C-Bibliothek im Paket) warten auf die Vorversuche. Danach Plan <!-- id: B5 | nach: E-B5 -->
-- [x] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): gebaut und geprüft am 2026-12-29 (12 Aufgaben, Schlussprüfung ohne wichtige Befunde), Zweig `worktree-b9-onboarding`, noch nicht in `main`. Protokoll 14, Schema 15. Am Bildschirm ungesehen, nicht ausgerollt <!-- id: B9 | nach: PLAN-B9, B1, P13, B9-1, B9-2, B9-START, B9-3, B9-DOC | stand: gemacht -->
-- [ ] **B9 in `main` übernehmen** (Zweig `worktree-b9-onboarding`, 21 Commits) <!-- id: B9-MERGE | nach: B9 | wer: Torsten -->
-- [ ] **B9 auf LXC 115 ausrollen** und passende App bauen (Schema 15 ist eine Einbahnstraße: vorher sichern) <!-- id: B9-ROLL | nach: B9-MERGE -->
+- [x] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): gebaut und geprüft am 2026-12-29 (12 Aufgaben, Schlussprüfung ohne wichtige Befunde), in `main` (`fb65b61`). Protokoll 14, Schema 15. Am Bildschirm ungesehen <!-- id: B9 | nach: PLAN-B9, B1, P13, B9-1, B9-2, B9-START, B9-3, B9-DOC | stand: gemacht -->
+- [x] **B9 in `main` übernommen** (`fb65b61`, 2026-12-29); CI: Testsuite, Windows, Linux grün <!-- id: B9-MERGE | nach: B9 -->
+- [x] **B9 auf LXC 115 ausgerollt** (2026-12-29, 18:45 UTC, Image `b9-fb65b61`, Daten behalten); Windows-App 0.5.0 mit Protokoll 14 in `test-build/0.5.0-p14-fb65b61/` <!-- id: B9-ROLL | nach: B9-MERGE -->
 - [ ] **B9 am Bildschirm prüfen:** Aufnahme-Seite, Regeln, Fragen, „Kanäle & Rollen“, Startkanal, Willkommen, Frist mit Funk-Abbruch <!-- id: P-B9 | prüft: B9 | nach: B9-ROLL | wer: Torsten -->
 - [x] **B9 Teil 1:** frei wählbare Rollen, Fragen und Antworten, Seiten „Kanäle & Rollen“ und „Aufnahme“ (Aufgaben 1 bis 5, je geprüft; am Bildschirm ungesehen) <!-- id: B9-1 | nach: PLAN-B9 | stand: gemacht -->
 - [x] **B9 Teil 2:** Regeln, Wartemarke, Willkommen, Nachweis der Zustimmung (ein Jahr nach Austritt gelöscht), Aufräumen (Aufgaben 6 bis 9, je geprüft; am Bildschirm ungesehen). Der Willkommenstext erscheint auch ohne Regeln einmal nach dem ersten Beitritt <!-- id: B9-2 | nach: B9-1 | stand: gemacht -->
