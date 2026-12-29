@@ -2679,6 +2679,10 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         assert_eq!(frame(ClientMsg::RoleOpens { id: "r".into() }), r#"{"req":1,"t":"role_opens","id":"r"}"#);
         assert_eq!(frame(ClientMsg::GetQuestions), r#"{"req":1,"t":"get_questions"}"#);
         assert_eq!(
+            serde_json::to_string(&Role { id: "r".into(), name: "R".into(), perms: 3, builtin: false, rank: 0, self_assign: true }).unwrap(),
+            r#"{"id":"r","name":"R","perms":3,"builtin":false,"rank":0,"self_assign":true}"#
+        );
+        assert_eq!(
             frame(ClientMsg::SetQuestions { rev: 3, questions: vec![question_draft()] }),
             r#"{"req":1,"t":"set_questions","rev":3,"questions":[{"id":null,"title":"Spiel","hint":"","multi":false,"at_join":true,"answers":[{"id":"a1","title":"WoW","hint":"","roles":["r"]}]}]}"#
         );

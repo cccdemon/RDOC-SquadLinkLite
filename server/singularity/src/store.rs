@@ -9,6 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use singularity_protocol::{
     clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, reaction_ok, valid_text_nonce, Reaction, MAX_MESSAGE_REACTIONS, MAX_REACTION_ROWS,
     mentions_in, BroadMentions, MentionHead, MentionTokens, MAX_UNREAD_MENTIONS,
+    clean_hint, may_self_assign, Answer, Question, QuestionDraft, MAX_ANSWERS, MAX_ANSWER_ROLES, MAX_QUESTIONS, MAX_QUESTIONS_BYTES, ERR_STALE,
     clean_reason, may_shape_role, member_fingerprint, rank_of, Access, AccessTarget, AuditEntry, Ban, MAX_ACCESS_USERS, FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, OnboardingInfo, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
     KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_AUDIT_ENTRIES, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, MAX_ROLES, ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN, ERR_BANNED,
@@ -38,6 +39,9 @@ pub enum StoreError {
     /// member's message).
     Forbidden,
     Banned,
+    /// The command was made from an older state than the stored one
+    /// (`SetQuestions` names an old `questions_rev`).
+    Stale,
     Db(rusqlite::Error),
 }
 
@@ -56,6 +60,7 @@ impl StoreError {
             StoreError::BadOwnerCode => ERR_BAD_OWNER_CODE,
             StoreError::Forbidden => ERR_FORBIDDEN,
             StoreError::Banned => ERR_BANNED,
+            StoreError::Stale => ERR_STALE,
             StoreError::Db(_) => ERR_INVALID,
         }
     }
@@ -198,7 +203,7 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
     text_heads.retain(|h| channels.iter().any(|ch| ch.id == h.channel_id));
     let mentions = mention_heads(c, me, &channels)?;
     // `gif_key` is the caller's to fill in: it comes from the configuration.
-    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, mentions, gif_key: None, password_set: false, onboarding: OnboardingInfo { questions_rev: 0, has_questions: false } })
+    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, mentions, gif_key: None, password_set: false, onboarding: onboarding_info(c)? })
 }
 
 /// (id, expires_at, max_uses, uses, revoked)
@@ -304,6 +309,7 @@ pub fn leave(c: &mut Connection, user_id: &str, now: i64) -> R<()> {
     tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![user_id])?;
     tx.execute("DELETE FROM access_users WHERE user_id = ?1", params![user_id])?;
     tx.execute("DELETE FROM mentions WHERE user_id = ?1", params![user_id])?;
+    tx.execute("DELETE FROM user_answers WHERE user_id = ?1", params![user_id])?;
     tx.commit()?;
     Ok(())
 }
@@ -353,7 +359,7 @@ pub fn set_server_password(c: &mut Connection, actor_id: &str, password: Option<
 // ------------------------------------------------------------- moderation
 
 fn roles(c: &Connection) -> R<Vec<Role>> {
-    let mut s = c.prepare("SELECT id, name, perms, builtin, rank FROM roles ORDER BY rank DESC, name, id")?;
+    let mut s = c.prepare("SELECT id, name, perms, builtin, rank, self_assign FROM roles ORDER BY rank DESC, name, id")?;
     let rows = s
         .query_map([], |r| {
             Ok(Role {
@@ -362,8 +368,7 @@ fn roles(c: &Connection) -> R<Vec<Role>> {
                 perms: r.get::<_, i64>(2)? as u64,
                 builtin: r.get::<_, i64>(3)? != 0,
                 rank: r.get::<_, i64>(4)? as u32,
-                // Not stored yet.
-                self_assign: false,
+                self_assign: r.get::<_, i64>(5)? != 0,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -449,7 +454,7 @@ pub fn create_role(c: &mut Connection, actor_id: &str, name: &str, perms: u64, r
         return Err(StoreError::Limit);
     }
     let id = new_id();
-    tx.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES (?1, ?2, ?3, 0, ?4)", params![id, name, perms as i64, rank as i64])?;
+    tx.execute("INSERT INTO roles (id, name, perms, builtin, rank, self_assign) VALUES (?1, ?2, ?3, 0, ?4, 0)", params![id, name, perms as i64, rank as i64])?;
     audit(&tx, actor_id, "role-create", &name, "", at)?;
     let r = role(&tx, &id)?;
     tx.commit()?;
@@ -471,6 +476,10 @@ pub fn update_role(c: &mut Connection, actor_id: &str, id: &str, name: &str, per
         return Err(StoreError::Forbidden);
     }
     if old.builtin && rank != old.rank {
+        return Err(StoreError::Invalid);
+    }
+    // The mark binds the role: whoever wants to give it more takes the mark off first.
+    if old.self_assign && !may_self_assign(&Role { perms, rank, ..old.clone() }) {
         return Err(StoreError::Invalid);
     }
     tx.execute("UPDATE roles SET name = ?2, perms = ?3, rank = ?4 WHERE id = ?1", params![id, name, perms as i64, rank as i64])?;
@@ -563,6 +572,8 @@ pub fn remove_member(c: &mut Connection, actor_id: &str, target_id: &str, ban: b
     tx.execute("DELETE FROM access_users WHERE user_id = ?1", params![target_id])?;
     // Nor does it come back to the mentions of the member it was.
     tx.execute("DELETE FROM mentions WHERE user_id = ?1", params![target_id])?;
+    // Nor to the choice it made.
+    tx.execute("DELETE FROM user_answers WHERE user_id = ?1", params![target_id])?;
     audit(&tx, actor_id, if with_addr { "ban-address" } else if ban { "ban" } else { "kick" }, &name, &reason, at)?;
     tx.commit()?;
     Ok(())
@@ -658,6 +669,340 @@ pub fn voice_move(c: &mut Connection, actor_id: &str, target_id: &str, channel_i
     audit(&tx, actor_id, "voice-move", &user_name(&tx, target_id)?, &ch.name, at)?;
     tx.commit()?;
     Ok(())
+}
+
+// ------------------------------------------------------------- onboarding
+
+const QUESTIONS_REV_KEY: &str = "questions_rev";
+
+fn questions_rev(c: &Connection) -> R<u64> {
+    let raw = meta_get(c, QUESTIONS_REV_KEY)?.ok_or_else(|| bad_value("questions_rev is missing"))?;
+    raw.parse().map_err(|_| bad_value("questions_rev is not a number"))
+}
+
+/// What every member knows about the questions (the snapshot's part).
+fn onboarding_info(c: &Connection) -> R<OnboardingInfo> {
+    let has_questions = c.query_row("SELECT EXISTS(SELECT 1 FROM questions)", [], |r| r.get(0))?;
+    Ok(OnboardingInfo { questions_rev: questions_rev(c)?, has_questions })
+}
+
+/// Marks role `id` as self-assignable (`on`) or takes the mark away
+/// (`MANAGE_ONBOARDING` and a rank above the role's; `MANAGE_ROLES` is not
+/// needed). Only a role that passes `may_self_assign` is marked. Holders
+/// keep the role when the mark goes. The log line is written only for a
+/// change.
+pub fn set_role_self_assign(c: &mut Connection, actor_id: &str, id: &str, on: bool, at: i64) -> R<Role> {
+    let tx = begin(c)?;
+    let (my_rank, _) = actor(&tx, actor_id, perm::MANAGE_ONBOARDING)?;
+    let old = role(&tx, id)?;
+    if old.rank >= my_rank {
+        return Err(StoreError::Forbidden);
+    }
+    if on && !may_self_assign(&old) {
+        return Err(StoreError::Invalid);
+    }
+    if old.self_assign != on {
+        tx.execute("UPDATE roles SET self_assign = ?2 WHERE id = ?1", params![id, on])?;
+        audit(&tx, actor_id, if on { "role-self-assign" } else { "role-self-assign-off" }, &old.name, "", at)?;
+    }
+    let r = role(&tx, id)?;
+    tx.commit()?;
+    Ok(r)
+}
+
+/// The categories and channels whose access lists role `id`, as far as
+/// `actor_id` sees them (`MANAGE_ONBOARDING`), in the order it sees them;
+/// the flag: the role is listed somewhere the actor does not see.
+pub fn role_opens(c: &Connection, actor_id: &str, id: &str) -> R<(Vec<String>, Vec<String>, bool)> {
+    actor(c, actor_id, perm::MANAGE_ONBOARDING)?;
+    role(c, id)?;
+    let listed: std::collections::HashSet<(String, String)> = {
+        let mut s = c.prepare("SELECT target_kind, target_id FROM access_roles WHERE role_id = ?1")?;
+        let rows = s.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        rows
+    };
+    let (cats, chans) = visibility(c)?.visible(actor_id);
+    let is_listed = |kind: &str, id: &str| listed.contains(&(kind.to_string(), id.to_string()));
+    let categories: Vec<String> = cats.into_iter().filter(|k| is_listed(KIND_CATEGORY, &k.id)).map(|k| k.id).collect();
+    let channels: Vec<String> = chans.into_iter().filter(|ch| is_listed(KIND_CHANNEL, &ch.id)).map(|ch| ch.id).collect();
+    let more = listed.len() > categories.len() + channels.len();
+    Ok((categories, channels, more))
+}
+
+/// The revision and every question with its answers, by position; the
+/// roles of an answer sorted.
+pub fn questions(c: &Connection) -> R<(u64, Vec<Question>)> {
+    let mut roles_of: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    {
+        let mut s = c.prepare("SELECT answer_id, role_id FROM answer_roles ORDER BY role_id")?;
+        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        for (answer, role) in rows {
+            roles_of.entry(answer).or_default().push(role);
+        }
+    }
+    let mut answers_of: std::collections::HashMap<String, Vec<Answer>> = std::collections::HashMap::new();
+    {
+        let mut s = c.prepare("SELECT id, question_id, title, hint FROM answers ORDER BY position, id")?;
+        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?.collect::<Result<Vec<_>, _>>()?;
+        for (id, question, title, hint) in rows {
+            let roles = roles_of.remove(&id).unwrap_or_default();
+            answers_of.entry(question).or_default().push(Answer { id, title, hint, roles });
+        }
+    }
+    let mut s = c.prepare("SELECT id, title, hint, multi, at_join FROM questions ORDER BY position, id")?;
+    let rows = s
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let questions = rows
+        .into_iter()
+        .map(|(id, title, hint, multi, at_join)| {
+            let answers = answers_of.remove(&id).unwrap_or_default();
+            Question { id, title, hint, multi, at_join, answers }
+        })
+        .collect();
+    Ok((questions_rev(c)?, questions))
+}
+
+/// The answers `user` chose, in the order of the questions and answers.
+pub fn chosen(c: &Connection, user: &str) -> R<Vec<String>> {
+    let mut s = c.prepare(
+        "SELECT ua.answer_id FROM user_answers ua JOIN answers a ON a.id = ua.answer_id JOIN questions q ON q.id = a.question_id \
+         WHERE ua.user_id = ?1 ORDER BY q.position, q.id, a.position, a.id",
+    )?;
+    let ids = s.query_map(params![user], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Of the roles in `candidates` that are marked and still pass
+/// `may_self_assign` (checked a second time here, at the moment a member
+/// gets the role), `user` holds exactly those its chosen answers name.
+/// No other role is given or taken. True if something changed.
+fn fit_roles(tx: &Connection, user: &str, candidates: &std::collections::HashSet<String>) -> R<bool> {
+    let named: std::collections::HashSet<String> = {
+        let mut s = tx.prepare("SELECT DISTINCT ar.role_id FROM user_answers ua JOIN answer_roles ar ON ar.answer_id = ua.answer_id WHERE ua.user_id = ?1")?;
+        let rows = s.query_map(params![user], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+        rows
+    };
+    let have = role_ids_of(tx, user)?;
+    let mut changed = false;
+    for r in roles(tx)?.iter().filter(|r| candidates.contains(&r.id) && r.self_assign && may_self_assign(r)) {
+        match (named.contains(&r.id), have.contains(&r.id)) {
+            (true, false) => {
+                tx.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![user, r.id])?;
+                changed = true;
+            }
+            (false, true) => {
+                tx.execute("DELETE FROM user_roles WHERE user_id = ?1 AND role_id = ?2", params![user, r.id])?;
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(changed)
+}
+
+/// Replaces every question (`MANAGE_ONBOARDING`). `rev` is the revision
+/// the drafts were made from (`Stale` otherwise). A kept id keeps its
+/// question or answer and the members' choice of it; an answer stays under
+/// its question. Every role an answer names is marked. The choice of an
+/// answer that is gone goes with it, the roles stay with who holds them.
+/// Who chose a kept answer whose roles changed has its roles worked out
+/// again for those roles. Returns the new revision and the members whose
+/// roles changed.
+pub fn set_questions(c: &mut Connection, actor_id: &str, rev: u64, drafts: &[QuestionDraft], at: i64) -> R<(u64, Vec<Member>)> {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    let tx = begin(c)?;
+    actor(&tx, actor_id, perm::MANAGE_ONBOARDING)?;
+    let stored = questions_rev(&tx)?;
+    if rev != stored {
+        return Err(StoreError::Stale);
+    }
+    if drafts.len() > MAX_QUESTIONS {
+        return Err(StoreError::Limit);
+    }
+    let (_, old) = questions(&tx)?;
+    let all_roles = roles(&tx)?;
+    let (mut seen_q, mut seen_a) = (HashSet::new(), HashSet::new());
+    let mut new: Vec<Question> = Vec::with_capacity(drafts.len());
+    for d in drafts {
+        if d.answers.len() > MAX_ANSWERS {
+            return Err(StoreError::Limit);
+        }
+        let title = name_of(&d.title)?;
+        let hint = clean_hint(&d.hint).ok_or(StoreError::Invalid)?;
+        let id = match &d.id {
+            Some(id) => {
+                if !old.iter().any(|q| &q.id == id) {
+                    return Err(StoreError::NotFound);
+                }
+                if !seen_q.insert(id.clone()) {
+                    return Err(StoreError::Invalid);
+                }
+                id.clone()
+            }
+            None => new_id(),
+        };
+        let mut answers = Vec::with_capacity(d.answers.len());
+        for a in &d.answers {
+            let title = name_of(&a.title)?;
+            let hint = clean_hint(&a.hint).ok_or(StoreError::Invalid)?;
+            let mut roles = a.roles.clone();
+            roles.sort();
+            roles.dedup();
+            if roles.len() > MAX_ANSWER_ROLES {
+                return Err(StoreError::Limit);
+            }
+            if !roles.iter().all(|r| all_roles.iter().any(|x| &x.id == r && x.self_assign && may_self_assign(x))) {
+                return Err(StoreError::Invalid);
+            }
+            let answer_id = match &a.id {
+                Some(aid) => {
+                    let Some(under) = old.iter().find(|q| q.answers.iter().any(|x| &x.id == aid)) else {
+                        return Err(StoreError::NotFound);
+                    };
+                    if d.id.as_deref() != Some(under.id.as_str()) || !seen_a.insert(aid.clone()) {
+                        return Err(StoreError::Invalid);
+                    }
+                    aid.clone()
+                }
+                None => new_id(),
+            };
+            answers.push(Answer { id: answer_id, title, hint, roles });
+        }
+        new.push(Question { id, title, hint, multi: d.multi, at_join: d.at_join, answers });
+    }
+    if serde_json::to_vec(&new).map_err(|_| StoreError::Invalid)?.len() > MAX_QUESTIONS_BYTES {
+        return Err(StoreError::Limit);
+    }
+
+    let old_answers: HashMap<&str, &Answer> = old.iter().flat_map(|q| &q.answers).map(|a| (a.id.as_str(), a)).collect();
+    let new_answers: HashSet<&str> = new.iter().flat_map(|q| &q.answers).map(|a| a.id.as_str()).collect();
+    for q in old.iter().filter(|q| !new.iter().any(|n| n.id == q.id)) {
+        tx.execute("DELETE FROM questions WHERE id = ?1", params![q.id])?;
+    }
+    for id in old_answers.keys().filter(|id| !new_answers.contains(*id)) {
+        tx.execute("DELETE FROM answers WHERE id = ?1", params![id])?;
+    }
+    for (i, q) in new.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO questions (id, position, title, hint, multi, at_join) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(id) DO UPDATE SET position = excluded.position, title = excluded.title, hint = excluded.hint, multi = excluded.multi, at_join = excluded.at_join",
+            params![q.id, i as i64, q.title, q.hint, q.multi, q.at_join],
+        )?;
+        for (j, a) in q.answers.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO answers (id, question_id, position, title, hint) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(id) DO UPDATE SET question_id = excluded.question_id, position = excluded.position, title = excluded.title, hint = excluded.hint",
+                params![a.id, q.id, j as i64, a.title, a.hint],
+            )?;
+            tx.execute("DELETE FROM answer_roles WHERE answer_id = ?1", params![a.id])?;
+            for r in &a.roles {
+                tx.execute("INSERT INTO answer_roles (answer_id, role_id) VALUES (?1, ?2)", params![a.id, r])?;
+            }
+        }
+    }
+
+    // What changed at the answers: the log line, and whose roles to work out again.
+    let role_name = |id: &str| all_roles.iter().find(|r| r.id == id).map_or_else(|| id.to_string(), |r| r.name.clone());
+    let diff = |title: &str, added: &[&String], removed: &[&String]| {
+        let parts: Vec<String> = added.iter().map(|r| format!("+{}", role_name(r))).chain(removed.iter().map(|r| format!("-{}", role_name(r)))).collect();
+        format!("{title}: {}", parts.join(" "))
+    };
+    let mut details = Vec::new();
+    let mut touched: HashSet<String> = HashSet::new();
+    let mut changed_answers = Vec::new();
+    for a in new.iter().flat_map(|q| &q.answers) {
+        let before = old_answers.get(a.id.as_str()).map_or(&[][..], |o| o.roles.as_slice());
+        let added: Vec<&String> = a.roles.iter().filter(|r| !before.contains(r)).collect();
+        let removed: Vec<&String> = before.iter().filter(|r| !a.roles.contains(r)).collect();
+        if added.is_empty() && removed.is_empty() {
+            continue;
+        }
+        details.push(diff(&a.title, &added, &removed));
+        if old_answers.contains_key(a.id.as_str()) {
+            changed_answers.push(a.id.as_str());
+            touched.extend(added.into_iter().chain(removed).cloned());
+        }
+    }
+    for a in old.iter().flat_map(|q| &q.answers).filter(|a| !new_answers.contains(a.id.as_str()) && !a.roles.is_empty()) {
+        details.push(diff(&a.title, &[], &a.roles.iter().collect::<Vec<_>>()));
+    }
+    let mut choosers = BTreeSet::new();
+    for id in &changed_answers {
+        let mut s = tx.prepare("SELECT ua.user_id FROM user_answers ua JOIN users u ON u.id = ua.user_id WHERE ua.answer_id = ?1 AND u.left_at IS NULL")?;
+        let ids = s.query_map(params![id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        choosers.extend(ids);
+    }
+    let mut members = Vec::new();
+    for user in &choosers {
+        if fit_roles(&tx, user, &touched)? {
+            members.push(member(&tx, user)?);
+        }
+    }
+
+    let next = stored + 1;
+    tx.execute("UPDATE meta SET value = ?2 WHERE key = ?1", params![QUESTIONS_REV_KEY, next.to_string()])?;
+    audit(&tx, actor_id, "questions", "Fragen", &details.join("; "), at)?;
+    tx.commit()?;
+    Ok((next, members))
+}
+
+/// `user`'s whole choice: the ids of every answer it chooses (each one
+/// existing, `NotFound` otherwise; at most one of a question that is not
+/// `multi`, `Invalid` otherwise). Then it holds exactly those of the
+/// marked roles some answer names that its chosen answers name
+/// ([`fit_roles`]); every other role stays as it is.
+pub fn set_answers(c: &mut Connection, user: &str, answers: &[String]) -> R<Member> {
+    let tx = begin(c)?;
+    require_live(&tx, user)?;
+    let mut ids = answers.to_vec();
+    ids.sort();
+    ids.dedup();
+    let mut questions_of = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let row: Option<(String, bool)> = tx
+            .query_row("SELECT q.id, q.multi FROM answers a JOIN questions q ON q.id = a.question_id WHERE a.id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        questions_of.push(row.ok_or(StoreError::NotFound)?);
+    }
+    let mut per_question: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (q, multi) in &questions_of {
+        let n = per_question.entry(q.as_str()).or_default();
+        *n += 1;
+        if !multi && *n > 1 {
+            return Err(StoreError::Invalid);
+        }
+    }
+    tx.execute("DELETE FROM user_answers WHERE user_id = ?1", params![user])?;
+    for id in &ids {
+        tx.execute("INSERT INTO user_answers (user_id, answer_id) VALUES (?1, ?2)", params![user, id])?;
+    }
+    let named: std::collections::HashSet<String> = {
+        let mut s = tx.prepare("SELECT DISTINCT role_id FROM answer_roles")?;
+        let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+        rows
+    };
+    fit_roles(&tx, user, &named)?;
+    let m = member(&tx, user)?;
+    tx.commit()?;
+    Ok(m)
+}
+
+/// Takes a marked role that no answer names from `user` (the page's
+/// "Weitere"). A role an answer names is changed through the answer
+/// (`Invalid`), as is every role that is not marked.
+pub fn drop_self_role(c: &mut Connection, user: &str, role_id: &str) -> R<Member> {
+    let tx = begin(c)?;
+    require_live(&tx, user)?;
+    let r = role(&tx, role_id)?;
+    let named: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM answer_roles WHERE role_id = ?1)", params![role_id], |r| r.get(0))?;
+    if !r.self_assign || named {
+        return Err(StoreError::Invalid);
+    }
+    tx.execute("DELETE FROM user_roles WHERE user_id = ?1 AND role_id = ?2", params![user, role_id])?;
+    let m = member(&tx, user)?;
+    tx.commit()?;
+    Ok(m)
 }
 
 // --------------------------------------------------------- whisper blocks
@@ -2082,6 +2427,7 @@ mod tests {
     use crate::codes::*;
     use crate::db::test_conn;
     use rusqlite::Connection;
+    use singularity_protocol::AnswerDraft;
     use tempfile::TempDir;
 
     fn db() -> (TempDir, Connection) {
@@ -3842,5 +4188,342 @@ mod tests {
         let before = audit_log(&c, &o).unwrap().len();
         assert!(matches!(voice_move(&mut c, &o, &a, &hidden.id, 2), Err(StoreError::Forbidden)));
         assert_eq!(audit_log(&c, &o).unwrap().len(), before, "a refused move is not logged");
+    }
+
+    // --- onboarding ---
+
+    /// A role a member may give itself once it is marked: rank 0, harmless rights.
+    fn free_role(c: &Connection, id: &str) {
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES (?1, ?1, ?2, 0, 0)", params![id, (perm::SEE_CHANNEL | perm::JOIN) as i64]).unwrap();
+    }
+    fn marked(c: &mut Connection, owner: &str, id: &str) {
+        free_role(c, id);
+        set_role_self_assign(c, owner, id, true, 1).unwrap();
+    }
+    fn ad(id: Option<&str>, title: &str, roles: &[&str]) -> AnswerDraft {
+        AnswerDraft { id: id.map(String::from), title: title.into(), hint: String::new(), roles: roles.iter().map(|s| s.to_string()).collect() }
+    }
+    fn qd(id: Option<&str>, title: &str, multi: bool, answers: Vec<AnswerDraft>) -> QuestionDraft {
+        QuestionDraft { id: id.map(String::from), title: title.into(), hint: String::new(), multi, at_join: true, answers }
+    }
+    /// The id of the answer titled `title`.
+    fn answer_id(c: &Connection, title: &str) -> String {
+        questions(c).unwrap().1.into_iter().flat_map(|q| q.answers).find(|a| a.title == title).unwrap().id
+    }
+    fn question_id(c: &Connection, title: &str) -> String {
+        questions(c).unwrap().1.into_iter().find(|q| q.title == title).unwrap().id
+    }
+    fn roles_of(c: &Connection, user: &str) -> Vec<String> {
+        member(c, user).unwrap().roles
+    }
+    fn rank_role(c: &Connection, id: &str, perms: u64, rank: u32) {
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES (?1, ?1, ?2, 0, ?3)", params![id, perms as i64, rank as i64]).unwrap();
+    }
+    fn actions(c: &Connection, owner: &str) -> Vec<(String, String, String)> {
+        audit_log(c, owner).unwrap().into_iter().rev().map(|e| (e.action, e.target, e.detail)).collect()
+    }
+
+    #[test]
+    fn marking_needs_the_right_and_the_rank_and_a_harmless_role() {
+        let (_d, mut c) = db();
+        let (o, a, _b, _log, _funk) = access_world(&mut c);
+        free_role(&c, "games");
+        // A member may not, nor may who manages roles without the new right.
+        assert!(matches!(set_role_self_assign(&mut c, &a, "games", true, 1), Err(StoreError::Forbidden)));
+        let m = user(&mut c, "M").user_id;
+        rank_role(&c, "roler", perm::MANAGE_ROLES, 600);
+        give(&c, &m, "roler");
+        assert!(matches!(set_role_self_assign(&mut c, &m, "games", true, 1), Err(StoreError::Forbidden)));
+        // The new right needs a rank above the role's.
+        let x = user(&mut c, "X").user_id;
+        rank_role(&c, "onb", perm::MANAGE_ONBOARDING, 0);
+        give(&c, &x, "onb");
+        assert!(matches!(set_role_self_assign(&mut c, &x, "games", true, 1), Err(StoreError::Forbidden)));
+        c.execute("UPDATE roles SET rank = 50 WHERE id = 'onb'", []).unwrap();
+        assert!(set_role_self_assign(&mut c, &x, "games", true, 1).unwrap().self_assign);
+        assert!(set_role_self_assign(&mut c, &x, "games", false, 2).map(|r| !r.self_assign).unwrap());
+        // What may_self_assign refuses is refused, by anyone.
+        assert!(matches!(set_role_self_assign(&mut c, &o, ROLE_MEMBER, true, 3), Err(StoreError::Invalid)), "built in");
+        assert!(matches!(set_role_self_assign(&mut c, &o, "moderator", true, 3), Err(StoreError::Invalid)), "built in");
+        rank_role(&c, "ranked", perm::SEE_CHANNEL, 1);
+        assert!(matches!(set_role_self_assign(&mut c, &o, "ranked", true, 3), Err(StoreError::Invalid)), "rank 1");
+        for (i, bit) in [perm::KICK_MEMBERS, perm::MANAGE_CHANNELS, perm::MANAGE_ROLES, perm::MENTION_ROLES, perm::VIEW_AUDIT, perm::MANAGE_ONBOARDING].into_iter().enumerate() {
+            let id = format!("bad{i}");
+            rank_role(&c, &id, perm::SEE_CHANNEL | bit, 0);
+            assert!(matches!(set_role_self_assign(&mut c, &o, &id, true, 3), Err(StoreError::Invalid)), "right {bit}");
+        }
+        assert!(matches!(set_role_self_assign(&mut c, &o, ROLE_OWNER, true, 3), Err(StoreError::Forbidden)));
+        assert!(matches!(set_role_self_assign(&mut c, &o, "nope", true, 3), Err(StoreError::NotFound)));
+        // The owner marks; the snapshot shows it; the log has a line per change.
+        set_role_self_assign(&mut c, &o, "games", true, 4).unwrap();
+        set_role_self_assign(&mut c, &o, "games", true, 5).unwrap();
+        let snap = snapshot(&c, &a, &|_| false).unwrap();
+        assert!(snap.roles.iter().find(|r| r.id == "games").unwrap().self_assign);
+        assert!(snap.roles.iter().filter(|r| r.id != "games").all(|r| !r.self_assign));
+        let lines: Vec<_> = actions(&c, &o).into_iter().filter(|l| l.0.starts_with("role-self-assign")).collect();
+        assert_eq!(
+            lines,
+            vec![
+                ("role-self-assign".to_string(), "games".to_string(), String::new()),
+                ("role-self-assign-off".to_string(), "games".to_string(), String::new()),
+                ("role-self-assign".to_string(), "games".to_string(), String::new()),
+            ]
+        );
+        // A new role starts unmarked.
+        assert!(!create_role(&mut c, &o, "Neu", 0, 0, 6).unwrap().self_assign);
+    }
+
+    #[test]
+    fn a_marked_role_cannot_be_edited_out_of_the_allowed_range() {
+        let (_d, mut c) = db();
+        let (o, _a, _b, _log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "games");
+        assert!(matches!(update_role(&mut c, &o, "games", "games", perm::SEE_CHANNEL, 1, 2), Err(StoreError::Invalid)));
+        assert!(matches!(update_role(&mut c, &o, "games", "games", perm::SEE_CHANNEL | perm::KICK_MEMBERS, 0, 2), Err(StoreError::Invalid)));
+        assert!(matches!(update_role(&mut c, &o, "games", "games", perm::MANAGE_ONBOARDING, 0, 2), Err(StoreError::Invalid)));
+        // Inside the allowed range it changes as before and keeps its mark.
+        let r = update_role(&mut c, &o, "games", "Spiele", perm::SPEAK | perm::WRITE, 0, 3).unwrap();
+        assert_eq!((r.name.as_str(), r.perms, r.rank, r.self_assign), ("Spiele", perm::SPEAK | perm::WRITE, 0, true));
+        // Without the mark anything the actor may do is possible again.
+        set_role_self_assign(&mut c, &o, "games", false, 4).unwrap();
+        assert_eq!(update_role(&mut c, &o, "games", "Spiele", perm::KICK_MEMBERS, 5, 5).unwrap().rank, 5);
+    }
+
+    #[test]
+    fn questions_are_replaced_whole_and_checked() {
+        let (_d, mut c) = db();
+        let (o, a, _b, _log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        marked(&mut c, &o, "g2");
+        free_role(&c, "plain");
+        assert_eq!(questions(&c).unwrap(), (0, vec![]));
+        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: 0, has_questions: false });
+        let draft = || vec![qd(None, "Spiel", false, vec![ad(None, "WoW", &["g1"]), ad(None, "EVE", &["g2", "g1"])]), qd(None, "Zeit", true, vec![ad(None, "Abends", &[])])];
+        // Only with the right, and only from the stored revision.
+        assert!(matches!(set_questions(&mut c, &a, 0, &draft(), 1), Err(StoreError::Forbidden)));
+        assert!(matches!(set_questions(&mut c, &o, 1, &draft(), 1), Err(StoreError::Stale)));
+        assert_eq!(StoreError::Stale.code(), singularity_protocol::ERR_STALE);
+        let (rev, changed) = set_questions(&mut c, &o, 0, &draft(), 1).unwrap();
+        assert_eq!((rev, changed), (1, vec![]));
+        let (rev, qs) = questions(&c).unwrap();
+        assert_eq!(rev, 1);
+        type Shape = Vec<(String, Vec<(String, Vec<String>)>)>;
+        let titles: Shape =
+            qs.iter().map(|q| (q.title.clone(), q.answers.iter().map(|a| (a.title.clone(), a.roles.clone())).collect())).collect();
+        assert_eq!(
+            titles,
+            vec![
+                ("Spiel".to_string(), vec![("WoW".to_string(), vec!["g1".to_string()]), ("EVE".to_string(), vec!["g1".to_string(), "g2".to_string()])]),
+                ("Zeit".to_string(), vec![("Abends".to_string(), vec![])]),
+            ]
+        );
+        assert!(!qs[0].multi && qs[1].multi && qs[0].at_join);
+        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: 1, has_questions: true });
+        // The same draft again is stale now.
+        assert!(matches!(set_questions(&mut c, &o, 0, &draft(), 2), Err(StoreError::Stale)));
+        // A role that is not marked, or not there.
+        for role in ["plain", "nope", ROLE_MEMBER] {
+            let d = vec![qd(None, "Q", true, vec![ad(None, "A", &[role])])];
+            assert!(matches!(set_questions(&mut c, &o, 1, &d, 2), Err(StoreError::Invalid)), "{role}");
+        }
+        // Names and hints.
+        assert!(matches!(set_questions(&mut c, &o, 1, &[qd(None, " ", true, vec![])], 2), Err(StoreError::Invalid)));
+        assert!(matches!(set_questions(&mut c, &o, 1, &[qd(None, "Q", true, vec![ad(None, "", &[])])], 2), Err(StoreError::Invalid)));
+        let mut long_hint = qd(None, "Q", true, vec![]);
+        long_hint.hint = "x".repeat(singularity_protocol::HINT_MAX + 1);
+        assert!(matches!(set_questions(&mut c, &o, 1, &[long_hint], 2), Err(StoreError::Invalid)));
+        let mut bad_hint = qd(None, "Q", true, vec![ad(None, "A", &[])]);
+        bad_hint.answers[0].hint = "a\nb".into();
+        assert!(matches!(set_questions(&mut c, &o, 1, &[bad_hint], 2), Err(StoreError::Invalid)));
+        // The limits.
+        let many_q: Vec<_> = (0..=MAX_QUESTIONS).map(|i| qd(None, &format!("Q{i}"), true, vec![])).collect();
+        assert!(matches!(set_questions(&mut c, &o, 1, &many_q, 2), Err(StoreError::Limit)));
+        let many_a: Vec<_> = (0..=MAX_ANSWERS).map(|i| ad(None, &format!("A{i}"), &[])).collect();
+        assert!(matches!(set_questions(&mut c, &o, 1, &[qd(None, "Q", true, many_a)], 2), Err(StoreError::Limit)));
+        let ids: Vec<String> = (0..=MAX_ANSWER_ROLES).map(|i| format!("m{i}")).collect();
+        for id in &ids {
+            marked(&mut c, &o, id);
+        }
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert!(matches!(set_questions(&mut c, &o, 1, &[qd(None, "Q", true, vec![ad(None, "A", &refs)])], 2), Err(StoreError::Limit)));
+        set_questions(&mut c, &o, 1, &[qd(None, "Q", true, vec![ad(None, "A", &refs[..MAX_ANSWER_ROLES])])], 2).unwrap();
+        // All at their longest is more than a frame holds.
+        let big = |n: usize| -> Vec<QuestionDraft> {
+            (0..MAX_QUESTIONS)
+                .map(|i| {
+                    let mut q = qd(None, &format!("{i}{}", "ä".repeat(60)), true, (0..n).map(|j| ad(None, &format!("{j}{}", "ä".repeat(60)), &[])).collect());
+                    q.hint = "ä".repeat(singularity_protocol::HINT_MAX);
+                    for a in &mut q.answers {
+                        a.hint = "ä".repeat(singularity_protocol::HINT_MAX);
+                    }
+                    q
+                })
+                .collect()
+        };
+        assert!(matches!(set_questions(&mut c, &o, 2, &big(MAX_ANSWERS), 3), Err(StoreError::Limit)));
+        set_questions(&mut c, &o, 2, &big(4), 3).unwrap();
+        // An id that is not there, or that sits under another question.
+        let (rev, _) = set_questions(&mut c, &o, 3, &draft(), 4).unwrap();
+        assert!(matches!(set_questions(&mut c, &o, rev, &[qd(Some("nope"), "Q", true, vec![])], 5), Err(StoreError::NotFound)));
+        assert!(matches!(set_questions(&mut c, &o, rev, &[qd(None, "Q", true, vec![ad(Some("nope"), "A", &[])])], 5), Err(StoreError::NotFound)));
+        let wow = answer_id(&c, "WoW");
+        let zeit = question_id(&c, "Zeit");
+        assert!(matches!(set_questions(&mut c, &o, rev, &[qd(Some(&zeit), "Zeit", true, vec![ad(Some(&wow), "WoW", &[])])], 5), Err(StoreError::Invalid)));
+        assert!(matches!(set_questions(&mut c, &o, rev, &[qd(None, "Neu", true, vec![ad(Some(&wow), "WoW", &[])])], 5), Err(StoreError::Invalid)));
+        assert!(matches!(set_questions(&mut c, &o, rev, &[qd(Some(&zeit), "Zeit", true, vec![]), qd(Some(&zeit), "Zeit", true, vec![])], 5), Err(StoreError::Invalid)));
+        // Refusals changed nothing.
+        assert_eq!(questions(&c).unwrap().0, rev);
+        // Emptied, the server has no questions.
+        assert_eq!(set_questions(&mut c, &o, rev, &[], 6).unwrap().0, rev + 1);
+        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: rev + 1, has_questions: false });
+        assert_eq!((count(&c, "questions"), count(&c, "answers"), count(&c, "answer_roles")), (0, 0, 0));
+        let lines: Vec<_> = actions(&c, &o).into_iter().filter(|l| l.0 == "questions").collect();
+        assert_eq!(lines.len(), 5, "one line per save");
+        assert_eq!(lines[0].2, "WoW: +g1; EVE: +g1 +g2");
+    }
+
+    #[test]
+    fn answers_give_and_take_exactly_their_roles() {
+        let (_d, mut c) = db();
+        let (o, a, _b, _log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        marked(&mut c, &o, "g2");
+        marked(&mut c, &o, "g3");
+        give(&c, &a, "moderator");
+        let draft = vec![
+            qd(None, "Spiel", false, vec![ad(None, "WoW", &["g1"]), ad(None, "EVE", &["g2"])]),
+            qd(None, "Zeit", true, vec![ad(None, "Abends", &["g3"]), ad(None, "Nachts", &["g3", "g1"])]),
+        ];
+        set_questions(&mut c, &o, 0, &draft, 1).unwrap();
+        let (wow, eve, abends, nachts) = (answer_id(&c, "WoW"), answer_id(&c, "EVE"), answer_id(&c, "Abends"), answer_id(&c, "Nachts"));
+        let sorted = |v: &[&str]| {
+            let mut v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+            v.sort();
+            v
+        };
+        let m = set_answers(&mut c, &a, std::slice::from_ref(&wow)).unwrap();
+        assert_eq!(m.roles, sorted(&["g1", "member", "moderator"]));
+        assert_eq!(chosen(&c, &a).unwrap(), vec![wow.clone()]);
+        // One answer only to a single-choice question; an answer that is not there.
+        assert!(matches!(set_answers(&mut c, &a, &[wow.clone(), eve.clone()]), Err(StoreError::Invalid)));
+        assert!(matches!(set_answers(&mut c, &a, &[wow.clone(), "nope".to_string()]), Err(StoreError::NotFound)));
+        assert_eq!(roles_of(&c, &a), sorted(&["g1", "member", "moderator"]), "refusals change nothing");
+        // Several to a multiple-choice one; a role two answers give is held once.
+        set_answers(&mut c, &a, &[eve.clone(), abends.clone(), nachts.clone()]).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["g1", "g2", "g3", "member", "moderator"]));
+        set_answers(&mut c, &a, &[eve.clone(), abends.clone()]).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["g2", "g3", "member", "moderator"]));
+        let mut want = vec![eve.clone(), abends.clone()];
+        want.sort_by_key(|id| [&wow, &eve, &abends, &nachts].iter().position(|x| *x == id));
+        assert_eq!(chosen(&c, &a).unwrap(), want);
+        // Nothing chosen: the answer roles go, the hand-given and the member role stay.
+        set_answers(&mut c, &a, &[]).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["member", "moderator"]));
+        assert!(chosen(&c, &a).unwrap().is_empty());
+        // A role that lost its mark is given by no answer and taken by none.
+        set_role_self_assign(&mut c, &o, "g2", false, 2).unwrap();
+        set_answers(&mut c, &a, std::slice::from_ref(&eve)).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["member", "moderator"]));
+        give(&c, &a, "g2");
+        set_answers(&mut c, &a, &[]).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["g2", "member", "moderator"]));
+        // A marked role no answer names is not touched either.
+        marked(&mut c, &o, "g4");
+        give(&c, &a, "g4");
+        set_answers(&mut c, &a, std::slice::from_ref(&wow)).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["g1", "g2", "g4", "member", "moderator"]));
+        // A member that left answers nothing.
+        assert!(matches!(set_answers(&mut c, "nobody", &[]), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn a_role_that_slipped_out_of_the_rule_is_not_given() {
+        // The second check: a marked role changed behind the store's back.
+        let (_d, mut c) = db();
+        let (o, a, _b, _log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        set_questions(&mut c, &o, 0, &[qd(None, "Spiel", true, vec![ad(None, "WoW", &["g1"])])], 1).unwrap();
+        c.execute("UPDATE roles SET perms = ?1 WHERE id = 'g1'", params![perm::KICK_MEMBERS as i64]).unwrap();
+        let wow = answer_id(&c, "WoW");
+        set_answers(&mut c, &a, &[wow]).unwrap();
+        assert_eq!(roles_of(&c, &a), vec![ROLE_MEMBER.to_string()]);
+    }
+
+    #[test]
+    fn a_deleted_answer_leaves_its_role_until_the_member_drops_it() {
+        let (_d, mut c) = db();
+        let (o, a, b, _log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        marked(&mut c, &o, "g2");
+        marked(&mut c, &o, "g3");
+        set_questions(&mut c, &o, 0, &[qd(None, "Spiel", true, vec![ad(None, "WoW", &["g1"]), ad(None, "EVE", &["g2"])])], 1).unwrap();
+        let (q, wow, eve) = (question_id(&c, "Spiel"), answer_id(&c, "WoW"), answer_id(&c, "EVE"));
+        set_answers(&mut c, &a, std::slice::from_ref(&wow)).unwrap();
+        set_answers(&mut c, &b, std::slice::from_ref(&eve)).unwrap();
+        // WoW goes: a keeps g1, its choice is gone.
+        let (rev, changed) = set_questions(&mut c, &o, 1, &[qd(Some(&q), "Spiel", true, vec![ad(Some(&eve), "EVE", &["g2"])])], 2).unwrap();
+        assert_eq!((rev, changed), (2, vec![]));
+        assert!(roles_of(&c, &a).contains(&"g1".to_string()));
+        assert!(chosen(&c, &a).unwrap().is_empty());
+        // Dropped by the member itself; not a role an answer gives, not a built-in one.
+        assert!(matches!(drop_self_role(&mut c, &b, "g2"), Err(StoreError::Invalid)), "change the answer instead");
+        assert!(matches!(drop_self_role(&mut c, &a, ROLE_MEMBER), Err(StoreError::Invalid)));
+        assert!(matches!(drop_self_role(&mut c, &a, "moderator"), Err(StoreError::Invalid)));
+        assert!(matches!(drop_self_role(&mut c, &a, "nope"), Err(StoreError::NotFound)));
+        assert!(!drop_self_role(&mut c, &a, "g1").unwrap().roles.contains(&"g1".to_string()));
+        // The roles of a kept answer change: who chose it gets the new ones at once.
+        let (rev, changed) = set_questions(&mut c, &o, rev, &[qd(Some(&q), "Spiel", true, vec![ad(Some(&eve), "EVE", &["g3"])])], 3).unwrap();
+        assert_eq!(rev, 3);
+        assert_eq!(changed.iter().map(|m| m.user_id.clone()).collect::<Vec<_>>(), vec![b.clone()]);
+        assert_eq!(changed[0].roles, roles_of(&c, &b));
+        assert!(roles_of(&c, &b).contains(&"g3".to_string()) && !roles_of(&c, &b).contains(&"g2".to_string()));
+        assert_eq!(chosen(&c, &b).unwrap(), vec![eve.clone()]);
+        let last = actions(&c, &o).into_iter().rfind(|l| l.0 == "questions").unwrap();
+        assert_eq!(last.2, "EVE: +g3 -g2");
+        // A deleted role leaves the answers that named it.
+        delete_role(&mut c, &o, "g3", 4).unwrap();
+        let (_, qs) = questions(&c).unwrap();
+        assert!(qs[0].answers[0].roles.is_empty());
+        // The question goes: every choice of it with it, the roles stay.
+        set_answers(&mut c, &a, std::slice::from_ref(&eve)).unwrap();
+        set_questions(&mut c, &o, 3, &[], 5).unwrap();
+        assert_eq!(count(&c, "user_answers"), 0);
+    }
+
+    #[test]
+    fn a_leaver_takes_its_choice_along() {
+        let (_d, mut c) = db();
+        let (o, a, b, _log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        set_questions(&mut c, &o, 0, &[qd(None, "Spiel", true, vec![ad(None, "WoW", &["g1"])])], 1).unwrap();
+        let wow = answer_id(&c, "WoW");
+        set_answers(&mut c, &a, std::slice::from_ref(&wow)).unwrap();
+        set_answers(&mut c, &b, std::slice::from_ref(&wow)).unwrap();
+        assert_eq!(count(&c, "user_answers"), 2);
+        leave(&mut c, &a, 2).unwrap();
+        assert_eq!(count(&c, "user_answers"), 1);
+        remove_member(&mut c, &o, &b, false, None, "", 3).unwrap();
+        assert_eq!(count(&c, "user_answers"), 0);
+    }
+
+    #[test]
+    fn role_opens_names_only_what_the_asker_sees() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        let k = log.category_id.clone();
+        // x sets up the questions but does not manage channels.
+        let x = user(&mut c, "X").user_id;
+        rank_role(&c, "onb", perm::MANAGE_ONBOARDING, 50);
+        give(&c, &x, "onb");
+        set_access(&mut c, &o, &cat(&k), &only(&["g1"], &[&x]), 1).unwrap();
+        let stab = create_channel_with(&mut c, &k, ChannelKind::Text, "Stab", &only(&["g1"], &[&b])).unwrap();
+        let offen = create_channel_with(&mut c, &k, ChannelKind::Text, "Offen", &only(&["g1"], &[&x])).unwrap();
+        create_channel_with(&mut c, &k, ChannelKind::Text, "Andere", &only(&["onb"], &[])).unwrap();
+        assert_eq!(role_opens(&c, &x, "g1").unwrap(), (vec![k.clone()], vec![offen.id.clone()], true));
+        assert_eq!(role_opens(&c, &o, "g1").unwrap(), (vec![k.clone()], vec![stab.id.clone(), offen.id.clone()], false));
+        assert_eq!(role_opens(&c, &o, ROLE_MEMBER).unwrap(), (vec![], vec![], false));
+        assert!(matches!(role_opens(&c, &a, "g1"), Err(StoreError::Forbidden)));
+        assert!(matches!(role_opens(&c, &o, "nope"), Err(StoreError::NotFound)));
     }
 }
