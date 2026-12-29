@@ -75,6 +75,8 @@ commands:
   set-roles       --member <member> --roles <role>[,<role>…]
                   give the member exactly these roles (a role by name or
                   id, an empty value: none but \"member\"); prints {\"ok\":true}
+  create-role     --name <name> [--perms <bits>] [--rank <n>]
+                  create a role (default: no rights, rank 0); prints {\"id\":…}
   mark-role       --role <role> --on | --off
                   whether members may give themselves this role (a role by
                   name or id); prints {\"ok\":true}
@@ -97,6 +99,13 @@ commands:
                   publish the text of the file as the new rules; with
                   --ask-days every member must consent within n days (0: at
                   once), else only new members; prints {\"ok\":true}
+  onboarding      print {welcome,start_channel,pending_days,versions,accepted,
+                  waiting,members}: the admission settings and counts (for who
+                  manages the admission; start_channel as stored, null: Standard)
+  set-onboarding  [--welcome <text>] [--start <channel name>] [--days <n>]
+                  change the admission settings; what is not given stays as
+                  it is (asked for first). --start \"\" is the default start
+                  channel. Prints {\"ok\":true}
   consents        --user <user id> | --fp <fingerprint>
                   print {fingerprint,consents}: the proof of consent of a
                   member, or of a key by its fingerprint (\"XXXX XXXX XXXX
@@ -214,6 +223,7 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "react" | "unreact" | "react-remove" => &["channel", "id", "emoji"],
         "set-roles" => &["member", "roles"],
         "watch" => &["secs"],
+        "create-role" => &["name", "perms", "rank"],
         "mark-role" => &["role", "on", "off"],
         "questions" => &[],
         "set-questions" => &["file", "rev"],
@@ -222,6 +232,8 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "accept-rules" => &["version"],
         "publish-rules" => &["file", "ask-days"],
         "consents" => &["user", "fp"],
+        "onboarding" => &[],
+        "set-onboarding" => &["welcome", "start", "days"],
         "mentions" => &[],
         "mentions-read" => &["channel", "upto"],
         "viewers" => &["channel"],
@@ -866,6 +878,44 @@ async fn run(args: Args) -> Result<(), Failure> {
                 roles.push(role_id(&v, name)?);
             }
             send(&m, &sid, ClientMsg::SetMemberRoles { user_id, roles }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "create-role" => {
+            let name = args.need("name")?.to_string();
+            let num = |k: &str| -> Result<Option<u64>, Failure> {
+                args.opt(k).map(|n| n.parse::<u64>().map_err(|_| Failure::Usage(format!("--{k} must be a number, not {n:?}")))).transpose()
+            };
+            let perms = num("perms")?.unwrap_or(0);
+            let rank = u32::try_from(num("rank")?.unwrap_or(0)).map_err(|_| Failure::Usage("--rank is too large".into()))?;
+            send(&m, &sid, ClientMsg::CreateRole { name: name.clone(), perms, rank }).await?;
+            let v = wait_view(&m, SETTLE_WAIT, "the new role", |v| v.snapshot.as_ref().is_some_and(|s| s.roles.iter().any(|r| r.name == name))).await?;
+            return print_json(&serde_json::json!({ "id": role_id(&v, &name)? }));
+        }
+        "onboarding" => {
+            return match m.request(&sid, ClientMsg::GetOnboarding).await {
+                Ok(ServerMsg::Onboarding { welcome, start_channel, pending_days, versions, accepted, waiting, members, .. }) => print_json(&serde_json::json!({
+                    "welcome": welcome, "start_channel": start_channel, "pending_days": pending_days,
+                    "versions": versions, "accepted": accepted, "waiting": waiting, "members": members,
+                })),
+                Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(server_err(e)),
+            };
+        }
+        "set-onboarding" => {
+            let ServerMsg::Onboarding { welcome, start_channel, pending_days, .. } = m.request(&sid, ClientMsg::GetOnboarding).await.map_err(server_err)? else {
+                return run_err("unexpected reply to the settings");
+            };
+            let welcome = args.opt("welcome").map_or(welcome, str::to_string);
+            let start_channel = match args.opt("start") {
+                None => start_channel,
+                Some("") => None,
+                Some(name) => Some(text_channel_id(&v, name)?),
+            };
+            let pending_days = match args.opt("days") {
+                None => pending_days,
+                Some(n) => n.parse().map_err(|_| Failure::Usage(format!("--days must be a number, not {n:?}")))?,
+            };
+            send(&m, &sid, ClientMsg::SetOnboarding { welcome, start_channel, pending_days }).await?;
             return print_json(&serde_json::json!({ "ok": true }));
         }
         "mark-role" => {
