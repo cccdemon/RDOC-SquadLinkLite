@@ -681,7 +681,7 @@ fn questions_rev(c: &Connection) -> R<u64> {
 }
 
 /// What every member knows about the questions (the snapshot's part).
-fn onboarding_info(c: &Connection) -> R<OnboardingInfo> {
+pub fn onboarding_info(c: &Connection) -> R<OnboardingInfo> {
     let has_questions = c.query_row("SELECT EXISTS(SELECT 1 FROM questions)", [], |r| r.get(0))?;
     Ok(OnboardingInfo { questions_rev: questions_rev(c)?, has_questions })
 }

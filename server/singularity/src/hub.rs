@@ -570,6 +570,8 @@ mod tests {
             ServerMsg::VoiceMoved { channel_id: "c".into(), by: "u".into() },
             ServerMsg::VoiceEnded { reason: "no-access".into() },
             ServerMsg::Pong { req: 1 },
+            ServerMsg::Questions { req: 1, rev: 0, questions: vec![], chosen: vec![] },
+            ServerMsg::RoleOpens { req: 1, categories: vec!["k".into()], channels: vec![], more: false },
         ]
     }
 
@@ -578,7 +580,7 @@ mod tests {
         for msg in not_for_everyone() {
             assert!(!for_everyone(&msg), "{msg:?}");
         }
-        for msg in [renamed(1), ServerMsg::ServerPasswordChanged { set: true }, ServerMsg::MemberLeft { user_id: "u".into() }, ServerMsg::RoleDeleted { id: "r".into() }, online("u")] {
+        for msg in [renamed(1), ServerMsg::ServerPasswordChanged { set: true }, ServerMsg::MemberLeft { user_id: "u".into() }, ServerMsg::RoleDeleted { id: "r".into() }, online("u"), ServerMsg::OnboardingChanged { info: singularity_protocol::OnboardingInfo { questions_rev: 1, has_questions: true } }] {
             assert!(for_everyone(&msg), "{msg:?}");
         }
     }

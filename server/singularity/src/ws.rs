@@ -29,7 +29,7 @@ use rand::RngCore;
 use singularity_protocol::voice::{is_list_slot, kem_sig_payload, parse_body, parse_sid, Body, KEM_CT_LEN, TARGET_CHANNEL, TARGET_COMMAND, WRAPPED_KEY_LEN};
 use singularity_protocol::{
     is_terminal, login_payload, perm, register_payload, Access, AccessTarget, ChannelKind, ClientFrame, ClientMsg, Id, Member, ServerMsg,
-    VoiceKeyOut, VoiceStateInfo, MAX_ACCESS_USERS, MAX_ROLES, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_BANNED, ERR_INVALID, ERR_KICKED, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
+    QuestionDraft, VoiceKeyOut, VoiceStateInfo, MAX_ACCESS_USERS, MAX_ANSWERS, MAX_ANSWER_ROLES, MAX_QUESTIONS, MAX_ROLES, ERR_BAD_INVITE, ERR_BAD_KEM_SIGNATURE, ERR_BAD_PASSWORD, ERR_BAD_SIGNATURE, ERR_FORBIDDEN, ERR_BANNED, ERR_INVALID, ERR_KICKED, ERR_LEFT, ERR_LIMIT, ERR_NOT_IN_VOICE,
     ERR_COMMANDER_TAKEN, ERR_PROTOCOL_MISMATCH, ERR_SUPERSEDED, ERR_TOO_MANY_ATTEMPTS, ERR_UNKNOWN_USER, KEM_PUB_LEN, MAX_LIST_CHANNELS,
     MAX_LIST_USERS, NONCE_LEN, SIGN_PUB_LEN,
     SINGULARITY_PROTOCOL_VERSION,
@@ -154,6 +154,35 @@ impl TextBucket {
     pub(crate) fn take(&mut self, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
         self.tokens = (self.tokens + elapsed / TEXT_EVERY.as_secs_f64()).min(TEXT_BURST);
+        self.at = self.at.max(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Changes of one's own interests (`SetAnswers`, `DropSelfRole`) per
+/// connection: a burst of `ANSWER_BURST`, then one per `ANSWER_EVERY`, so
+/// ten a minute. Each one may show or hide whole categories.
+pub const ANSWER_BURST: f64 = 10.0;
+pub const ANSWER_EVERY: Duration = Duration::from_secs(6);
+
+pub(crate) struct AnswerBucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl AnswerBucket {
+    pub(crate) fn new(now: Instant) -> Self {
+        AnswerBucket { tokens: ANSWER_BURST, at: now }
+    }
+
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed / ANSWER_EVERY.as_secs_f64()).min(ANSWER_BURST);
         self.at = self.at.max(now);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -788,6 +817,8 @@ pub(crate) struct Session {
     pub target_sets: TargetBucket,
     /// The rate limit for writing and editing text.
     pub texts: TextBucket,
+    /// The rate limit for changing one's own interests.
+    pub answers: AnswerBucket,
 }
 
 impl Session {
@@ -935,6 +966,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
             commands: CommandBucket::new(st.command_burst, Instant::now()),
             target_sets: TargetBucket::new(Instant::now()),
             texts: TextBucket::new(Instant::now()),
+            answers: AnswerBucket::new(Instant::now()),
         };
         run(st, &mut s, &mut sink, &mut stream, &mut rx).await;
         end_voice_on_close(st, &user_id, conn_id).await;
@@ -1172,6 +1204,11 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         ClientMsg::MsgReact { channel_id, id, emoji, on } => msg_react(st, s, req, channel_id, id, emoji, on).await,
         ClientMsg::MsgReactionRemove { channel_id, id, emoji } => msg_reaction_remove(st, s, req, channel_id, id, emoji).await,
         ClientMsg::MentionsRead { channel_id, upto } => mentions_read(st, s, req, channel_id, upto).await,
+        ClientMsg::GetQuestions => get_questions(st, s, req).await,
+        ClientMsg::RoleOpens { id } => role_opens(st, s, req, id).await,
+        ClientMsg::SetAnswers { .. } | ClientMsg::DropSelfRole { .. } if !s.answers.take(Instant::now()) => {
+            s.reply(error(Some(req), ERR_LIMIT, "too many changes of interests, slow down"));
+        }
         msg @ (ClientMsg::SetServerPassword { .. }
         | ClientMsg::CreateRole { .. }
         | ClientMsg::UpdateRole { .. }
@@ -1184,14 +1221,19 @@ pub(crate) async fn dispatch(st: &AppState, s: &mut Session, frame: ClientFrame)
         | ClientMsg::ListAudit
         | ClientMsg::VoiceMove { .. }
         | ClientMsg::VoiceServerMute { .. }
-        | ClientMsg::TransferOwner { .. }) => moderate(st, s, req, msg).await,
+        | ClientMsg::TransferOwner { .. }
+        | ClientMsg::SetRoleSelfAssign { .. }
+        | ClientMsg::SetQuestions { .. }
+        | ClientMsg::SetAnswers { .. }
+        | ClientMsg::DropSelfRole { .. }) => moderate(st, s, req, msg).await,
         msg => mutate(st, s, req, msg).await,
     }
     Flow::Continue
 }
 
-/// Roles, kick, ban, mute, moving a member, handing over ownership and
-/// the moderation log. Permission
+/// Roles, kick, ban, mute, moving a member, handing over ownership, the
+/// moderation log, and the questions and roles members pick for
+/// themselves. Permission
 /// and rank are checked by the store inside the transaction that makes
 /// the change, so a role taken away in the same moment cannot be used.
 ///
@@ -1331,8 +1373,102 @@ async fn moderate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
                 Err(e) => s.fail(req, e),
             }
         }
+        ClientMsg::SetRoleSelfAssign { id, on } => {
+            if !id_ok(&id) {
+                return s.reply(error(Some(req), ERR_INVALID, "malformed role id"));
+            }
+            match store_call(st, move |c| store::set_role_self_assign(c, &me, &id, on, now)).await {
+                Ok(role) => {
+                    s.reply(ServerMsg::Ok { req });
+                    st.hub.broadcast(&ServerMsg::RoleUpserted { role });
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::SetQuestions { rev, questions } => {
+            if !drafts_ok(&questions) {
+                return s.reply(error(Some(req), ERR_INVALID, "malformed questions"));
+            }
+            let saved = store_call(st, move |c| {
+                let (_, members) = store::set_questions(c, &me, rev, &questions, now)?;
+                Ok((store::onboarding_info(c)?, members))
+            })
+            .await;
+            match saved {
+                Ok((info, members)) => {
+                    s.reply(ServerMsg::Ok { req });
+                    for m in members {
+                        let uid = m.user_id.clone();
+                        st.hub.broadcast_member(m);
+                        refresh_voice_perms(st, &uid).await;
+                    }
+                    st.hub.broadcast(&ServerMsg::OnboardingChanged { info });
+                }
+                Err(e) => s.fail(req, e),
+            }
+        }
+        ClientMsg::SetAnswers { answers } => {
+            if answers.len() > 2 * MAX_QUESTIONS * MAX_ANSWERS || !answers.iter().all(id_ok) {
+                return s.reply(error(Some(req), ERR_INVALID, "malformed answers"));
+            }
+            own_roles_changed(st, s, req, store_call(st, move |c| store::set_answers(c, &me, &answers)).await).await;
+        }
+        ClientMsg::DropSelfRole { role_id } => {
+            if !id_ok(&role_id) {
+                return s.reply(error(Some(req), ERR_INVALID, "malformed role id"));
+            }
+            own_roles_changed(st, s, req, store_call(st, move |c| store::drop_self_role(c, &me, &role_id)).await).await;
+        }
         _ => s.reply(error(Some(req), ERR_INVALID, "not a moderation command")),
     }
+}
+
+/// A member changed its own roles (answers, a dropped role): everyone
+/// hears the member, the voice plane reads its rights again. What it sees
+/// follows by [`view`] when [`moderate`] releases the lock. Caller holds
+/// `st.mutate`.
+async fn own_roles_changed(st: &AppState, s: &Session, req: u32, done: Result<Member, StoreError>) {
+    match done {
+        Ok(m) => {
+            s.reply(ServerMsg::Ok { req });
+            st.hub.broadcast_member(m);
+            refresh_voice_perms(st, &s.user_id).await;
+        }
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// `GetQuestions`: every member may read the questions and its own choice.
+async fn get_questions(st: &AppState, s: &Session, req: u32) {
+    let me = s.user_id.clone();
+    match store_call(st, move |c| Ok((store::questions(c)?, store::chosen(c, &me)?))).await {
+        Ok(((rev, questions), chosen)) => s.reply(ServerMsg::Questions { req, rev, questions, chosen }),
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// `RoleOpens`: the right is checked by the store, before the role is
+/// looked at.
+async fn role_opens(st: &AppState, s: &Session, req: u32, id: Id) {
+    if !id_ok(&id) {
+        return s.reply(error(Some(req), ERR_INVALID, "malformed role id"));
+    }
+    let me = s.user_id.clone();
+    match store_call(st, move |c| store::role_opens(c, &me, &id)).await {
+        Ok((categories, channels, more)) => s.reply(ServerMsg::RoleOpens { req, categories, channels, more }),
+        Err(e) => s.fail(req, e),
+    }
+}
+
+/// Drafts of questions are bounded before they reach the store, at twice
+/// the limits (the store refuses what is over them with `limit`).
+fn drafts_ok(drafts: &[QuestionDraft]) -> bool {
+    drafts.len() <= 2 * MAX_QUESTIONS
+        && drafts.iter().all(|q| {
+            q.id.as_ref().is_none_or(id_ok)
+                && q.answers.len() <= 2 * MAX_ANSWERS
+                && q.answers.iter().all(|a| a.id.as_ref().is_none_or(id_ok) && a.roles.len() <= 2 * MAX_ANSWER_ROLES && a.roles.iter().all(id_ok))
+        })
 }
 
 /// Kick or ban: like a departure for everyone else; the member's own
@@ -5492,7 +5628,7 @@ pub(crate) mod tests {
 
     // --- text ---
 
-    use super::{broad_fits, BroadLimit, TextBucket, TextMessage, BROAD_BURST, BROAD_BURST_WINDOW, BROAD_MINUTE, BROAD_PER_MINUTE};
+    use super::{broad_fits, AnswerBucket, BroadLimit, TextBucket, TextMessage, BROAD_BURST, BROAD_BURST_WINDOW, BROAD_MINUTE, BROAD_PER_MINUTE};
     use std::time::Instant;
 
     fn nonce(n: u32) -> String {
@@ -7169,6 +7305,183 @@ pub(crate) mod tests {
         assert_eq!(circle(&heard(&mut a).await), vec![b_id.clone()]);
     }
 
+    // ---------------------------------------------------------- interests
+
+    /// A role members may give themselves: rank 0, no right of its own.
+    async fn interest_role(o: &mut TestClient, name: &str) -> String {
+        let r = answer(o, ClientMsg::CreateRole { name: name.into(), perms: 0, rank: 0 }).await;
+        assert!(is_ok(&r), "{r:?}");
+        let id = match until(o, |m| matches!(m, ServerMsg::RoleUpserted { role } if role.name == name)).await {
+            ServerMsg::RoleUpserted { role } => role.id,
+            other => panic!("{other:?}"),
+        };
+        let r = answer(o, ClientMsg::SetRoleSelfAssign { id: id.clone(), on: true }).await;
+        assert!(is_ok(&r), "{r:?}");
+        id
+    }
+
+    fn one_question(answers: &[(&str, &str)]) -> Vec<QuestionDraft> {
+        vec![QuestionDraft {
+            id: None,
+            title: "Was spielst du?".into(),
+            hint: String::new(),
+            multi: false,
+            at_join: true,
+            answers: answers.iter().map(|(title, role)| AnswerDraft { id: None, title: (*title).into(), hint: String::new(), roles: vec![(*role).into()] }).collect(),
+        }]
+    }
+
+    /// `GetQuestions`: the revision, the questions and my choice.
+    async fn get_questions(c: &mut TestClient) -> (u64, Vec<Question>, Vec<Id>) {
+        match answer(c, ClientMsg::GetQuestions).await {
+            ServerMsg::Questions { rev, questions, chosen, .. } => (rev, questions, chosen),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The roles beside the built-in member role that the last
+    /// `MemberUpserted` of `user` in `msgs` shows.
+    fn roles_in(msgs: &[ServerMsg], user: &str) -> Option<Vec<String>> {
+        msgs.iter().rev().find_map(|m| match m {
+            ServerMsg::MemberUpserted { member } if member.user_id == user => Some(member.roles.iter().filter(|r| *r != ROLE_MEMBER).cloned().collect()),
+            _ => None,
+        })
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn an_answer_opens_its_category_and_the_next_one_closes_it() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let warcrafter = interest_role(&mut w.o, "Warcrafter").await;
+        let citizen = interest_role(&mut w.o, "Citizen").await;
+        // Two categories, each for the holders of one role.
+        let wow = category_named(&mut w.o, "World of Warcraft").await;
+        set_access(&mut w.o, of_category(&wow.id), only_roles(&[&warcrafter])).await;
+        let sc = category_named(&mut w.o, "Star Citizen").await;
+        set_access(&mut w.o, of_category(&sc.id), only_roles(&[&citizen])).await;
+        let raid = channel_with(&mut w.o, &wow.id, ChannelKind::Voice, "Raid", Access::Inherit).await;
+        let gilde = channel_with(&mut w.o, &wow.id, ChannelKind::Text, "Gilde", Access::Inherit).await;
+        let funk = channel_with(&mut w.o, &sc.id, ChannelKind::Voice, "Funk", Access::Inherit).await;
+        let org = channel_with(&mut w.o, &sc.id, ChannelKind::Text, "Org", Access::Inherit).await;
+        settle(&mut a).await;
+        settle(&mut w.o).await;
+        // Who manages the questions sees what a role opens.
+        match answer(&mut w.o, ClientMsg::RoleOpens { id: citizen.clone() }).await {
+            ServerMsg::RoleOpens { categories, channels, more, .. } => assert_eq!((categories, channels, more), (vec![sc.id.clone()], vec![], false)),
+            other => panic!("{other:?}"),
+        }
+        // The question, made from revision 0; once more from 0 is stale.
+        let draft = one_question(&[("World of Warcraft", &warcrafter), ("Star Citizen", &citizen)]);
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::SetQuestions { rev: 0, questions: draft.clone() }).await));
+        assert_eq!(code(&answer(&mut w.o, ClientMsg::SetQuestions { rev: 0, questions: draft }).await), ERR_STALE);
+        let a_heard = heard(&mut a).await;
+        assert!(a_heard.contains(&ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 1, has_questions: true } }), "{a_heard:?}");
+        let (rev, questions, chosen) = get_questions(&mut a).await;
+        assert_eq!((rev, questions.len(), chosen.len()), (1, 1, 0));
+        let (wow_answer, sc_answer) = (questions[0].answers[0].id.clone(), questions[0].answers[1].id.clone());
+        settle(&mut w.o).await;
+
+        // "World of Warcraft": its category and its channels appear, nothing else.
+        assert!(is_ok(&answer(&mut a, ClientMsg::SetAnswers { answers: vec![wow_answer.clone()] }).await));
+        let got = heard(&mut a).await;
+        assert_eq!(roles_in(&got, &a_id).unwrap(), vec![warcrafter.clone()]);
+        assert_eq!(sorted(tree(&got)), ["+cat World of Warcraft", "+ch Gilde", "+ch Raid"]);
+        assert_eq!(get_questions(&mut a).await.2, vec![wow_answer.clone()]);
+        // The other answer: the first category goes, the second comes.
+        assert!(is_ok(&answer(&mut a, ClientMsg::SetAnswers { answers: vec![sc_answer.clone()] }).await));
+        let got = heard(&mut a).await;
+        assert_eq!(roles_in(&got, &a_id).unwrap(), vec![citizen.clone()]);
+        assert_eq!(sorted(tree(&got)), sorted(vec![format!("-ch {}", raid.id), format!("-ch {}", gilde.id), format!("-cat {}", wow.id), "+cat Star Citizen".into(), "+ch Funk".into(), "+ch Org".into()]));
+        // The editor gives the chosen answer one more role: who chose it gets
+        // the role at once, and everyone hears of the new revision.
+        let mut draft = one_question(&[("World of Warcraft", &warcrafter), ("Star Citizen", &citizen)]);
+        draft[0].id = Some(questions[0].id.clone());
+        draft[0].answers[0].id = Some(wow_answer.clone());
+        draft[0].answers[1].id = Some(sc_answer.clone());
+        draft[0].answers[1].roles.push(warcrafter.clone());
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::SetQuestions { rev: 1, questions: draft }).await));
+        let got = heard(&mut a).await;
+        assert_eq!(sorted(roles_in(&got, &a_id).unwrap()), sorted(vec![warcrafter.clone(), citizen.clone()]));
+        assert!(got.contains(&ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 2, has_questions: true } }), "{got:?}");
+        // (Star Citizen moves down one place for A: positions count per viewer.)
+        assert_eq!(sorted(tree(&got)), ["+cat Star Citizen", "+cat World of Warcraft", "+ch Gilde", "+ch Raid"]);
+        // Standing in a voice channel of a category it deselects: out of voice first.
+        joined(voice_join(&mut a, &raid.id).await);
+        settle(&mut a).await;
+        assert!(is_ok(&answer(&mut a, ClientMsg::SetAnswers { answers: vec![] }).await));
+        let got = tree(&heard(&mut a).await);
+        assert_eq!(got[..2], ["ended no-access".to_string(), format!("voice {a_id} -")]);
+        let gone: Vec<String> = [&raid.id, &gilde.id, &funk.id, &org.id].iter().map(|id| format!("-ch {id}")).chain([&wow.id, &sc.id].iter().map(|id| format!("-cat {id}"))).collect();
+        assert_eq!(sorted(got[2..].to_vec()), sorted(gone));
+        // A role whose mark was taken away is given by no answer.
+        assert!(is_ok(&answer(&mut w.o, ClientMsg::SetRoleSelfAssign { id: warcrafter.clone(), on: false }).await));
+        settle(&mut a).await;
+        assert!(is_ok(&answer(&mut a, ClientMsg::SetAnswers { answers: vec![wow_answer.clone()] }).await));
+        let got = heard(&mut a).await;
+        assert!(tree(&got).is_empty(), "{got:?}");
+        assert!(!roles_in(&got, &a_id).unwrap().contains(&warcrafter));
+        // Without the right: forbidden, whatever is named.
+        for msg in [
+            ClientMsg::SetQuestions { rev: 2, questions: vec![] },
+            ClientMsg::SetRoleSelfAssign { id: citizen.clone(), on: false },
+            ClientMsg::RoleOpens { id: citizen.clone() },
+        ] {
+            let shown = format!("{msg:?}");
+            assert_eq!(code(&answer(&mut a, msg).await), ERR_FORBIDDEN, "{shown}");
+        }
+        // Malformed ids are refused before the store.
+        assert_eq!(code(&answer(&mut a, ClientMsg::DropSelfRole { role_id: String::new() }).await), ERR_INVALID);
+        assert_eq!(code(&answer(&mut a, ClientMsg::SetAnswers { answers: vec!["x".repeat(200)] }).await), ERR_INVALID);
+    }
+
+    #[tokio::test]
+    async fn a_role_no_answer_names_is_dropped_by_its_holder() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (mut a, a_id) = w.m.pop().unwrap();
+        let extra = interest_role(&mut w.o, "Extra").await;
+        give_roles(&mut w.o, &a_id, &[&extra]).await;
+        settle(&mut a).await;
+        assert!(is_ok(&answer(&mut a, ClientMsg::DropSelfRole { role_id: extra.clone() }).await));
+        let got = heard(&mut a).await;
+        assert_eq!(roles_in(&got, &a_id).unwrap(), Vec::<String>::new());
+        // Everyone else hears it too.
+        assert_eq!(roles_in(&heard(&mut w.o).await, &a_id).unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn the_eleventh_change_of_interests_in_a_minute_is_refused() {
+        let (run, _d) = spawn(None).await;
+        let mut w = world(&run, &["A"]).await;
+        let (mut a, _) = w.m.pop().unwrap();
+        for i in 0..10 {
+            let r = answer(&mut a, ClientMsg::SetAnswers { answers: vec![] }).await;
+            assert!(is_ok(&r), "{i}: {r:?}");
+        }
+        // Dropping a role counts the same.
+        assert_eq!(code(&answer(&mut a, ClientMsg::DropSelfRole { role_id: "r".into() }).await), ERR_LIMIT);
+        assert_eq!(code(&answer(&mut a, ClientMsg::SetAnswers { answers: vec![] }).await), ERR_LIMIT);
+    }
+
+    #[test]
+    fn the_answer_bucket_refills_one_per_six_seconds() {
+        let t0 = Instant::now();
+        let mut b = AnswerBucket::new(t0);
+        assert!((0..10).all(|_| b.take(t0)));
+        assert!(!b.take(t0));
+        assert!(!b.take(t0 + Duration::from_secs(5)));
+        assert!(b.take(t0 + Duration::from_secs(6)));
+        let later = t0 + Duration::from_secs(3600);
+        assert!((0..10).all(|_| b.take(later)));
+        assert!(!b.take(later));
+    }
+
     /// Every way a category, a channel or a voice state leaves the server
     /// goes through `resync` and `tell_voice_state`. Whoever adds another
     /// sender has to come past this test (and past the hub, which refuses
@@ -7215,7 +7528,7 @@ pub(crate) mod tests {
         // What is still broadcast is for everyone (the hub checks each one again).
         for line in senders(".broadcast(") {
             assert!(
-                ["broadcast(&ServerMsg::RoleUpserted", "broadcast(&ServerMsg::RoleDeleted", "broadcast(&ServerMsg::ServerPasswordChanged", "broadcast(e)"].iter().any(|ok| line.contains(ok)),
+                ["broadcast(&ServerMsg::RoleUpserted", "broadcast(&ServerMsg::RoleDeleted", "broadcast(&ServerMsg::ServerPasswordChanged", "broadcast(&ServerMsg::OnboardingChanged", "broadcast(e)"].iter().any(|ok| line.contains(ok)),
                 "unexpected broadcast: {line}"
             );
         }
