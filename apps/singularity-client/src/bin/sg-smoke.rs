@@ -11,7 +11,7 @@ use singularity_client::conn::ConnectError;
 use singularity_client::keystore::MemKeystore;
 use singularity_client::manager::{ClientEvent, ConnState, Manager, ServerView, SgError, TrustSpec, WhisperList};
 use singularity_client::voice::{VoiceEvent, VoiceIo};
-use singularity_protocol::{Access, AccessTarget, ChannelKind, ClientMsg, ServerMsg, Snapshot};
+use singularity_protocol::{Access, AccessTarget, ChannelKind, ClientMsg, QuestionDraft, ServerMsg, Snapshot};
 
 const USAGE: &str = "\
 usage: sg-smoke --dir <vault dir> [--pass <passphrase>] <command> [options]
@@ -75,6 +75,19 @@ commands:
   set-roles       --member <member> --roles <role>[,<role>…]
                   give the member exactly these roles (a role by name or
                   id, an empty value: none but \"member\"); prints {\"ok\":true}
+  mark-role       --role <role> --on | --off
+                  whether members may give themselves this role (a role by
+                  name or id); prints {\"ok\":true}
+  questions       print {rev,questions,chosen}: the server's questions and
+                  the ids of my answers
+  set-questions   --file <path> [--rev <n>]
+                  replace all questions with the JSON array in the file:
+                  [{\"id\":null,\"title\",\"hint\",\"multi\",\"at_join\",
+                  \"answers\":[{\"id\":null,\"title\",\"hint\",\"roles\":[<role id>]}]}]
+                  (id null or left out: a new one). Without --rev the current
+                  revision is asked for first. Prints {\"ok\":true}
+  set-answers     --answer <answer id>[,<answer id>…] [--answer …]
+                  my whole choice (an empty value: none); prints {\"ok\":true}
   watch           --secs <S>
                   stay connected for S seconds and print {events:[…]}: every
                   message the server sent me in that time, as it came
@@ -153,6 +166,11 @@ impl Args {
         self.opts.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
+    /// Every value of an option that may be given more than once.
+    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.opts.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
     fn need(&self, name: &str) -> Result<&str, Failure> {
         match self.opt(name) {
             Some(v) => Ok(v),
@@ -180,6 +198,10 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "react" | "unreact" | "react-remove" => &["channel", "id", "emoji"],
         "set-roles" => &["member", "roles"],
         "watch" => &["secs"],
+        "mark-role" => &["role", "on", "off"],
+        "questions" => &[],
+        "set-questions" => &["file", "rev"],
+        "set-answers" => &["answer"],
         "mentions" => &[],
         "mentions-read" => &["channel", "upto"],
         "viewers" => &["channel"],
@@ -194,11 +216,14 @@ fn parse(argv: Vec<String>) -> Result<Args, Failure> {
     let mut it = argv.into_iter();
     while let Some(a) = it.next() {
         if let Some(name) = a.strip_prefix("--") {
-            let Some(value) = it.next() else { return usage(format!("--{name} needs a value")) };
+            // `mark-role --on` and `--off` are the only options without a value.
+            let flag = cmd.as_deref() == Some("mark-role") && matches!(name, "on" | "off");
+            let value = if flag { Some(String::new()) } else { it.next() };
+            let Some(value) = value else { return usage(format!("--{name} needs a value")) };
             match name {
                 "dir" => dir = Some(value),
                 "pass" => pass = Some(value),
-                _ if opts.iter().any(|(k, _)| k == name) => return usage(format!("--{name} given twice")),
+                _ if name != "answer" && opts.iter().any(|(k, _)| k == name) => return usage(format!("--{name} given twice")),
                 _ => opts.push((name.to_string(), value)),
             }
         } else if cmd.is_none() {
@@ -386,6 +411,16 @@ fn any_channel_id(v: &ServerView, name: &str) -> Result<String, Failure> {
     }
 }
 
+/// The id of the role named `name` (by name or id) in my snapshot.
+fn role_id(v: &ServerView, name: &str) -> Result<String, Failure> {
+    let found: Vec<&singularity_protocol::Role> = snap(v).roles.iter().filter(|r| r.name == name || r.id == name).collect();
+    match found.as_slice() {
+        [one] => Ok(one.id.clone()),
+        [] => run_err(format!("no role named {name:?}")),
+        _ => run_err(format!("{name:?} matches {} roles; name one by its id", found.len())),
+    }
+}
+
 /// `Access::Only` from comma-separated role names and member selectors
 /// (a member as for `voice`: a display name, or `fp:<fingerprint>` when the
 /// name is not unique). A role name must be unique too.
@@ -393,12 +428,7 @@ async fn only(m: &Manager, v: &ServerView, roles: Option<&str>, users: Option<&s
     let list = |s: Option<&str>| -> Vec<String> { s.unwrap_or("").split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect() };
     let mut role_ids = Vec::new();
     for name in list(roles) {
-        let found: Vec<&singularity_protocol::Role> = snap(v).roles.iter().filter(|r| r.name == name || r.id == name).collect();
-        match found.as_slice() {
-            [one] => role_ids.push(one.id.clone()),
-            [] => return run_err(format!("no role named {name:?}")),
-            _ => return run_err(format!("{name:?} matches {} roles; name one by its id", found.len())),
-        }
+        role_ids.push(role_id(v, &name)?);
     }
     let mut user_ids = Vec::new();
     for who in list(users) {
@@ -790,14 +820,46 @@ async fn run(args: Args) -> Result<(), Failure> {
             let user_id = member_id(&m, args.need("member")?).await?;
             let mut roles = Vec::new();
             for name in args.need("roles")?.split(',').map(str::trim).filter(|x| !x.is_empty()) {
-                let found: Vec<&singularity_protocol::Role> = snap(&v).roles.iter().filter(|r| r.name == name || r.id == name).collect();
-                match found.as_slice() {
-                    [one] => roles.push(one.id.clone()),
-                    [] => return run_err(format!("no role named {name:?}")),
-                    _ => return run_err(format!("{name:?} matches {} roles; name one by its id", found.len())),
-                }
+                roles.push(role_id(&v, name)?);
             }
             send(&m, &sid, ClientMsg::SetMemberRoles { user_id, roles }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "mark-role" => {
+            let on = match (args.opt("on"), args.opt("off")) {
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                _ => return usage("mark-role needs exactly one of --on and --off"),
+            };
+            let id = role_id(&v, args.need("role")?)?;
+            send(&m, &sid, ClientMsg::SetRoleSelfAssign { id, on }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "questions" => {
+            return match m.request(&sid, ClientMsg::GetQuestions).await {
+                Ok(ServerMsg::Questions { rev, questions, chosen, .. }) => print_json(&serde_json::json!({ "rev": rev, "questions": questions, "chosen": chosen })),
+                Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(server_err(e)),
+            };
+        }
+        "set-questions" => {
+            let path = args.need("file")?;
+            let text = std::fs::read_to_string(path).map_err(|e| Failure::Run(format!("reading {path}: {e}")))?;
+            let questions: Vec<QuestionDraft> = serde_json::from_str(&text).map_err(|e| Failure::Run(format!("{path}: {e}")))?;
+            let rev = match args.opt("rev") {
+                Some(n) => n.parse().map_err(|_| Failure::Usage(format!("--rev must be a number, not {n:?}")))?,
+                None => match m.request(&sid, ClientMsg::GetQuestions).await.map_err(server_err)? {
+                    ServerMsg::Questions { rev, .. } => rev,
+                    other => return run_err(format!("unexpected reply: {other:?}")),
+                },
+            };
+            send(&m, &sid, ClientMsg::SetQuestions { rev, questions }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "set-answers" => {
+            args.need("answer")?;
+            let answers = args.all("answer").flat_map(|v| v.split(',')).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect();
+            send(&m, &sid, ClientMsg::SetAnswers { answers }).await?;
             return print_json(&serde_json::json!({ "ok": true }));
         }
         "watch" => {

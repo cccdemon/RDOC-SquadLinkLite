@@ -3170,6 +3170,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn questions_and_answers_round_trip() {
+        use singularity_protocol::{AnswerDraft, QuestionDraft};
+        let (run, _sd) = server(false).await;
+        let mut t = unlocked().await;
+        let id = join(&mut t, &run, "Deimos").await;
+        let code = run.new_owner_code().await.unwrap();
+        t.m.request(&id, ClientMsg::ClaimOwner { code }).await.unwrap();
+        t.m.request(&id, ClientMsg::CreateRole { name: "PvP".into(), perms: 0, rank: 0 }).await.unwrap();
+        let ev = wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::RoleUpserted { role }, .. } if role.name == "PvP")).await;
+        let ClientEvent::Delta { msg: ServerMsg::RoleUpserted { role }, .. } = ev else { unreachable!() };
+        t.m.request(&id, ClientMsg::SetRoleSelfAssign { id: role.id.clone(), on: true }).await.unwrap();
+        assert!(matches!(t.m.request(&id, ClientMsg::RoleOpens { id: role.id.clone() }).await, Ok(ServerMsg::RoleOpens { .. })));
+
+        let answer = AnswerDraft { id: None, title: "PvP".into(), hint: "".into(), roles: vec![role.id.clone()] };
+        let question = QuestionDraft { id: None, title: "Was spielst du?".into(), hint: "".into(), multi: true, at_join: true, answers: vec![answer] };
+        assert!(matches!(t.m.request(&id, ClientMsg::SetQuestions { rev: 0, questions: vec![question] }).await, Ok(ServerMsg::Ok { .. })));
+        let Ok(ServerMsg::Questions { questions, chosen, .. }) = t.m.request(&id, ClientMsg::GetQuestions).await else { panic!("no questions") };
+        assert!(chosen.is_empty());
+        let picked = vec![questions[0].answers[0].id.clone()];
+        assert!(matches!(t.m.request(&id, ClientMsg::SetAnswers { answers: picked.clone() }).await, Ok(ServerMsg::Ok { .. })));
+        let Ok(ServerMsg::Questions { chosen, .. }) = t.m.request(&id, ClientMsg::GetQuestions).await else { panic!("no questions") };
+        assert_eq!(chosen, picked);
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn requests_and_deltas() {
         let (run, _sd) = server(false).await;
         let mut t = unlocked().await;

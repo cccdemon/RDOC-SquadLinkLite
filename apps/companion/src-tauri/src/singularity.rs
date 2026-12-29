@@ -273,8 +273,13 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // A moderator's mute of another member and the hand-over of the
         // owner role: plain requests, the voice core has no part in them.
         VoiceServerMute { user_id, .. } | TransferOwner { user_id } => valid_id(user_id),
-        // Self-assignable roles and questions: not offered to the webview yet.
-        SetRoleSelfAssign { .. } | RoleOpens { .. } | GetQuestions | SetQuestions { .. } | SetAnswers { .. } | DropSelfRole { .. } => false,
+        // Self-assignable roles and questions: the server decides who may;
+        // here only the shape.
+        SetRoleSelfAssign { id, .. } | RoleOpens { id } => valid_id(id),
+        DropSelfRole { role_id } => valid_id(role_id),
+        GetQuestions => true,
+        SetQuestions { questions, .. } => questions_ok(questions),
+        SetAnswers { answers } => answers.len() <= singularity_protocol::MAX_QUESTIONS * singularity_protocol::MAX_ANSWERS && ids_ok(answers),
     }
 }
 
@@ -290,12 +295,40 @@ fn target_ok(target: &singularity_protocol::AccessTarget) -> bool {
 /// limits, every id of a plausible length and named once.
 fn access_ok(access: &singularity_protocol::Access, channel: bool) -> bool {
     use singularity_protocol::{Access::*, MAX_ACCESS_USERS, MAX_ROLES};
-    let unique = |ids: &[String]| ids.iter().all(|id| valid_id(id)) && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len();
     match access {
         Everyone => true,
         Inherit => channel,
-        Only { roles, users } => roles.len() <= MAX_ROLES && users.len() <= MAX_ACCESS_USERS && unique(roles) && unique(users),
+        Only { roles, users } => roles.len() <= MAX_ROLES && users.len() <= MAX_ACCESS_USERS && ids_ok(roles) && ids_ok(users),
     }
+}
+
+/// Every id of a plausible length and named once.
+fn ids_ok(ids: &[String]) -> bool {
+    ids.iter().all(|id| valid_id(id)) && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len()
+}
+
+/// The draft of the questions as the webview may send it: within the
+/// protocol's limits, titles and hints as the server takes them, and no
+/// question or answer kept twice.
+fn questions_ok(questions: &[singularity_protocol::QuestionDraft]) -> bool {
+    use singularity_protocol::{clean_hint, MAX_ANSWERS, MAX_ANSWER_ROLES, MAX_QUESTIONS};
+    let text_ok = |title: &str, hint: &str| name_ok(title) && clean_hint(hint).is_some();
+    if questions.len() > MAX_QUESTIONS {
+        return false;
+    }
+    let mut question_ids = std::collections::HashSet::new();
+    let mut answer_ids = std::collections::HashSet::new();
+    questions.iter().all(|q| {
+        text_ok(&q.title, &q.hint)
+            && q.id.as_deref().is_none_or(|id| valid_id(id) && question_ids.insert(id))
+            && q.answers.len() <= MAX_ANSWERS
+            && q.answers.iter().all(|a| {
+                text_ok(&a.title, &a.hint)
+                    && a.id.as_deref().is_none_or(|id| valid_id(id) && answer_ids.insert(id))
+                    && a.roles.len() <= MAX_ANSWER_ROLES
+                    && ids_ok(&a.roles)
+            })
+    })
 }
 
 fn role_shape_ok(perms: u64, rank: u32) -> bool {
@@ -1788,6 +1821,73 @@ mod tests {
         assert!(!valid_request(&ClientMsg::VoiceTargetSet { slot: 1, channels: vec![], users: vec!["u".into()] }));
         assert!(!valid_request(&ClientMsg::VoiceCommander { user_id: "u".into(), on: true }));
         assert!(!valid_request(&ClientMsg::SetWhisperBlock { user_id: "u".into(), on: true }));
+    }
+
+    #[test]
+    fn onboarding_request_validation() {
+        use singularity_protocol::{perm, AnswerDraft, QuestionDraft, HINT_MAX, MAX_ANSWERS, MAX_ANSWER_ROLES, MAX_QUESTIONS};
+        let ok = |m: ClientMsg| valid_request(&m);
+        let long = "x".repeat(65);
+        // The single-id commands.
+        for on in [false, true] {
+            assert!(ok(ClientMsg::SetRoleSelfAssign { id: "r".into(), on }));
+            assert!(!ok(ClientMsg::SetRoleSelfAssign { id: "".into(), on }));
+            assert!(!ok(ClientMsg::SetRoleSelfAssign { id: long.clone(), on }));
+        }
+        assert!(ok(ClientMsg::RoleOpens { id: "r".into() }));
+        assert!(!ok(ClientMsg::RoleOpens { id: "".into() }) && !ok(ClientMsg::RoleOpens { id: long.clone() }));
+        assert!(ok(ClientMsg::DropSelfRole { role_id: "r".into() }));
+        assert!(!ok(ClientMsg::DropSelfRole { role_id: "".into() }) && !ok(ClientMsg::DropSelfRole { role_id: long.clone() }));
+        assert!(ok(ClientMsg::GetQuestions));
+        // The choice: ids, none twice, no longer than there are answers.
+        let ids = |n: usize| (0..n).map(|i| format!("id{i}")).collect::<Vec<_>>();
+        let choose = |answers: Vec<String>| ok(ClientMsg::SetAnswers { answers });
+        assert!(choose(vec![]) && choose(ids(2)) && choose(ids(MAX_QUESTIONS * MAX_ANSWERS)));
+        assert!(!choose(ids(MAX_QUESTIONS * MAX_ANSWERS + 1)));
+        assert!(!choose(vec!["a".into(), "a".into()]));
+        assert!(!choose(vec!["".into()]) && !choose(vec![long.clone()]));
+        // The draft of the questions.
+        let answer = |id: Option<&str>| AnswerDraft { id: id.map(str::to_string), title: "PvP".into(), hint: "".into(), roles: vec!["r".into()] };
+        let question = |id: Option<&str>| QuestionDraft { id: id.map(str::to_string), title: "Was spielst du?".into(), hint: "".into(), multi: true, at_join: true, answers: vec![answer(None)] };
+        let set = |questions: Vec<QuestionDraft>| ok(ClientMsg::SetQuestions { rev: 0, questions });
+        let one = |f: &dyn Fn(&mut QuestionDraft)| {
+            let mut q = question(None);
+            f(&mut q);
+            set(vec![q])
+        };
+        assert!(set(vec![]));
+        assert!(set(vec![question(None), question(None)]), "new ones have no id to repeat");
+        assert!(set(vec![question(Some("q1")), question(Some("q2"))]));
+        assert!(set(vec![question(None); MAX_QUESTIONS]));
+        assert!(!set(vec![question(None); MAX_QUESTIONS + 1]));
+        assert!(one(&|q| q.answers = vec![answer(None); MAX_ANSWERS]));
+        assert!(!one(&|q| q.answers = vec![answer(None); MAX_ANSWERS + 1]));
+        assert!(one(&|q| q.answers[0].roles = ids(MAX_ANSWER_ROLES)));
+        assert!(!one(&|q| q.answers[0].roles = ids(MAX_ANSWER_ROLES + 1)));
+        assert!(!one(&|q| q.answers[0].roles = vec!["r".into(), "r".into()]));
+        assert!(!one(&|q| q.answers[0].roles = vec!["".into()]));
+        // Titles are names, hints may be empty.
+        assert!(!one(&|q| q.title = " ".into()));
+        assert!(!one(&|q| q.title = long.clone()));
+        assert!(!one(&|q| q.answers[0].title = "a\nb".into()));
+        assert!(one(&|q| q.hint = "x".repeat(HINT_MAX)));
+        assert!(one(&|q| q.answers[0].hint = "x".repeat(HINT_MAX)));
+        assert!(!one(&|q| q.hint = "x".repeat(HINT_MAX + 1)));
+        assert!(!one(&|q| q.answers[0].hint = "x".repeat(HINT_MAX + 1)));
+        // Ids.
+        assert!(!set(vec![question(Some(""))]) && !set(vec![question(Some(&long))]));
+        assert!(!one(&|q| q.answers = vec![answer(Some(""))]));
+        assert!(!set(vec![question(Some("q")), question(Some("q"))]));
+        assert!(!one(&|q| q.answers = vec![answer(Some("a")), answer(Some("a"))]));
+        let with = |a: &str| {
+            let mut q = question(None);
+            q.answers = vec![answer(Some(a))];
+            q
+        };
+        assert!(set(vec![with("a1"), with("a2")]));
+        assert!(!set(vec![with("a"), with("a")]), "an answer id is unique across the draft");
+        // A role may carry the onboarding right.
+        assert!(ok(ClientMsg::CreateRole { name: "R".into(), perms: perm::MANAGE_ONBOARDING, rank: 10 }));
     }
 
     fn wl(slot: u8, channels: usize, users: usize) -> WhisperListIn {
