@@ -381,7 +381,8 @@ pub fn for_everyone(msg: &ServerMsg) -> bool {
         | ServerMsg::MemberLeft { .. }
         | ServerMsg::RoleUpserted { .. }
         | ServerMsg::RoleDeleted { .. }
-        | ServerMsg::Presence { .. } => true,
+        | ServerMsg::Presence { .. }
+        | ServerMsg::OnboardingChanged { .. } => true,
         // The tree and what happens in a channel: to who sees it.
         ServerMsg::CategoryUpserted { .. }
         | ServerMsg::CategoryDeleted { .. }
@@ -423,7 +424,9 @@ pub fn for_everyone(msg: &ServerMsg) -> bool {
         | ServerMsg::ViewersChanged { .. }
         | ServerMsg::MsgFound { .. }
         | ServerMsg::FileTicket { .. }
-        | ServerMsg::MsgPage { .. } => false,
+        | ServerMsg::MsgPage { .. }
+        | ServerMsg::Questions { .. }
+        | ServerMsg::RoleOpens { .. } => false,
     }
 }
 

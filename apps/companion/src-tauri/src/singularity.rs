@@ -273,6 +273,8 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // A moderator's mute of another member and the hand-over of the
         // owner role: plain requests, the voice core has no part in them.
         VoiceServerMute { user_id, .. } | TransferOwner { user_id } => valid_id(user_id),
+        // Self-assignable roles and questions: not offered to the webview yet.
+        SetRoleSelfAssign { .. } | RoleOpens { .. } | GetQuestions | SetQuestions { .. } | SetAnswers { .. } | DropSelfRole { .. } => false,
     }
 }
 

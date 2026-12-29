@@ -233,6 +233,11 @@ mod tests {
     const KEY_A: &str = "0123456789abcdef";
     const KEY_B: &str = "fedcba9876543210";
 
+    /// The rights owner and admin hold in the database: all of them but
+    /// `MANAGE_ONBOARDING`, which no migration grants yet. The migration that
+    /// does replaces this with `perm::ALL`.
+    const GRANTED: u64 = singularity_protocol::perm::ALL & !singularity_protocol::perm::MANAGE_ONBOARDING;
+
     fn meta(db: &Db, key: &'static str) -> String {
         db.call_blocking(move |c| Ok(meta_get(c, key)?.unwrap())).unwrap()
     }
@@ -375,7 +380,7 @@ mod tests {
         // All later migrations ran as well: the rights are today's.
         assert_eq!(role_perms(&c, "member"), singularity_protocol::perm::MEMBER_DEFAULT as i64);
         assert_eq!(role_perms(&c, "member") & 4, 4, "speak");
-        assert_eq!(role_perms(&c, "owner"), singularity_protocol::perm::ALL as i64);
+        assert_eq!(role_perms(&c, "owner"), GRANTED as i64);
         assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
         let e2e: i64 = c.query_row("SELECT e2e FROM channels WHERE id = 'v1'", [], |r| r.get(0)).unwrap();
         assert_eq!(e2e, 0);
@@ -388,7 +393,7 @@ mod tests {
     fn fresh_db_ends_with_the_same_perms_as_a_migrated_one() {
         let (_dir, c) = test_conn();
         use singularity_protocol::perm;
-        assert_eq!((role_perms(&c, "member"), role_perms(&c, "owner")), (perm::MEMBER_DEFAULT as i64, perm::ALL as i64));
+        assert_eq!((role_perms(&c, "member"), role_perms(&c, "owner")), (perm::MEMBER_DEFAULT as i64, GRANTED as i64));
     }
 
     /// A version-2 database with data in it: migrations 1 and 2 applied.
@@ -407,12 +412,12 @@ mod tests {
     fn migration_3_grants_owner_manage_commanders() {
         let mut c = schema_2();
         migrate(&mut c).unwrap();
-        assert_eq!(role_perms(&c, "owner"), singularity_protocol::perm::ALL as i64);
+        assert_eq!(role_perms(&c, "owner"), GRANTED as i64);
         assert_eq!(role_perms(&c, "owner") & singularity_protocol::perm::MANAGE_COMMANDERS as i64, 65536);
         assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
         // A second run is a no-op.
         migrate(&mut c).unwrap();
-        assert_eq!(role_perms(&c, "owner"), singularity_protocol::perm::ALL as i64);
+        assert_eq!(role_perms(&c, "owner"), GRANTED as i64);
     }
 
     #[test]
@@ -527,7 +532,7 @@ mod tests {
         assert_eq!(bit, 1048576, "the migration writes this number");
         assert_eq!((role_perms(&c, "owner"), role_perms(&c, "admin")), (owner | bit, admin | bit));
         assert_eq!((role_perms(&c, "moderator"), role_perms(&c, "member")), (moderator | bit, member | bit));
-        assert_eq!((role_perms(&c, "owner"), role_perms(&c, "admin")), (perm::ALL as i64, perm::ALL as i64));
+        assert_eq!((role_perms(&c, "owner"), role_perms(&c, "admin")), (GRANTED as i64, GRANTED as i64));
         assert_eq!((role_perms(&c, "moderator"), role_perms(&c, "member")), (perm::MODERATOR_DEFAULT as i64, perm::MEMBER_DEFAULT as i64));
         assert_eq!(role_perms(&c, "r1"), 9);
         let has = |kind: &str, name: &str| c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)", [kind, name], |r| r.get::<_, bool>(0)).unwrap();
@@ -571,8 +576,8 @@ mod tests {
         // Migration 9 writes numbers: they must be the protocol's constants.
         use singularity_protocol::{perm, RANK_ADMIN, RANK_MODERATOR, RANK_OWNER};
         let row = |id: &str| conn.query_row("SELECT perms, rank FROM roles WHERE id = ?1", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
-        assert_eq!(row("owner"), (perm::ALL as i64, RANK_OWNER as i64));
-        assert_eq!(row("admin"), (perm::ALL as i64, RANK_ADMIN as i64));
+        assert_eq!(row("owner"), (GRANTED as i64, RANK_OWNER as i64));
+        assert_eq!(row("admin"), (GRANTED as i64, RANK_ADMIN as i64));
         assert_eq!(row("moderator"), (perm::MODERATOR_DEFAULT as i64, RANK_MODERATOR as i64));
         assert_eq!(row("member"), (perm::MEMBER_DEFAULT as i64, 0));
     }

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub mod voice;
 
-pub const SINGULARITY_PROTOCOL_VERSION: u32 = 13;
+pub const SINGULARITY_PROTOCOL_VERSION: u32 = 14;
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CHANNELS: usize = 500;
 pub const NAME_MAX: usize = 64;
@@ -88,6 +88,8 @@ pub const ERR_NOT_IN_VOICE: &str = "not-in-voice";
 pub const ERR_BAD_KEM_SIGNATURE: &str = "bad-kem-signature";
 /// Taking the commander status of a channel that already has a commander.
 pub const ERR_COMMANDER_TAKEN: &str = "commander-taken";
+/// A draft was made from an older state than the stored one.
+pub const ERR_STALE: &str = "stale";
 
 /// True for error codes after which the server closes the socket (after
 /// sending the error). It does not by itself mean "stop for good": the client
@@ -129,7 +131,14 @@ pub mod perm {
     /// holds it until an admin takes it away; the guard against mass
     /// mentions is the server's rate limit on them.
     pub const MENTION_ROLES: u64 = 1 << 20;
-    pub const ALL: u64 = (1 << 21) - 1;
+    /// Set up what a newcomer meets: mark roles as self-assignable and
+    /// edit the questions.
+    pub const MANAGE_ONBOARDING: u64 = 1 << 21;
+    pub const ALL: u64 = (1 << 22) - 1;
+    /// The only rights a self-assignable role may carry
+    /// ([`may_self_assign`](super::may_self_assign)). A new right is not in
+    /// here until someone decides so.
+    pub const SELF_ASSIGN_ALLOWED: u64 = SEE_CHANNEL | JOIN | SPEAK | WRITE | ATTACH | OPEN_THREAD;
     /// What the built-in moderator role holds.
     pub const MODERATOR_DEFAULT: u64 =
         MEMBER_DEFAULT | MUTE_MEMBERS | KICK_MEMBERS | BAN_MEMBERS | MANAGE_INVITES | MANAGE_MESSAGES | MOVE_MEMBERS | VIEW_AUDIT;
@@ -322,6 +331,9 @@ pub struct Role {
     /// lower rank than its own highest. The owner role has
     /// [`RANK_OWNER`], every other role at most [`RANK_MAX`].
     pub rank: u32,
+    /// Members give it to themselves by answering a question, and drop it
+    /// themselves. Only a role that passes [`may_self_assign`] is marked.
+    pub self_assign: bool,
 }
 
 pub const RANK_OWNER: u32 = 1000;
@@ -347,6 +359,77 @@ pub fn rank_of(roles: &[Role], member_roles: &[Id]) -> u32 {
 /// nothing it does not hold itself.
 pub fn may_shape_role(actor_rank: u32, actor_perms: u64, rank: u32, perms: u64) -> bool {
     rank < actor_rank && rank <= RANK_MAX && perms & !actor_perms == 0 && perms & !perm::ALL == 0
+}
+
+/// Whether members may give `role` to themselves: not built in, rank 0 and
+/// no right outside [`perm::SELF_ASSIGN_ALLOWED`].
+pub fn may_self_assign(role: &Role) -> bool {
+    !role.builtin && role.rank == 0 && role.perms & !perm::SELF_ASSIGN_ALLOWED == 0
+}
+
+/// Questions a server may have.
+pub const MAX_QUESTIONS: usize = 10;
+/// Answers one question may have.
+pub const MAX_ANSWERS: usize = 12;
+/// Roles one answer may give.
+pub const MAX_ANSWER_ROLES: usize = 5;
+/// Characters of the hint of a question or an answer.
+pub const HINT_MAX: usize = 140;
+/// Serialized size all questions together stay below (a WebSocket frame
+/// holds 64 KiB).
+pub const MAX_QUESTIONS_BYTES: usize = 48 * 1024;
+
+/// A question a member answers to pick roles. Titles are names
+/// ([`clean_name`]); a hint may be empty ([`clean_hint`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub id: Id,
+    pub title: String,
+    pub hint: String,
+    /// More than one answer may be chosen.
+    pub multi: bool,
+    /// Asked when a member joins.
+    pub at_join: bool,
+    pub answers: Vec<Answer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub id: Id,
+    pub title: String,
+    pub hint: String,
+    /// The self-assignable roles choosing it gives.
+    pub roles: Vec<Id>,
+}
+
+/// A question as an editor sends it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionDraft {
+    /// `None`: a new question.
+    pub id: Option<Id>,
+    pub title: String,
+    pub hint: String,
+    pub multi: bool,
+    pub at_join: bool,
+    pub answers: Vec<AnswerDraft>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerDraft {
+    /// `None`: a new answer. A kept id keeps the members' choice.
+    pub id: Option<Id>,
+    pub title: String,
+    pub hint: String,
+    pub roles: Vec<Id>,
+}
+
+/// What every member knows about the questions without asking for them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingInfo {
+    /// Counts the changes of the questions; `SetQuestions` names the one
+    /// its draft was made from.
+    pub questions_rev: u64,
+    pub has_questions: bool,
 }
 
 pub const PASSWORD_MIN: usize = 4;
@@ -394,7 +477,8 @@ pub struct AuditEntry {
     pub actor_name: String,
     /// "kick", "ban", "unban", "role-create", "role-update", "role-delete",
     /// "member-roles", "voice-move", "message-delete", "voice-mute",
-    /// "voice-unmute", "owner-transfer", "access", "reaction-remove".
+    /// "voice-unmute", "owner-transfer", "access", "reaction-remove",
+    /// "role-self-assign", "role-self-assign-off", "questions".
     pub action: String,
     pub target: String,
     pub detail: String,
@@ -758,6 +842,8 @@ pub struct Snapshot {
     pub gif_key: Option<String>,
     /// Joining needs the server password beside an invite.
     pub password_set: bool,
+    /// The state of the questions; kept current by `apply`.
+    pub onboarding: OnboardingInfo,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -884,6 +970,21 @@ pub enum ClientMsg {
     /// else does; a channel I do not see is `not-found`. Answered with
     /// `Viewers`.
     GetViewers { channel_id: Id },
+    /// Marks a role as self-assignable or takes the mark away
+    /// (`MANAGE_ONBOARDING`, a higher rank; `may_self_assign`).
+    SetRoleSelfAssign { id: Id, on: bool },
+    /// Asks which categories and channels name role `id` in their access
+    /// (`MANAGE_ONBOARDING`). Answered with `RoleOpens`.
+    RoleOpens { id: Id },
+    /// Asks for the questions and my choice. Answered with `Questions`.
+    GetQuestions,
+    /// Replaces all questions (`MANAGE_ONBOARDING`). `rev`: the
+    /// `questions_rev` the draft was made from, else `stale`.
+    SetQuestions { rev: u64, questions: Vec<QuestionDraft> },
+    /// My whole choice: the ids of every answer I choose.
+    SetAnswers { answers: Vec<Id> },
+    /// Takes a self-assignable role from myself.
+    DropSelfRole { role_id: Id },
 }
 
 /// Every client frame: `{"req":7,"t":"create_category","name":"Einsatz"}`.
@@ -990,6 +1091,13 @@ pub enum ServerMsg {
     FileTicket { req: u32, file_id: Id, token: String },
     /// Answer to `MsgHistory`: ascending by `seq`; `more`: older ones exist.
     MsgPage { req: u32, channel_id: Id, messages: Vec<Message>, more: bool },
+    /// Answer to `GetQuestions`. `chosen`: the ids of my answers.
+    Questions { req: u32, rev: u64, questions: Vec<Question>, chosen: Vec<Id> },
+    /// Answer to `RoleOpens`: what names the role in its access, as far as
+    /// I see it. `more`: it is also named somewhere I do not see.
+    RoleOpens { req: u32, categories: Vec<Id>, channels: Vec<Id>, more: bool },
+    /// The questions changed. To every member.
+    OnboardingChanged { info: OnboardingInfo },
 }
 
 impl Snapshot {
@@ -999,6 +1107,7 @@ impl Snapshot {
         match ev {
             ServerMsg::ServerRenamed { name } => self.server_name = name.clone(),
             ServerMsg::ServerPasswordChanged { set } => self.password_set = *set,
+            ServerMsg::OnboardingChanged { info } => self.onboarding = info.clone(),
             ServerMsg::CategoryUpserted { category } => upsert(&mut self.categories, category, |c| &c.id),
             ServerMsg::CategoryDeleted { id } => self.categories.retain(|c| &c.id != id),
             ServerMsg::ChannelUpserted { channel } => upsert(&mut self.channels, channel, |c| &c.id),
@@ -1077,6 +1186,17 @@ fn upsert<T: Clone>(list: &mut Vec<T>, item: &T, id: impl Fn(&T) -> &String) {
         Some(i) => list[i] = item.clone(),
         None => list.push(item.clone()),
     }
+}
+
+/// The hint of a question or an answer: trimmed, at most [`HINT_MAX`]
+/// characters, under the rules of [`clean_name`], but it may be empty (a
+/// hint is optional). `None` if it cannot be cleaned.
+pub fn clean_hint(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Some(String::new());
+    }
+    clean_name_max(t, HINT_MAX)
 }
 
 /// Trimmed name if it is 1..=NAME_MAX chars and has no control characters
@@ -1296,8 +1416,8 @@ mod tests {
             categories: vec![cat("c1", 0)],
             channels: vec![chan("h1", "c1")],
             roles: vec![
-                Role { id: ROLE_OWNER.into(), name: "Owner".into(), perms: perm::ALL, builtin: true, rank: RANK_OWNER },
-                Role { id: ROLE_MEMBER.into(), name: "Member".into(), perms: perm::MEMBER_DEFAULT, builtin: true, rank: 0 },
+                Role { id: ROLE_OWNER.into(), name: "Owner".into(), perms: perm::ALL, builtin: true, rank: RANK_OWNER, self_assign: false },
+                Role { id: ROLE_MEMBER.into(), name: "Member".into(), perms: perm::MEMBER_DEFAULT, builtin: true, rank: 0, self_assign: false },
             ],
             members: vec![member("a", &[ROLE_OWNER], true), member("b", &[ROLE_MEMBER], false)],
             voice: vec![],
@@ -1306,6 +1426,7 @@ mod tests {
             mentions: vec![],
             gif_key: None,
             password_set: false,
+            onboarding: OnboardingInfo { questions_rev: 0, has_questions: false },
         }
     }
     fn voice_state(user: &str, ch: &str) -> VoiceStateInfo {
@@ -1330,6 +1451,27 @@ mod tests {
     }
     fn invite() -> Invite {
         Invite { id: "i1".into(), created_by: Some("a".into()), created_at: 100, expires_at: None, max_uses: Some(3), uses: 1, revoked: false }
+    }
+
+    fn question() -> Question {
+        Question {
+            id: "q1".into(),
+            title: "Spiel".into(),
+            hint: String::new(),
+            multi: true,
+            at_join: false,
+            answers: vec![Answer { id: "a1".into(), title: "WoW".into(), hint: "h".into(), roles: vec!["r".into()] }],
+        }
+    }
+    fn question_draft() -> QuestionDraft {
+        QuestionDraft {
+            id: None,
+            title: "Spiel".into(),
+            hint: String::new(),
+            multi: false,
+            at_join: true,
+            answers: vec![AnswerDraft { id: Some("a1".into()), title: "WoW".into(), hint: String::new(), roles: vec!["r".into()] }],
+        }
     }
 
     #[test]
@@ -1395,6 +1537,12 @@ mod tests {
             ClientMsg::MsgDelete { channel_id: "c".into(), id: "m".into() },
             ClientMsg::MsgHistory { channel_id: "c".into(), before: Some(7), limit: 50 },
             ClientMsg::MsgHistory { channel_id: "c".into(), before: None, limit: 1 },
+            ClientMsg::SetRoleSelfAssign { id: "r".into(), on: true },
+            ClientMsg::RoleOpens { id: "r".into() },
+            ClientMsg::GetQuestions,
+            ClientMsg::SetQuestions { rev: 3, questions: vec![question_draft()] },
+            ClientMsg::SetAnswers { answers: vec!["a1".into()] },
+            ClientMsg::DropSelfRole { role_id: "r".into() },
         ];
         for (i, msg) in client.into_iter().enumerate() {
             let f = ClientFrame { req: i as u32, msg };
@@ -1418,7 +1566,7 @@ mod tests {
             ServerMsg::ChannelDeleted { id: "h".into() },
             ServerMsg::MemberUpserted { member: member("m", &[], true) },
             ServerMsg::MemberLeft { user_id: "m".into() },
-            ServerMsg::RoleUpserted { role: Role { id: "r".into(), name: "R".into(), perms: 3, builtin: false, rank: 10 } },
+            ServerMsg::RoleUpserted { role: Role { id: "r".into(), name: "R".into(), perms: 3, builtin: false, rank: 10, self_assign: true } },
             ServerMsg::RoleDeleted { id: "r".into() },
             ServerMsg::Bans { req: 1, bans: vec![Ban { id: "b".into(), name: "n".into(), fingerprint: "AAAA".into(), by_name: "o".into(), at: 1, reason: "".into(), address: Some("2001:db8:1:2::/64".into()) }] },
             ServerMsg::Audit { req: 1, entries: vec![AuditEntry { id: 1, at: 1, actor_name: "o".into(), action: "kick".into(), target: "n".into(), detail: "".into() }] },
@@ -1443,6 +1591,9 @@ mod tests {
             ServerMsg::WhisperBlock { req: 9, user_id: "b".into(), on: true },
             ServerMsg::VoiceModeChanged { channel_id: "c".into(), e2e: true, by: "a".into() },
             ServerMsg::VoiceEnded { reason: "superseded".into() },
+            ServerMsg::Questions { req: 10, rev: 3, questions: vec![question()], chosen: vec!["a1".into()] },
+            ServerMsg::RoleOpens { req: 11, categories: vec!["k".into()], channels: vec![], more: true },
+            ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 4, has_questions: true } },
         ];
         for msg in server {
             let s = serde_json::to_string(&msg).unwrap();
@@ -2077,9 +2228,9 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
     #[test]
     fn rank_rules() {
         let roles = vec![
-            Role { id: ROLE_OWNER.into(), name: "O".into(), perms: perm::ALL, builtin: true, rank: RANK_OWNER },
-            Role { id: ROLE_MODERATOR.into(), name: "M".into(), perms: perm::MODERATOR_DEFAULT, builtin: true, rank: RANK_MODERATOR },
-            Role { id: ROLE_MEMBER.into(), name: "m".into(), perms: perm::MEMBER_DEFAULT, builtin: true, rank: 0 },
+            Role { id: ROLE_OWNER.into(), name: "O".into(), perms: perm::ALL, builtin: true, rank: RANK_OWNER, self_assign: false },
+            Role { id: ROLE_MODERATOR.into(), name: "M".into(), perms: perm::MODERATOR_DEFAULT, builtin: true, rank: RANK_MODERATOR, self_assign: false },
+            Role { id: ROLE_MEMBER.into(), name: "m".into(), perms: perm::MEMBER_DEFAULT, builtin: true, rank: 0, self_assign: false },
         ];
         assert_eq!(rank_of(&roles, &[ROLE_MEMBER.into()]), 0);
         assert_eq!(rank_of(&roles, &[ROLE_MEMBER.into(), ROLE_MODERATOR.into()]), RANK_MODERATOR);
@@ -2092,9 +2243,10 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         assert!(!may_shape_role(RANK_OWNER, perm::ALL, RANK_OWNER, 0));
         assert!(may_shape_role(RANK_OWNER, perm::ALL, RANK_MAX, perm::ALL));
         assert!(!may_shape_role(RANK_OWNER, u64::MAX, 1, 1 << 40));
-        // Bit 20 is a right since protocol 13, bit 21 is none.
+        // Bit 20 is a right since protocol 13, bit 21 since 14, bit 22 is none.
         assert!(may_shape_role(RANK_OWNER, perm::ALL, 1, perm::MENTION_ROLES));
-        assert!(!may_shape_role(RANK_OWNER, u64::MAX, 1, 1 << 21));
+        assert!(may_shape_role(RANK_OWNER, perm::ALL, 1, perm::MANAGE_ONBOARDING));
+        assert!(!may_shape_role(RANK_OWNER, u64::MAX, 1, 1 << 22));
     }
 
     #[test]
@@ -2122,7 +2274,7 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
     #[test]
     fn role_events_apply() {
         let mut s = snap();
-        let r = Role { id: "r1".into(), name: "R".into(), perms: perm::KICK_MEMBERS, builtin: false, rank: 5 };
+        let r = Role { id: "r1".into(), name: "R".into(), perms: perm::KICK_MEMBERS, builtin: false, rank: 5, self_assign: false };
         assert!(s.apply(&ServerMsg::RoleUpserted { role: r.clone() }));
         s.members[0].roles.push("r1".into());
         let uid = s.members[0].user_id.clone();
@@ -2135,14 +2287,15 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
 
     #[test]
     fn version_and_perm_bits_part_4() {
-        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 13);
+        assert_eq!(SINGULARITY_PROTOCOL_VERSION, 14);
         assert_eq!(perm::MANAGE_VOICE_ENCRYPTION, 32768);
         assert_eq!(perm::MANAGE_COMMANDERS, 65536);
         assert_eq!(perm::MANAGE_MESSAGES, 131072);
         assert_eq!(perm::MOVE_MEMBERS, 262144);
         assert_eq!(perm::VIEW_AUDIT, 524288);
         assert_eq!(perm::MENTION_ROLES, 1048576);
-        assert_eq!(perm::ALL, 2097151);
+        assert_eq!(perm::MANAGE_ONBOARDING, 2097152);
+        assert_eq!(perm::ALL, 4194303);
         assert_eq!(perm::ALL & perm::MENTION_ROLES, perm::MENTION_ROLES, "ALL covers bit 20");
         // Every member may write and attach from the start (part 4), and
         // mention roles and everyone until an admin takes that away
@@ -2450,5 +2603,116 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         assert!(s.has_owner());
         s.apply(&ServerMsg::MemberLeft { user_id: "a".into() });
         assert!(!s.has_owner());
+    }
+
+    fn role_with(perms: u64, rank: u32, builtin: bool) -> Role {
+        Role { id: "r".into(), name: "R".into(), perms, builtin, rank, self_assign: false }
+    }
+
+    /// Every right a self-assignable role must never carry.
+    const NEVER_SELF_ASSIGNED: [u64; 16] = [
+        perm::MANAGE_CHANNELS,
+        perm::MUTE_MEMBERS,
+        perm::KICK_MEMBERS,
+        perm::BAN_MEMBERS,
+        perm::MANAGE_ROLES,
+        perm::WHISPER_CHANNEL,
+        perm::CHANNEL_COMMANDER,
+        perm::MANAGE_INVITES,
+        perm::MANAGE_SERVER,
+        perm::MANAGE_VOICE_ENCRYPTION,
+        perm::MANAGE_COMMANDERS,
+        perm::MANAGE_MESSAGES,
+        perm::MOVE_MEMBERS,
+        perm::VIEW_AUDIT,
+        perm::MENTION_ROLES,
+        perm::MANAGE_ONBOARDING,
+    ];
+
+    #[test]
+    fn a_self_assignable_role_is_harmless() {
+        assert!(may_self_assign(&role_with(0, 0, false)));
+        assert!(may_self_assign(&role_with(perm::SELF_ASSIGN_ALLOWED, 0, false)));
+        assert!(!may_self_assign(&role_with(0, 0, true)), "built-in");
+        assert!(!may_self_assign(&role_with(0, 1, false)), "rank 1");
+        for bit in NEVER_SELF_ASSIGNED {
+            assert!(!may_self_assign(&role_with(bit, 0, false)), "right {bit}");
+            assert!(!may_self_assign(&role_with(perm::SELF_ASSIGN_ALLOWED | bit, 0, false)), "right {bit}");
+        }
+        assert!(!may_self_assign(&role_with(1 << 40, 0, false)), "unknown bit");
+    }
+
+    /// A new right breaks this test until someone has sorted it.
+    #[test]
+    fn every_right_is_sorted_into_allowed_or_forbidden() {
+        for i in 0..64 {
+            let bit = 1u64 << i;
+            if perm::ALL & bit == 0 {
+                continue;
+            }
+            let allowed = perm::SELF_ASSIGN_ALLOWED & bit != 0;
+            let forbidden = NEVER_SELF_ASSIGNED.contains(&bit);
+            assert!(allowed != forbidden, "right 1 << {i} must be in exactly one list");
+        }
+        assert!(NEVER_SELF_ASSIGNED.contains(&perm::MANAGE_ONBOARDING));
+    }
+
+    #[test]
+    fn onboarding_limits_and_hints() {
+        assert_eq!((MAX_QUESTIONS, MAX_ANSWERS, MAX_ANSWER_ROLES, HINT_MAX, MAX_QUESTIONS_BYTES), (10, 12, 5, 140, 49152));
+        assert_eq!(clean_hint(" Kurz "), Some("Kurz".into()));
+        assert_eq!(clean_hint("  "), Some(String::new()), "a hint is optional");
+        assert_eq!(clean_hint(&"ä".repeat(HINT_MAX)), Some("ä".repeat(HINT_MAX)));
+        assert_eq!(clean_hint(&"x".repeat(HINT_MAX + 1)), None);
+        assert_eq!(clean_hint("a\nb"), None);
+        assert_eq!(clean_hint("a\u{202E}b"), None);
+        assert_eq!(ERR_STALE, "stale");
+        assert!(!is_terminal(ERR_STALE));
+    }
+
+    #[test]
+    fn onboarding_wire_shapes() {
+        fn frame(msg: ClientMsg) -> String {
+            serde_json::to_string(&ClientFrame { req: 1, msg }).unwrap()
+        }
+        assert_eq!(frame(ClientMsg::SetRoleSelfAssign { id: "r".into(), on: true }), r#"{"req":1,"t":"set_role_self_assign","id":"r","on":true}"#);
+        assert_eq!(frame(ClientMsg::RoleOpens { id: "r".into() }), r#"{"req":1,"t":"role_opens","id":"r"}"#);
+        assert_eq!(frame(ClientMsg::GetQuestions), r#"{"req":1,"t":"get_questions"}"#);
+        assert_eq!(
+            frame(ClientMsg::SetQuestions { rev: 3, questions: vec![question_draft()] }),
+            r#"{"req":1,"t":"set_questions","rev":3,"questions":[{"id":null,"title":"Spiel","hint":"","multi":false,"at_join":true,"answers":[{"id":"a1","title":"WoW","hint":"","roles":["r"]}]}]}"#
+        );
+        assert_eq!(frame(ClientMsg::SetAnswers { answers: vec!["a1".into()] }), r#"{"req":1,"t":"set_answers","answers":["a1"]}"#);
+        assert_eq!(frame(ClientMsg::DropSelfRole { role_id: "r".into() }), r#"{"req":1,"t":"drop_self_role","role_id":"r"}"#);
+        assert_eq!(
+            serde_json::to_string(&ServerMsg::Questions { req: 2, rev: 3, questions: vec![question()], chosen: vec![] }).unwrap(),
+            r#"{"t":"questions","req":2,"rev":3,"questions":[{"id":"q1","title":"Spiel","hint":"","multi":true,"at_join":false,"answers":[{"id":"a1","title":"WoW","hint":"h","roles":["r"]}]}],"chosen":[]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ServerMsg::RoleOpens { req: 2, categories: vec!["k".into()], channels: vec!["c".into()], more: false }).unwrap(),
+            r#"{"t":"role_opens","req":2,"categories":["k"],"channels":["c"],"more":false}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ServerMsg::OnboardingChanged { info: OnboardingInfo { questions_rev: 4, has_questions: true } }).unwrap(),
+            r#"{"t":"onboarding_changed","info":{"questions_rev":4,"has_questions":true}}"#
+        );
+    }
+
+    #[test]
+    fn onboarding_fields_are_mandatory() {
+        // No defaults: a role or a snapshot of protocol 13 does not parse.
+        assert!(serde_json::from_str::<Role>(r#"{"id":"r","name":"R","perms":0,"builtin":false,"rank":0}"#).is_err());
+        let mut snapshot = serde_json::to_value(snap()).unwrap();
+        snapshot.as_object_mut().unwrap().remove("onboarding").unwrap();
+        assert!(serde_json::from_value::<Snapshot>(snapshot).is_err());
+    }
+
+    #[test]
+    fn onboarding_changes_apply() {
+        let mut s = snap();
+        let info = OnboardingInfo { questions_rev: 7, has_questions: true };
+        assert!(s.apply(&ServerMsg::OnboardingChanged { info: info.clone() }));
+        assert_eq!(s.onboarding, info);
+        assert!(!s.apply(&ServerMsg::RoleOpens { req: 1, categories: vec![], channels: vec![], more: false }));
     }
 }

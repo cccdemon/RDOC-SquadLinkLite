@@ -1559,6 +1559,12 @@ async fn mutate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
         | ClientMsg::VoiceMove { .. }
         | ClientMsg::VoiceServerMute { .. }
         | ClientMsg::TransferOwner { .. }
+        | ClientMsg::SetRoleSelfAssign { .. }
+        | ClientMsg::RoleOpens { .. }
+        | ClientMsg::GetQuestions
+        | ClientMsg::SetQuestions { .. }
+        | ClientMsg::SetAnswers { .. }
+        | ClientMsg::DropSelfRole { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     };
@@ -1635,6 +1641,12 @@ async fn structure(st: &AppState, msg: ClientMsg) -> Result<(), StoreError> {
         | ClientMsg::VoiceMove { .. }
         | ClientMsg::VoiceServerMute { .. }
         | ClientMsg::TransferOwner { .. }
+        | ClientMsg::SetRoleSelfAssign { .. }
+        | ClientMsg::RoleOpens { .. }
+        | ClientMsg::GetQuestions
+        | ClientMsg::SetQuestions { .. }
+        | ClientMsg::SetAnswers { .. }
+        | ClientMsg::DropSelfRole { .. }
         | ClientMsg::Leave
         | ClientMsg::Ping => Err(StoreError::Invalid),
     }

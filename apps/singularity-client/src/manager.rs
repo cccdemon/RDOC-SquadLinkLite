@@ -2527,6 +2527,8 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
         | ServerMsg::Bans { req, .. }
         | ServerMsg::Audit { req, .. }
         | ServerMsg::Access { req, .. }
+        | ServerMsg::Questions { req, .. }
+        | ServerMsg::RoleOpens { req, .. }
         | ServerMsg::Pong { req }
         | ServerMsg::WhisperBlock { req, .. }
         | ServerMsg::MsgSent { req, .. }
@@ -4561,6 +4563,7 @@ mod tests {
             restricted: false,
         };
         let snapshot = Snapshot {
+            onboarding: singularity_protocol::OnboardingInfo { questions_rev: 0, has_questions: false },
             server_id: "sid".into(),
             server_name: "S".into(),
             me: "u".into(),
@@ -5299,6 +5302,7 @@ mod tests {
         let fp = |i: &Identity| member_fingerprint(&i.sign_pub(), &i.kem_pub());
         let m = |id: &str, i: &Identity| singularity_protocol::Member { user_id: id.into(), name: "same name".into(), sign_pub: B64.encode(i.sign_pub()), kem_pub: B64.encode(i.kem_pub()), online: true, roles: vec![], server_muted: false };
         let mut snap = Snapshot {
+            onboarding: singularity_protocol::OnboardingInfo { questions_rev: 0, has_questions: false },
             server_id: "sid".into(),
             server_name: "S".into(),
             me: "u".into(),
