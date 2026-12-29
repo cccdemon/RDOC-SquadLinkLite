@@ -13,7 +13,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use singularity_protocol::server_id_of;
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 const DB_FILE: &str = "singularity.db";
 /// How long a connection waits for another writer (the CLI opens a second
@@ -38,6 +38,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (12, include_str!("migrations/0012_reactions_mentions.sql")),
     (13, include_str!("migrations/0013_interests.sql")),
     (14, include_str!("migrations/0014_rules.sql")),
+    (15, include_str!("migrations/0015_reconsent.sql")),
 ];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -631,7 +632,6 @@ mod tests {
 
     #[test]
     fn migration_14_adds_the_rules_and_nobody_waits() {
-        assert_eq!(SCHEMA_VERSION, 14);
         // A schema-13 database with two members, one of them gone, and a question.
         let mut c = Connection::open_in_memory().unwrap();
         for (_, sql) in &MIGRATIONS[..13] {
@@ -643,7 +643,7 @@ mod tests {
         c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen, left_at) VALUES ('u2', 'V', x'01', x'01', 7, 7, 8)", []).unwrap();
         c.execute("INSERT INTO questions (id, position, title, hint, multi, at_join) VALUES ('q1', 0, 'Spiel', '', 1, 1)", []).unwrap();
         migrate(&mut c).unwrap();
-        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "14");
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
         // Nobody waits, everyone counts as admitted when it came.
         let rows: Vec<(String, i64, Option<i64>)> = {
             let mut s = c.prepare("SELECT id, pending, admitted_at FROM users ORDER BY id").unwrap();
@@ -668,6 +668,28 @@ mod tests {
         // A second run is a no-op.
         migrate(&mut c).unwrap();
         assert_eq!(count(&c, "rule_consents"), 1);
+    }
+
+    #[test]
+    fn migration_15_adds_the_deadline_and_sets_none() {
+        assert_eq!(SCHEMA_VERSION, 15);
+        let mut c = Connection::open_in_memory().unwrap();
+        for (_, sql) in &MIGRATIONS[..14] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '14')", []).unwrap();
+        c.execute("INSERT INTO rule_versions (version, text, at, by_name) VALUES (1, 'R', 5, 'O')", []).unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('rules_current', '1')", []).unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "15");
+        // A version of before asks new members only, and nothing was carried out.
+        let due: Option<i64> = c.query_row("SELECT due_at FROM rule_versions WHERE version = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(due, None);
+        assert_eq!(meta_get(&c, "rules_enforced").unwrap(), None);
+        // A second run is a no-op.
+        migrate(&mut c).unwrap();
+        assert_eq!(meta_get(&c, "rules_current").unwrap().unwrap(), "1");
     }
 
     #[test]

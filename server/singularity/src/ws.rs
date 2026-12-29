@@ -1692,7 +1692,7 @@ async fn moderate_locked(st: &AppState, s: &Session, req: u32, msg: ClientMsg) {
             }
             Err(e) => s.fail(req, e),
         },
-        ClientMsg::PublishRules { text } => match store_call(st, move |c| store::publish_rules(c, &me, &text, now)).await {
+        ClientMsg::PublishRules { text, ask } => match store_call(st, move |c| store::publish_rules(c, &me, &text, ask, now)).await {
             Ok(_) => {
                 s.reply(ServerMsg::Ok { req });
                 tell_onboarding(st).await;
@@ -7911,7 +7911,7 @@ pub(crate) mod tests {
     }
 
     async fn publish_rules(o: &mut TestClient, text: &str) {
-        let r = answer(o, ClientMsg::PublishRules { text: text.into() }).await;
+        let r = answer(o, ClientMsg::PublishRules { text: text.into(), ask: RulesAsk::NewMembers }).await;
         assert!(is_ok(&r), "{r:?}");
     }
 
@@ -7936,7 +7936,7 @@ pub(crate) mod tests {
             ClientMsg::MsgHistory { channel_id: "c".into(), before: None, limit: 5 },
             ClientMsg::DropSelfRole { role_id: "r".into() },
             ClientMsg::GetOnboarding,
-            ClientMsg::PublishRules { text: "R".into() },
+            ClientMsg::PublishRules { text: "R".into(), ask: RulesAsk::NewMembers },
             ClientMsg::GetConsents { user_id: "u".into() },
             ClientMsg::VoiceLeave,
         ] {

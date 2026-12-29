@@ -10,7 +10,7 @@ use singularity_protocol::{
     clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, reaction_ok, valid_text_nonce, Reaction, MAX_MESSAGE_REACTIONS, MAX_REACTION_ROWS,
     mentions_in, BroadMentions, MentionHead, MentionTokens, MAX_UNREAD_MENTIONS,
     clean_hint, may_self_assign, Answer, Question, QuestionDraft, MAX_ANSWERS, MAX_ANSWER_ROLES, MAX_QUESTIONS, MAX_QUESTIONS_BYTES, ERR_STALE,
-    clean_rules, clean_welcome, Consent, RulesText, RulesVersion, MAX_PENDING_DAYS,
+    clean_rules, clean_welcome, Consent, RulesAsk, RulesText, RulesVersion, MAX_CONSENT_DAYS, MAX_PENDING_DAYS,
     clean_reason, may_shape_role, member_fingerprint, rank_of, Access, AccessTarget, AuditEntry, Ban, MAX_ACCESS_USERS, FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, OnboardingInfo, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
     KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_AUDIT_ENTRIES, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, MAX_ROLES, ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN, ERR_BANNED,
@@ -210,6 +210,7 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
             gif_key: None,
             password_set: false,
             onboarding,
+            consent_due: None,
         });
     }
     let seen = visibility(c)?;
@@ -236,8 +237,9 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
     // The start channel as this member sees it: never one it does not see.
     let mut onboarding = onboarding_info(c)?;
     onboarding.start_channel = seen.start_channel(me, start_channel_setting(c)?.as_deref());
+    let consent_due = consent_due(c, me)?;
     // `gif_key` is the caller's to fill in: it comes from the configuration.
-    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, mentions, gif_key: None, password_set: false, onboarding })
+    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, mentions, gif_key: None, password_set: false, onboarding, consent_due })
 }
 
 /// (id, expires_at, max_uses, uses, revoked)
@@ -1107,6 +1109,8 @@ const RULES_CURRENT_KEY: &str = "rules_current";
 const WELCOME_KEY: &str = "welcome_text";
 const START_CHANNEL_KEY: &str = "start_channel";
 const PENDING_DAYS_KEY: &str = "pending_days";
+/// The version whose deadline [`enforce_rules`] carried out.
+const RULES_ENFORCED_KEY: &str = "rules_enforced";
 /// How long the proof of consent is kept after the key's last membership
 /// ended (owner decision: one year).
 pub const CONSENT_KEEP_SECS: i64 = 365 * 86400;
@@ -1238,8 +1242,10 @@ pub fn rules(c: &Connection, user: &str) -> R<(String, Option<RulesText>, Vec<Co
 
 /// `user` consents to `version` of the rules, which must be the one in
 /// force (`Stale` otherwise, also when there are none). The consent is
-/// written by its key and fingerprint (no line in the log). Returns the
-/// member and whether it stopped waiting.
+/// written by its key and fingerprint (no line in the log). A member
+/// that is asked before a deadline only gains the consent; one that waits
+/// (a newcomer, or after [`enforce_rules`]) is admitted once nothing else
+/// is missing. Returns the member and whether it stopped waiting.
 pub fn accept_rules(c: &mut Connection, user: &str, version: u32, at: i64) -> R<(Member, bool)> {
     let tx = begin(c)?;
     require_live(&tx, user)?;
@@ -1253,22 +1259,98 @@ pub fn accept_rules(c: &mut Connection, user: &str, version: u32, at: i64) -> R<
     Ok((m, admitted))
 }
 
+/// Whether `user_id` (live) holds the owner role.
+fn holds_owner(c: &Connection, user_id: &str) -> R<bool> {
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM user_roles WHERE user_id = ?1 AND role_id = ?2)", params![user_id, ROLE_OWNER], |r| r.get(0))?)
+}
+
+/// The deadline of the rules in force (`None`: none, or no rules).
+fn current_due(c: &Connection) -> R<Option<(u32, i64)>> {
+    let Some(v) = rules_current(c)? else { return Ok(None) };
+    let due: Option<i64> = c.query_row("SELECT due_at FROM rule_versions WHERE version = ?1", params![v as i64], |r| r.get(0))?;
+    Ok(due.map(|d| (v, d)))
+}
+
+/// Until when `user` must consent to the rules in force: `None` when they
+/// set no deadline, it consented already, it waits or it is an owner (an
+/// owner never waits).
+fn consent_due(c: &Connection, user: &str) -> R<Option<i64>> {
+    let Some((version, due)) = current_due(c)? else { return Ok(None) };
+    if is_pending(c, user)? || holds_owner(c, user)? || membership_consents(c, user)?.iter().any(|x| x.version == version) {
+        return Ok(None);
+    }
+    Ok(Some(due))
+}
+
+/// The live admitted members, owners excepted, without a consent to
+/// `version` as members, oldest first.
+fn lacking_consent(c: &Connection, version: u32) -> R<Vec<String>> {
+    let mut s = c.prepare(
+        "SELECT u.id FROM users u WHERE u.left_at IS NULL AND u.pending = 0 \
+         AND NOT EXISTS(SELECT 1 FROM user_roles ur WHERE ur.user_id = u.id AND ur.role_id = ?2) \
+         AND NOT EXISTS(SELECT 1 FROM rule_consents rc WHERE rc.sign_pub = u.sign_pub AND rc.version = ?1 AND rc.at >= u.created_at) \
+         ORDER BY u.created_at, u.id",
+    )?;
+    let ids = s.query_map(params![version as i64, ROLE_OWNER], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
 /// Publishes a new version of the rules (`MANAGE_ONBOARDING`): one higher
 /// than every version before, also one that was switched off. The
-/// publisher consents to it in the same step. It asks new members only:
-/// who is a member stays one. Returns the version.
-pub fn publish_rules(c: &mut Connection, actor_id: &str, text: &str, at: i64) -> R<u32> {
+/// publisher consents to it in the same step. With
+/// [`RulesAsk::NewMembers`] it asks new members only: who is a member
+/// stays one. With [`RulesAsk::Everyone`] (at most [`MAX_CONSENT_DAYS`]
+/// days) every member must consent by `at + days` days, or it waits from
+/// then on ([`enforce_rules`], also for 0 days: the caller runs it right
+/// after). The version in force decides: a newer one for new members only
+/// cancels an open deadline. Returns the version and who is to be told
+/// of the deadline (the admitted members, owners excepted, that have not
+/// consented to it; nobody for new members only).
+pub fn publish_rules(c: &mut Connection, actor_id: &str, text: &str, ask: RulesAsk, at: i64) -> R<(u32, Vec<String>)> {
     let text = clean_rules(text).ok_or(StoreError::Invalid)?;
+    let due_at = match ask {
+        RulesAsk::NewMembers => None,
+        RulesAsk::Everyone { days } if days <= MAX_CONSENT_DAYS => Some(at + days as i64 * 86400),
+        RulesAsk::Everyone { .. } => return Err(StoreError::Invalid),
+    };
     let tx = begin(c)?;
     actor(&tx, actor_id, perm::MANAGE_ONBOARDING)?;
     let last: i64 = tx.query_row("SELECT COALESCE(MAX(version), 0) FROM rule_versions", [], |r| r.get(0))?;
     let version = u32::try_from(last + 1).map_err(|_| StoreError::Limit)?;
-    tx.execute("INSERT INTO rule_versions (version, text, at, by_name) VALUES (?1, ?2, ?3, ?4)", params![version as i64, text, at, user_name(&tx, actor_id)?])?;
+    tx.execute(
+        "INSERT INTO rule_versions (version, text, at, by_name, due_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![version as i64, text, at, user_name(&tx, actor_id)?, due_at],
+    )?;
     meta_set(&tx, RULES_CURRENT_KEY, &version.to_string())?;
     write_consent(&tx, actor_id, version, at)?;
     audit(&tx, actor_id, "rules-publish", "Regeln", &version.to_string(), at)?;
+    let tell = if due_at.is_some() { lacking_consent(&tx, version)? } else { Vec::new() };
     tx.commit()?;
-    Ok(version)
+    Ok((version, tell))
+}
+
+/// Carries out the deadline of the rules in force once it is reached
+/// (`due_at <= now`) and was not carried out yet: every live member that
+/// is no owner and has not consented to them as a member waits from now
+/// on. Its roles and answers stay and count again once it is admitted
+/// ([`accept_rules`]). Writes the line "rules-enforced" in the name of
+/// "Server" with the count. Returns who started to wait; a second run
+/// changes nothing.
+pub fn enforce_rules(c: &mut Connection, now: i64) -> R<Vec<String>> {
+    let tx = begin(c)?;
+    let Some((version, due)) = current_due(&tx)? else { return Ok(Vec::new()) };
+    let done: Option<u32> = meta_get(&tx, RULES_ENFORCED_KEY)?.map(|v| v.parse().map_err(|_| bad_value("rules_enforced is not a number"))).transpose()?;
+    if due > now || done.is_some_and(|d| d >= version) {
+        return Ok(Vec::new());
+    }
+    let wait = lacking_consent(&tx, version)?;
+    for id in &wait {
+        tx.execute("UPDATE users SET pending = 1 WHERE id = ?1", params![id])?;
+    }
+    meta_set(&tx, RULES_ENFORCED_KEY, &version.to_string())?;
+    audit_as(&tx, "Server", "rules-enforced", "Regeln", &wait.len().to_string(), now)?;
+    tx.commit()?;
+    Ok(wait)
 }
 
 /// Switches the rules off (`MANAGE_ONBOARDING`). Every waiting member that
@@ -1313,8 +1395,8 @@ pub struct OnboardingSettings {
 pub fn onboarding(c: &Connection, actor_id: &str) -> R<OnboardingSettings> {
     actor(c, actor_id, perm::MANAGE_ONBOARDING)?;
     let versions = {
-        let mut s = c.prepare("SELECT version, at, by_name FROM rule_versions ORDER BY version DESC")?;
-        let rows = s.query_map([], |r| Ok(RulesVersion { version: r.get::<_, i64>(0)? as u32, at: r.get(1)?, by_name: r.get(2)? }))?.collect::<Result<Vec<_>, _>>()?;
+        let mut s = c.prepare("SELECT version, at, by_name, due_at FROM rule_versions ORDER BY version DESC")?;
+        let rows = s.query_map([], |r| Ok(RulesVersion { version: r.get::<_, i64>(0)? as u32, at: r.get(1)?, by_name: r.get(2)?, due_at: r.get(3)? }))?.collect::<Result<Vec<_>, _>>()?;
         rows
     };
     let accepted: i64 = match rules_current(c)? {
@@ -1414,7 +1496,8 @@ pub fn find_consents(c: &Connection, actor_id: &str, fingerprint: &str) -> R<Vec
 }
 
 /// The clean-up: removes, like a kick, every live member that waits since
-/// it registered (never admitted) for `pending_days` days or more, owners
+/// it registered (never admitted; who waits after [`enforce_rules`] is
+/// never removed) for `pending_days` days or more, owners
 /// excepted, with a line in the log in the name of "Server". 0 days:
 /// nobody. Returns the removed members.
 pub fn sweep_pending(c: &mut Connection, now: i64) -> R<Vec<String>> {
@@ -5068,7 +5151,7 @@ mod tests {
         let (_d, mut c) = db();
         let (o, a, log, funk) = rules_world(&mut c);
         give(&c, &a, "moderator");
-        assert_eq!(publish_rules(&mut c, &o, "Sei nett.", 2).unwrap(), 1);
+        assert_eq!(publish_rules(&mut c, &o, "Sei nett.", RulesAsk::NewMembers, 2).unwrap().0, 1);
         let w = keyed(&mut c, "W", 3, 3);
         assert!(w.pending);
         give(&c, &w.user_id, "admin");
@@ -5127,7 +5210,7 @@ mod tests {
         assert!(!m.pending && !admitted);
 
         // Rules and a required question: both are needed, in either order.
-        assert_eq!(publish_rules(&mut c, &o, "Regeln", 5).unwrap(), 1);
+        assert_eq!(publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 5).unwrap().0, 1);
         let p = keyed(&mut c, "P", 4, 6);
         let q = keyed(&mut c, "Q", 5, 6);
         assert!(matches!(accept_rules(&mut c, &p.user_id, 2, 7), Err(StoreError::Stale)));
@@ -5145,7 +5228,7 @@ mod tests {
         assert_eq!(rules(&c, &q.user_id).unwrap().2, vec![Consent { version: 1, at: 9 }]);
         // A newer version: who waits must consent to that one.
         let r = keyed(&mut c, "R", 6, 11);
-        assert_eq!(publish_rules(&mut c, &o, "Regeln 2", 12).unwrap(), 2);
+        assert_eq!(publish_rules(&mut c, &o, "Regeln 2", RulesAsk::NewMembers, 12).unwrap().0, 2);
         assert!(matches!(accept_rules(&mut c, &r.user_id, 1, 13), Err(StoreError::Stale)));
         set_answers(&mut c, &r.user_id, std::slice::from_ref(&wow), 13).unwrap();
         assert!(accept_rules(&mut c, &r.user_id, 2, 13).unwrap().1);
@@ -5173,10 +5256,10 @@ mod tests {
     fn publishing_rules_asks_new_members_only_and_is_logged() {
         let (_d, mut c) = db();
         let (o, a, _log, _funk) = rules_world(&mut c);
-        assert!(matches!(publish_rules(&mut c, &a, "Regeln", 2), Err(StoreError::Forbidden)));
-        assert!(matches!(publish_rules(&mut c, &o, "   ", 2), Err(StoreError::Invalid)));
-        assert!(matches!(publish_rules(&mut c, &o, &"x".repeat(singularity_protocol::MAX_RULES_CHARS + 1), 2), Err(StoreError::Invalid)));
-        assert_eq!(publish_rules(&mut c, &o, " Sei nett. ", 2).unwrap(), 1);
+        assert!(matches!(publish_rules(&mut c, &a, "Regeln", RulesAsk::NewMembers, 2), Err(StoreError::Forbidden)));
+        assert!(matches!(publish_rules(&mut c, &o, "   ", RulesAsk::NewMembers, 2), Err(StoreError::Invalid)));
+        assert!(matches!(publish_rules(&mut c, &o, &"x".repeat(singularity_protocol::MAX_RULES_CHARS + 1), RulesAsk::NewMembers, 2), Err(StoreError::Invalid)));
+        assert_eq!(publish_rules(&mut c, &o, " Sei nett. ", RulesAsk::NewMembers, 2).unwrap().0, 1);
         assert!(!is_pending(&c, &a) && !is_pending(&c, &o), "existing members are left alone");
         assert_eq!(perms_of(&c, &a).unwrap(), perm::MEMBER_DEFAULT);
         // The text, the version in force, the publisher's consent.
@@ -5185,21 +5268,21 @@ mod tests {
         assert_eq!(mine, vec![Consent { version: 1, at: 2 }]);
         assert!(rules(&c, &a).unwrap().2.is_empty());
         assert_eq!(onboarding_info(&c).unwrap().rules_version, Some(1));
-        assert_eq!(publish_rules(&mut c, &o, "Sei nett, bitte.", 3).unwrap(), 2);
+        assert_eq!(publish_rules(&mut c, &o, "Sei nett, bitte.", RulesAsk::NewMembers, 3).unwrap().0, 2);
         let log = actions(&c, &o);
         assert_eq!(log.iter().filter(|(a, ..)| a == "rules-publish").map(|(_, _, d)| d.as_str()).collect::<Vec<_>>(), vec!["1", "2"]);
         // A version number is never used twice, also after the rules were off.
         retire_rules(&mut c, &o, 4).unwrap();
         assert_eq!(onboarding_info(&c).unwrap().rules_version, None);
         assert_eq!(rules(&c, &a).unwrap().1, None);
-        assert_eq!(publish_rules(&mut c, &o, "Wieder da.", 5).unwrap(), 3);
+        assert_eq!(publish_rules(&mut c, &o, "Wieder da.", RulesAsk::NewMembers, 5).unwrap().0, 3);
     }
 
     #[test]
     fn retiring_rules_admits_who_only_lacked_the_consent() {
         let (_d, mut c) = db();
         let (o, a, _log, _funk) = rules_world(&mut c);
-        publish_rules(&mut c, &o, "Regeln", 2).unwrap();
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
         let only_rules = keyed(&mut c, "R", 3, 3);
         set_questions(&mut c, &o, 0, &[required_q("Spiel", "WoW")], 4).unwrap();
         let wow = answer_id(&c, "WoW");
@@ -5211,7 +5294,7 @@ mod tests {
         assert!(admitted.is_empty());
         set_answers(&mut c, &only_rules.user_id, std::slice::from_ref(&wow), 7).unwrap();
         assert!(!is_pending(&c, &only_rules.user_id), "rules off, answer given");
-        publish_rules(&mut c, &o, "Regeln 2", 8).unwrap();
+        publish_rules(&mut c, &o, "Regeln 2", RulesAsk::NewMembers, 8).unwrap();
         let lacks_consent = keyed(&mut c, "L", 5, 9);
         set_answers(&mut c, &lacks_consent.user_id, std::slice::from_ref(&wow), 9).unwrap();
         assert!(is_pending(&c, &lacks_consent.user_id));
@@ -5231,7 +5314,7 @@ mod tests {
         let (_d, mut c) = db();
         let (o, a, _log, _funk) = rules_world(&mut c);
         give(&c, &a, "moderator");
-        publish_rules(&mut c, &o, "Regeln", 2).unwrap();
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
         let (l, k, b) = (keyed(&mut c, "L", 3, 3), keyed(&mut c, "K", 4, 3), keyed(&mut c, "B", 5, 3));
         for (m, at) in [(&l, 4), (&k, 5), (&b, 6)] {
             assert!(accept_rules(&mut c, &m.user_id, 1, at).unwrap().1);
@@ -5262,7 +5345,7 @@ mod tests {
         let (_d, mut c) = db();
         let (o, a, _log, _funk) = rules_world(&mut c);
         give(&c, &a, "moderator");
-        publish_rules(&mut c, &o, "Regeln", 2).unwrap();
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
         let first = keyed(&mut c, "K", 3, 3);
         accept_rules(&mut c, &first.user_id, 1, 4).unwrap();
         remove_member(&mut c, &a, &first.user_id, false, None, "", 5).unwrap();
@@ -5279,7 +5362,7 @@ mod tests {
     fn owners_never_wait() {
         let (_d, mut c) = db();
         let (o, _a, _log, _funk) = rules_world(&mut c);
-        publish_rules(&mut c, &o, "Regeln", 2).unwrap();
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
         let w = keyed(&mut c, "W", 3, 3);
         let code = new_owner_code();
         set_owner_code(&mut c, &code).unwrap();
@@ -5301,7 +5384,7 @@ mod tests {
         let (_d, mut c) = db();
         let (o, a, _log, _funk) = rules_world(&mut c);
         give(&c, &a, "moderator");
-        publish_rules(&mut c, &o, "Regeln", 2).unwrap();
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
         let (l, k) = (keyed(&mut c, "L", 3, 3), keyed(&mut c, "K", 4, 3));
         accept_rules(&mut c, &l.user_id, 1, 4).unwrap();
         accept_rules(&mut c, &k.user_id, 1, 4).unwrap();
@@ -5316,7 +5399,7 @@ mod tests {
     fn the_clean_up_takes_who_never_was_admitted_after_the_days() {
         let (_d, mut c) = db();
         let (o, a, _log, _funk) = rules_world(&mut c);
-        publish_rules(&mut c, &o, "Regeln", 0).unwrap();
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 0).unwrap();
         let old = keyed(&mut c, "Alt", 3, 10);
         let young = keyed(&mut c, "Jung", 4, 10 + DAY);
         let done = keyed(&mut c, "Fertig", 5, 10);
@@ -5349,7 +5432,7 @@ mod tests {
         let (_d, mut c) = db();
         let (o, a, _log, _funk) = rules_world(&mut c);
         give(&c, &a, "moderator");
-        publish_rules(&mut c, &o, "Regeln", 1).unwrap();
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 1).unwrap();
         let gone = keyed(&mut c, "Weg", 3, 1);
         let back = keyed(&mut c, "Zurück", 4, 1);
         for m in [&gone, &back] {
@@ -5390,13 +5473,13 @@ mod tests {
         set_onboarding(&mut c, &o, " Willkommen! ", Some(&log.id), 14, 1).unwrap();
         assert!(actions(&c, &o).iter().any(|(a, ..)| a == "onboarding"));
         assert_eq!(onboarding_info(&c).unwrap().start_channel, Some(log.id.clone()));
-        publish_rules(&mut c, &o, "Regeln", 2).unwrap();
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
         let w = keyed(&mut c, "W", 3, 3);
         keyed(&mut c, "X", 4, 3);
         accept_rules(&mut c, &w.user_id, 1, 4).unwrap();
         let st = onboarding(&c, &o).unwrap();
         assert_eq!((st.welcome.as_str(), st.start_channel.as_deref(), st.pending_days), ("Willkommen!", Some(log.id.as_str()), 14));
-        assert_eq!(st.versions, vec![RulesVersion { version: 1, at: 2, by_name: "O".into() }]);
+        assert_eq!(st.versions, vec![RulesVersion { version: 1, at: 2, by_name: "O".into(), due_at: None }]);
         assert_eq!((st.accepted, st.waiting, st.members), (2, 1, 5));
         assert_eq!(rules(&c, &w.user_id).unwrap().0, "Willkommen!");
         // An actor that does not see the channel that is set was shown
@@ -5421,5 +5504,110 @@ mod tests {
         set_onboarding(&mut c, &x, "", None, 0, 5).unwrap();
         assert_eq!(start_channel_setting(&c).unwrap(), None);
         assert_eq!(onboarding(&c, &o).unwrap().pending_days, 0);
+    }
+
+    fn due_of(c: &Connection, user: &str) -> Option<i64> {
+        snapshot(c, user, &|_| false).unwrap().consent_due
+    }
+    fn sorted_ids(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn asking_everyone_with_a_deadline_leaves_rights_alone_until_the_time() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        give(&c, &a, "moderator");
+        let b = member(&c, &a).unwrap();
+        let b_id = c.query_row("SELECT id FROM users WHERE name = 'B'", [], |r| r.get::<_, String>(0)).unwrap();
+        // A second owner that never consents.
+        let x = keyed(&mut c, "X", 13, 1).user_id;
+        give(&c, &x, "owner");
+        assert!(matches!(publish_rules(&mut c, &o, "R", RulesAsk::Everyone { days: singularity_protocol::MAX_CONSENT_DAYS + 1 }, 2), Err(StoreError::Invalid)));
+        let at = 100;
+        let due = at + 14 * DAY;
+        let (version, tell) = publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 14 }, at).unwrap();
+        assert_eq!(version, 1);
+        // Told: the admitted members without a consent; not the owners.
+        assert_eq!(sorted_ids(tell), sorted_ids(vec![a.clone(), b_id.clone()]));
+        // A newcomer waits as always and is not told about a deadline.
+        let w = keyed(&mut c, "W", 14, at + 1);
+        assert!(w.pending);
+        assert_eq!(onboarding(&c, &o).unwrap().versions[0].due_at, Some(due));
+        // Until the time nothing changes; the deadline is in my snapshot.
+        let perms = perms_of(&c, &a).unwrap();
+        assert!(enforce_rules(&mut c, due - 1).unwrap().is_empty());
+        assert!(!is_pending(&c, &a) && perms_of(&c, &a).unwrap() == perms);
+        assert_eq!((due_of(&c, &a), due_of(&c, &b_id), due_of(&c, &o), due_of(&c, &x), due_of(&c, &w.user_id)), (Some(due), Some(due), None, None, None));
+        // Who consents in between keeps everything and has no deadline.
+        assert_eq!(accept_rules(&mut c, &b_id, 1, at + DAY).unwrap(), (member(&c, &b_id).unwrap(), false));
+        assert!(!is_pending(&c, &b_id));
+        assert_eq!(due_of(&c, &b_id), None);
+        // At the time exactly those without a consent wait; an owner never.
+        assert_eq!(enforce_rules(&mut c, due).unwrap(), vec![a.clone()]);
+        assert!(is_pending(&c, &a) && !is_pending(&c, &b_id) && !is_pending(&c, &o) && !is_pending(&c, &x));
+        assert_eq!(perms_of(&c, &a).unwrap(), 0);
+        assert_eq!(due_of(&c, &a), None, "a waiting member has no deadline");
+        // Roles are untouched.
+        assert_eq!(member(&c, &a).unwrap().roles, b.roles);
+        let line = audit_log(&c, &o).unwrap().into_iter().find(|e| e.action == "rules-enforced").unwrap();
+        assert_eq!((line.actor_name.as_str(), line.detail.as_str()), ("Server", "1"));
+        // A second run changes nothing.
+        assert!(enforce_rules(&mut c, due + DAY).unwrap().is_empty());
+        assert_eq!(actions(&c, &o).iter().filter(|(a, ..)| a == "rules-enforced").count(), 1);
+        // The clean-up never takes who was admitted before.
+        assert!(sweep_pending(&mut c, due + 400 * DAY).unwrap().contains(&w.user_id));
+        assert!(is_pending(&c, &a));
+        // Consenting admits it again, with its roles.
+        assert!(accept_rules(&mut c, &a, 1, due + 2 * DAY).unwrap().1);
+        assert!(!is_pending(&c, &a) && perms_of(&c, &a).unwrap() == perms);
+    }
+
+    #[test]
+    fn asking_everyone_at_once_takes_effect_at_the_publication() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        let b = c.query_row("SELECT id FROM users WHERE name = 'B'", [], |r| r.get::<_, String>(0)).unwrap();
+        let (_, tell) = publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 0 }, 5).unwrap();
+        assert_eq!(sorted_ids(tell), sorted_ids(vec![a.clone(), b.clone()]));
+        assert_eq!(sorted_ids(enforce_rules(&mut c, 5).unwrap()), sorted_ids(vec![a.clone(), b.clone()]));
+        assert!(is_pending(&c, &a) && is_pending(&c, &b) && !is_pending(&c, &o));
+        assert!(enforce_rules(&mut c, 6).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_current_version_decides_about_the_deadline() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 14 }, 2).unwrap();
+        assert_eq!(due_of(&c, &a), Some(2 + 14 * DAY));
+        // A version for new members only cancels the open deadline.
+        let (version, tell) = publish_rules(&mut c, &o, "Regeln, korrigiert", RulesAsk::NewMembers, 3).unwrap();
+        assert_eq!(version, 2);
+        assert!(tell.is_empty(), "nobody is asked");
+        assert_eq!(due_of(&c, &a), None);
+        assert!(enforce_rules(&mut c, 2 + 30 * DAY).unwrap().is_empty());
+        assert!(!is_pending(&c, &a));
+        assert!(!actions(&c, &o).iter().any(|(a, ..)| a == "rules-enforced"));
+        // Without rules nothing is carried out either.
+        publish_rules(&mut c, &o, "Regeln 3", RulesAsk::Everyone { days: 1 }, 4).unwrap();
+        retire_rules(&mut c, &o, 5).unwrap();
+        assert!(enforce_rules(&mut c, 4 + 2 * DAY).unwrap().is_empty());
+        assert!(!is_pending(&c, &a));
+    }
+
+    #[test]
+    fn a_newer_deadline_is_carried_out_once_more() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 0 }, 2).unwrap();
+        assert_eq!(enforce_rules(&mut c, 2).unwrap().len(), 2);
+        assert!(accept_rules(&mut c, &a, 1, 3).unwrap().1);
+        // Version 2: who waits already does not start to wait again.
+        let (_, tell) = publish_rules(&mut c, &o, "Regeln 2", RulesAsk::Everyone { days: 0 }, 4).unwrap();
+        assert_eq!(tell, vec![a.clone()], "only the admitted are told");
+        assert_eq!(enforce_rules(&mut c, 4).unwrap(), vec![a.clone()]);
+        assert_eq!(actions(&c, &o).iter().filter(|(a, ..)| a == "rules-enforced").count(), 2);
     }
 }

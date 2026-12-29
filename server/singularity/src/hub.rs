@@ -491,6 +491,7 @@ pub fn for_everyone(msg: &ServerMsg) -> bool {
         | ServerMsg::Rules { .. }
         | ServerMsg::Onboarding { .. }
         | ServerMsg::Consents { .. }
+        | ServerMsg::ConsentDue { .. }
         | ServerMsg::Snapshot { .. } => false,
     }
 }
@@ -995,6 +996,7 @@ mod tests {
             gif_key: None,
             password_set: false,
             onboarding: singularity_protocol::OnboardingInfo { questions_rev: 0, has_questions: false, rules_version: None, start_channel: None },
+            consent_due: None,
         };
         // ... and "x" is announced before the snapshot is queued: the
         // waiting connection does not get the Presence, the snapshot has it.

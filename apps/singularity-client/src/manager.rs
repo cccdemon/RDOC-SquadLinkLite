@@ -3237,7 +3237,7 @@ mod tests {
         let id = join(&mut a, &run, "A").await;
         a.m.request(&id, ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await.unwrap();
         a.m.request(&id, ClientMsg::CreateCategory { name: "Einsatz".into() }).await.unwrap();
-        assert!(matches!(a.m.request(&id, ClientMsg::PublishRules { text: "Sei nett.".into() }).await, Ok(ServerMsg::Ok { .. })));
+        assert!(matches!(a.m.request(&id, ClientMsg::PublishRules { text: "Sei nett.".into(), ask: singularity_protocol::RulesAsk::NewMembers }).await, Ok(ServerMsg::Ok { .. })));
         let mut b = unlocked().await;
         join(&mut b, &run, "B").await;
         assert!(snapshot_of(&b.m, &id).categories.is_empty(), "a waiting member sees no tree");
@@ -4668,6 +4668,7 @@ mod tests {
             mentions: vec![],
             gif_key: None,
             password_set: false,
+            consent_due: None,
         };
         let shared = Shared {
             server_id: "sid".into(),
@@ -5448,6 +5449,7 @@ mod tests {
             mentions: vec![],
             gif_key: None,
             password_set: false,
+            consent_due: None,
         };
         let exp = |v: &[(&str, &str)]| v.iter().map(|(u, f)| (u.to_string(), f.to_string())).collect::<Vec<_>>();
         // Right, wrong, gone, and one member named twice with one wrong entry.

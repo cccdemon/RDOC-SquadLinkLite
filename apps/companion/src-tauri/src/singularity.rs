@@ -284,7 +284,13 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // here only the shape. Versions of the rules start at 1.
         GetRules | RetireRules | GetOnboarding => true,
         AcceptRules { version } => *version > 0,
-        PublishRules { text } => singularity_protocol::clean_rules(text).is_some(),
+        PublishRules { text, ask } => {
+            singularity_protocol::clean_rules(text).is_some()
+                && match ask {
+                    singularity_protocol::RulesAsk::NewMembers => true,
+                    singularity_protocol::RulesAsk::Everyone { days } => *days <= singularity_protocol::MAX_CONSENT_DAYS,
+                }
+        }
         SetOnboarding { welcome, start_channel, pending_days } => {
             singularity_protocol::clean_welcome(welcome).is_some()
                 && start_channel.as_deref().is_none_or(valid_id)
@@ -1918,7 +1924,10 @@ mod tests {
         assert!(ok(ClientMsg::GetRules) && ok(ClientMsg::RetireRules) && ok(ClientMsg::GetOnboarding));
         assert!(ok(ClientMsg::AcceptRules { version: 1 }) && ok(ClientMsg::AcceptRules { version: u32::MAX }));
         assert!(!ok(ClientMsg::AcceptRules { version: 0 }));
-        let publish = |text: String| ok(ClientMsg::PublishRules { text });
+        let publish = |text: String| ok(ClientMsg::PublishRules { text, ask: singularity_protocol::RulesAsk::NewMembers });
+        let ask = |days: u32| ok(ClientMsg::PublishRules { text: "R".into(), ask: singularity_protocol::RulesAsk::Everyone { days } });
+        assert!(ask(0) && ask(14) && ask(singularity_protocol::MAX_CONSENT_DAYS));
+        assert!(!ask(singularity_protocol::MAX_CONSENT_DAYS + 1));
         assert!(publish("Sei nett.\n\nWirklich.".into()) && publish("ä".repeat(MAX_RULES_CHARS)));
         assert!(!publish("".into()) && !publish("  \n ".into()));
         assert!(!publish("x".repeat(MAX_RULES_CHARS + 1)));

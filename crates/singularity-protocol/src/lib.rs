@@ -450,6 +450,21 @@ pub const MAX_WELCOME_CHARS: usize = 1000;
 /// The most days a member may wait for its admission before the server
 /// removes it (0: never).
 pub const MAX_PENDING_DAYS: u32 = 365;
+/// The most days a member may be given to consent to a new version of
+/// the rules (the app offers 14).
+pub const MAX_CONSENT_DAYS: u32 = 90;
+
+/// Whom a new version of the rules asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RulesAsk {
+    /// Only who joins from now on; who is a member stays one.
+    NewMembers,
+    /// Every member too: who has not consented within `days` days
+    /// (0: at once, at most [`MAX_CONSENT_DAYS`]) waits for its admission
+    /// again. An owner never waits.
+    Everyone { days: u32 },
+}
 
 /// One version of the rules, as a member reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +488,9 @@ pub struct RulesVersion {
     pub version: u32,
     pub at: i64,
     pub by_name: String,
+    /// Until when every member must consent to it; `None`: it asks new
+    /// members only.
+    pub due_at: Option<i64>,
 }
 
 pub const PASSWORD_MIN: usize = 4;
@@ -522,8 +540,8 @@ pub struct AuditEntry {
     /// "member-roles", "voice-move", "message-delete", "voice-mute",
     /// "voice-unmute", "owner-transfer", "access", "reaction-remove",
     /// "role-self-assign", "role-self-assign-off", "questions",
-    /// "rules-publish", "rules-off", "onboarding", "pending-removed" (by
-    /// "Server").
+    /// "rules-publish", "rules-off", "onboarding", "pending-removed" and
+    /// "rules-enforced" (both by "Server").
     pub action: String,
     pub target: String,
     pub detail: String,
@@ -892,6 +910,10 @@ pub struct Snapshot {
     pub password_set: bool,
     /// The state of the questions; kept current by `apply`.
     pub onboarding: OnboardingInfo,
+    /// Until when I must consent to the rules in force; `None` when they
+    /// set no deadline, I consented already or I wait for my admission.
+    /// Set by `ConsentDue`.
+    pub consent_due: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1039,9 +1061,10 @@ pub enum ClientMsg {
     /// I consent to version `version` of the rules; it must be the one in
     /// force (`stale` otherwise). Answered with `Ok`.
     AcceptRules { version: u32 },
-    /// Publishes a new version of the rules (`MANAGE_ONBOARDING`). It asks
-    /// new members only. Answered with `Ok`.
-    PublishRules { text: String },
+    /// Publishes a new version of the rules (`MANAGE_ONBOARDING`); `ask`
+    /// says whether it asks the members too, and by when. Answered with
+    /// `Ok`.
+    PublishRules { text: String, ask: RulesAsk },
     /// Switches the rules off (`MANAGE_ONBOARDING`); the consents stay.
     RetireRules,
     /// Asks for the settings of the admission (`MANAGE_ONBOARDING`).
@@ -1112,7 +1135,8 @@ pub enum ServerMsg {
     VoiceModeChanged { channel_id: Id, e2e: bool, by: Id },
     /// To the user whose voice session the server ended: "channel-deleted", "superseded",
     /// "reset" (the room's secret generation is exhausted), "moved" or
-    /// "no-access" (the member no longer sees the channel).
+    /// "no-access" (the member no longer sees the channel) or "rules"
+    /// (the member waits until it consents to the rules).
     VoiceEnded { reason: String },
     /// The current recipients of my target `slot`. `req: Some` answers a
     /// `VoiceTargetSet`; `None` is the server setting or replacing the
@@ -1179,6 +1203,9 @@ pub enum ServerMsg {
     /// Answer to `GetConsents` and `FindConsents`: the consents of the key
     /// with `fingerprint`, oldest first.
     Consents { req: u32, fingerprint: String, consents: Vec<Consent> },
+    /// To one member: it must consent to version `version` of the rules by
+    /// `due_at`, or it waits for its admission again.
+    ConsentDue { version: u32, due_at: i64 },
     /// My whole state is replaced: sent when I am admitted (and when I
     /// start to wait again).
     Snapshot { snapshot: Snapshot },
@@ -1192,6 +1219,7 @@ impl Snapshot {
             ServerMsg::ServerRenamed { name } => self.server_name = name.clone(),
             ServerMsg::ServerPasswordChanged { set } => self.password_set = *set,
             ServerMsg::OnboardingChanged { info } => self.onboarding = info.clone(),
+            ServerMsg::ConsentDue { due_at, .. } => self.consent_due = Some(*due_at),
             ServerMsg::CategoryUpserted { category } => upsert(&mut self.categories, category, |c| &c.id),
             ServerMsg::CategoryDeleted { id } => self.categories.retain(|c| &c.id != id),
             ServerMsg::ChannelUpserted { channel } => upsert(&mut self.channels, channel, |c| &c.id),
@@ -1541,6 +1569,7 @@ mod tests {
             gif_key: None,
             password_set: false,
             onboarding: OnboardingInfo { questions_rev: 0, has_questions: false, rules_version: None, start_channel: None },
+            consent_due: None,
         }
     }
     fn voice_state(user: &str, ch: &str) -> VoiceStateInfo {
@@ -1661,7 +1690,8 @@ mod tests {
             ClientMsg::DropSelfRole { role_id: "r".into() },
             ClientMsg::GetRules,
             ClientMsg::AcceptRules { version: 1 },
-            ClientMsg::PublishRules { text: "R".into() },
+            ClientMsg::PublishRules { text: "R".into(), ask: RulesAsk::NewMembers },
+            ClientMsg::PublishRules { text: "R".into(), ask: RulesAsk::Everyone { days: 14 } },
             ClientMsg::RetireRules,
             ClientMsg::GetOnboarding,
             ClientMsg::SetOnboarding { welcome: String::new(), start_channel: None, pending_days: 0 },
@@ -1722,6 +1752,7 @@ mod tests {
             ServerMsg::Onboarding { req: 13, welcome: "W".into(), start_channel: Some("c".into()), pending_days: 7, versions: vec![], accepted: 0, waiting: 0, members: 1 },
             ServerMsg::Consents { req: 14, fingerprint: "AAAA".into(), consents: vec![Consent { version: 1, at: 2 }] },
             ServerMsg::Snapshot { snapshot: snap() },
+            ServerMsg::ConsentDue { version: 2, due_at: 99 },
         ];
         for msg in server {
             let s = serde_json::to_string(&msg).unwrap();
@@ -2484,6 +2515,13 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
     }
 
     #[test]
+    fn apply_sets_my_consent_deadline() {
+        let mut s = snap();
+        assert!(s.apply(&ServerMsg::ConsentDue { version: 2, due_at: 99 }));
+        assert_eq!(s.consent_due, Some(99));
+    }
+
+    #[test]
     fn apply_tracks_whisper_blocks_and_commander() {
         let mut s = snap();
         assert!(s.apply(&ServerMsg::WhisperBlock { req: 1, user_id: "b".into(), on: true }));
@@ -2888,7 +2926,17 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
         }
         assert_eq!(frame(ClientMsg::GetRules), r#"{"req":1,"t":"get_rules"}"#);
         assert_eq!(frame(ClientMsg::AcceptRules { version: 2 }), r#"{"req":1,"t":"accept_rules","version":2}"#);
-        assert_eq!(frame(ClientMsg::PublishRules { text: "R".into() }), r#"{"req":1,"t":"publish_rules","text":"R"}"#);
+        assert_eq!(
+            frame(ClientMsg::PublishRules { text: "R".into(), ask: RulesAsk::NewMembers }),
+            r#"{"req":1,"t":"publish_rules","text":"R","ask":{"kind":"new_members"}}"#
+        );
+        assert_eq!(
+            frame(ClientMsg::PublishRules { text: "R".into(), ask: RulesAsk::Everyone { days: 14 } }),
+            r#"{"req":1,"t":"publish_rules","text":"R","ask":{"kind":"everyone","days":14}}"#
+        );
+        // No default: a publication without `ask` does not parse.
+        assert!(serde_json::from_str::<ClientFrame>(r#"{"req":1,"t":"publish_rules","text":"R"}"#).is_err());
+        assert_eq!(serde_json::to_string(&ServerMsg::ConsentDue { version: 2, due_at: 99 }).unwrap(), r#"{"t":"consent_due","version":2,"due_at":99}"#);
         assert_eq!(frame(ClientMsg::RetireRules), r#"{"req":1,"t":"retire_rules"}"#);
         assert_eq!(frame(ClientMsg::GetOnboarding), r#"{"req":1,"t":"get_onboarding"}"#);
         assert_eq!(
@@ -2907,13 +2955,13 @@ assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), with_file);
                 welcome: "W".into(),
                 start_channel: None,
                 pending_days: 7,
-                versions: vec![RulesVersion { version: 1, at: 5, by_name: "O".into() }],
+                versions: vec![RulesVersion { version: 1, at: 5, by_name: "O".into(), due_at: Some(9) }],
                 accepted: 1,
                 waiting: 2,
                 members: 3,
             })
             .unwrap(),
-            r#"{"t":"onboarding","req":2,"welcome":"W","start_channel":null,"pending_days":7,"versions":[{"version":1,"at":5,"by_name":"O"}],"accepted":1,"waiting":2,"members":3}"#
+            r#"{"t":"onboarding","req":2,"welcome":"W","start_channel":null,"pending_days":7,"versions":[{"version":1,"at":5,"by_name":"O","due_at":9}],"accepted":1,"waiting":2,"members":3}"#
         );
         assert_eq!(
             serde_json::to_string(&ServerMsg::Consents { req: 2, fingerprint: "AAAA".into(), consents: vec![] }).unwrap(),

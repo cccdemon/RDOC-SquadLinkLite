@@ -11,7 +11,7 @@ use singularity_client::conn::ConnectError;
 use singularity_client::keystore::MemKeystore;
 use singularity_client::manager::{ClientEvent, ConnState, Manager, ServerView, SgError, TrustSpec, WhisperList};
 use singularity_client::voice::{VoiceEvent, VoiceIo};
-use singularity_protocol::{Access, AccessTarget, ChannelKind, ClientMsg, QuestionDraft, ServerMsg, Snapshot};
+use singularity_protocol::{Access, AccessTarget, ChannelKind, ClientMsg, QuestionDraft, RulesAsk, ServerMsg, Snapshot};
 
 const USAGE: &str = "\
 usage: sg-smoke --dir <vault dir> [--pass <passphrase>] <command> [options]
@@ -93,9 +93,10 @@ commands:
   accept-rules    [--version <n>]
                   agree to the rules; without --version to the ones in force.
                   Prints {\"ok\":true}
-  publish-rules   --file <path>
-                  publish the text of the file as the new rules; prints
-                  {\"ok\":true}
+  publish-rules   --file <path> [--days <n>]
+                  publish the text of the file as the new rules; with
+                  --days every member must consent within n days (0: at
+                  once), else only new members; prints {\"ok\":true}
   consents        --user <user id> | --fp <fingerprint>
                   print {fingerprint,consents}: the proof of consent of a
                   member, or of a key by its fingerprint (\"XXXX XXXX XXXX
@@ -219,7 +220,7 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "set-answers" => &["answer"],
         "rules" => &[],
         "accept-rules" => &["version"],
-        "publish-rules" => &["file"],
+        "publish-rules" => &["file", "days"],
         "consents" => &["user", "fp"],
         "mentions" => &[],
         "mentions-read" => &["channel", "upto"],
@@ -926,7 +927,11 @@ async fn run(args: Args) -> Result<(), Failure> {
         "publish-rules" => {
             let path = args.need("file")?;
             let text = std::fs::read_to_string(path).map_err(|e| Failure::Run(format!("reading {path}: {e}")))?;
-            send(&m, &sid, ClientMsg::PublishRules { text }).await?;
+            let ask = match args.opt("days") {
+                Some(n) => RulesAsk::Everyone { days: n.parse().map_err(|_| Failure::Usage(format!("--days must be a number, not {n:?}")))? },
+                None => RulesAsk::NewMembers,
+            };
+            send(&m, &sid, ClientMsg::PublishRules { text, ask }).await?;
             return print_json(&serde_json::json!({ "ok": true }));
         }
         "consents" => {
