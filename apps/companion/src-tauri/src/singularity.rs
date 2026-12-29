@@ -273,7 +273,40 @@ fn valid_request(msg: &ClientMsg) -> bool {
         // A moderator's mute of another member and the hand-over of the
         // owner role: plain requests, the voice core has no part in them.
         VoiceServerMute { user_id, .. } | TransferOwner { user_id } => valid_id(user_id),
+        // Self-assignable roles and questions: the server decides who may;
+        // here only the shape.
+        SetRoleSelfAssign { id, .. } | RoleOpens { id } => valid_id(id),
+        DropSelfRole { role_id } => valid_id(role_id),
+        GetQuestions => true,
+        SetQuestions { questions, .. } => questions_ok(questions),
+        SetAnswers { answers } => answers.len() <= singularity_protocol::MAX_QUESTIONS * singularity_protocol::MAX_ANSWERS && ids_ok(answers),
+        // Rules and the admission settings: the server decides who may;
+        // here only the shape. Versions of the rules start at 1.
+        GetRules | RetireRules | GetOnboarding => true,
+        AcceptRules { version } => *version > 0,
+        PublishRules { text, ask } => {
+            singularity_protocol::clean_rules(text).is_some()
+                && match ask {
+                    singularity_protocol::RulesAsk::NewMembers => true,
+                    singularity_protocol::RulesAsk::Everyone { days } => *days <= singularity_protocol::MAX_CONSENT_DAYS,
+                }
+        }
+        SetOnboarding { welcome, start_channel, pending_days } => {
+            singularity_protocol::clean_welcome(welcome).is_some()
+                && start_channel.as_deref().is_none_or(valid_id)
+                && *pending_days <= singularity_protocol::MAX_PENDING_DAYS
+        }
+        GetConsents { user_id } => valid_id(user_id),
+        FindConsents { fingerprint } => fingerprint_ok(fingerprint),
     }
+}
+
+/// A fingerprint as `member_fingerprint` writes it (five groups of four hex
+/// digits, one space between), in either case and with space around it, as
+/// the server takes it.
+fn fingerprint_ok(s: &str) -> bool {
+    let groups: Vec<&str> = s.trim().split(' ').collect();
+    s.len() <= 128 && groups.len() == 5 && groups.iter().all(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn target_ok(target: &singularity_protocol::AccessTarget) -> bool {
@@ -288,12 +321,40 @@ fn target_ok(target: &singularity_protocol::AccessTarget) -> bool {
 /// limits, every id of a plausible length and named once.
 fn access_ok(access: &singularity_protocol::Access, channel: bool) -> bool {
     use singularity_protocol::{Access::*, MAX_ACCESS_USERS, MAX_ROLES};
-    let unique = |ids: &[String]| ids.iter().all(|id| valid_id(id)) && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len();
     match access {
         Everyone => true,
         Inherit => channel,
-        Only { roles, users } => roles.len() <= MAX_ROLES && users.len() <= MAX_ACCESS_USERS && unique(roles) && unique(users),
+        Only { roles, users } => roles.len() <= MAX_ROLES && users.len() <= MAX_ACCESS_USERS && ids_ok(roles) && ids_ok(users),
     }
+}
+
+/// Every id of a plausible length and named once.
+fn ids_ok(ids: &[String]) -> bool {
+    ids.iter().all(|id| valid_id(id)) && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len()
+}
+
+/// The draft of the questions as the webview may send it: within the
+/// protocol's limits, titles and hints as the server takes them, and no
+/// question or answer kept twice.
+fn questions_ok(questions: &[singularity_protocol::QuestionDraft]) -> bool {
+    use singularity_protocol::{clean_hint, MAX_ANSWERS, MAX_ANSWER_ROLES, MAX_QUESTIONS};
+    let text_ok = |title: &str, hint: &str| name_ok(title) && clean_hint(hint).is_some();
+    if questions.len() > MAX_QUESTIONS {
+        return false;
+    }
+    let mut question_ids = std::collections::HashSet::new();
+    let mut answer_ids = std::collections::HashSet::new();
+    questions.iter().all(|q| {
+        text_ok(&q.title, &q.hint)
+            && q.id.as_deref().is_none_or(|id| valid_id(id) && question_ids.insert(id))
+            && q.answers.len() <= MAX_ANSWERS
+            && q.answers.iter().all(|a| {
+                text_ok(&a.title, &a.hint)
+                    && a.id.as_deref().is_none_or(|id| valid_id(id) && answer_ids.insert(id))
+                    && a.roles.len() <= MAX_ANSWER_ROLES
+                    && ids_ok(&a.roles)
+            })
+    })
 }
 
 fn role_shape_ok(perms: u64, rank: u32) -> bool {
@@ -1786,6 +1847,108 @@ mod tests {
         assert!(!valid_request(&ClientMsg::VoiceTargetSet { slot: 1, channels: vec![], users: vec!["u".into()] }));
         assert!(!valid_request(&ClientMsg::VoiceCommander { user_id: "u".into(), on: true }));
         assert!(!valid_request(&ClientMsg::SetWhisperBlock { user_id: "u".into(), on: true }));
+    }
+
+    #[test]
+    fn onboarding_request_validation() {
+        use singularity_protocol::{perm, AnswerDraft, QuestionDraft, HINT_MAX, MAX_ANSWERS, MAX_ANSWER_ROLES, MAX_QUESTIONS};
+        let ok = |m: ClientMsg| valid_request(&m);
+        let long = "x".repeat(65);
+        // The single-id commands.
+        for on in [false, true] {
+            assert!(ok(ClientMsg::SetRoleSelfAssign { id: "r".into(), on }));
+            assert!(!ok(ClientMsg::SetRoleSelfAssign { id: "".into(), on }));
+            assert!(!ok(ClientMsg::SetRoleSelfAssign { id: long.clone(), on }));
+        }
+        assert!(ok(ClientMsg::RoleOpens { id: "r".into() }));
+        assert!(!ok(ClientMsg::RoleOpens { id: "".into() }) && !ok(ClientMsg::RoleOpens { id: long.clone() }));
+        assert!(ok(ClientMsg::DropSelfRole { role_id: "r".into() }));
+        assert!(!ok(ClientMsg::DropSelfRole { role_id: "".into() }) && !ok(ClientMsg::DropSelfRole { role_id: long.clone() }));
+        assert!(ok(ClientMsg::GetQuestions));
+        // The choice: ids, none twice, no longer than there are answers.
+        let ids = |n: usize| (0..n).map(|i| format!("id{i}")).collect::<Vec<_>>();
+        let choose = |answers: Vec<String>| ok(ClientMsg::SetAnswers { answers });
+        assert!(choose(vec![]) && choose(ids(2)) && choose(ids(MAX_QUESTIONS * MAX_ANSWERS)));
+        assert!(!choose(ids(MAX_QUESTIONS * MAX_ANSWERS + 1)));
+        assert!(!choose(vec!["a".into(), "a".into()]));
+        assert!(!choose(vec!["".into()]) && !choose(vec![long.clone()]));
+        // The draft of the questions.
+        let answer = |id: Option<&str>| AnswerDraft { id: id.map(str::to_string), title: "PvP".into(), hint: "".into(), roles: vec!["r".into()] };
+        let question = |id: Option<&str>| QuestionDraft { id: id.map(str::to_string), title: "Was spielst du?".into(), hint: "".into(), multi: true, at_join: true, required: false, answers: vec![answer(None)] };
+        let set = |questions: Vec<QuestionDraft>| ok(ClientMsg::SetQuestions { rev: 0, questions });
+        let one = |f: &dyn Fn(&mut QuestionDraft)| {
+            let mut q = question(None);
+            f(&mut q);
+            set(vec![q])
+        };
+        assert!(set(vec![]));
+        assert!(set(vec![question(None), question(None)]), "new ones have no id to repeat");
+        assert!(set(vec![question(Some("q1")), question(Some("q2"))]));
+        assert!(set(vec![question(None); MAX_QUESTIONS]));
+        assert!(!set(vec![question(None); MAX_QUESTIONS + 1]));
+        assert!(one(&|q| q.answers = vec![answer(None); MAX_ANSWERS]));
+        assert!(!one(&|q| q.answers = vec![answer(None); MAX_ANSWERS + 1]));
+        assert!(one(&|q| q.answers[0].roles = ids(MAX_ANSWER_ROLES)));
+        assert!(!one(&|q| q.answers[0].roles = ids(MAX_ANSWER_ROLES + 1)));
+        assert!(!one(&|q| q.answers[0].roles = vec!["r".into(), "r".into()]));
+        assert!(!one(&|q| q.answers[0].roles = vec!["".into()]));
+        // Titles are names, hints may be empty.
+        assert!(!one(&|q| q.title = " ".into()));
+        assert!(!one(&|q| q.title = long.clone()));
+        assert!(!one(&|q| q.answers[0].title = "a\nb".into()));
+        assert!(one(&|q| q.hint = "x".repeat(HINT_MAX)));
+        assert!(one(&|q| q.answers[0].hint = "x".repeat(HINT_MAX)));
+        assert!(!one(&|q| q.hint = "x".repeat(HINT_MAX + 1)));
+        assert!(!one(&|q| q.answers[0].hint = "x".repeat(HINT_MAX + 1)));
+        // Ids.
+        assert!(!set(vec![question(Some(""))]) && !set(vec![question(Some(&long))]));
+        assert!(!one(&|q| q.answers = vec![answer(Some(""))]));
+        assert!(!set(vec![question(Some("q")), question(Some("q"))]));
+        assert!(!one(&|q| q.answers = vec![answer(Some("a")), answer(Some("a"))]));
+        let with = |a: &str| {
+            let mut q = question(None);
+            q.answers = vec![answer(Some(a))];
+            q
+        };
+        assert!(set(vec![with("a1"), with("a2")]));
+        assert!(!set(vec![with("a"), with("a")]), "an answer id is unique across the draft");
+        // A role may carry the onboarding right.
+        assert!(ok(ClientMsg::CreateRole { name: "R".into(), perms: perm::MANAGE_ONBOARDING, rank: 10 }));
+    }
+
+    #[test]
+    fn admission_request_validation() {
+        use singularity_protocol::{member_fingerprint, MAX_PENDING_DAYS, MAX_RULES_CHARS, MAX_WELCOME_CHARS};
+        let ok = |m: ClientMsg| valid_request(&m);
+        let long = "x".repeat(65);
+        assert!(ok(ClientMsg::GetRules) && ok(ClientMsg::RetireRules) && ok(ClientMsg::GetOnboarding));
+        assert!(ok(ClientMsg::AcceptRules { version: 1 }) && ok(ClientMsg::AcceptRules { version: u32::MAX }));
+        assert!(!ok(ClientMsg::AcceptRules { version: 0 }));
+        let publish = |text: String| ok(ClientMsg::PublishRules { text, ask: singularity_protocol::RulesAsk::NewMembers });
+        let ask = |days: u32| ok(ClientMsg::PublishRules { text: "R".into(), ask: singularity_protocol::RulesAsk::Everyone { days } });
+        assert!(ask(0) && ask(14) && ask(singularity_protocol::MAX_CONSENT_DAYS));
+        assert!(!ask(singularity_protocol::MAX_CONSENT_DAYS + 1));
+        assert!(publish("Sei nett.\n\nWirklich.".into()) && publish("ä".repeat(MAX_RULES_CHARS)));
+        assert!(!publish("".into()) && !publish("  \n ".into()));
+        assert!(!publish("x".repeat(MAX_RULES_CHARS + 1)));
+        assert!(!publish("a\0b".into()));
+        let set = |welcome: String, start_channel: Option<&str>, pending_days: u32| ok(ClientMsg::SetOnboarding { welcome, start_channel: start_channel.map(str::to_string), pending_days });
+        assert!(set("".into(), None, 0) && set("Hallo\nihr".into(), Some("c"), MAX_PENDING_DAYS));
+        assert!(set("ä".repeat(MAX_WELCOME_CHARS), None, 0));
+        assert!(!set("x".repeat(MAX_WELCOME_CHARS + 1), None, 0));
+        assert!(!set("a\0b".into(), None, 0));
+        assert!(!set("".into(), Some(""), 0) && !set("".into(), Some(&long), 0));
+        assert!(!set("".into(), None, MAX_PENDING_DAYS + 1));
+        assert!(ok(ClientMsg::GetConsents { user_id: "u".into() }));
+        assert!(!ok(ClientMsg::GetConsents { user_id: "".into() }) && !ok(ClientMsg::GetConsents { user_id: long.clone() }));
+        let find = |f: &str| ok(ClientMsg::FindConsents { fingerprint: f.into() });
+        let real = member_fingerprint(b"sign", b"kem");
+        assert!(find(&real) && find(&real.to_lowercase()) && find(&format!(" {real}\n")), "as the server takes it");
+        assert!(find("4F2A 91C0 77DE B318 0A5C"));
+        for bad in ["", "4F2A", "4F2A91C077DEB3180A5C", "4F2A 91C0 77DE B318", "4F2A 91C0 77DE B318 0A5C 0000", "4F2A  91C0 77DE B318 0A5C", "4F2A-91C0-77DE-B318-0A5C", "4F2G 91C0 77DE B318 0A5C", "4F2A9 1C0 77DE B318 0A5C"] {
+            assert!(!find(bad), "{bad:?}");
+        }
+        assert!(!find(&format!("{}{real}", " ".repeat(200))), "the server's length limit");
     }
 
     fn wl(slot: u8, channels: usize, users: usize) -> WhisperListIn {

@@ -115,6 +115,7 @@ const member = (user_id: string, roles: string[], online: boolean): Member => ({
   online,
   roles,
   server_muted: false,
+  pending: false,
 });
 const snap = (): Snapshot => ({
   server_id: "sid",
@@ -123,8 +124,8 @@ const snap = (): Snapshot => ({
   categories: [cat("c1", 0)],
   channels: [chan("h1", "c1")],
   roles: [
-    { id: "owner", name: "Owner", perms: 65535, builtin: true, rank: 1000 },
-    { id: "member", name: "Member", perms: 3, builtin: true, rank: 0 },
+    { id: "owner", name: "Owner", perms: 65535, builtin: true, rank: 1000, self_assign: false },
+    { id: "member", name: "Member", perms: 3, builtin: true, rank: 0, self_assign: false },
   ],
   members: [member("a", ["owner"], true), member("b", ["member"], false)],
   voice: [],
@@ -132,6 +133,8 @@ const snap = (): Snapshot => ({
   text_heads: [],
   gif_key: null,
   password_set: false,
+  onboarding: { questions_rev: 0, has_questions: false, rules_version: null, start_channel: null },
+  consent_due: null,
   mentions: [],
 });
 const view = (s: Snapshot | null = snap(), conn: ServerView["conn"] = { state: "online" }): ServerView => ({

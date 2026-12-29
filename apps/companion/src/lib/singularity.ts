@@ -114,7 +114,87 @@ export interface Role {
   builtin: boolean;
   /** Who stands above whom; the owner role has 1000. */
   rank: number;
+  /** Members give it to themselves by answering a question, and drop it
+   *  themselves. */
+  self_assign: boolean;
 }
+
+/** A question a member answers to pick roles. */
+export interface Question {
+  id: string;
+  title: string;
+  hint: string;
+  /** More than one answer may be chosen. */
+  multi: boolean;
+  /** Asked when a member joins. */
+  at_join: boolean;
+  /** Must be answered before a new member is admitted (only with `at_join`). */
+  required: boolean;
+  answers: Answer[];
+}
+
+export interface Answer {
+  id: string;
+  title: string;
+  hint: string;
+  /** The self-assignable roles choosing it gives. */
+  roles: string[];
+}
+
+/** A question as the editor sends it; `id: null` = new. */
+export interface QuestionDraft {
+  id: string | null;
+  title: string;
+  hint: string;
+  multi: boolean;
+  at_join: boolean;
+  required: boolean;
+  answers: AnswerDraft[];
+}
+
+export interface AnswerDraft {
+  id: string | null;
+  title: string;
+  hint: string;
+  roles: string[];
+}
+
+export interface OnboardingInfo {
+  /** Counts the changes of the questions; `set_questions` names the one its
+   *  draft was made from. */
+  questions_rev: number;
+  has_questions: boolean;
+  /** The version of the rules in force; null: the server has none. */
+  rules_version: number | null;
+  /** The text channel I am shown first after my admission. */
+  start_channel: string | null;
+}
+
+/** One version of the rules, as a member reads it. */
+export interface RulesText {
+  version: number;
+  text: string;
+  at: number;
+}
+
+/** A consent to a version of the rules. */
+export interface Consent {
+  version: number;
+  at: number;
+}
+
+/** A published version of the rules, as the admins list it. */
+export interface RulesVersion {
+  version: number;
+  at: number;
+  by_name: string;
+  /** Until when every member must consent to it; null: new members only. */
+  due_at: number | null;
+}
+
+/** Whom a new version of the rules asks: new members only, or every member
+ *  too, who waits again unless it consents within `days` (0: at once). */
+export type RulesAsk = { kind: "new_members" } | { kind: "everyone"; days: number };
 
 /** A banned key; the name is what the member was called. */
 export interface Ban {
@@ -149,6 +229,8 @@ export interface Member {
   roles: string[];
   /** Muted by a moderator, in voice or not, until a moderator lifts it. */
   server_muted: boolean;
+  /** Waits for its admission: none of its roles counts. */
+  pending: boolean;
 }
 
 export interface Invite {
@@ -181,6 +263,10 @@ export interface Snapshot {
   password_set: boolean;
   /** My unread mentions, only for channels that have any. */
   mentions: MentionHead[];
+  onboarding: OnboardingInfo;
+  /** Until when I must consent to the rules in force (seconds); null when
+   *  they set no deadline, I consented already or I wait. */
+  consent_due: number | null;
 }
 
 /** My unread mentions in one channel: by name (`direct`), and through a
@@ -250,7 +336,28 @@ export type ServerMsg =
   | { t: "viewers"; req: number; channel_id: string; users: string[] }
   /** Who sees a restricted channel changed; ask again if the list is shown. */
   | { t: "viewers_changed"; channel_id: string }
-  | { t: "file_ticket"; req: number; file_id: string; token: string };
+  | { t: "file_ticket"; req: number; file_id: string; token: string }
+  /** Answer to `get_questions`; `chosen`: the ids of my answers. */
+  | { t: "questions"; req: number; rev: number; questions: Question[]; chosen: string[] }
+  /** Answer to `role_opens`: what names the role in its access, as far as I
+   *  see it; `more`: it is also named somewhere I do not see. */
+  | { t: "role_opens"; req: number; categories: string[]; channels: string[]; more: boolean }
+  /** The state of the admission changed: the questions, the rules, the
+   *  welcome or the start channel. To every member, waiting ones too,
+   *  each with its own start channel (none while it waits). */
+  | { t: "onboarding_changed"; info: OnboardingInfo }
+  /** Answer to `get_rules`; `mine`: my consents as this member. */
+  | { t: "rules"; req: number; welcome: string; rules: RulesText | null; mine: Consent[] }
+  /** Answer to `get_onboarding`; `versions` newest first. */
+  | { t: "onboarding"; req: number; welcome: string; start_channel: string | null; pending_days: number; versions: RulesVersion[]; accepted: number; waiting: number; members: number }
+  /** Answer to `get_consents` and `find_consents`, oldest first. */
+  | { t: "consents"; req: number; fingerprint: string; consents: Consent[] }
+  /** To me: consent to `version` by `due_at`, or I wait again; null:
+   *  nothing is due any more (I consented). */
+  | { t: "consent_due"; version: number; due_at: number | null }
+  /** My whole state is replaced (I was admitted, or wait again). The shell
+   *  turns it into a `view` event. */
+  | { t: "snapshot"; snapshot: Snapshot };
 
 /** Client -> server, tagged by "t" (the shell adds `req`). */
 export type ClientMsg =
@@ -302,7 +409,22 @@ export type ClientMsg =
   | { t: "msg_react"; channel_id: string; id: string; emoji: string; on: boolean }
   | { t: "msg_reaction_remove"; channel_id: string; id: string; emoji: string }
   | { t: "mentions_read"; channel_id: string; upto: number }
-  | { t: "get_viewers"; channel_id: string };
+  | { t: "get_viewers"; channel_id: string }
+  | { t: "set_role_self_assign"; id: string; on: boolean }
+  | { t: "role_opens"; id: string }
+  | { t: "get_questions" }
+  | { t: "set_questions"; rev: number; questions: QuestionDraft[] }
+  /** My whole choice. */
+  | { t: "set_answers"; answers: string[] }
+  | { t: "drop_self_role"; role_id: string }
+  | { t: "get_rules" }
+  | { t: "accept_rules"; version: number }
+  | { t: "publish_rules"; text: string; ask: RulesAsk }
+  | { t: "retire_rules" }
+  | { t: "get_onboarding" }
+  | { t: "set_onboarding"; welcome: string; start_channel: string | null; pending_days: number }
+  | { t: "get_consents"; user_id: string }
+  | { t: "find_consents"; fingerprint: string };
 
 // --------------------------------------------------------------- client types
 
@@ -392,7 +514,7 @@ export type ClientEvent =
 
 /** Permission bitfield. Persisted on the server — never renumber.
  *  Note: Rust holds these in a u64; JS `|` works on 32-bit ints, so combining
- *  with `|` is only safe below bit 31 (today the highest bit is 20). */
+ *  with `|` is only safe below bit 31 (today the highest bit is 21). */
 export const PERM = {
   SEE_CHANNEL: 1,
   JOIN: 2,
@@ -415,6 +537,7 @@ export const PERM = {
   MOVE_MEMBERS: 262144,
   VIEW_AUDIT: 524288,
   MENTION_ROLES: 1048576,
+  MANAGE_ONBOARDING: 2097152,
 } as const;
 
 export const NAME_MAX = 64;
@@ -439,6 +562,12 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
       return { ...s, server_name: msg.name };
     case "server_password_changed":
       return { ...s, password_set: msg.set };
+    case "onboarding_changed":
+      // Another version of the rules (or none): a deadline of the old one
+      // is over; a new one follows as `consent_due`.
+      return msg.info.rules_version === s.onboarding.rules_version ? { ...s, onboarding: msg.info } : { ...s, onboarding: msg.info, consent_due: null };
+    case "consent_due":
+      return { ...s, consent_due: msg.due_at };
     case "category_upserted":
       return { ...s, categories: upsert(s.categories, msg.category, (c) => c.id) };
     case "category_deleted":
@@ -532,7 +661,14 @@ export function applyDelta(s: Snapshot, msg: ServerMsg): Snapshot {
     case "msg_reaction":
     case "viewers":
     case "viewers_changed":
+    case "questions":
+    case "role_opens":
+    case "rules":
+    case "onboarding":
+    case "consents":
       return s;
+    case "snapshot":
+      return msg.snapshot;
     default: {
       const _never: never = msg;
       return _never;
@@ -574,10 +710,11 @@ export function reduce(views: Views, ev: ClientEvent): Views {
 
 // ----------------------------------------------------------------------- perms
 
-/** OR of the perms of the user's roles; 0 for an unknown user. */
+/** OR of the perms of the user's roles; 0 for an unknown user and for one
+ *  that waits for its admission. */
 export function permsOf(s: Snapshot, userId: string): number {
   const m = s.members.find((x) => x.user_id === userId);
-  if (!m) return 0;
+  if (!m || m.pending) return 0;
   return s.roles.filter((r) => m.roles.includes(r.id)).reduce((acc, r) => acc | r.perms, 0);
 }
 
@@ -705,6 +842,8 @@ const ERROR_TEXTS: Record<string, string> = {
   "not-found": "Das Element gibt es nicht mehr.",
   "not-empty": "Das lässt sich nicht löschen, solange noch etwas darin ist.",
   "last-owner": "Das geht nicht: Du bist der letzte Besitzer des Servers.",
+  pending: "Bitte stimme zuerst den Regeln zu.",
+  stale: "Jemand anderes hat inzwischen gespeichert. Die Seite wurde neu geladen.",
   // vault
   locked: "Der Schlüsselbund ist gesperrt. Entsperre ihn zuerst.",
   "wrong-passphrase": "Die Passphrase ist falsch.",
@@ -916,6 +1055,8 @@ export function voiceLeftText(reason: string): string | null {
       return "Du wurdest in einen anderen Kanal verschoben.";
     case "no-access":
       return "Du hast keinen Zugang mehr zu diesem Kanal.";
+    case "rules":
+      return "Bitte stimme zuerst den Regeln zu.";
     default:
       return errorText(reason);
   }

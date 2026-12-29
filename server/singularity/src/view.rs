@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use singularity_protocol::{access_in_force, admits, sees, Access, Category, Channel, Id, ServerMsg};
+use singularity_protocol::{access_in_force, admits, sees, Access, Category, Channel, ChannelKind, Id, ServerMsg};
 
 /// What the rule needs to know about one member.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -149,6 +149,23 @@ impl Visibility {
         }
         (categories, channels)
     }
+
+    /// THE start channel of `user`: the channel the admission names
+    /// (`configured`, as stored) if it is a text channel the member sees;
+    /// otherwise the default, the first text channel the member sees in
+    /// the order of its tree (category position, then channel position).
+    /// `None` when it sees no text channel, and for a member this view
+    /// does not know (one that waits for its admission).
+    pub fn start_channel(&self, user: &str, configured: Option<&str>) -> Option<Id> {
+        let (categories, channels) = self.visible(user);
+        let text = |c: &&Channel| c.kind == ChannelKind::Text;
+        if let Some(id) = configured {
+            if channels.iter().filter(text).any(|c| c.id == id) {
+                return Some(id.to_string());
+            }
+        }
+        categories.iter().find_map(|k| channels.iter().filter(text).filter(|c| c.category_id == k.id).min_by_key(|c| c.position)).map(|c| c.id.clone())
+    }
 }
 
 /// What one member must be told after the view changed.
@@ -272,6 +289,28 @@ mod tests {
         assert_eq!(v.viewers_of_category("wow"), ids(&["b", "o", "w"]));
         assert!(v.sees_channel("w", "raid") && !v.sees_channel("w", "hangar"));
         assert!(v.sees_category("c", "sc") && !v.sees_category("c", "wow"));
+    }
+
+    #[test]
+    fn the_start_channel_is_the_set_one_if_seen_else_the_first_text_channel_in_tree_order() {
+        let mut v = games();
+        // The default: first by category position (not by id), then channel position.
+        assert_eq!(v.start_channel("w", None).as_deref(), Some("raid"));
+        assert_eq!(v.start_channel("c", None).as_deref(), Some("hangar"));
+        assert_eq!(v.start_channel("b", None).as_deref(), Some("raid"));
+        // Set: who sees it gets it, who does not gets its default.
+        assert_eq!(v.start_channel("b", Some("talk")).as_deref(), Some("talk"));
+        assert_eq!(v.start_channel("w", Some("hangar")).as_deref(), Some("raid"));
+        // Gone, or not a text channel: the default.
+        assert_eq!(v.start_channel("n", Some("nope")).as_deref(), Some("talk"));
+        v.channels.iter_mut().find(|(c, _)| c.id == "talk").unwrap().0.kind = ChannelKind::Voice;
+        assert_eq!(v.start_channel("b", Some("talk")).as_deref(), Some("raid"));
+        // No text channel in sight, or not known (waiting): none.
+        assert_eq!(v.start_channel("n", None), None);
+        assert_eq!(v.start_channel("stranger", Some("raid")), None);
+        // Within a category the lowest position counts.
+        let v = Visibility::new(members(&[("a", &["member"], false)]), vec![cat("k", 0, Access::Everyone)], vec![chan("late", "k", 3, Access::Inherit), chan("early", "k", 1, Access::Inherit)]);
+        assert_eq!(v.start_channel("a", None).as_deref(), Some("early"));
     }
 
     #[test]

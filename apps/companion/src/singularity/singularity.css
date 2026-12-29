@@ -502,3 +502,28 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-colname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .sg-colrow.off .sg-colname { color: var(--dim); font-weight: 400; }
 .sg-colrow .badge { margin-left: 0; padding: 1px 4px; font-size: 9px; flex: none; max-width: none; }
+
+/* "Kanäle & Rollen" and "Aufnahme". */
+/* The dialog's label and input rules (`.sg-dlg label`, width 100% for all
+   but checkboxes) would turn each choice into a dim capitals heading with a
+   full-width radio; these are more specific. */
+.sg-dlg .sg-onb label.sg-check, .sg-admission label.sg-check {
+  display: flex; align-items: center; gap: 8px; margin: 4px 0; text-transform: none; letter-spacing: 0;
+  font-family: var(--sans); font-size: 13px; color: var(--txt); accent-color: var(--patina); cursor: pointer;
+}
+.sg-dlg .sg-onb label.sg-check input, .sg-admission label.sg-check input { width: auto; margin: 0; flex: none; }
+.sg-dlg .sg-onb label.sg-check.off { cursor: default; }
+.sg-q { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 8px 0; min-width: 0; }
+.sg-q legend { font-size: 13px; padding: 0 4px; }
+.sg-a { border-left: 2px solid var(--line); padding-left: 8px; margin: 10px 0; }
+.sg-qhint { display: block; color: var(--dim); font-size: 11px; }
+.sg-qtools { display: flex; gap: 12px; justify-content: flex-end; }
+.sg-dlg .hsec { margin: 14px 0 6px; }
+.sg-admission { width: min(640px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.sg-admission h4 { margin: 0; font-size: 16px; }
+.sg-admission .btn.sg-wide { margin-top: 0; }
+.sg-dlg .sg-admission { width: auto; }
+.sg-rules { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+.sg-onb textarea { width: 100%; box-sizing: border-box; resize: vertical; font: inherit; color: var(--txt); background: var(--fill); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+.sg-onb select { width: 100%; background: var(--fill); color: var(--txt); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: inherit; }
+.sg-onb .sg-dim.bad { color: var(--err); }

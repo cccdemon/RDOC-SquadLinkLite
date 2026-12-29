@@ -6,16 +6,19 @@
 // `memberActions` only keeps the menu from offering what would be refused.
 
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { blockItem, fingerprintOf, trustItem, trustOf, type ClientMsg, type Confirmed, type Member, type ServerMsg, type Snapshot, type Trust } from "../lib/singularity";
+import { PERM, blockItem, fingerprintOf, permsOf, trustItem, trustOf, type ClientMsg, type Confirmed, type Member, type ServerMsg, type Snapshot, type Trust } from "../lib/singularity";
 import { memberActions } from "../lib/moderation";
 import { ErrorLine, Menu, asCode, useAlive, type MenuItem } from "./common";
+import { ConsentDialog } from "./Onboarding";
 import { MemberRolesDialog, MoveDialog, RemoveDialog, TransferOwnerDialog } from "./Moderation";
 
-type ModAction = { kind: "roles" | "kick" | "ban" | "move" | "owner"; userId: string };
+type ModAction = { kind: "roles" | "kick" | "ban" | "move" | "owner" | "consent"; userId: string };
+
+const CONSENT_ITEM = "Zustimmung zu den Regeln";
 
 export const NO_FP = "—";
 
-export const MEMBER_MENU_TIP = "Rechtsklick: Fingerabdruck bestätigen, Flüstern blockieren und, mit den Rechten dazu, moderieren";
+const MEMBER_MENU_TIP = "Rechtsklick: Fingerabdruck bestätigen, Flüstern blockieren und, mit den Rechten dazu, moderieren";
 
 export function keyOf(m: Member): string {
   return `${m.sign_pub}|${m.kem_pub}`;
@@ -60,8 +63,10 @@ export interface MemberMenu {
   /** Whether I confirmed this member's fingerprint, and whether it still
    *  is the one I confirmed. */
   trust(m: Member): Trust;
-  /** `onContextMenu` of a member's row. Nothing for my own row and when
-   *  there is nothing to offer (the browser's menu stays away in the app). */
+  /** The tooltip of a member's row. */
+  tip(m: Member): string | undefined;
+  /** `onContextMenu` of a member's row. Nothing when there is nothing to
+   *  offer (the browser's menu stays away in the app). */
   onContext(m: Member, e: ReactMouseEvent): void;
   /** Why the last action did not work; render it where it is seen. */
   notice: ReactNode;
@@ -92,12 +97,19 @@ export function useMemberMenu(props: {
     return fp !== null && fp !== NO_FP ? fp : null;
   };
 
+  // The proof of consent: my own, and anyone's for who reads the log. Also
+  // after the rules were switched off: the consents stay.
+  const mayProof = (m: Member) => !!request && (m.user_id === me || (permsOf(snapshot, me) & PERM.VIEW_AUDIT) !== 0);
+
   const onContext = (m: Member, e: ReactMouseEvent) => {
-    if (m.user_id === me) return;
     const usable = usableFp(m);
-    const items: MenuItem[] = trustItem(trustOf(confirmed, m.user_id, usable))
-      .filter((i) => !i.confirm || usable !== null)
-      .map((i) => ({ label: i.label, onSelect: () => onConfirm(m.user_id, i.confirm ? usable : null) }));
+    const own = m.user_id === me;
+    const items: MenuItem[] = own
+      ? []
+      : trustItem(trustOf(confirmed, m.user_id, usable))
+          .filter((i) => !i.confirm || usable !== null)
+          .map((i) => ({ label: i.label, onSelect: () => onConfirm(m.user_id, i.confirm ? usable : null) }));
+    if (mayProof(m)) items.push({ label: CONSENT_ITEM, onSelect: () => setMod({ kind: "consent", userId: m.user_id }) });
     const b = blockItem(blocks, me, m.user_id);
     if (b) items.push({ label: b.label, onSelect: () => onBlock(m.user_id, b.on) });
     if (request) {
@@ -135,6 +147,9 @@ export function useMemberMenu(props: {
       case "roles":
         dialog = <MemberRolesDialog snapshot={snapshot} me={me} target={target} request={request} onClose={close} />;
         break;
+      case "consent":
+        dialog = <ConsentDialog userId={target.user_id} name={target.name} own={target.user_id === me} current={snapshot.onboarding.rules_version} request={request} onClose={close} />;
+        break;
       case "move":
         dialog = <MoveDialog snapshot={snapshot} target={target} request={request} onClose={close} />;
         break;
@@ -151,6 +166,7 @@ export function useMemberMenu(props: {
   return {
     fingerprint: (m) => fps.get(keyOf(m)) || "…",
     trust: (m) => trustOf(confirmed, m.user_id, usableFp(m)),
+    tip: (m) => (m.user_id !== me ? MEMBER_MENU_TIP : mayProof(m) ? `Rechtsklick: ${CONSENT_ITEM}` : undefined),
     onContext,
     notice: <ErrorLine code={err} />,
     overlays: (

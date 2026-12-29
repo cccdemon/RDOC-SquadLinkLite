@@ -13,7 +13,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use singularity_protocol::server_id_of;
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 15;
 
 const DB_FILE: &str = "singularity.db";
 /// How long a connection waits for another writer (the CLI opens a second
@@ -36,6 +36,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (10, include_str!("migrations/0010_mute_ipban.sql")),
     (11, include_str!("migrations/0011_visibility.sql")),
     (12, include_str!("migrations/0012_reactions_mentions.sql")),
+    (13, include_str!("migrations/0013_interests.sql")),
+    (14, include_str!("migrations/0014_rules.sql")),
+    (15, include_str!("migrations/0015_reconsent.sql")),
 ];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -388,7 +391,7 @@ mod tests {
     fn fresh_db_ends_with_the_same_perms_as_a_migrated_one() {
         let (_dir, c) = test_conn();
         use singularity_protocol::perm;
-        assert_eq!((role_perms(&c, "member"), role_perms(&c, "owner")), (perm::MEMBER_DEFAULT as i64, perm::ALL as i64));
+        assert_eq!((role_perms(&c, "member"), role_perms(&c, "owner")), (perm::MEMBER_DEFAULT as i64, singularity_protocol::perm::ALL as i64));
     }
 
     /// A version-2 database with data in it: migrations 1 and 2 applied.
@@ -502,7 +505,6 @@ mod tests {
 
     #[test]
     fn migration_12_adds_reactions_and_mentions() {
-        assert_eq!(SCHEMA_VERSION, 12);
         // A schema-11 database with a role an operator made, a member and a message.
         let mut c = Connection::open_in_memory().unwrap();
         for (_, sql) in &MIGRATIONS[..11] {
@@ -519,15 +521,17 @@ mod tests {
         let (owner, admin, moderator, member) = (before("owner"), before("admin"), before("moderator"), before("member"));
         assert_eq!((owner, member), (1048575, 31));
         migrate(&mut c).unwrap();
-        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "12");
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
         // Every built-in role holds the new right (decision D5 c: the
         // member too); a role an operator made is left alone.
         use singularity_protocol::perm;
         let bit = perm::MENTION_ROLES as i64;
         assert_eq!(bit, 1048576, "the migration writes this number");
-        assert_eq!((role_perms(&c, "owner"), role_perms(&c, "admin")), (owner | bit, admin | bit));
+        // Migration 13 adds MANAGE_ONBOARDING to owner and admin.
+        let later = perm::MANAGE_ONBOARDING as i64;
+        assert_eq!((role_perms(&c, "owner"), role_perms(&c, "admin")), (owner | bit | later, admin | bit | later));
         assert_eq!((role_perms(&c, "moderator"), role_perms(&c, "member")), (moderator | bit, member | bit));
-        assert_eq!((role_perms(&c, "owner"), role_perms(&c, "admin")), (perm::ALL as i64, perm::ALL as i64));
+        assert_eq!((role_perms(&c, "owner"), role_perms(&c, "admin")), (singularity_protocol::perm::ALL as i64, singularity_protocol::perm::ALL as i64));
         assert_eq!((role_perms(&c, "moderator"), role_perms(&c, "member")), (perm::MODERATOR_DEFAULT as i64, perm::MEMBER_DEFAULT as i64));
         assert_eq!(role_perms(&c, "r1"), 9);
         let has = |kind: &str, name: &str| c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)", [kind, name], |r| r.get::<_, bool>(0)).unwrap();
@@ -564,6 +568,130 @@ mod tests {
     }
 
     #[test]
+    fn migration_13_adds_the_questions_and_the_onboarding_right() {
+        // A schema-12 database with a role an operator made and a member.
+        let mut c = Connection::open_in_memory().unwrap();
+        for (_, sql) in &MIGRATIONS[..12] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '12')", []).unwrap();
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES ('r1', 'R', 9, 0, 0)", []).unwrap();
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen) VALUES ('u1', 'U', x'00', x'00', 0, 0)", []).unwrap();
+        let before = |id: &str| role_perms(&c, id);
+        let (owner, admin, moderator, member) = (before("owner"), before("admin"), before("moderator"), before("member"));
+        migrate(&mut c).unwrap();
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
+        use singularity_protocol::perm;
+        let bit = perm::MANAGE_ONBOARDING as i64;
+        assert_eq!(bit, 2097152, "the migration writes this number");
+        // Owner and admin hold the new right, nobody else does.
+        assert_eq!((role_perms(&c, "owner"), role_perms(&c, "admin")), (owner | bit, admin | bit));
+        assert_eq!((role_perms(&c, "owner"), role_perms(&c, "admin")), (perm::ALL as i64, perm::ALL as i64));
+        assert_eq!((role_perms(&c, "moderator"), role_perms(&c, "member"), role_perms(&c, "r1")), (moderator, member, 9));
+        assert_eq!(role_perms(&c, "moderator") & bit, 0);
+        // No role is marked, and the questions start at revision 0, empty.
+        let marked: i64 = c.query_row("SELECT count(*) FROM roles WHERE self_assign != 0", [], |r| r.get(0)).unwrap();
+        assert_eq!(marked, 0);
+        assert_eq!(meta_get(&c, "questions_rev").unwrap().unwrap(), "0");
+        let count = |c: &Connection, table: &str| c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        for table in ["questions", "answers", "answer_roles", "user_answers"] {
+            assert_eq!(count(&c, table), 0, "{table}");
+        }
+        let fill = |c: &Connection| {
+            c.execute("INSERT INTO questions (id, position, title, hint, multi, at_join) VALUES ('q1', 0, 'Spiel', '', 1, 0)", []).unwrap();
+            c.execute("INSERT INTO answers (id, question_id, position, title, hint) VALUES ('a1', 'q1', 0, 'WoW', '')", []).unwrap();
+            c.execute("INSERT INTO answer_roles (answer_id, role_id) VALUES ('a1', 'r1')", []).unwrap();
+            c.execute("INSERT INTO user_answers (user_id, answer_id) VALUES ('u1', 'a1')", []).unwrap();
+        };
+        fill(&c);
+        // Nothing points into the void, and nothing is there twice.
+        assert!(c.execute("INSERT INTO answers (id, question_id, position, title, hint) VALUES ('a2', 'nope', 0, 'X', '')", []).is_err());
+        assert!(c.execute("INSERT INTO answer_roles (answer_id, role_id) VALUES ('a1', 'nope')", []).is_err());
+        assert!(c.execute("INSERT INTO answer_roles (answer_id, role_id) VALUES ('a1', 'r1')", []).is_err());
+        assert!(c.execute("INSERT INTO user_answers (user_id, answer_id) VALUES ('nope', 'a1')", []).is_err());
+        assert!(c.execute("INSERT INTO user_answers (user_id, answer_id) VALUES ('u1', 'a1')", []).is_err());
+        // A deleted role leaves the answers; a deleted member its choice.
+        c.execute("DELETE FROM roles WHERE id = 'r1'", []).unwrap();
+        assert_eq!((count(&c, "answers"), count(&c, "answer_roles")), (1, 0));
+        c.execute("DELETE FROM users WHERE id = 'u1'", []).unwrap();
+        assert_eq!(count(&c, "user_answers"), 0);
+        // A question takes its answers, their roles and the choices along.
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES ('r1', 'R', 9, 0, 0)", []).unwrap();
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen) VALUES ('u1', 'U', x'00', x'00', 0, 0)", []).unwrap();
+        c.execute("DELETE FROM questions", []).unwrap();
+        fill(&c);
+        c.execute("DELETE FROM questions WHERE id = 'q1'", []).unwrap();
+        for table in ["questions", "answers", "answer_roles", "user_answers"] {
+            assert_eq!(count(&c, table), 0, "{table} after the question is gone");
+        }
+        // A second run is a no-op.
+        migrate(&mut c).unwrap();
+        assert_eq!(role_perms(&c, "owner"), perm::ALL as i64);
+    }
+
+    #[test]
+    fn migration_14_adds_the_rules_and_nobody_waits() {
+        // A schema-13 database with two members, one of them gone, and a question.
+        let mut c = Connection::open_in_memory().unwrap();
+        for (_, sql) in &MIGRATIONS[..13] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '13')", []).unwrap();
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen) VALUES ('u1', 'U', x'00', x'00', 5, 5)", []).unwrap();
+        c.execute("INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen, left_at) VALUES ('u2', 'V', x'01', x'01', 7, 7, 8)", []).unwrap();
+        c.execute("INSERT INTO questions (id, position, title, hint, multi, at_join) VALUES ('q1', 0, 'Spiel', '', 1, 1)", []).unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), SCHEMA_VERSION.to_string());
+        // Nobody waits, everyone counts as admitted when it came.
+        let rows: Vec<(String, i64, Option<i64>)> = {
+            let mut s = c.prepare("SELECT id, pending, admitted_at FROM users ORDER BY id").unwrap();
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap();
+            rows
+        };
+        assert_eq!(rows, vec![("u1".into(), 0, Some(5)), ("u2".into(), 0, Some(7))]);
+        let required: i64 = c.query_row("SELECT required FROM questions WHERE id = 'q1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(required, 0);
+        // The rules are off, the clean-up waits 7 days.
+        assert_eq!(meta_get(&c, "rules_current").unwrap(), None);
+        assert_eq!(meta_get(&c, "pending_days").unwrap().unwrap(), "7");
+        let count = |c: &Connection, table: &str| c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((count(&c, "rule_versions"), count(&c, "rule_consents")), (0, 0));
+        // A consent names no member: it outlives the users row.
+        c.execute("INSERT INTO rule_consents (sign_pub, fingerprint, version, at) VALUES (x'00', 'AAAA', 1, 9)", []).unwrap();
+        c.execute("DELETE FROM users WHERE id = 'u1'", []).unwrap();
+        assert_eq!(count(&c, "rule_consents"), 1);
+        assert!(c.execute("UPDATE users SET pending = 2 WHERE id = 'u2'", []).is_err());
+        let has = |kind: &str, name: &str| c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)", [kind, name], |r| r.get::<_, bool>(0)).unwrap();
+        assert!(has("index", "rule_consents_fingerprint"));
+        // A second run is a no-op.
+        migrate(&mut c).unwrap();
+        assert_eq!(count(&c, "rule_consents"), 1);
+    }
+
+    #[test]
+    fn migration_15_adds_the_deadline_and_sets_none() {
+        assert_eq!(SCHEMA_VERSION, 15);
+        let mut c = Connection::open_in_memory().unwrap();
+        for (_, sql) in &MIGRATIONS[..14] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '14')", []).unwrap();
+        c.execute("INSERT INTO rule_versions (version, text, at, by_name) VALUES (1, 'R', 5, 'O')", []).unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('rules_current', '1')", []).unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(meta_get(&c, "schema_version").unwrap().unwrap(), "15");
+        // A version of before asks new members only.
+        let due: Option<i64> = c.query_row("SELECT due_at FROM rule_versions WHERE version = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(due, None);
+        // A second run is a no-op.
+        migrate(&mut c).unwrap();
+        assert_eq!(meta_get(&c, "rules_current").unwrap().unwrap(), "1");
+    }
+
+    #[test]
     fn test_conn_is_migrated() {
         let (_dir, conn) = test_conn();
         let n: i64 = conn.query_row("SELECT count(*) FROM roles", [], |r| r.get(0)).unwrap();
@@ -571,8 +699,8 @@ mod tests {
         // Migration 9 writes numbers: they must be the protocol's constants.
         use singularity_protocol::{perm, RANK_ADMIN, RANK_MODERATOR, RANK_OWNER};
         let row = |id: &str| conn.query_row("SELECT perms, rank FROM roles WHERE id = ?1", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
-        assert_eq!(row("owner"), (perm::ALL as i64, RANK_OWNER as i64));
-        assert_eq!(row("admin"), (perm::ALL as i64, RANK_ADMIN as i64));
+        assert_eq!(row("owner"), (singularity_protocol::perm::ALL as i64, RANK_OWNER as i64));
+        assert_eq!(row("admin"), (singularity_protocol::perm::ALL as i64, RANK_ADMIN as i64));
         assert_eq!(row("moderator"), (perm::MODERATOR_DEFAULT as i64, RANK_MODERATOR as i64));
         assert_eq!(row("member"), (perm::MEMBER_DEFAULT as i64, 0));
     }

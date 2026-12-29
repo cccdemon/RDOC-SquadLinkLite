@@ -6,6 +6,12 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 ## Unveröffentlicht
 
 ### Breaking
+- **Singularity-Protokoll 14 (Aufnahme neuer Mitglieder): Server und Client
+  gemeinsam aktualisieren.** Ein Server oder Client mit einem älteren
+  Protokoll wird beim Verbinden abgewiesen. Die Datenbank geht beim ersten
+  Start auf Schema 15 (drei Schritte), wieder nur in eine Richtung: vorher
+  das Daten-Volume sichern. Besitzer und Admin bekommen das neue Recht
+  „Einstieg verwalten“. Niemand muss durch das Update warten.
 - **Singularity-Protokoll 13 (Reaktionen, Erwähnungen mit Zähler,
   Mitgliederspalte): Server und Client gemeinsam aktualisieren.** Ein Server
   oder Client mit einem älteren Protokoll wird beim Verbinden abgewiesen. Die
@@ -43,6 +49,43 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Server-Modus: Aufnahme neuer Mitglieder.** Unter „Aufnahme“ im
+  Server-Menü (Recht „Einstieg verwalten“):
+  - **Frei wählbare Rollen und Fragen.** Eine harmlose Rolle (Rang 0, nur
+    Sehen, Beitreten, Sprechen, Schreiben, Anhängen, Threads) lässt sich als
+    „frei wählbar“ markieren; die Rolle muss diese Bedingungen schon
+    erfüllen, das Markieren ändert weder Rang noch Rechte. Fragen mit
+    Antworten geben solche Rollen, etwa „Was spielst du?“ mit „World of
+    Warcraft“ → Rolle „Warcrafter“, die die Kategorie dafür öffnet. Jedes
+    Mitglied ändert seine Wahl unter „Kanäle & Rollen“. Vor dem Markieren
+    zeigt die App, was die Rolle öffnet. Wie viele Mitglieder eine geänderte
+    Frage betrifft, zeigt sie vor dem Speichern nicht an.
+  - **Regeln.** Ein neues Mitglied sieht zuerst nur die Regeln (und die
+    Fragen) und wartet, bis es zugestimmt hat: keine Kanäle, keine
+    Mitglieder, keine Rollen. Eine Pflichtfrage muss es zusätzlich
+    beantworten. Wer nach einer einstellbaren Zahl von Tagen (Standard 7)
+    noch nie aufgenommen wurde, wird entfernt.
+  - **Neue Fassung für alle.** Eine neue Fassung der Regeln gilt für neue
+    Mitglieder, oder alle werden gefragt: mit Frist (vorgeschlagen 14 Tage,
+    höchstens 90) oder sofort. Über dem Kanalbaum steht dann „Die Regeln
+    wurden geändert. Bitte stimme bis zum … zu.“ Wer bis zur Frist nicht
+    zugestimmt hat, wartet wieder, auch aus dem Funk heraus, und ist mit
+    seiner Zustimmung allein wieder da, mit seinen Rollen und Antworten
+    (neue Pflichtfragen muss es dafür nicht beantworten). Besitzer warten
+    nie.
+  - **Nachweis.** Der Server merkt sich, dass und wann du zugestimmt hast,
+    und bewahrt das noch ein Jahr auf, nachdem du ihn verlassen hast.
+    Gespeichert werden Schlüssel, Fingerabdruck, Fassung und Zeit. Sehen
+    kann das das Mitglied selbst und wer das Moderationsprotokoll lesen
+    darf, dort auch über den Fingerabdruck, sowie der Betreiber des Servers
+    (in seiner Datenbank).
+  - **Willkommen und Startkanal.** Nach dem ersten Beitritt zeigt die App
+    einmal den Willkommenstext, auch auf einem Server ohne Regeln, und
+    öffnet den Startkanal: von Haus aus den ersten Textkanal, den das
+    Mitglied sieht; einstellbar unter „Aufnahme“ und zurück auf „Standard“.
+    Wer den eingestellten Kanal nicht sieht, bekommt den Standard.
+  - Gebaut und automatisch getestet, auch Ende zu Ende mit echtem Server;
+    die Oberfläche hat noch kein Mensch am Bildschirm gesehen.
 - **Server-Modus: Reaktionen.** Unter einer Nachricht stehen die Emoji, mit
   denen reagiert wurde, mit Anzahl; ein Klick setzt oder nimmt die eigene
   Reaktion. Wer reagiert hat, sehen alle Leser des Kanals. Höchstens 20

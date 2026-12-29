@@ -21,15 +21,15 @@ import { MAX_ACCESS_USERS, MAX_ROLES, PERM, applyDelta, voiceLeftText, type Memb
 
 const ALL = 2 ** 20 - 1;
 const roles: Role[] = [
-  { id: "member", name: "Mitglied", perms: 31, builtin: true, rank: 0 },
-  { id: "owner", name: "Besitzer", perms: ALL, builtin: true, rank: 1000 },
-  { id: "war", name: "Warcrafter", perms: 31, builtin: false, rank: 100 },
-  { id: "cit", name: "Citizen", perms: 31, builtin: false, rank: 100 },
-  { id: "mgr", name: "Verwalter", perms: 31 | PERM.MANAGE_CHANNELS, builtin: false, rank: 200 },
+  { id: "member", name: "Mitglied", perms: 31, builtin: true, rank: 0, self_assign: false },
+  { id: "owner", name: "Besitzer", perms: ALL, builtin: true, rank: 1000, self_assign: false },
+  { id: "war", name: "Warcrafter", perms: 31, builtin: false, rank: 100, self_assign: false },
+  { id: "cit", name: "Citizen", perms: 31, builtin: false, rank: 100, self_assign: false },
+  { id: "mgr", name: "Verwalter", perms: 31 | PERM.MANAGE_CHANNELS, builtin: false, rank: 200, self_assign: false },
 ];
 
 function member(id: string, name: string): Member {
-  return { user_id: id, name, sign_pub: "", kem_pub: "", online: true, roles: ["member"], server_muted: false };
+  return { user_id: id, name, sign_pub: "", kem_pub: "", online: true, roles: ["member"], server_muted: false, pending: false };
 }
 
 function snap(): Snapshot {
@@ -46,6 +46,8 @@ function snap(): Snapshot {
     text_heads: [],
     gif_key: null,
     password_set: false,
+    onboarding: { questions_rev: 0, has_questions: false, rules_version: null, start_channel: null },
+    consent_due: null,
     mentions: [],
   };
 }

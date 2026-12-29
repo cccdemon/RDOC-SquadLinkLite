@@ -803,6 +803,7 @@ gehört.
 4. Wiederöffnen: der Ersteller öffnet **nur, was er selbst geschlossen hat** (a).
 5. Gelöschtes Thema: Zeile **mit Ersteller, Zeit und „vom Ersteller“ oder „von der Moderation“, dauerhaft** (a).
 6. Reihenfolge: **erst Protokoll 13**, das Forum beginnt bei Protokoll 14 (a).
+   Nachtrag 2026-12-29: Protokoll 14 hat die Aufnahme neuer Mitglieder (B9) genommen; das Forum nimmt die nächste freie Nummer.
 
 Hier stößt das Entschiedene an vorhandenen Code oder an eine Regel, oder die
 Entscheidung lässt eine Einzelheit offen, die den Bau ändert. Jeder Punkt

@@ -11,7 +11,7 @@ use singularity_client::conn::ConnectError;
 use singularity_client::keystore::MemKeystore;
 use singularity_client::manager::{ClientEvent, ConnState, Manager, ServerView, SgError, TrustSpec, WhisperList};
 use singularity_client::voice::{VoiceEvent, VoiceIo};
-use singularity_protocol::{Access, AccessTarget, ChannelKind, ClientMsg, ServerMsg, Snapshot};
+use singularity_protocol::{Access, AccessTarget, ChannelKind, ClientMsg, QuestionDraft, RulesAsk, ServerMsg, Snapshot};
 
 const USAGE: &str = "\
 usage: sg-smoke --dir <vault dir> [--pass <passphrase>] <command> [options]
@@ -75,6 +75,41 @@ commands:
   set-roles       --member <member> --roles <role>[,<role>…]
                   give the member exactly these roles (a role by name or
                   id, an empty value: none but \"member\"); prints {\"ok\":true}
+  create-role     --name <name> [--perms <bits>] [--rank <n>]
+                  create a role (default: no rights, rank 0); prints {\"id\":…}
+  mark-role       --role <role> --on | --off
+                  whether members may give themselves this role (a role by
+                  name or id); prints {\"ok\":true}
+  questions       print {rev,questions,chosen}: the server's questions and
+                  the ids of my answers
+  set-questions   --file <path> [--rev <n>]
+                  replace all questions with the JSON array in the file:
+                  [{\"id\":null,\"title\",\"hint\",\"multi\",\"at_join\",
+                  \"answers\":[{\"id\":null,\"title\",\"hint\",\"roles\":[<role id>]}]}]
+                  (id null or left out: a new one). Without --rev the current
+                  revision is asked for first. Prints {\"ok\":true}
+  set-answers     --answer <answer id>[,<answer id>…] [--answer …]
+                  my whole choice (an empty value: none); prints {\"ok\":true}
+  rules           print {welcome,rules,mine}: the welcome text, the rules in
+                  force (null without any) and my consents
+  accept-rules    [--version <n>]
+                  agree to the rules; without --version to the ones in force.
+                  Prints {\"ok\":true}
+  publish-rules   --file <path> [--ask-days <n>]
+                  publish the text of the file as the new rules; with
+                  --ask-days every member must consent within n days (0: at
+                  once), else only new members; prints {\"ok\":true}
+  onboarding      print {welcome,start_channel,pending_days,versions,accepted,
+                  waiting,members}: the admission settings and counts (for who
+                  manages the admission; start_channel as stored, null: Standard)
+  set-onboarding  [--welcome <text>] [--start <channel name>] [--days <n>]
+                  change the admission settings; what is not given stays as
+                  it is (asked for first). --start \"\" is the default start
+                  channel. Prints {\"ok\":true}
+  consents        --user <user id> | --fp <fingerprint>
+                  print {fingerprint,consents}: the proof of consent of a
+                  member, or of a key by its fingerprint (\"XXXX XXXX XXXX
+                  XXXX XXXX\", former members too)
   watch           --secs <S>
                   stay connected for S seconds and print {events:[…]}: every
                   message the server sent me in that time, as it came
@@ -87,7 +122,10 @@ commands:
   viewers         --channel <channel name>
                   print {channel_id,users,names}: who sees the channel (ids
                   sorted; names from my snapshot, in the same order)
-  snapshot        print the snapshot of the single server in the vault
+  snapshot        print the snapshot of the single server in the vault, with
+                  pending (whether I wait for my admission) and
+                  start_channel (its name, null without one) added; join and
+                  the commands that print the snapshot do the same
   leave           leave the single server in the vault (removes this member on the
                   server and the vault entry); prints {\"left\":\"<server_id>\"}
   voice           --channel <voice channel name> --secs <S>
@@ -153,6 +191,11 @@ impl Args {
         self.opts.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
+    /// Every value of an option that may be given more than once.
+    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.opts.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
     fn need(&self, name: &str) -> Result<&str, Failure> {
         match self.opt(name) {
             Some(v) => Ok(v),
@@ -180,6 +223,17 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "react" | "unreact" | "react-remove" => &["channel", "id", "emoji"],
         "set-roles" => &["member", "roles"],
         "watch" => &["secs"],
+        "create-role" => &["name", "perms", "rank"],
+        "mark-role" => &["role", "on", "off"],
+        "questions" => &[],
+        "set-questions" => &["file", "rev"],
+        "set-answers" => &["answer"],
+        "rules" => &[],
+        "accept-rules" => &["version"],
+        "publish-rules" => &["file", "ask-days"],
+        "consents" => &["user", "fp"],
+        "onboarding" => &[],
+        "set-onboarding" => &["welcome", "start", "days"],
         "mentions" => &[],
         "mentions-read" => &["channel", "upto"],
         "viewers" => &["channel"],
@@ -194,11 +248,14 @@ fn parse(argv: Vec<String>) -> Result<Args, Failure> {
     let mut it = argv.into_iter();
     while let Some(a) = it.next() {
         if let Some(name) = a.strip_prefix("--") {
-            let Some(value) = it.next() else { return usage(format!("--{name} needs a value")) };
+            // `mark-role --on` and `--off` are the only options without a value.
+            let flag = cmd.as_deref() == Some("mark-role") && matches!(name, "on" | "off");
+            let value = if flag { Some(String::new()) } else { it.next() };
+            let Some(value) = value else { return usage(format!("--{name} needs a value")) };
             match name {
                 "dir" => dir = Some(value),
                 "pass" => pass = Some(value),
-                _ if opts.iter().any(|(k, _)| k == name) => return usage(format!("--{name} given twice")),
+                _ if name != "answer" && opts.iter().any(|(k, _)| k == name) => return usage(format!("--{name} given twice")),
                 _ => opts.push((name.to_string(), value)),
             }
         } else if cmd.is_none() {
@@ -267,6 +324,29 @@ async fn send(m: &Manager, server_id: &str, msg: ClientMsg) -> Result<(), Failur
 fn print_json<T: serde::Serialize>(v: &T) -> Result<(), Failure> {
     println!("{}", serde_json::to_string(v)?);
     Ok(())
+}
+
+/// The snapshot as `snapshot` prints it: its own fields in their order, and
+/// behind them what a script would otherwise have to dig out.
+#[derive(serde::Serialize)]
+struct SnapshotOut<'a> {
+    #[serde(flatten)]
+    snapshot: &'a Snapshot,
+    /// I wait for my admission.
+    pending: bool,
+    /// The name of the start channel.
+    start_channel: Option<&'a str>,
+}
+
+impl<'a> SnapshotOut<'a> {
+    fn of(s: &'a Snapshot) -> SnapshotOut<'a> {
+        let start = s.onboarding.start_channel.as_ref();
+        SnapshotOut {
+            snapshot: s,
+            pending: s.members.iter().any(|x| x.user_id == s.me && x.pending),
+            start_channel: s.channels.iter().find(|c| Some(&c.id) == start).map(|c| c.name.as_str()),
+        }
+    }
 }
 
 /// What `voice --send` transmits to.
@@ -386,6 +466,16 @@ fn any_channel_id(v: &ServerView, name: &str) -> Result<String, Failure> {
     }
 }
 
+/// The id of the role named `name` (by name or id) in my snapshot.
+fn role_id(v: &ServerView, name: &str) -> Result<String, Failure> {
+    let found: Vec<&singularity_protocol::Role> = snap(v).roles.iter().filter(|r| r.name == name || r.id == name).collect();
+    match found.as_slice() {
+        [one] => Ok(one.id.clone()),
+        [] => run_err(format!("no role named {name:?}")),
+        _ => run_err(format!("{name:?} matches {} roles; name one by its id", found.len())),
+    }
+}
+
 /// `Access::Only` from comma-separated role names and member selectors
 /// (a member as for `voice`: a display name, or `fp:<fingerprint>` when the
 /// name is not unique). A role name must be unique too.
@@ -393,12 +483,7 @@ async fn only(m: &Manager, v: &ServerView, roles: Option<&str>, users: Option<&s
     let list = |s: Option<&str>| -> Vec<String> { s.unwrap_or("").split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect() };
     let mut role_ids = Vec::new();
     for name in list(roles) {
-        let found: Vec<&singularity_protocol::Role> = snap(v).roles.iter().filter(|r| r.name == name || r.id == name).collect();
-        match found.as_slice() {
-            [one] => role_ids.push(one.id.clone()),
-            [] => return run_err(format!("no role named {name:?}")),
-            _ => return run_err(format!("{name:?} matches {} roles; name one by its id", found.len())),
-        }
+        role_ids.push(role_id(v, &name)?);
     }
     let mut user_ids = Vec::new();
     for who in list(users) {
@@ -790,15 +875,126 @@ async fn run(args: Args) -> Result<(), Failure> {
             let user_id = member_id(&m, args.need("member")?).await?;
             let mut roles = Vec::new();
             for name in args.need("roles")?.split(',').map(str::trim).filter(|x| !x.is_empty()) {
-                let found: Vec<&singularity_protocol::Role> = snap(&v).roles.iter().filter(|r| r.name == name || r.id == name).collect();
-                match found.as_slice() {
-                    [one] => roles.push(one.id.clone()),
-                    [] => return run_err(format!("no role named {name:?}")),
-                    _ => return run_err(format!("{name:?} matches {} roles; name one by its id", found.len())),
-                }
+                roles.push(role_id(&v, name)?);
             }
             send(&m, &sid, ClientMsg::SetMemberRoles { user_id, roles }).await?;
             return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "create-role" => {
+            let name = args.need("name")?.to_string();
+            let num = |k: &str| -> Result<Option<u64>, Failure> {
+                args.opt(k).map(|n| n.parse::<u64>().map_err(|_| Failure::Usage(format!("--{k} must be a number, not {n:?}")))).transpose()
+            };
+            let perms = num("perms")?.unwrap_or(0);
+            let rank = u32::try_from(num("rank")?.unwrap_or(0)).map_err(|_| Failure::Usage("--rank is too large".into()))?;
+            send(&m, &sid, ClientMsg::CreateRole { name: name.clone(), perms, rank }).await?;
+            let v = wait_view(&m, SETTLE_WAIT, "the new role", |v| v.snapshot.as_ref().is_some_and(|s| s.roles.iter().any(|r| r.name == name))).await?;
+            return print_json(&serde_json::json!({ "id": role_id(&v, &name)? }));
+        }
+        "onboarding" => {
+            return match m.request(&sid, ClientMsg::GetOnboarding).await {
+                Ok(ServerMsg::Onboarding { welcome, start_channel, pending_days, versions, accepted, waiting, members, .. }) => print_json(&serde_json::json!({
+                    "welcome": welcome, "start_channel": start_channel, "pending_days": pending_days,
+                    "versions": versions, "accepted": accepted, "waiting": waiting, "members": members,
+                })),
+                Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(server_err(e)),
+            };
+        }
+        "set-onboarding" => {
+            let ServerMsg::Onboarding { welcome, start_channel, pending_days, .. } = m.request(&sid, ClientMsg::GetOnboarding).await.map_err(server_err)? else {
+                return run_err("unexpected reply to the settings");
+            };
+            let welcome = args.opt("welcome").map_or(welcome, str::to_string);
+            let start_channel = match args.opt("start") {
+                None => start_channel,
+                Some("") => None,
+                Some(name) => Some(text_channel_id(&v, name)?),
+            };
+            let pending_days = match args.opt("days") {
+                None => pending_days,
+                Some(n) => n.parse().map_err(|_| Failure::Usage(format!("--days must be a number, not {n:?}")))?,
+            };
+            send(&m, &sid, ClientMsg::SetOnboarding { welcome, start_channel, pending_days }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "mark-role" => {
+            let on = match (args.opt("on"), args.opt("off")) {
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                _ => return usage("mark-role needs exactly one of --on and --off"),
+            };
+            let id = role_id(&v, args.need("role")?)?;
+            send(&m, &sid, ClientMsg::SetRoleSelfAssign { id, on }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "questions" => {
+            return match m.request(&sid, ClientMsg::GetQuestions).await {
+                Ok(ServerMsg::Questions { rev, questions, chosen, .. }) => print_json(&serde_json::json!({ "rev": rev, "questions": questions, "chosen": chosen })),
+                Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(server_err(e)),
+            };
+        }
+        "set-questions" => {
+            let path = args.need("file")?;
+            let text = std::fs::read_to_string(path).map_err(|e| Failure::Run(format!("reading {path}: {e}")))?;
+            let questions: Vec<QuestionDraft> = serde_json::from_str(&text).map_err(|e| Failure::Run(format!("{path}: {e}")))?;
+            let rev = match args.opt("rev") {
+                Some(n) => n.parse().map_err(|_| Failure::Usage(format!("--rev must be a number, not {n:?}")))?,
+                None => match m.request(&sid, ClientMsg::GetQuestions).await.map_err(server_err)? {
+                    ServerMsg::Questions { rev, .. } => rev,
+                    other => return run_err(format!("unexpected reply: {other:?}")),
+                },
+            };
+            send(&m, &sid, ClientMsg::SetQuestions { rev, questions }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "set-answers" => {
+            args.need("answer")?;
+            let answers = args.all("answer").flat_map(|v| v.split(',')).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect();
+            send(&m, &sid, ClientMsg::SetAnswers { answers }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "rules" => {
+            return match m.request(&sid, ClientMsg::GetRules).await {
+                Ok(ServerMsg::Rules { welcome, rules, mine, .. }) => print_json(&serde_json::json!({ "welcome": welcome, "rules": rules, "mine": mine })),
+                Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(server_err(e)),
+            };
+        }
+        "accept-rules" => {
+            let version = match args.opt("version") {
+                Some(n) => n.parse().map_err(|_| Failure::Usage(format!("--version must be a number, not {n:?}")))?,
+                None => match m.request(&sid, ClientMsg::GetRules).await.map_err(server_err)? {
+                    ServerMsg::Rules { rules: Some(rules), .. } => rules.version,
+                    ServerMsg::Rules { rules: None, .. } => return run_err("the server has no rules"),
+                    other => return run_err(format!("unexpected reply: {other:?}")),
+                },
+            };
+            send(&m, &sid, ClientMsg::AcceptRules { version }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "publish-rules" => {
+            let path = args.need("file")?;
+            let text = std::fs::read_to_string(path).map_err(|e| Failure::Run(format!("reading {path}: {e}")))?;
+            let ask = match args.opt("ask-days") {
+                Some(n) => RulesAsk::Everyone { days: n.parse().map_err(|_| Failure::Usage(format!("--ask-days must be a number, not {n:?}")))? },
+                None => RulesAsk::NewMembers,
+            };
+            send(&m, &sid, ClientMsg::PublishRules { text, ask }).await?;
+            return print_json(&serde_json::json!({ "ok": true }));
+        }
+        "consents" => {
+            let msg = match (args.opt("user"), args.opt("fp")) {
+                (Some(user), None) => ClientMsg::GetConsents { user_id: user.to_string() },
+                (None, Some(fp)) => ClientMsg::FindConsents { fingerprint: fp.to_string() },
+                _ => return usage("consents needs exactly one of --user and --fp"),
+            };
+            return match m.request(&sid, msg).await {
+                Ok(ServerMsg::Consents { fingerprint, consents, .. }) => print_json(&serde_json::json!({ "fingerprint": fingerprint, "consents": consents })),
+                Ok(other) => run_err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(server_err(e)),
+            };
         }
         "watch" => {
             let secs = args.need("secs")?;
@@ -875,7 +1071,7 @@ async fn run(args: Args) -> Result<(), Failure> {
         _ => unreachable!("validated in parse"),
     }
     let v = m.state().into_iter().next().ok_or_else(|| Failure::Run("server vanished".into()))?;
-    print_json(snap(&v))
+    print_json(&SnapshotOut::of(snap(&v)))
 }
 
 #[tokio::main]

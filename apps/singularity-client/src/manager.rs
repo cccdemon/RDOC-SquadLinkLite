@@ -53,6 +53,9 @@ pub const ERR_SERVER_ID_CHANGED: &str = "server-id-changed";
 pub const VOICE_LEFT: &str = "left";
 /// `VoiceEvent::Left` reason when the connection stopped on a certificate change.
 pub const VOICE_CERT_CHANGED: &str = "cert-changed";
+/// `VoiceEvent::Left` reason when I have to consent to the rules again
+/// (the server's `VoiceEnded`, or a new snapshot while in voice).
+pub const VOICE_RULES: &str = "rules";
 /// `ConnState::Stopped` code when a stored identity cannot be decoded.
 pub const ERR_BAD_IDENTITY: &str = "bad-identity";
 /// Delay before reconnecting after the server answered `too-many-attempts`
@@ -1729,7 +1732,39 @@ impl Shared {
         }
     }
 
+    /// A whole snapshot in the middle of a connection (the admission, or a
+    /// second one right after `Welcome`): it takes the place of the stored
+    /// one. The members' keys first seen on this connection stay, so it is
+    /// no way around [`keep_member_keys`].
+    fn replace_snapshot(&self, mut snapshot: Snapshot) {
+        let renamed = {
+            let mut v = lock(&self.view);
+            let name = display_name(&snapshot.server_name, &v.url);
+            snapshot.server_name = name.clone();
+            let mut keys = lock(&self.member_keys);
+            for member in &mut snapshot.members {
+                if keep_member_keys(&mut keys, member) && lock(&self.key_warned).insert(member.user_id.clone()) {
+                    tracing::warn!("server sent new identity keys for member {}: ignored", member.user_id);
+                }
+            }
+            drop(keys);
+            v.snapshot = Some(snapshot);
+            (v.server_name != name).then(|| {
+                v.server_name = name.clone();
+                name
+            })
+        };
+        self.emit_view();
+        if let Some(name) = renamed {
+            self.persist_name(name);
+        }
+    }
+
     fn apply(&self, mut msg: ServerMsg) {
+        // Not a change to the snapshot but a new one: the UI gets it as a view.
+        if let ServerMsg::Snapshot { snapshot } = msg {
+            return self.replace_snapshot(snapshot);
+        }
         // The server's name passes `clean_name` before it reaches the view,
         // the UI (the Delta carries the cleaned name) or the vault.
         if let ServerMsg::ServerRenamed { name } = &mut msg {
@@ -2165,6 +2200,14 @@ fn sign_pub_in(shared: &Shared, user_id: &str) -> Option<[u8; 32]> {
 /// must not reach the snapshot or the UI). Control messages the session
 /// needs sent are pushed to `outbox`.
 fn voice_message(msg: &ServerMsg, voice: &mut Voice, shared: &Shared, outbox: &mut Vec<ClientMsg>) -> bool {
+    // A whole snapshot in the middle of a connection while in voice: a
+    // waiting member is never in voice, so this one waits again (for the
+    // rules). The server ended the session before; should that word be
+    // missing, it ends here all the same. The snapshot goes on to the view.
+    if matches!(msg, ServerMsg::Snapshot { .. }) {
+        end_voice(voice, shared, VOICE_RULES);
+        return false;
+    }
     let only = voice_only(msg);
     let Voice::Active(a) = voice else { return only };
     let Some((join_req, _)) = &a.join else {
@@ -2527,6 +2570,11 @@ fn reply_req(m: &ServerMsg) -> Option<u32> {
         | ServerMsg::Bans { req, .. }
         | ServerMsg::Audit { req, .. }
         | ServerMsg::Access { req, .. }
+        | ServerMsg::Questions { req, .. }
+        | ServerMsg::RoleOpens { req, .. }
+        | ServerMsg::Rules { req, .. }
+        | ServerMsg::Onboarding { req, .. }
+        | ServerMsg::Consents { req, .. }
         | ServerMsg::Pong { req }
         | ServerMsg::WhisperBlock { req, .. }
         | ServerMsg::MsgSent { req, .. }
@@ -3164,6 +3212,62 @@ mod tests {
         let mut t = unlocked().await;
         join(&mut t, &run, "Deimos").await;
         assert!(matches!(t.m.prepare_join(&run.local_url(), None).await, Err(SgError::AlreadyMember)));
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn questions_and_answers_round_trip() {
+        use singularity_protocol::{AnswerDraft, QuestionDraft};
+        let (run, _sd) = server(false).await;
+        let mut t = unlocked().await;
+        let id = join(&mut t, &run, "Deimos").await;
+        let code = run.new_owner_code().await.unwrap();
+        t.m.request(&id, ClientMsg::ClaimOwner { code }).await.unwrap();
+        t.m.request(&id, ClientMsg::CreateRole { name: "PvP".into(), perms: 0, rank: 0 }).await.unwrap();
+        let ev = wait_for(&mut t.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::RoleUpserted { role }, .. } if role.name == "PvP")).await;
+        let ClientEvent::Delta { msg: ServerMsg::RoleUpserted { role }, .. } = ev else { unreachable!() };
+        t.m.request(&id, ClientMsg::SetRoleSelfAssign { id: role.id.clone(), on: true }).await.unwrap();
+        assert!(matches!(t.m.request(&id, ClientMsg::RoleOpens { id: role.id.clone() }).await, Ok(ServerMsg::RoleOpens { .. })));
+
+        let answer = AnswerDraft { id: None, title: "PvP".into(), hint: "".into(), roles: vec![role.id.clone()] };
+        let question = QuestionDraft { id: None, title: "Was spielst du?".into(), hint: "".into(), multi: true, at_join: true, required: false, answers: vec![answer] };
+        assert!(matches!(t.m.request(&id, ClientMsg::SetQuestions { rev: 0, questions: vec![question] }).await, Ok(ServerMsg::Ok { .. })));
+        let Ok(ServerMsg::Questions { questions, chosen, .. }) = t.m.request(&id, ClientMsg::GetQuestions).await else { panic!("no questions") };
+        assert!(chosen.is_empty());
+        let picked = vec![questions[0].answers[0].id.clone()];
+        assert!(matches!(t.m.request(&id, ClientMsg::SetAnswers { answers: picked.clone() }).await, Ok(ServerMsg::Ok { .. })));
+        let Ok(ServerMsg::Questions { chosen, .. }) = t.m.request(&id, ClientMsg::GetQuestions).await else { panic!("no questions") };
+        assert_eq!(chosen, picked);
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admission_replaces_the_snapshot_and_the_rules_commands_answer() {
+        let (run, _sd) = server(false).await;
+        let mut a = unlocked().await;
+        let id = join(&mut a, &run, "A").await;
+        a.m.request(&id, ClientMsg::ClaimOwner { code: run.new_owner_code().await.unwrap() }).await.unwrap();
+        a.m.request(&id, ClientMsg::CreateCategory { name: "Einsatz".into() }).await.unwrap();
+        assert!(matches!(a.m.request(&id, ClientMsg::PublishRules { text: "Sei nett.".into(), ask: singularity_protocol::RulesAsk::NewMembers }).await, Ok(ServerMsg::Ok { .. })));
+        let mut b = unlocked().await;
+        join(&mut b, &run, "B").await;
+        assert!(snapshot_of(&b.m, &id).categories.is_empty(), "a waiting member sees no tree");
+        let Ok(ServerMsg::Rules { rules: Some(rules), mine, .. }) = b.m.request(&id, ClientMsg::GetRules).await else { panic!("no rules") };
+        assert!(mine.is_empty());
+        assert!(matches!(b.m.request(&id, ClientMsg::AcceptRules { version: rules.version }).await, Ok(ServerMsg::Ok { .. })));
+        let ev = wait_for(&mut b.rx, 5, |e| matches!(e, ClientEvent::View { view } if view.snapshot.as_ref().is_some_and(|s| !s.categories.is_empty()))).await;
+        let ClientEvent::View { view } = ev else { unreachable!() };
+        assert_eq!(view.conn, ConnState::Online);
+        let snap = view.snapshot.unwrap();
+        assert!(snap.members.iter().all(|m| !m.pending));
+        assert_eq!(snap, snapshot_of(&b.m, &id));
+        // The admin's side of the same commands.
+        let Ok(ServerMsg::Onboarding { versions, members, .. }) = a.m.request(&id, ClientMsg::GetOnboarding).await else { panic!("no onboarding") };
+        assert_eq!((versions.len(), members), (1, 2));
+        let Ok(ServerMsg::Consents { fingerprint, consents, .. }) = a.m.request(&id, ClientMsg::GetConsents { user_id: snap.me.clone() }).await else { panic!("no consents") };
+        assert_eq!(consents.len(), 1);
+        let Ok(ServerMsg::Consents { consents: found, .. }) = a.m.request(&id, ClientMsg::FindConsents { fingerprint }).await else { panic!("no consents") };
+        assert_eq!(found, consents);
         run.shutdown().await;
     }
 
@@ -4094,6 +4198,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rules_for_everyone_set_a_deadline_and_end_the_voice_session() {
+        use singularity_protocol::RulesAsk;
+        let (mut f, _sd) = funk().await;
+        let publish = |text: &str, days| ClientMsg::PublishRules { text: text.into(), ask: RulesAsk::Everyone { days } };
+        // With a deadline: B is told until when, and its consent clears it.
+        f.a.m.request(&f.id, publish("Erste Fassung.", 14)).await.unwrap();
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::ConsentDue { due_at: Some(_), .. }, .. })).await;
+        assert!(f.b.m.state()[0].snapshot.as_ref().unwrap().consent_due.is_some());
+        f.b.m.request(&f.id, ClientMsg::AcceptRules { version: 1 }).await.unwrap();
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Delta { msg: ServerMsg::ConsentDue { due_at: None, .. }, .. })).await;
+        assert_eq!(f.b.m.state()[0].snapshot.as_ref().unwrap().consent_due, None);
+
+        // At once: B, in voice, leaves it for the rules and waits.
+        let (io_b, _au_b) = audio();
+        f.b.m.voice_join(&f.id, &f.chans[0], io_b).await.unwrap();
+        wait_voice(&mut f.b.rx, 5, &f.id, joined).await;
+        f.a.m.request(&f.id, publish("Zweite Fassung.", 0)).await.unwrap();
+        match wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::Voice { ev: VoiceEvent::Left { .. }, .. })).await {
+            ClientEvent::Voice { ev: VoiceEvent::Left { reason }, .. } => assert_eq!(reason, VOICE_RULES),
+            _ => unreachable!(),
+        }
+        assert_eq!(f.b.m.voice_channel(), None);
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::View { view } if view.snapshot.as_ref().is_some_and(|s| s.channels.is_empty()))).await;
+        let snapshot = f.b.m.state()[0].snapshot.clone().unwrap();
+        assert!(snapshot.members.iter().all(|m| m.user_id == f.b_id) && snapshot.members.iter().all(|m| m.pending), "{snapshot:?}");
+        // Its consent lets it in again.
+        f.b.m.request(&f.id, ClientMsg::AcceptRules { version: 2 }).await.unwrap();
+        wait_for(&mut f.b.rx, 5, |e| matches!(e, ClientEvent::View { view } if view.snapshot.as_ref().is_some_and(|s| !s.channels.is_empty()))).await;
+        let (io, _au) = audio();
+        f.b.m.voice_join(&f.id, &f.chans[0], io).await.unwrap();
+        f.run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_snapshot_ends_a_live_voice_session() {
+        let t = unlocked().await;
+        let (shared, mut events) = bare_shared(&t);
+        let (mut voice, joined) = pending_session(None, (false, false));
+        let mut outbox = Vec::new();
+        assert!(voice_message(&joined, &mut voice, &shared, &mut outbox));
+        while events.try_recv().is_ok() {}
+        // The server's own `VoiceEnded` was lost or is still to come: the
+        // snapshot of a member that waits again ends the session all the same.
+        let mut bare = lock(&shared.view).snapshot.clone().unwrap();
+        bare.channels.clear();
+        let snapshot = ServerMsg::Snapshot { snapshot: bare };
+        assert!(!voice_message(&snapshot, &mut voice, &shared, &mut outbox), "the snapshot itself reaches the view");
+        assert!(matches!(voice, Voice::None));
+        let got: Vec<ClientEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(got.iter().any(|e| matches!(e, ClientEvent::Voice { ev: VoiceEvent::Left { reason }, .. } if reason == VOICE_RULES)), "{got:?}");
+        assert!(outbox.is_empty());
+        // Without a session it is just a snapshot.
+        assert!(!voice_message(&snapshot, &mut voice, &shared, &mut outbox));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn e2e_channel_works_end_to_end() {
         let (mut f, _sd) = funk().await;
         f.a.m.request(&f.id, ClientMsg::SetVoiceEncryption { channel_id: f.chans[0].clone(), on: true }).await.unwrap();
@@ -4561,6 +4722,7 @@ mod tests {
             restricted: false,
         };
         let snapshot = Snapshot {
+            onboarding: singularity_protocol::OnboardingInfo { questions_rev: 0, has_questions: false, rules_version: None, start_channel: None },
             server_id: "sid".into(),
             server_name: "S".into(),
             me: "u".into(),
@@ -4574,6 +4736,7 @@ mod tests {
             mentions: vec![],
             gif_key: None,
             password_set: false,
+            consent_due: None,
         };
         let shared = Shared {
             server_id: "sid".into(),
@@ -4600,6 +4763,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replaced_snapshot_takes_the_place_of_the_stored_one() {
+        use singularity_protocol::{Category, Member};
+        let t = unlocked().await;
+        let (shared, mut events) = bare_shared(&t);
+        let member = |id: &Identity| Member {
+            user_id: "kira".into(),
+            name: "Kira".into(),
+            sign_pub: B64.encode(id.sign_pub()),
+            kem_pub: B64.encode(id.kem_pub()),
+            online: true,
+            roles: vec![],
+            server_muted: false,
+            pending: false,
+        };
+        let kira = Identity::generate();
+        shared.apply(ServerMsg::MemberUpserted { member: member(&kira) });
+        let _ = events.try_recv();
+        let mut next = lock(&shared.view).snapshot.clone().unwrap();
+        next.channels.clear();
+        next.categories = vec![Category { id: "new".into(), name: "Neu".into(), position: 0, restricted: false }];
+        // Kira with swapped keys, and a server name that does not pass.
+        next.members = vec![member(&Identity::generate())];
+        next.server_name = "a\nb".into();
+        for _ in 0..2 {
+            shared.apply(ServerMsg::Snapshot { snapshot: next.clone() });
+            let ev = events.try_recv().unwrap();
+            let ClientEvent::View { view } = ev else { panic!("{ev:?}") };
+            let stored = view.snapshot.clone().unwrap();
+            assert!(stored.channels.is_empty());
+            assert_eq!(stored.categories, next.categories);
+            assert_eq!(stored.members, vec![member(&kira)], "a member's keys never change within a connection");
+            assert_eq!((stored.server_name.as_str(), view.server_name.as_str()), ("127.0.0.1", "127.0.0.1"));
+            assert_eq!(view.conn, ConnState::Online);
+            assert!(events.try_recv().is_err(), "one view and no delta");
+        }
+        assert_eq!(sign_pub_in(&shared, "kira"), Some(kira.sign_pub()));
+    }
+
+    #[tokio::test]
     async fn a_known_members_keys_never_change_within_a_connection() {
         use crate::voice::core::{Out, VoiceCore};
         use singularity_protocol::voice::kem_sig_payload;
@@ -4615,6 +4817,7 @@ mod tests {
             online: true,
             roles: vec![],
             server_muted: false,
+            pending: false,
         };
         shared.apply(ServerMsg::MemberUpserted { member: member(&kira, "Kira") });
         // The server swaps her identity keys under her name.
@@ -4666,6 +4869,7 @@ mod tests {
             online: true,
             roles: vec![],
             server_muted: false,
+            pending: false,
         };
         // Kira comes with the Welcome snapshot.
         let mut welcome = lock(&shared.view).snapshot.clone().unwrap();
@@ -5297,8 +5501,9 @@ mod tests {
         let x = Identity::generate();
         let y = Identity::generate();
         let fp = |i: &Identity| member_fingerprint(&i.sign_pub(), &i.kem_pub());
-        let m = |id: &str, i: &Identity| singularity_protocol::Member { user_id: id.into(), name: "same name".into(), sign_pub: B64.encode(i.sign_pub()), kem_pub: B64.encode(i.kem_pub()), online: true, roles: vec![], server_muted: false };
+        let m = |id: &str, i: &Identity| singularity_protocol::Member { user_id: id.into(), name: "same name".into(), sign_pub: B64.encode(i.sign_pub()), kem_pub: B64.encode(i.kem_pub()), online: true, roles: vec![], server_muted: false, pending: false };
         let mut snap = Snapshot {
+            onboarding: singularity_protocol::OnboardingInfo { questions_rev: 0, has_questions: false, rules_version: None, start_channel: None },
             server_id: "sid".into(),
             server_name: "S".into(),
             me: "u".into(),
@@ -5312,6 +5517,7 @@ mod tests {
             mentions: vec![],
             gif_key: None,
             password_set: false,
+            consent_due: None,
         };
         let exp = |v: &[(&str, &str)]| v.iter().map(|(u, f)| (u.to_string(), f.to_string())).collect::<Vec<_>>();
         // Right, wrong, gone, and one member named twice with one wrong entry.

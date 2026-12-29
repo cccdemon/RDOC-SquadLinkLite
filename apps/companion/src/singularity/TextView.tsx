@@ -81,7 +81,7 @@ import {
   type TextMessage,
 } from "../lib/sgtext";
 import { PERM, shortId, type Channel, type Snapshot } from "../lib/singularity";
-import { ChannelIcon, Menu, asCode, type Call, type MenuItem } from "./common";
+import { ChannelIcon, ErrorLine, Menu, asCode, type Call, type MenuItem } from "./common";
 import { EmojiPicker } from "./EmojiPicker";
 import { MentionInput } from "./MentionInput";
 
@@ -243,6 +243,67 @@ function Markdown({ text, onLink, mv }: { text: string; onLink: OnLink; mv: Ment
           }
         }
       })}
+    </div>
+  );
+}
+
+/** Untrusted text outside a channel (the rules and the welcome of a
+ *  server): the same tree as a message, no HTML, nothing fetched, links
+ *  through `open_link`. It mentions nobody and names no channel. */
+export function MarkdownText({ text, snapshot, call }: { text: string; snapshot: Snapshot; call: Call }) {
+  const [err, setErr] = useState<string | null>(null);
+  const { onLink, ask } = useLinkOpener(call, setErr);
+  const mv: MentionView = {
+    snapshot: { ...snapshot, channels: [] },
+    names: namesOf({ ...snapshot, members: [], channels: [], roles: [] }),
+    me: snapshot.me,
+    myRoles: NO_ROLES,
+    honoured: NOT_HONOURED,
+    marks: () => false,
+    onChannel: () => {},
+  };
+  return (
+    <>
+      <Markdown text={text} onLink={onLink} mv={mv} />
+      {ask}
+      <ErrorLine code={err} />
+    </>
+  );
+}
+
+/** The one rule for links in untrusted text: one whose visible text is its
+ *  own address opens at once, anything else shows where it really goes
+ *  first (`ask`, to be rendered). Opening goes through `open_link`. */
+function useLinkOpener(call: Call, setErr: (code: string | null) => void): { onLink: OnLink; ask: ReactNode } {
+  const [asked, setAsked] = useState<string | null>(null);
+  const open = (href: string) => {
+    setAsked(null);
+    setErr(null);
+    call<void>("open_link", { url: href }).catch((e: unknown) => setErr(asCode(e)));
+  };
+  const onLink: OnLink = (href, shown) => {
+    if (shown.trim() === href || `${shown.trim()}/` === href) open(href);
+    else setAsked(href);
+  };
+  const ask = asked !== null && <LinkAsk href={asked} onOpen={() => open(asked)} onCancel={() => setAsked(null)} />;
+  return { onLink, ask };
+}
+
+/** A link whose text is not its address: show where it goes first. */
+function LinkAsk(props: { href: string; onOpen(): void; onCancel(): void }) {
+  return (
+    <div className="sg-notice sg-notice-row" role="alertdialog" aria-label="Link öffnen">
+      <span>
+        Dieser Link führt zu <bdi className="sg-mono sg-tlinkaddr">{props.href}</bdi>
+      </span>
+      <span className="sg-btnrow">
+        <button type="button" className="btn sm" onClick={props.onOpen}>
+          Im Browser öffnen
+        </button>
+        <button type="button" className="btn alt sm" onClick={props.onCancel}>
+          Abbrechen
+        </button>
+      </span>
     </div>
   );
 }
@@ -637,7 +698,6 @@ export function TextView(props: {
   const [picked, setPicked] = useState<PickedFile[]>(kept.picked);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const [deleteAsk, setDeleteAsk] = useState<string | null>(null);
-  const [linkAsk, setLinkAsk] = useState<{ href: string; shown: string } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   // Reactions: the message whose emoji picker is open, a chip's menu, and
   // why the last reaction did not work. Nothing changes on screen before
@@ -777,17 +837,7 @@ export function TextView(props: {
     call<void>("sg_text_delete", { serverId, channelId, id }).catch((e: unknown) => setErr(asCode(e)));
   };
 
-  // A link whose visible text is its own address opens at once; anything
-  // else shows where it really goes first.
-  const onLink: OnLink = (href, shown) => {
-    const same = shown.trim() === href || `${shown.trim()}/` === href;
-    if (same) openLink(href);
-    else setLinkAsk({ href, shown });
-  };
-  const openLink = (href: string) => {
-    setLinkAsk(null);
-    call<void>("open_link", { url: href }).catch((e: unknown) => setErr(asCode(e)));
-  };
+  const { onLink, ask: linkAsk } = useLinkOpener(call, setErr);
 
   // Jumps to the answered message if it is loaded, and marks it briefly.
   const jumpTo = (seq: number) => {
@@ -1227,21 +1277,7 @@ export function TextView(props: {
         </div>
       )}
       {reactMenu && <Menu at={reactMenu.at} items={reactMenu.items} label={reactMenu.label} onClose={() => setReactMenu(null)} />}
-      {linkAsk && (
-        <div className="sg-notice sg-notice-row" role="alertdialog" aria-label="Link öffnen">
-          <span>
-            Dieser Link führt zu <bdi className="sg-mono sg-tlinkaddr">{linkAsk.href}</bdi>
-          </span>
-          <span className="sg-btnrow">
-            <button type="button" className="btn sm" onClick={() => openLink(linkAsk.href)}>
-              Im Browser öffnen
-            </button>
-            <button type="button" className="btn alt sm" onClick={() => setLinkAsk(null)}>
-              Abbrechen
-            </button>
-          </span>
-        </div>
-      )}
+      {linkAsk}
       {picking && gifKey !== null && <GifPicker gifKey={gifKey} onPick={sendGif} onClose={() => setPicking(false)} />}
       {canWrite ? (
         <div className="sg-tcompose">

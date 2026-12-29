@@ -9,7 +9,9 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use singularity_protocol::{
     clean_file_name, clean_name, clean_query, clean_text, clean_text_with_files, excerpt_of, extract_links, gif_ok, perm, reaction_ok, valid_text_nonce, Reaction, MAX_MESSAGE_REACTIONS, MAX_REACTION_ROWS,
     mentions_in, BroadMentions, MentionHead, MentionTokens, MAX_UNREAD_MENTIONS,
-    clean_reason, may_shape_role, member_fingerprint, rank_of, Access, AccessTarget, AuditEntry, Ban, MAX_ACCESS_USERS, FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, Role, Snapshot, TextHead,
+    clean_hint, may_self_assign, Answer, Question, QuestionDraft, MAX_ANSWERS, MAX_ANSWER_ROLES, MAX_QUESTIONS, MAX_QUESTIONS_BYTES, ERR_STALE,
+    clean_rules, clean_welcome, Consent, RulesAsk, RulesText, RulesVersion, MAX_CONSENT_DAYS, MAX_PENDING_DAYS,
+    clean_reason, may_shape_role, member_fingerprint, rank_of, Access, AccessTarget, AuditEntry, Ban, MAX_ACCESS_USERS, FileInfo, GifRef, LinkPreview, ReplyInfo, Category, Channel, ChannelKind, Invite, Member, Message, OnboardingInfo, Role, Snapshot, TextHead,
     ERR_BAD_INVITE, ERR_BAD_OWNER_CODE, ERR_FORBIDDEN, ERR_INVALID, ERR_LAST_OWNER, ERR_LEFT, ERR_LIMIT, ERR_NOT_EMPTY, ERR_NOT_FOUND,
     KEM_PUB_LEN, MAX_CATEGORIES, MAX_CHANNELS, MAX_AUDIT_ENTRIES, MAX_MESSAGE_FILES, MAX_PAGE_BYTES, MAX_ROLES, ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER, SIGN_PUB_LEN, ERR_BANNED,
 };
@@ -38,6 +40,9 @@ pub enum StoreError {
     /// member's message).
     Forbidden,
     Banned,
+    /// The command was made from an older state than the stored one
+    /// (`SetQuestions` names an old `questions_rev`).
+    Stale,
     Db(rusqlite::Error),
 }
 
@@ -56,6 +61,7 @@ impl StoreError {
             StoreError::BadOwnerCode => ERR_BAD_OWNER_CODE,
             StoreError::Forbidden => ERR_FORBIDDEN,
             StoreError::Banned => ERR_BANNED,
+            StoreError::Stale => ERR_STALE,
             StoreError::Db(_) => ERR_INVALID,
         }
     }
@@ -153,19 +159,24 @@ pub fn set_server_name(c: &mut Connection, name: &str) -> R<String> {
 
 // ---------------------------------------------------------------- members
 
-const MEMBER_COLS: &str = "id, name, sign_pub, kem_pub, server_muted";
+const MEMBER_COLS: &str = "id, name, sign_pub, kem_pub, server_muted, pending";
 
-/// (id, name, sign_pub, kem_pub, server_muted)
-type MemberRow = (String, String, Vec<u8>, Vec<u8>, bool);
+/// (id, name, sign_pub, kem_pub, server_muted, pending)
+type MemberRow = (String, String, Vec<u8>, Vec<u8>, bool, bool);
 
 fn member_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
 }
 
-fn member_from(c: &Connection, (id, name, sign, kem, server_muted): MemberRow) -> R<Member> {
+fn member_from(c: &Connection, (id, name, sign, kem, server_muted, pending): MemberRow) -> R<Member> {
     let mut s = c.prepare("SELECT role_id FROM user_roles WHERE user_id = ?1 ORDER BY role_id")?;
     let roles = s.query_map(params![id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-    Ok(Member { user_id: id, name, sign_pub: B64.encode(sign), kem_pub: B64.encode(kem), online: false, roles, server_muted })
+    Ok(Member { user_id: id, name, sign_pub: B64.encode(sign), kem_pub: B64.encode(kem), online: false, roles, server_muted, pending })
+}
+
+/// Whether `user_id` waits for its admission; false for an unknown user.
+pub fn is_pending(c: &Connection, user_id: &str) -> R<bool> {
+    Ok(c.query_row("SELECT pending FROM users WHERE id = ?1", params![user_id], |r| r.get(0)).optional()?.unwrap_or(false))
 }
 
 pub fn member(c: &Connection, user_id: &str) -> R<Member> {
@@ -174,10 +185,36 @@ pub fn member(c: &Connection, user_id: &str) -> R<Member> {
 }
 
 /// What `me` gets at login: only the categories and channels it sees
-/// ([`Visibility::visible`]), and the heads of those channels only.
+/// ([`Visibility::visible`]), and the heads of those channels only. A
+/// member that waits for its admission gets the server, itself and the
+/// state of the admission, and nothing else: no tree, no roles, no other
+/// member, no text, no whisper block.
 pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Snapshot> {
     let meta = server_meta(c)?;
-    let (categories, channels) = visibility(c)?.visible(me);
+    if is_pending(c, me)? {
+        let mut m = member(c, me)?;
+        m.online = online(me);
+        let onboarding = OnboardingInfo { start_channel: None, ..onboarding_info(c)? };
+        return Ok(Snapshot {
+            server_id: meta.server_id,
+            server_name: meta.server_name,
+            me: me.to_string(),
+            categories: vec![],
+            channels: vec![],
+            roles: vec![],
+            members: vec![m],
+            voice: vec![],
+            whisper_blocks: vec![],
+            text_heads: vec![],
+            mentions: vec![],
+            gif_key: None,
+            password_set: false,
+            onboarding,
+            consent_due: None,
+        });
+    }
+    let seen = visibility(c)?;
+    let (categories, channels) = seen.visible(me);
     let roles = {
         roles(c)?
     };
@@ -197,8 +234,12 @@ pub fn snapshot(c: &Connection, me: &str, online: &dyn Fn(&str) -> bool) -> R<Sn
     let mut text_heads = if perms_of(c, me).is_ok_and(|p| p & perm::SEE_CHANNEL != 0) { text_heads(c)? } else { Vec::new() };
     text_heads.retain(|h| channels.iter().any(|ch| ch.id == h.channel_id));
     let mentions = mention_heads(c, me, &channels)?;
+    // The start channel as this member sees it: never one it does not see.
+    let mut onboarding = onboarding_info(c)?;
+    onboarding.start_channel = seen.start_channel(me, start_channel_setting(c)?.as_deref());
+    let consent_due = consent_due(c, me)?;
     // `gif_key` is the caller's to fill in: it comes from the configuration.
-    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, mentions, gif_key: None, password_set: false })
+    Ok(Snapshot { server_id: meta.server_id, server_name: meta.server_name, me: me.to_string(), categories, channels, roles, members, voice: vec![], whisper_blocks, text_heads, mentions, gif_key: None, password_set: false, onboarding, consent_due })
 }
 
 /// (id, expires_at, max_uses, uses, revoked)
@@ -241,9 +282,11 @@ pub fn register_user(c: &mut Connection, invite_code: &str, name: &str, sign_pub
     let invite_id = usable_invite(&tx, invite_code, now)?;
     tx.execute("UPDATE invites SET uses = uses + 1 WHERE id = ?1", params![invite_id])?;
     let id = new_id();
+    // A newcomer waits while there are rules or a required question.
+    let pending = rules_current(&tx)?.is_some() || tx.query_row("SELECT EXISTS(SELECT 1 FROM questions WHERE required = 1 AND at_join = 1)", [], |r| r.get::<_, bool>(0))?;
     tx.execute(
-        "INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-        params![id, name, sign_pub, kem_pub, now],
+        "INSERT INTO users (id, name, sign_pub, kem_pub, created_at, last_seen, pending, admitted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
+        params![id, name, sign_pub, kem_pub, now, pending, (!pending).then_some(now)],
     )?;
     tx.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![id, ROLE_MEMBER])?;
     let m = member(&tx, &id)?;
@@ -298,20 +341,35 @@ pub fn leave(c: &mut Connection, user_id: &str, now: i64) -> R<()> {
     if is_owner && live_owner_count(&tx)? <= 1 {
         return Err(StoreError::LastOwner);
     }
-    tx.execute("UPDATE users SET left_at = ?2 WHERE id = ?1", params![user_id, now])?;
-    tx.execute("DELETE FROM user_roles WHERE user_id = ?1", params![user_id])?;
-    // Leaving is a soft delete, so no cascade removes these.
-    tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![user_id])?;
-    tx.execute("DELETE FROM access_users WHERE user_id = ?1", params![user_id])?;
-    tx.execute("DELETE FROM mentions WHERE user_id = ?1", params![user_id])?;
+    end_membership(&tx, user_id, now)?;
     tx.commit()?;
     Ok(())
 }
 
+/// The end of a membership, by leaving, a kick, a ban or the clean-up.
+/// Leaving is a soft delete, so no cascade removes what is deleted here.
+/// Who comes back with an invite is a new member: it is on no list, has no
+/// mention and no choice of the member it was. The proof of its consent
+/// (`rule_consents`) is not touched: it belongs to the key, and
+/// [`sweep_consents`] deletes it a year later.
+fn end_membership(tx: &Connection, user_id: &str, at: i64) -> R<()> {
+    tx.execute("UPDATE users SET left_at = ?2 WHERE id = ?1", params![user_id, at])?;
+    tx.execute("DELETE FROM user_roles WHERE user_id = ?1", params![user_id])?;
+    tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![user_id])?;
+    tx.execute("DELETE FROM access_users WHERE user_id = ?1", params![user_id])?;
+    tx.execute("DELETE FROM mentions WHERE user_id = ?1", params![user_id])?;
+    tx.execute("DELETE FROM user_answers WHERE user_id = ?1", params![user_id])?;
+    Ok(())
+}
+
 /// `Left` for a user who has left: that is a refusal of the command, not
-/// merely "no permissions".
+/// merely "no permissions". 0 for a member that waits for its admission:
+/// none of its roles counts.
 pub fn perms_of(c: &Connection, user_id: &str) -> R<u64> {
     require_live(c, user_id)?;
+    if is_pending(c, user_id)? {
+        return Ok(0);
+    }
     let mut s = c.prepare("SELECT r.perms FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?1")?;
     let perms = s.query_map(params![user_id], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
     Ok(perms.into_iter().fold(0u64, |acc, p| acc | p as u64))
@@ -353,7 +411,7 @@ pub fn set_server_password(c: &mut Connection, actor_id: &str, password: Option<
 // ------------------------------------------------------------- moderation
 
 fn roles(c: &Connection) -> R<Vec<Role>> {
-    let mut s = c.prepare("SELECT id, name, perms, builtin, rank FROM roles ORDER BY rank DESC, name, id")?;
+    let mut s = c.prepare("SELECT id, name, perms, builtin, rank, self_assign FROM roles ORDER BY rank DESC, name, id")?;
     let rows = s
         .query_map([], |r| {
             Ok(Role {
@@ -362,6 +420,7 @@ fn roles(c: &Connection) -> R<Vec<Role>> {
                 perms: r.get::<_, i64>(2)? as u64,
                 builtin: r.get::<_, i64>(3)? != 0,
                 rank: r.get::<_, i64>(4)? as u32,
+                self_assign: r.get::<_, i64>(5)? != 0,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -378,9 +437,13 @@ fn role_ids_of(c: &Connection, user_id: &str) -> R<Vec<String>> {
     Ok(ids)
 }
 
-/// The highest rank of a live member's roles.
+/// The highest rank of a live member's roles; 0 while it waits for its
+/// admission.
 pub fn rank_of_user(c: &Connection, user_id: &str) -> R<u32> {
     require_live(c, user_id)?;
+    if is_pending(c, user_id)? {
+        return Ok(0);
+    }
     Ok(rank_of(&roles(c)?, &role_ids_of(c, user_id)?))
 }
 
@@ -409,9 +472,15 @@ fn user_name(c: &Connection, user_id: &str) -> R<String> {
 
 /// One line for the moderation log; the names are those of this moment.
 fn audit(c: &Connection, actor_id: &str, action: &str, target: &str, detail: &str, at: i64) -> R<()> {
+    audit_as(c, &user_name(c, actor_id)?, action, target, detail, at)
+}
+
+/// A line of the log in the name of `actor_name` (the server itself:
+/// "Server").
+fn audit_as(c: &Connection, actor_name: &str, action: &str, target: &str, detail: &str, at: i64) -> R<()> {
     c.execute(
         "INSERT INTO audit (at, actor_name, action, target, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![at, user_name(c, actor_id)?, action, target, detail],
+        params![at, actor_name, action, target, detail],
     )?;
     Ok(())
 }
@@ -447,7 +516,7 @@ pub fn create_role(c: &mut Connection, actor_id: &str, name: &str, perms: u64, r
         return Err(StoreError::Limit);
     }
     let id = new_id();
-    tx.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES (?1, ?2, ?3, 0, ?4)", params![id, name, perms as i64, rank as i64])?;
+    tx.execute("INSERT INTO roles (id, name, perms, builtin, rank, self_assign) VALUES (?1, ?2, ?3, 0, ?4, 0)", params![id, name, perms as i64, rank as i64])?;
     audit(&tx, actor_id, "role-create", &name, "", at)?;
     let r = role(&tx, &id)?;
     tx.commit()?;
@@ -469,6 +538,10 @@ pub fn update_role(c: &mut Connection, actor_id: &str, id: &str, name: &str, per
         return Err(StoreError::Forbidden);
     }
     if old.builtin && rank != old.rank {
+        return Err(StoreError::Invalid);
+    }
+    // The mark binds the role: whoever wants to give it more takes the mark off first.
+    if old.self_assign && !may_self_assign(&Role { perms, rank, ..old.clone() }) {
         return Err(StoreError::Invalid);
     }
     tx.execute("UPDATE roles SET name = ?2, perms = ?3, rank = ?4 WHERE id = ?1", params![id, name, perms as i64, rank as i64])?;
@@ -554,13 +627,7 @@ pub fn remove_member(c: &mut Connection, actor_id: &str, target_id: &str, ban: b
         )?;
     }
     let with_addr = ban && addr.is_some();
-    tx.execute("UPDATE users SET left_at = ?2 WHERE id = ?1", params![target_id, at])?;
-    tx.execute("DELETE FROM user_roles WHERE user_id = ?1", params![target_id])?;
-    tx.execute("DELETE FROM whisper_blocks WHERE user_id = ?1 OR blocked_id = ?1", params![target_id])?;
-    // Who comes back with an invite is a new member: it is on no list.
-    tx.execute("DELETE FROM access_users WHERE user_id = ?1", params![target_id])?;
-    // Nor does it come back to the mentions of the member it was.
-    tx.execute("DELETE FROM mentions WHERE user_id = ?1", params![target_id])?;
+    end_membership(&tx, target_id, at)?;
     audit(&tx, actor_id, if with_addr { "ban-address" } else if ban { "ban" } else { "kick" }, &name, &reason, at)?;
     tx.commit()?;
     Ok(())
@@ -594,9 +661,10 @@ pub fn server_muted(c: &Connection) -> R<Vec<String>> {
 
 /// Hands the owner role from `actor_id` to the live member `target_id`:
 /// the target becomes an owner, the actor an admin instead. Only an owner
-/// may, and not to itself or to someone who is an owner already. Returns
-/// (the old owner, the new owner).
-pub fn transfer_owner(c: &mut Connection, actor_id: &str, target_id: &str, at: i64) -> R<(Member, Member)> {
+/// may, and not to itself or to someone who is an owner already. An owner
+/// never waits: a waiting target is admitted. Returns (the old owner, the
+/// new owner, whether the new owner stopped waiting).
+pub fn transfer_owner(c: &mut Connection, actor_id: &str, target_id: &str, at: i64) -> R<(Member, Member, bool)> {
     let tx = begin(c)?;
     require_live(&tx, actor_id)?;
     if !role_ids_of(&tx, actor_id)?.iter().any(|r| r == ROLE_OWNER) {
@@ -609,10 +677,11 @@ pub fn transfer_owner(c: &mut Connection, actor_id: &str, target_id: &str, at: i
     tx.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![target_id, ROLE_OWNER])?;
     tx.execute("DELETE FROM user_roles WHERE user_id = ?1 AND role_id = ?2", params![actor_id, ROLE_OWNER])?;
     tx.execute("INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![actor_id, ROLE_ADMIN])?;
+    let admitted = admit(&tx, target_id, at)?;
     audit(&tx, actor_id, "owner-transfer", &user_name(&tx, target_id)?, "", at)?;
-    let pair = (member(&tx, actor_id)?, member(&tx, target_id)?);
+    let out = (member(&tx, actor_id)?, member(&tx, target_id)?, admitted);
     tx.commit()?;
-    Ok(pair)
+    Ok(out)
 }
 
 pub fn bans(c: &Connection, actor_id: &str) -> R<Vec<Ban>> {
@@ -656,6 +725,821 @@ pub fn voice_move(c: &mut Connection, actor_id: &str, target_id: &str, channel_i
     audit(&tx, actor_id, "voice-move", &user_name(&tx, target_id)?, &ch.name, at)?;
     tx.commit()?;
     Ok(())
+}
+
+// ------------------------------------------------------------- onboarding
+
+const QUESTIONS_REV_KEY: &str = "questions_rev";
+
+fn questions_rev(c: &Connection) -> R<u64> {
+    let raw = meta_get(c, QUESTIONS_REV_KEY)?.ok_or_else(|| bad_value("questions_rev is missing"))?;
+    raw.parse().map_err(|_| bad_value("questions_rev is not a number"))
+}
+
+/// What every member knows about the admission (the snapshot's part). A
+/// start channel that is gone, or no text channel, is none. This is the
+/// setting, not what a member is told: that is
+/// [`Visibility::start_channel`] (the snapshot, `ws::onboarding_for`).
+pub fn onboarding_info(c: &Connection) -> R<OnboardingInfo> {
+    let has_questions = c.query_row("SELECT EXISTS(SELECT 1 FROM questions)", [], |r| r.get(0))?;
+    Ok(OnboardingInfo { questions_rev: questions_rev(c)?, has_questions, rules_version: rules_current(c)?, start_channel: start_channel(c)? })
+}
+
+/// Marks role `id` as self-assignable (`on`) or takes the mark away
+/// (`MANAGE_ONBOARDING` and a rank above the role's; `MANAGE_ROLES` is not
+/// needed). Only a role that passes `may_self_assign` is marked. Holders
+/// keep the role when the mark goes. The log line is written only for a
+/// change.
+pub fn set_role_self_assign(c: &mut Connection, actor_id: &str, id: &str, on: bool, at: i64) -> R<Role> {
+    let tx = begin(c)?;
+    let (my_rank, _) = actor(&tx, actor_id, perm::MANAGE_ONBOARDING)?;
+    let old = role(&tx, id)?;
+    if old.rank >= my_rank {
+        return Err(StoreError::Forbidden);
+    }
+    if on && !may_self_assign(&old) {
+        return Err(StoreError::Invalid);
+    }
+    if old.self_assign != on {
+        tx.execute("UPDATE roles SET self_assign = ?2 WHERE id = ?1", params![id, on])?;
+        audit(&tx, actor_id, if on { "role-self-assign" } else { "role-self-assign-off" }, &old.name, "", at)?;
+    }
+    let r = role(&tx, id)?;
+    tx.commit()?;
+    Ok(r)
+}
+
+/// The categories and channels whose access lists role `id`, as far as
+/// `actor_id` sees them (`MANAGE_ONBOARDING`), in the order it sees them;
+/// the flag: the role is listed somewhere the actor does not see.
+pub fn role_opens(c: &Connection, actor_id: &str, id: &str) -> R<(Vec<String>, Vec<String>, bool)> {
+    actor(c, actor_id, perm::MANAGE_ONBOARDING)?;
+    role(c, id)?;
+    let listed: std::collections::HashSet<(String, String)> = {
+        let mut s = c.prepare("SELECT target_kind, target_id FROM access_roles WHERE role_id = ?1")?;
+        let rows = s.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        rows
+    };
+    let (cats, chans) = visibility(c)?.visible(actor_id);
+    let is_listed = |kind: &str, id: &str| listed.contains(&(kind.to_string(), id.to_string()));
+    let categories: Vec<String> = cats.into_iter().filter(|k| is_listed(KIND_CATEGORY, &k.id)).map(|k| k.id).collect();
+    let channels: Vec<String> = chans.into_iter().filter(|ch| is_listed(KIND_CHANNEL, &ch.id)).map(|ch| ch.id).collect();
+    let more = listed.len() > categories.len() + channels.len();
+    Ok((categories, channels, more))
+}
+
+/// The revision and every question with its answers, by position; the
+/// roles of an answer sorted.
+pub fn questions(c: &Connection) -> R<(u64, Vec<Question>)> {
+    let mut roles_of: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    {
+        let mut s = c.prepare("SELECT answer_id, role_id FROM answer_roles ORDER BY role_id")?;
+        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        for (answer, role) in rows {
+            roles_of.entry(answer).or_default().push(role);
+        }
+    }
+    let mut answers_of: std::collections::HashMap<String, Vec<Answer>> = std::collections::HashMap::new();
+    {
+        let mut s = c.prepare("SELECT id, question_id, title, hint FROM answers ORDER BY position, id")?;
+        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?.collect::<Result<Vec<_>, _>>()?;
+        for (id, question, title, hint) in rows {
+            let roles = roles_of.remove(&id).unwrap_or_default();
+            answers_of.entry(question).or_default().push(Answer { id, title, hint, roles });
+        }
+    }
+    let mut s = c.prepare("SELECT id, title, hint, multi, at_join, required FROM questions ORDER BY position, id")?;
+    type Row = (String, String, String, bool, bool, bool);
+    let rows = s
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<Result<Vec<Row>, _>>()?;
+    let questions = rows
+        .into_iter()
+        .map(|(id, title, hint, multi, at_join, required)| {
+            let answers = answers_of.remove(&id).unwrap_or_default();
+            Question { id, title, hint, multi, at_join, required, answers }
+        })
+        .collect();
+    Ok((questions_rev(c)?, questions))
+}
+
+/// The answers `user` chose, in the order of the questions and answers.
+pub fn chosen(c: &Connection, user: &str) -> R<Vec<String>> {
+    let mut s = c.prepare(
+        "SELECT ua.answer_id FROM user_answers ua JOIN answers a ON a.id = ua.answer_id JOIN questions q ON q.id = a.question_id \
+         WHERE ua.user_id = ?1 ORDER BY q.position, q.id, a.position, a.id",
+    )?;
+    let ids = s.query_map(params![user], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Of the roles in `candidates` that are marked and still pass
+/// `may_self_assign` (checked a second time here, at the moment a member
+/// gets the role), `user` holds exactly those its chosen answers name.
+/// No other role is given or taken. True if something changed.
+fn fit_roles(tx: &Connection, user: &str, candidates: &std::collections::HashSet<String>) -> R<bool> {
+    let named: std::collections::HashSet<String> = {
+        let mut s = tx.prepare("SELECT DISTINCT ar.role_id FROM user_answers ua JOIN answer_roles ar ON ar.answer_id = ua.answer_id WHERE ua.user_id = ?1")?;
+        let rows = s.query_map(params![user], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+        rows
+    };
+    let have = role_ids_of(tx, user)?;
+    let mut changed = false;
+    for r in roles(tx)?.iter().filter(|r| candidates.contains(&r.id) && r.self_assign && may_self_assign(r)) {
+        match (named.contains(&r.id), have.contains(&r.id)) {
+            (true, false) => {
+                tx.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![user, r.id])?;
+                changed = true;
+            }
+            (false, true) => {
+                tx.execute("DELETE FROM user_roles WHERE user_id = ?1 AND role_id = ?2", params![user, r.id])?;
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(changed)
+}
+
+/// The marked roles some answer names: the only ones answers give and take.
+fn answer_roles_named(c: &Connection) -> R<std::collections::HashSet<String>> {
+    let mut s = c.prepare("SELECT DISTINCT role_id FROM answer_roles")?;
+    let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// The one rule for roles from answers, as it stands now: of the marked
+/// roles some answer names, `user` holds exactly those its chosen answers
+/// name. A role no answer names is never touched.
+fn fit_answer_roles(tx: &Connection, user: &str) -> R<bool> {
+    fit_roles(tx, user, &answer_roles_named(tx)?)
+}
+
+/// Characters of the log line of a save of the questions, like a reason
+/// ([`singularity_protocol::REASON_MAX`]), so the log stays small.
+const QUESTIONS_DETAIL_MAX: usize = singularity_protocol::REASON_MAX;
+
+/// `detail` cut to [`QUESTIONS_DETAIL_MAX`] characters, ending in "…" when cut.
+fn capped_detail(detail: &str) -> String {
+    if detail.chars().count() <= QUESTIONS_DETAIL_MAX {
+        return detail.to_string();
+    }
+    let mut out: String = detail.chars().take(QUESTIONS_DETAIL_MAX - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Replaces every question (`MANAGE_ONBOARDING`). `rev` is the revision
+/// the drafts were made from (`Stale` otherwise). A kept id keeps its
+/// question or answer and the members' choice of it; an answer stays under
+/// its question. Every role an answer names is marked. The choice of an
+/// answer that is gone goes with it, the roles stay with who holds them.
+/// Who chose a kept answer whose roles changed has its roles worked out
+/// again by the rule of [`set_answers`] ([`fit_answer_roles`]). A required
+/// question needs an answer to choose. Who waits only for a required
+/// question that is gone now is admitted. Returns the new revision, the
+/// members whose roles changed and the members that stopped waiting (as
+/// they are after the save; one may be in both lists).
+pub fn set_questions(c: &mut Connection, actor_id: &str, rev: u64, drafts: &[QuestionDraft], at: i64) -> R<(u64, Vec<Member>, Vec<Member>)> {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    let tx = begin(c)?;
+    actor(&tx, actor_id, perm::MANAGE_ONBOARDING)?;
+    let stored = questions_rev(&tx)?;
+    if rev != stored {
+        return Err(StoreError::Stale);
+    }
+    if drafts.len() > MAX_QUESTIONS {
+        return Err(StoreError::Limit);
+    }
+    let (_, old) = questions(&tx)?;
+    let all_roles = roles(&tx)?;
+    let (mut seen_q, mut seen_a) = (HashSet::new(), HashSet::new());
+    let mut new: Vec<Question> = Vec::with_capacity(drafts.len());
+    for d in drafts {
+        if d.answers.len() > MAX_ANSWERS {
+            return Err(StoreError::Limit);
+        }
+        if d.required && d.answers.is_empty() {
+            return Err(StoreError::Invalid);
+        }
+        let title = name_of(&d.title)?;
+        let hint = clean_hint(&d.hint).ok_or(StoreError::Invalid)?;
+        let id = match &d.id {
+            Some(id) => {
+                if !old.iter().any(|q| &q.id == id) {
+                    return Err(StoreError::NotFound);
+                }
+                if !seen_q.insert(id.clone()) {
+                    return Err(StoreError::Invalid);
+                }
+                id.clone()
+            }
+            None => new_id(),
+        };
+        let mut answers = Vec::with_capacity(d.answers.len());
+        for a in &d.answers {
+            let title = name_of(&a.title)?;
+            let hint = clean_hint(&a.hint).ok_or(StoreError::Invalid)?;
+            let mut roles = a.roles.clone();
+            roles.sort();
+            roles.dedup();
+            if roles.len() > MAX_ANSWER_ROLES {
+                return Err(StoreError::Limit);
+            }
+            if !roles.iter().all(|r| all_roles.iter().any(|x| &x.id == r && x.self_assign && may_self_assign(x))) {
+                return Err(StoreError::Invalid);
+            }
+            let answer_id = match &a.id {
+                Some(aid) => {
+                    let Some(under) = old.iter().find(|q| q.answers.iter().any(|x| &x.id == aid)) else {
+                        return Err(StoreError::NotFound);
+                    };
+                    if d.id.as_deref() != Some(under.id.as_str()) || !seen_a.insert(aid.clone()) {
+                        return Err(StoreError::Invalid);
+                    }
+                    aid.clone()
+                }
+                None => new_id(),
+            };
+            answers.push(Answer { id: answer_id, title, hint, roles });
+        }
+        new.push(Question { id, title, hint, multi: d.multi, at_join: d.at_join, required: d.required, answers });
+    }
+    if serde_json::to_vec(&new).map_err(|_| StoreError::Invalid)?.len() > MAX_QUESTIONS_BYTES {
+        return Err(StoreError::Limit);
+    }
+
+    let old_answers: HashMap<&str, &Answer> = old.iter().flat_map(|q| &q.answers).map(|a| (a.id.as_str(), a)).collect();
+    let new_answers: HashSet<&str> = new.iter().flat_map(|q| &q.answers).map(|a| a.id.as_str()).collect();
+    for q in old.iter().filter(|q| !new.iter().any(|n| n.id == q.id)) {
+        tx.execute("DELETE FROM questions WHERE id = ?1", params![q.id])?;
+    }
+    for id in old_answers.keys().filter(|id| !new_answers.contains(*id)) {
+        tx.execute("DELETE FROM answers WHERE id = ?1", params![id])?;
+    }
+    for (i, q) in new.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO questions (id, position, title, hint, multi, at_join, required) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(id) DO UPDATE SET position = excluded.position, title = excluded.title, hint = excluded.hint, multi = excluded.multi, at_join = excluded.at_join, required = excluded.required",
+            params![q.id, i as i64, q.title, q.hint, q.multi, q.at_join, q.required],
+        )?;
+        for (j, a) in q.answers.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO answers (id, question_id, position, title, hint) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(id) DO UPDATE SET question_id = excluded.question_id, position = excluded.position, title = excluded.title, hint = excluded.hint",
+                params![a.id, q.id, j as i64, a.title, a.hint],
+            )?;
+            tx.execute("DELETE FROM answer_roles WHERE answer_id = ?1", params![a.id])?;
+            for r in &a.roles {
+                tx.execute("INSERT INTO answer_roles (answer_id, role_id) VALUES (?1, ?2)", params![a.id, r])?;
+            }
+        }
+    }
+
+    // What changed at the answers: the log line, and whose roles to work out again.
+    let role_name = |id: &str| all_roles.iter().find(|r| r.id == id).map_or_else(|| id.to_string(), |r| r.name.clone());
+    let diff = |title: &str, added: &[&String], removed: &[&String]| {
+        let parts: Vec<String> = added.iter().map(|r| format!("+{}", role_name(r))).chain(removed.iter().map(|r| format!("-{}", role_name(r)))).collect();
+        format!("{title}: {}", parts.join(" "))
+    };
+    let mut details = Vec::new();
+    let mut changed_answers = Vec::new();
+    for a in new.iter().flat_map(|q| &q.answers) {
+        let before = old_answers.get(a.id.as_str()).map_or(&[][..], |o| o.roles.as_slice());
+        let added: Vec<&String> = a.roles.iter().filter(|r| !before.contains(r)).collect();
+        let removed: Vec<&String> = before.iter().filter(|r| !a.roles.contains(r)).collect();
+        if added.is_empty() && removed.is_empty() {
+            continue;
+        }
+        details.push(diff(&a.title, &added, &removed));
+        if old_answers.contains_key(a.id.as_str()) {
+            changed_answers.push(a.id.as_str());
+        }
+    }
+    for a in old.iter().flat_map(|q| &q.answers).filter(|a| !new_answers.contains(a.id.as_str()) && !a.roles.is_empty()) {
+        details.push(diff(&a.title, &[], &a.roles.iter().collect::<Vec<_>>()));
+    }
+    let mut choosers = BTreeSet::new();
+    for id in &changed_answers {
+        let mut s = tx.prepare("SELECT ua.user_id FROM user_answers ua JOIN users u ON u.id = ua.user_id WHERE ua.answer_id = ?1 AND u.left_at IS NULL")?;
+        let ids = s.query_map(params![id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        choosers.extend(ids);
+    }
+    let mut refitted = Vec::new();
+    for user in &choosers {
+        if fit_answer_roles(&tx, user)? {
+            refitted.push(user.clone());
+        }
+    }
+    let mut admitted = Vec::new();
+    for user in waiting(&tx)? {
+        if admit_if_done(&tx, &user, at)? {
+            admitted.push(user);
+        }
+    }
+    let members = refitted.iter().map(|u| member(&tx, u)).collect::<R<Vec<_>>>()?;
+    let admitted = admitted.iter().map(|u| member(&tx, u)).collect::<R<Vec<_>>>()?;
+
+    let next = stored + 1;
+    tx.execute("UPDATE meta SET value = ?2 WHERE key = ?1", params![QUESTIONS_REV_KEY, next.to_string()])?;
+    audit(&tx, actor_id, "questions", "Fragen", &capped_detail(&details.join("; ")), at)?;
+    tx.commit()?;
+    Ok((next, members, admitted))
+}
+
+/// `user`'s whole choice: the ids of every answer it chooses (each one
+/// existing, `NotFound` otherwise; at most one of a question that is not
+/// `multi`, `Invalid` otherwise). Then it holds exactly those of the
+/// marked roles some answer names that its chosen answers name
+/// ([`fit_roles`]); every other role stays as it is. A waiting member
+/// whose last missing required answer this is (and that has consented to
+/// the rules) is admitted: the flag.
+pub fn set_answers(c: &mut Connection, user: &str, answers: &[String], at: i64) -> R<(Member, bool)> {
+    let tx = begin(c)?;
+    require_live(&tx, user)?;
+    let mut ids = answers.to_vec();
+    ids.sort();
+    ids.dedup();
+    let mut questions_of = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let row: Option<(String, bool)> = tx
+            .query_row("SELECT q.id, q.multi FROM answers a JOIN questions q ON q.id = a.question_id WHERE a.id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        questions_of.push(row.ok_or(StoreError::NotFound)?);
+    }
+    let mut per_question: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (q, multi) in &questions_of {
+        let n = per_question.entry(q.as_str()).or_default();
+        *n += 1;
+        if !multi && *n > 1 {
+            return Err(StoreError::Invalid);
+        }
+    }
+    tx.execute("DELETE FROM user_answers WHERE user_id = ?1", params![user])?;
+    for id in &ids {
+        tx.execute("INSERT INTO user_answers (user_id, answer_id) VALUES (?1, ?2)", params![user, id])?;
+    }
+    fit_answer_roles(&tx, user)?;
+    let admitted = admit_if_done(&tx, user, at)?;
+    let m = member(&tx, user)?;
+    tx.commit()?;
+    Ok((m, admitted))
+}
+
+/// Takes a marked role that no answer names from `user` (the page's
+/// "Weitere"). A role an answer names is changed through the answer
+/// (`Invalid`), as is every role that is not marked.
+pub fn drop_self_role(c: &mut Connection, user: &str, role_id: &str) -> R<Member> {
+    let tx = begin(c)?;
+    require_live(&tx, user)?;
+    let r = role(&tx, role_id)?;
+    let named: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM answer_roles WHERE role_id = ?1)", params![role_id], |r| r.get(0))?;
+    if !r.self_assign || named {
+        return Err(StoreError::Invalid);
+    }
+    tx.execute("DELETE FROM user_roles WHERE user_id = ?1 AND role_id = ?2", params![user, role_id])?;
+    let m = member(&tx, user)?;
+    tx.commit()?;
+    Ok(m)
+}
+
+// ------------------------------------------------------- rules, admission
+
+const RULES_CURRENT_KEY: &str = "rules_current";
+const WELCOME_KEY: &str = "welcome_text";
+const START_CHANNEL_KEY: &str = "start_channel";
+const PENDING_DAYS_KEY: &str = "pending_days";
+/// How long the proof of consent is kept after the key's last membership
+/// ended (owner decision: one year).
+pub const CONSENT_KEEP_SECS: i64 = 365 * 86400;
+
+fn meta_set(c: &Connection, key: &str, value: &str) -> R<()> {
+    c.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
+    Ok(())
+}
+
+fn meta_del(c: &Connection, key: &str) -> R<()> {
+    c.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+    Ok(())
+}
+
+/// The version of the rules in force; `None`: the server has none.
+fn rules_current(c: &Connection) -> R<Option<u32>> {
+    meta_get(c, RULES_CURRENT_KEY)?.map(|v| v.parse().map_err(|_| bad_value("rules_current is not a number"))).transpose()
+}
+
+fn welcome_text(c: &Connection) -> R<String> {
+    Ok(meta_get(c, WELCOME_KEY)?.unwrap_or_default())
+}
+
+fn pending_days(c: &Connection) -> R<u32> {
+    meta_get(c, PENDING_DAYS_KEY)?.map_or(Ok(7), |v| v.parse().map_err(|_| bad_value("pending_days is not a number")))
+}
+
+/// The start channel as it is set (`None`: the default), whether or not
+/// the channel still exists: [`Visibility::start_channel`] resolves it
+/// for each member.
+pub fn start_channel_setting(c: &Connection) -> R<Option<String>> {
+    meta_get(c, START_CHANNEL_KEY)
+}
+
+/// The start channel, if it is set and still a text channel.
+fn start_channel(c: &Connection) -> R<Option<String>> {
+    let Some(id) = meta_get(c, START_CHANNEL_KEY)? else { return Ok(None) };
+    Ok(match get_channel(c, &id) {
+        Ok(ch) if ch.kind == ChannelKind::Text => Some(id),
+        Ok(_) | Err(StoreError::NotFound) => None,
+        Err(e) => return Err(e),
+    })
+}
+
+/// (sign_pub, kem_pub, created_at) of a user, live or not.
+fn key_of(c: &Connection, user_id: &str) -> R<(Vec<u8>, Vec<u8>, i64)> {
+    c.query_row("SELECT sign_pub, kem_pub, created_at FROM users WHERE id = ?1", params![user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?
+        .ok_or(StoreError::NotFound)
+}
+
+fn consent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Consent> {
+    Ok(Consent { version: r.get::<_, i64>(0)? as u32, at: r.get(1)? })
+}
+
+/// The consents `user_id` gave as this member: by its key, since it
+/// registered. A key that comes back is a new member and consents anew;
+/// the consents of its earlier membership stay beside, but do not count.
+fn membership_consents(c: &Connection, user_id: &str) -> R<Vec<Consent>> {
+    let (sign, _, since) = key_of(c, user_id)?;
+    let mut s = c.prepare("SELECT version, at FROM rule_consents WHERE sign_pub = ?1 AND at >= ?2 ORDER BY at, n")?;
+    let rows = s.query_map(params![sign, since], consent_row)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Writes the consent of `user_id` to `version` by its key, once per
+/// membership and version.
+fn write_consent(tx: &Connection, user_id: &str, version: u32, at: i64) -> R<()> {
+    if membership_consents(tx, user_id)?.iter().any(|x| x.version == version) {
+        return Ok(());
+    }
+    let (sign, kem, _) = key_of(tx, user_id)?;
+    tx.execute(
+        "INSERT INTO rule_consents (sign_pub, fingerprint, version, at) VALUES (?1, ?2, ?3, ?4)",
+        params![sign, member_fingerprint(&sign, &kem), version as i64, at],
+    )?;
+    Ok(())
+}
+
+/// The live members that wait for their admission, oldest first.
+fn waiting(c: &Connection) -> R<Vec<String>> {
+    let mut s = c.prepare("SELECT id FROM users WHERE left_at IS NULL AND pending = 1 ORDER BY created_at, id")?;
+    let ids = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Clears the waiting mark of `user_id`; true if it was set.
+fn admit(tx: &Connection, user_id: &str, at: i64) -> R<bool> {
+    Ok(tx.execute("UPDATE users SET pending = 0, admitted_at = ?2 WHERE id = ?1 AND pending = 1", params![user_id, at])? > 0)
+}
+
+/// Admits the waiting member `user` if nothing is missing any more: its
+/// consent to the rules in force (as this member; nothing when there are
+/// no rules) and an answer to every required question asked at join. A
+/// member that was admitted before and waits again ([`enforce_rules`])
+/// needs the consent only: its roles and answers stay as they were.
+/// True if it stopped waiting now.
+fn admit_if_done(tx: &Connection, user: &str, at: i64) -> R<bool> {
+    if !is_pending(tx, user)? {
+        return Ok(false);
+    }
+    if let Some(current) = rules_current(tx)? {
+        if !membership_consents(tx, user)?.iter().any(|x| x.version == current) {
+            return Ok(false);
+        }
+    }
+    let admitted_before: bool = tx.query_row("SELECT admitted_at IS NOT NULL FROM users WHERE id = ?1", params![user], |r| r.get(0))?;
+    if admitted_before {
+        return admit(tx, user, at);
+    }
+    let unanswered: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM questions q WHERE q.required = 1 AND q.at_join = 1 AND NOT EXISTS( \
+         SELECT 1 FROM user_answers ua JOIN answers a ON a.id = ua.answer_id WHERE ua.user_id = ?1 AND a.question_id = q.id))",
+        params![user],
+        |r| r.get(0),
+    )?;
+    if unanswered {
+        return Ok(false);
+    }
+    admit(tx, user, at)
+}
+
+/// What a member reads before it consents: the welcome, the rules in force
+/// (`None`: there are none) and its own consents as this member.
+pub fn rules(c: &Connection, user: &str) -> R<(String, Option<RulesText>, Vec<Consent>)> {
+    require_live(c, user)?;
+    let text = match rules_current(c)? {
+        None => None,
+        Some(v) => Some(c.query_row("SELECT version, text, at FROM rule_versions WHERE version = ?1", params![v as i64], |r| {
+            Ok(RulesText { version: r.get::<_, i64>(0)? as u32, text: r.get(1)?, at: r.get(2)? })
+        })?),
+    };
+    Ok((welcome_text(c)?, text, membership_consents(c, user)?))
+}
+
+/// `user` consents to `version` of the rules, which must be the one in
+/// force (`Stale` otherwise, also when there are none). The consent is
+/// written by its key and fingerprint (no line in the log). A member
+/// that is asked before a deadline only gains the consent; one that waits
+/// (a newcomer, or after [`enforce_rules`]) is admitted once nothing else
+/// is missing. Returns the member and whether it stopped waiting.
+pub fn accept_rules(c: &mut Connection, user: &str, version: u32, at: i64) -> R<(Member, bool)> {
+    let tx = begin(c)?;
+    require_live(&tx, user)?;
+    if rules_current(&tx)? != Some(version) {
+        return Err(StoreError::Stale);
+    }
+    write_consent(&tx, user, version, at)?;
+    let admitted = admit_if_done(&tx, user, at)?;
+    let m = member(&tx, user)?;
+    tx.commit()?;
+    Ok((m, admitted))
+}
+
+/// Whether `user_id` (live) holds the owner role.
+fn holds_owner(c: &Connection, user_id: &str) -> R<bool> {
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM user_roles WHERE user_id = ?1 AND role_id = ?2)", params![user_id, ROLE_OWNER], |r| r.get(0))?)
+}
+
+/// The deadline of the rules in force (`None`: none, or no rules).
+fn current_due(c: &Connection) -> R<Option<(u32, i64)>> {
+    let Some(v) = rules_current(c)? else { return Ok(None) };
+    let due: Option<i64> = c.query_row("SELECT due_at FROM rule_versions WHERE version = ?1", params![v as i64], |r| r.get(0))?;
+    Ok(due.map(|d| (v, d)))
+}
+
+/// Until when `user` must consent to the rules in force: `None` when they
+/// set no deadline, it consented already, it waits or it is an owner (an
+/// owner never waits).
+pub fn consent_due(c: &Connection, user: &str) -> R<Option<i64>> {
+    let Some((version, due)) = current_due(c)? else { return Ok(None) };
+    if is_pending(c, user)? || holds_owner(c, user)? || membership_consents(c, user)?.iter().any(|x| x.version == version) {
+        return Ok(None);
+    }
+    Ok(Some(due))
+}
+
+/// The live admitted members, owners excepted, without a consent to
+/// `version` as members, oldest first.
+fn lacking_consent(c: &Connection, version: u32) -> R<Vec<String>> {
+    let mut s = c.prepare(
+        "SELECT u.id FROM users u WHERE u.left_at IS NULL AND u.pending = 0 \
+         AND NOT EXISTS(SELECT 1 FROM user_roles ur WHERE ur.user_id = u.id AND ur.role_id = ?2) \
+         AND NOT EXISTS(SELECT 1 FROM rule_consents rc WHERE rc.sign_pub = u.sign_pub AND rc.version = ?1 AND rc.at >= u.created_at) \
+         ORDER BY u.created_at, u.id",
+    )?;
+    let ids = s.query_map(params![version as i64, ROLE_OWNER], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Publishes a new version of the rules (`MANAGE_ONBOARDING`): one higher
+/// than every version before, also one that was switched off. The
+/// publisher consents to it in the same step. With
+/// [`RulesAsk::NewMembers`] it asks new members only: who is a member
+/// stays one. With [`RulesAsk::Everyone`] (at most [`MAX_CONSENT_DAYS`]
+/// days) every member must consent by `at + days` days, or it waits from
+/// then on ([`enforce_rules`], also for 0 days: the caller runs it right
+/// after). The version in force decides: a newer one for new members only
+/// cancels an open deadline. Returns the version and who is to be told
+/// of the deadline (the admitted members, owners excepted, that have not
+/// consented to it; nobody for new members only).
+pub fn publish_rules(c: &mut Connection, actor_id: &str, text: &str, ask: RulesAsk, at: i64) -> R<(u32, Vec<String>)> {
+    let text = clean_rules(text).ok_or(StoreError::Invalid)?;
+    let due_at = match ask {
+        RulesAsk::NewMembers => None,
+        RulesAsk::Everyone { days } if days <= MAX_CONSENT_DAYS => Some(at + days as i64 * 86400),
+        RulesAsk::Everyone { .. } => return Err(StoreError::Invalid),
+    };
+    let tx = begin(c)?;
+    actor(&tx, actor_id, perm::MANAGE_ONBOARDING)?;
+    let last: i64 = tx.query_row("SELECT COALESCE(MAX(version), 0) FROM rule_versions", [], |r| r.get(0))?;
+    let version = u32::try_from(last + 1).map_err(|_| StoreError::Limit)?;
+    tx.execute(
+        "INSERT INTO rule_versions (version, text, at, by_name, due_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![version as i64, text, at, user_name(&tx, actor_id)?, due_at],
+    )?;
+    meta_set(&tx, RULES_CURRENT_KEY, &version.to_string())?;
+    write_consent(&tx, actor_id, version, at)?;
+    audit(&tx, actor_id, "rules-publish", "Regeln", &version.to_string(), at)?;
+    let tell = if due_at.is_some() { lacking_consent(&tx, version)? } else { Vec::new() };
+    tx.commit()?;
+    Ok((version, tell))
+}
+
+/// Carries out the deadline of the rules in force once it is reached
+/// (`due_at <= now`): every live member that is no owner, is admitted and
+/// has not consented to them as a member waits from now on. It runs on
+/// every tick of the clock after the deadline, not once per version, so a
+/// member that stops being an owner later (`TransferOwner`) waits from
+/// the next tick on; who waits already is skipped. Its roles and answers
+/// stay and count again once it is admitted ([`accept_rules`]). Writes
+/// the line "rules-enforced" in the name of "Server" with the count when
+/// anyone started to wait. Returns who started to wait.
+pub fn enforce_rules(c: &mut Connection, now: i64) -> R<Vec<String>> {
+    let tx = begin(c)?;
+    let Some((version, due)) = current_due(&tx)? else { return Ok(Vec::new()) };
+    if due > now {
+        return Ok(Vec::new());
+    }
+    let wait = lacking_consent(&tx, version)?;
+    if wait.is_empty() {
+        return Ok(wait);
+    }
+    for id in &wait {
+        tx.execute("UPDATE users SET pending = 1 WHERE id = ?1", params![id])?;
+    }
+    audit_as(&tx, "Server", "rules-enforced", "Regeln", &wait.len().to_string(), now)?;
+    tx.commit()?;
+    Ok(wait)
+}
+
+/// Switches the rules off (`MANAGE_ONBOARDING`). Every waiting member that
+/// lacked only the consent is admitted; the consents stay. Returns the
+/// members that stopped waiting. Off already: nothing happens.
+pub fn retire_rules(c: &mut Connection, actor_id: &str, at: i64) -> R<Vec<Member>> {
+    let tx = begin(c)?;
+    actor(&tx, actor_id, perm::MANAGE_ONBOARDING)?;
+    if rules_current(&tx)?.is_none() {
+        return Ok(Vec::new());
+    }
+    meta_del(&tx, RULES_CURRENT_KEY)?;
+    let mut admitted = Vec::new();
+    for user in waiting(&tx)? {
+        if admit_if_done(&tx, &user, at)? {
+            admitted.push(member(&tx, &user)?);
+        }
+    }
+    audit(&tx, actor_id, "rules-off", "Regeln", "", at)?;
+    tx.commit()?;
+    Ok(admitted)
+}
+
+/// The settings of the admission, for who manages it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnboardingSettings {
+    pub welcome: String,
+    pub start_channel: Option<String>,
+    pub pending_days: u32,
+    /// Every published version, newest first.
+    pub versions: Vec<RulesVersion>,
+    /// Live members that consented to the version in force as members (0
+    /// without rules).
+    pub accepted: u32,
+    /// Live members that wait for their admission.
+    pub waiting: u32,
+    /// Live members.
+    pub members: u32,
+}
+
+/// The settings of the admission and the counts (`MANAGE_ONBOARDING`).
+pub fn onboarding(c: &Connection, actor_id: &str) -> R<OnboardingSettings> {
+    actor(c, actor_id, perm::MANAGE_ONBOARDING)?;
+    let versions = {
+        let mut s = c.prepare("SELECT version, at, by_name, due_at FROM rule_versions ORDER BY version DESC")?;
+        let rows = s.query_map([], |r| Ok(RulesVersion { version: r.get::<_, i64>(0)? as u32, at: r.get(1)?, by_name: r.get(2)?, due_at: r.get(3)? }))?.collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let accepted: i64 = match rules_current(c)? {
+        None => 0,
+        Some(v) => c.query_row(
+            "SELECT count(*) FROM users u WHERE u.left_at IS NULL AND EXISTS( \
+             SELECT 1 FROM rule_consents rc WHERE rc.sign_pub = u.sign_pub AND rc.version = ?1 AND rc.at >= u.created_at)",
+            params![v as i64],
+            |r| r.get(0),
+        )?,
+    };
+    let (waiting, members): (i64, i64) = c.query_row("SELECT COALESCE(SUM(pending), 0), count(*) FROM users WHERE left_at IS NULL", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    // A start channel the actor does not see is not named to it.
+    let start = match start_channel(c)? {
+        Some(id) => match seen_channel(c, actor_id, &id) {
+            Ok(_) => Some(id),
+            Err(StoreError::NotFound) => None,
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+    Ok(OnboardingSettings {
+        welcome: welcome_text(c)?,
+        start_channel: start,
+        pending_days: pending_days(c)?,
+        versions,
+        accepted: accepted as u32,
+        waiting: waiting as u32,
+        members: members as u32,
+    })
+}
+
+/// Sets the welcome, the start channel and the days a member may wait
+/// (`MANAGE_ONBOARDING`). The start channel is a text channel the actor
+/// sees (`NotFound` otherwise); the days at most [`MAX_PENDING_DAYS`].
+/// `None` goes back to the default, except when the channel that is set
+/// is one the actor does not see: [`onboarding`] showed it none, so its
+/// `None` is not a choice and the channel stays.
+pub fn set_onboarding(c: &mut Connection, actor_id: &str, welcome: &str, start: Option<&str>, days: u32, at: i64) -> R<()> {
+    let welcome = clean_welcome(welcome).ok_or(StoreError::Invalid)?;
+    if days > MAX_PENDING_DAYS {
+        return Err(StoreError::Invalid);
+    }
+    let tx = begin(c)?;
+    actor(&tx, actor_id, perm::MANAGE_ONBOARDING)?;
+    if let Some(id) = start {
+        if seen_channel(&tx, actor_id, id)?.kind != ChannelKind::Text {
+            return Err(StoreError::NotFound);
+        }
+    }
+    meta_set(&tx, WELCOME_KEY, &welcome)?;
+    match start {
+        Some(id) => meta_set(&tx, START_CHANNEL_KEY, id)?,
+        None => {
+            let hidden = match meta_get(&tx, START_CHANNEL_KEY)? {
+                Some(id) => match get_channel(&tx, &id) {
+                    Ok(_) => !sees_channel(&tx, actor_id, &id)?,
+                    Err(StoreError::NotFound) => false,
+                    Err(e) => return Err(e),
+                },
+                None => false,
+            };
+            if !hidden {
+                meta_del(&tx, START_CHANNEL_KEY)?;
+            }
+        }
+    }
+    meta_set(&tx, PENDING_DAYS_KEY, &days.to_string())?;
+    audit(&tx, actor_id, "onboarding", "Aufnahme", &days.to_string(), at)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Every consent of the key of `user_id` (a live or a former member),
+/// oldest first, with its fingerprint: the actor's own, or anyone's with
+/// `VIEW_AUDIT`.
+pub fn consents_of(c: &Connection, actor_id: &str, user_id: &str) -> R<(String, Vec<Consent>)> {
+    require_live(c, actor_id)?;
+    if actor_id != user_id {
+        actor(c, actor_id, perm::VIEW_AUDIT)?;
+    }
+    let (sign, kem, _) = key_of(c, user_id)?;
+    let mut s = c.prepare("SELECT version, at FROM rule_consents WHERE sign_pub = ?1 ORDER BY at, n")?;
+    let rows = s.query_map(params![sign], consent_row)?.collect::<Result<Vec<_>, _>>()?;
+    Ok((member_fingerprint(&sign, &kem), rows))
+}
+
+/// Every consent given under `fingerprint` (as `member_fingerprint`
+/// writes it; letters in either case), oldest first (`VIEW_AUDIT`). Finds
+/// those of former members too.
+pub fn find_consents(c: &Connection, actor_id: &str, fingerprint: &str) -> R<Vec<Consent>> {
+    actor(c, actor_id, perm::VIEW_AUDIT)?;
+    let fp = fingerprint.trim().to_uppercase();
+    let mut s = c.prepare("SELECT version, at FROM rule_consents WHERE fingerprint = ?1 ORDER BY at, n")?;
+    let rows = s.query_map(params![fp], consent_row)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// The clean-up: removes, like a kick, every live member that waits since
+/// it registered (never admitted; who waits after [`enforce_rules`] is
+/// never removed) for `pending_days` days or more, owners
+/// excepted, with a line in the log in the name of "Server". 0 days:
+/// nobody. Returns the removed members.
+pub fn sweep_pending(c: &mut Connection, now: i64) -> R<Vec<String>> {
+    let tx = begin(c)?;
+    let days = pending_days(&tx)?;
+    if days == 0 {
+        return Ok(Vec::new());
+    }
+    let due: Vec<(String, String)> = {
+        let mut s = tx.prepare(
+            "SELECT u.id, u.name FROM users u WHERE u.left_at IS NULL AND u.pending = 1 AND u.admitted_at IS NULL AND u.created_at + ?1 <= ?2 \
+             AND NOT EXISTS(SELECT 1 FROM user_roles ur WHERE ur.user_id = u.id AND ur.role_id = ?3) ORDER BY u.created_at, u.id",
+        )?;
+        let rows = s.query_map(params![days as i64 * 86400, now, ROLE_OWNER], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for (id, name) in &due {
+        end_membership(&tx, id, now)?;
+        audit_as(&tx, "Server", "pending-removed", name, "", now)?;
+    }
+    tx.commit()?;
+    Ok(due.into_iter().map(|(id, _)| id).collect())
+}
+
+/// Deletes the proof of consent of every key whose last membership ended
+/// [`CONSENT_KEEP_SECS`] ago or longer. A key that is a live member keeps
+/// all of its proof; a key that never was a member here keeps none.
+/// Returns the number of rows deleted.
+pub fn sweep_consents(c: &mut Connection, now: i64) -> R<usize> {
+    let n = c.execute(
+        "DELETE FROM rule_consents WHERE NOT EXISTS(SELECT 1 FROM users u WHERE u.sign_pub = rule_consents.sign_pub AND u.left_at IS NULL) \
+         AND COALESCE((SELECT MAX(u.left_at) FROM users u WHERE u.sign_pub = rule_consents.sign_pub), ?1) <= ?2",
+        params![i64::MIN, now - CONSENT_KEEP_SECS],
+    )?;
+    Ok(n)
 }
 
 // --------------------------------------------------------- whisper blocks
@@ -722,7 +1606,9 @@ pub fn has_owner(c: &Connection) -> R<bool> {
     Ok(live_owner_count(c)? > 0)
 }
 
-pub fn claim_owner(c: &mut Connection, user_id: &str, code: &str) -> R<Member> {
+/// Makes `user_id` an owner with the owner code. An owner never waits: a
+/// waiting member is admitted (the flag).
+pub fn claim_owner(c: &mut Connection, user_id: &str, code: &str, at: i64) -> R<(Member, bool)> {
     let tx = begin(c)?;
     let stored = meta_get(&tx, OWNER_CODE_KEY)?.ok_or(StoreError::BadOwnerCode)?;
     if !password_matches(&stored, &hash_code(code)) {
@@ -731,9 +1617,10 @@ pub fn claim_owner(c: &mut Connection, user_id: &str, code: &str) -> R<Member> {
     require_live(&tx, user_id)?;
     tx.execute("INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?1, ?2)", params![user_id, ROLE_OWNER])?;
     tx.execute("DELETE FROM meta WHERE key = ?1", params![OWNER_CODE_KEY])?;
+    let admitted = admit(&tx, user_id, at)?;
     let m = member(&tx, user_id)?;
     tx.commit()?;
-    Ok(m)
+    Ok((m, admitted))
 }
 
 // --------------------------------------------------------------- invites
@@ -892,13 +1779,15 @@ fn access_from(state: &str, kind: &str, id: &str, roles: &AccessLists, users: &A
 }
 
 /// `only`: just this member (enough to answer for it, and cheap);
-/// `None`: every live member.
+/// `None`: every live member. A member that waits for its admission is not
+/// in it at all: it sees nothing and is among no viewers, whatever its
+/// roles (also `MANAGE_CHANNELS`).
 fn load_view(c: &Connection, only: Option<&str>) -> R<Visibility> {
     let mut members: std::collections::HashMap<String, Seer> = std::collections::HashMap::new();
     {
         let mut s = c.prepare(
             "SELECT u.id, ur.role_id, r.perms FROM users u LEFT JOIN user_roles ur ON ur.user_id = u.id LEFT JOIN roles r ON r.id = ur.role_id \
-             WHERE u.left_at IS NULL AND (?1 IS NULL OR u.id = ?1)",
+             WHERE u.left_at IS NULL AND u.pending = 0 AND (?1 IS NULL OR u.id = ?1)",
         )?;
         let rows = s
             .query_map(params![only], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?)))?
@@ -2057,11 +2946,11 @@ pub fn text_readers(c: &Connection, channel_id: &str) -> R<Vec<String>> {
     Ok(members_with(c, text_rights(&channel, false))?.into_iter().filter(|u| viewers.contains(u)).collect())
 }
 
-/// The live members that hold all of `rights`. On its own it says nothing
-/// about who sees a channel: see [`text_readers`].
+/// The live, admitted members that hold all of `rights`. On its own it says
+/// nothing about who sees a channel: see [`text_readers`].
 pub fn members_with(c: &Connection, rights: u64) -> R<Vec<String>> {
     let mut s = c.prepare(
-        "SELECT u.id, r.perms FROM users u JOIN user_roles ur ON ur.user_id = u.id JOIN roles r ON r.id = ur.role_id WHERE u.left_at IS NULL ORDER BY u.id",
+        "SELECT u.id, r.perms FROM users u JOIN user_roles ur ON ur.user_id = u.id JOIN roles r ON r.id = ur.role_id WHERE u.left_at IS NULL AND u.pending = 0 ORDER BY u.id",
     )?;
     let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?.collect::<Result<Vec<_>, _>>()?;
     let mut out: Vec<(String, u64)> = Vec::new();
@@ -2080,6 +2969,7 @@ mod tests {
     use crate::codes::*;
     use crate::db::test_conn;
     use rusqlite::Connection;
+    use singularity_protocol::AnswerDraft;
     use tempfile::TempDir;
 
     fn db() -> (TempDir, Connection) {
@@ -2262,19 +3152,19 @@ mod tests {
         let code = new_owner_code();
         set_owner_code(&mut c, &code).unwrap();
         assert!(!has_owner(&c).unwrap());
-        assert!(matches!(claim_owner(&mut c, &a.user_id, "AAAA-AAAA-AAAA"), Err(StoreError::BadOwnerCode)));
+        assert!(matches!(claim_owner(&mut c, &a.user_id, "AAAA-AAAA-AAAA", 1), Err(StoreError::BadOwnerCode)));
         assert!(!has_owner(&c).unwrap());
-        let m = claim_owner(&mut c, &a.user_id, &code.to_lowercase()).unwrap();
+        let m = claim_owner(&mut c, &a.user_id, &code.to_lowercase(), 1).unwrap().0;
         assert!(m.roles.iter().any(|r| r == "owner"));
         assert!(has_owner(&c).unwrap());
-        assert!(matches!(claim_owner(&mut c, &b.user_id, &code), Err(StoreError::BadOwnerCode)));
+        assert!(matches!(claim_owner(&mut c, &b.user_id, &code, 1), Err(StoreError::BadOwnerCode)));
     }
 
     #[test]
     fn claim_owner_without_a_stored_code_fails() {
         let (_d, mut c) = db();
         let a = user(&mut c, "A");
-        assert!(matches!(claim_owner(&mut c, &a.user_id, "AAAA-AAAA-AAAA"), Err(StoreError::BadOwnerCode)));
+        assert!(matches!(claim_owner(&mut c, &a.user_id, "AAAA-AAAA-AAAA", 1), Err(StoreError::BadOwnerCode)));
     }
 
     #[test]
@@ -2285,7 +3175,7 @@ mod tests {
         for u in [&a, &b] {
             let code = new_owner_code();
             set_owner_code(&mut c, &code).unwrap();
-            claim_owner(&mut c, &u.user_id, &code).unwrap();
+            claim_owner(&mut c, &u.user_id, &code, 1).unwrap();
         }
         assert!(member(&c, &a.user_id).unwrap().roles.contains(&"owner".to_string()));
         assert!(member(&c, &b.user_id).unwrap().roles.contains(&"owner".to_string()));
@@ -2298,11 +3188,11 @@ mod tests {
         let b = user(&mut c, "B");
         let code = new_owner_code();
         set_owner_code(&mut c, &code).unwrap();
-        claim_owner(&mut c, &a.user_id, &code).unwrap();
+        claim_owner(&mut c, &a.user_id, &code, 1).unwrap();
         assert!(matches!(leave(&mut c, &a.user_id, 9), Err(StoreError::LastOwner)));
         let code = new_owner_code();
         set_owner_code(&mut c, &code).unwrap();
-        claim_owner(&mut c, &b.user_id, &code).unwrap();
+        claim_owner(&mut c, &b.user_id, &code, 1).unwrap();
         leave(&mut c, &a.user_id, 9).unwrap();
         assert!(has_owner(&c).unwrap());
         assert!(matches!(perms_of(&c, &a.user_id), Err(StoreError::Left)));
@@ -2323,7 +3213,7 @@ mod tests {
         assert_eq!(count(&c, "invites"), invites);
         let code = new_owner_code();
         set_owner_code(&mut c, &code).unwrap();
-        assert!(matches!(claim_owner(&mut c, &a.user_id, &code), Err(StoreError::Left)));
+        assert!(matches!(claim_owner(&mut c, &a.user_id, &code, 1), Err(StoreError::Left)));
         assert!(!has_owner(&c).unwrap());
         assert!(matches!(perms_of(&c, &a.user_id), Err(StoreError::Left)));
         assert!(matches!(perms_of(&c, "nobody"), Err(StoreError::NotFound)));
@@ -3840,5 +4730,947 @@ mod tests {
         let before = audit_log(&c, &o).unwrap().len();
         assert!(matches!(voice_move(&mut c, &o, &a, &hidden.id, 2), Err(StoreError::Forbidden)));
         assert_eq!(audit_log(&c, &o).unwrap().len(), before, "a refused move is not logged");
+    }
+
+    // --- onboarding ---
+
+    /// A role a member may give itself once it is marked: rank 0, harmless rights.
+    fn free_role(c: &Connection, id: &str) {
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES (?1, ?1, ?2, 0, 0)", params![id, (perm::SEE_CHANNEL | perm::JOIN) as i64]).unwrap();
+    }
+    fn marked(c: &mut Connection, owner: &str, id: &str) {
+        free_role(c, id);
+        set_role_self_assign(c, owner, id, true, 1).unwrap();
+    }
+    fn ad(id: Option<&str>, title: &str, roles: &[&str]) -> AnswerDraft {
+        AnswerDraft { id: id.map(String::from), title: title.into(), hint: String::new(), roles: roles.iter().map(|s| s.to_string()).collect() }
+    }
+    fn qd(id: Option<&str>, title: &str, multi: bool, answers: Vec<AnswerDraft>) -> QuestionDraft {
+        QuestionDraft { id: id.map(String::from), title: title.into(), hint: String::new(), multi, at_join: true, required: false, answers }
+    }
+    /// The id of the answer titled `title`.
+    fn answer_id(c: &Connection, title: &str) -> String {
+        questions(c).unwrap().1.into_iter().flat_map(|q| q.answers).find(|a| a.title == title).unwrap().id
+    }
+    fn question_id(c: &Connection, title: &str) -> String {
+        questions(c).unwrap().1.into_iter().find(|q| q.title == title).unwrap().id
+    }
+    fn roles_of(c: &Connection, user: &str) -> Vec<String> {
+        member(c, user).unwrap().roles
+    }
+    fn rank_role(c: &Connection, id: &str, perms: u64, rank: u32) {
+        c.execute("INSERT INTO roles (id, name, perms, builtin, rank) VALUES (?1, ?1, ?2, 0, ?3)", params![id, perms as i64, rank as i64]).unwrap();
+    }
+    fn actions(c: &Connection, owner: &str) -> Vec<(String, String, String)> {
+        audit_log(c, owner).unwrap().into_iter().rev().map(|e| (e.action, e.target, e.detail)).collect()
+    }
+
+    #[test]
+    fn marking_needs_the_right_and_the_rank_and_a_harmless_role() {
+        let (_d, mut c) = db();
+        let (o, a, _b, _log, _funk) = access_world(&mut c);
+        free_role(&c, "games");
+        // A member may not, nor may who manages roles without the new right.
+        assert!(matches!(set_role_self_assign(&mut c, &a, "games", true, 1), Err(StoreError::Forbidden)));
+        let m = user(&mut c, "M").user_id;
+        rank_role(&c, "roler", perm::MANAGE_ROLES, 600);
+        give(&c, &m, "roler");
+        assert!(matches!(set_role_self_assign(&mut c, &m, "games", true, 1), Err(StoreError::Forbidden)));
+        // The new right needs a rank above the role's.
+        let x = user(&mut c, "X").user_id;
+        rank_role(&c, "onb", perm::MANAGE_ONBOARDING, 0);
+        give(&c, &x, "onb");
+        assert!(matches!(set_role_self_assign(&mut c, &x, "games", true, 1), Err(StoreError::Forbidden)));
+        c.execute("UPDATE roles SET rank = 50 WHERE id = 'onb'", []).unwrap();
+        assert!(set_role_self_assign(&mut c, &x, "games", true, 1).unwrap().self_assign);
+        assert!(set_role_self_assign(&mut c, &x, "games", false, 2).map(|r| !r.self_assign).unwrap());
+        // What may_self_assign refuses is refused, by anyone.
+        assert!(matches!(set_role_self_assign(&mut c, &o, ROLE_MEMBER, true, 3), Err(StoreError::Invalid)), "built in");
+        assert!(matches!(set_role_self_assign(&mut c, &o, "moderator", true, 3), Err(StoreError::Invalid)), "built in");
+        rank_role(&c, "ranked", perm::SEE_CHANNEL, 1);
+        assert!(matches!(set_role_self_assign(&mut c, &o, "ranked", true, 3), Err(StoreError::Invalid)), "rank 1");
+        for (i, bit) in [perm::KICK_MEMBERS, perm::MANAGE_CHANNELS, perm::MANAGE_ROLES, perm::MENTION_ROLES, perm::VIEW_AUDIT, perm::MANAGE_ONBOARDING].into_iter().enumerate() {
+            let id = format!("bad{i}");
+            rank_role(&c, &id, perm::SEE_CHANNEL | bit, 0);
+            assert!(matches!(set_role_self_assign(&mut c, &o, &id, true, 3), Err(StoreError::Invalid)), "right {bit}");
+        }
+        assert!(matches!(set_role_self_assign(&mut c, &o, ROLE_OWNER, true, 3), Err(StoreError::Forbidden)));
+        assert!(matches!(set_role_self_assign(&mut c, &o, "nope", true, 3), Err(StoreError::NotFound)));
+        // The owner marks; the snapshot shows it; the log has a line per change.
+        set_role_self_assign(&mut c, &o, "games", true, 4).unwrap();
+        set_role_self_assign(&mut c, &o, "games", true, 5).unwrap();
+        let snap = snapshot(&c, &a, &|_| false).unwrap();
+        assert!(snap.roles.iter().find(|r| r.id == "games").unwrap().self_assign);
+        assert!(snap.roles.iter().filter(|r| r.id != "games").all(|r| !r.self_assign));
+        let lines: Vec<_> = actions(&c, &o).into_iter().filter(|l| l.0.starts_with("role-self-assign")).collect();
+        assert_eq!(
+            lines,
+            vec![
+                ("role-self-assign".to_string(), "games".to_string(), String::new()),
+                ("role-self-assign-off".to_string(), "games".to_string(), String::new()),
+                ("role-self-assign".to_string(), "games".to_string(), String::new()),
+            ]
+        );
+        // A new role starts unmarked.
+        assert!(!create_role(&mut c, &o, "Neu", 0, 0, 6).unwrap().self_assign);
+    }
+
+    #[test]
+    fn a_marked_role_cannot_be_edited_out_of_the_allowed_range() {
+        let (_d, mut c) = db();
+        let (o, _a, _b, _log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "games");
+        assert!(matches!(update_role(&mut c, &o, "games", "games", perm::SEE_CHANNEL, 1, 2), Err(StoreError::Invalid)));
+        assert!(matches!(update_role(&mut c, &o, "games", "games", perm::SEE_CHANNEL | perm::KICK_MEMBERS, 0, 2), Err(StoreError::Invalid)));
+        assert!(matches!(update_role(&mut c, &o, "games", "games", perm::MANAGE_ONBOARDING, 0, 2), Err(StoreError::Invalid)));
+        // Inside the allowed range it changes as before and keeps its mark.
+        let r = update_role(&mut c, &o, "games", "Spiele", perm::SPEAK | perm::WRITE, 0, 3).unwrap();
+        assert_eq!((r.name.as_str(), r.perms, r.rank, r.self_assign), ("Spiele", perm::SPEAK | perm::WRITE, 0, true));
+        // Without the mark anything the actor may do is possible again.
+        set_role_self_assign(&mut c, &o, "games", false, 4).unwrap();
+        assert_eq!(update_role(&mut c, &o, "games", "Spiele", perm::KICK_MEMBERS, 5, 5).unwrap().rank, 5);
+    }
+
+    #[test]
+    fn questions_are_replaced_whole_and_checked() {
+        let (_d, mut c) = db();
+        let (o, a, _b, log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        marked(&mut c, &o, "g2");
+        free_role(&c, "plain");
+        assert_eq!(questions(&c).unwrap(), (0, vec![]));
+        // No start channel set: the first text channel the member sees.
+        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: 0, has_questions: false, rules_version: None, start_channel: Some(log.id.clone()) });
+        let draft = || vec![qd(None, "Spiel", false, vec![ad(None, "WoW", &["g1"]), ad(None, "EVE", &["g2", "g1"])]), qd(None, "Zeit", true, vec![ad(None, "Abends", &[])])];
+        // Only with the right, and only from the stored revision.
+        assert!(matches!(set_questions(&mut c, &a, 0, &draft(), 1), Err(StoreError::Forbidden)));
+        assert!(matches!(set_questions(&mut c, &o, 1, &draft(), 1), Err(StoreError::Stale)));
+        assert_eq!(StoreError::Stale.code(), singularity_protocol::ERR_STALE);
+        let (rev, changed, _) = set_questions(&mut c, &o, 0, &draft(), 1).unwrap();
+        assert_eq!((rev, changed), (1, vec![]));
+        let (rev, qs) = questions(&c).unwrap();
+        assert_eq!(rev, 1);
+        type Shape = Vec<(String, Vec<(String, Vec<String>)>)>;
+        let titles: Shape =
+            qs.iter().map(|q| (q.title.clone(), q.answers.iter().map(|a| (a.title.clone(), a.roles.clone())).collect())).collect();
+        assert_eq!(
+            titles,
+            vec![
+                ("Spiel".to_string(), vec![("WoW".to_string(), vec!["g1".to_string()]), ("EVE".to_string(), vec!["g1".to_string(), "g2".to_string()])]),
+                ("Zeit".to_string(), vec![("Abends".to_string(), vec![])]),
+            ]
+        );
+        assert!(!qs[0].multi && qs[1].multi && qs[0].at_join);
+        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: 1, has_questions: true, rules_version: None, start_channel: Some(log.id.clone()) });
+        // The same draft again is stale now.
+        assert!(matches!(set_questions(&mut c, &o, 0, &draft(), 2), Err(StoreError::Stale)));
+        // A role that is not marked, or not there.
+        for role in ["plain", "nope", ROLE_MEMBER] {
+            let d = vec![qd(None, "Q", true, vec![ad(None, "A", &[role])])];
+            assert!(matches!(set_questions(&mut c, &o, 1, &d, 2), Err(StoreError::Invalid)), "{role}");
+        }
+        // Names and hints.
+        assert!(matches!(set_questions(&mut c, &o, 1, &[qd(None, " ", true, vec![])], 2), Err(StoreError::Invalid)));
+        assert!(matches!(set_questions(&mut c, &o, 1, &[qd(None, "Q", true, vec![ad(None, "", &[])])], 2), Err(StoreError::Invalid)));
+        let mut long_hint = qd(None, "Q", true, vec![]);
+        long_hint.hint = "x".repeat(singularity_protocol::HINT_MAX + 1);
+        assert!(matches!(set_questions(&mut c, &o, 1, &[long_hint], 2), Err(StoreError::Invalid)));
+        let mut bad_hint = qd(None, "Q", true, vec![ad(None, "A", &[])]);
+        bad_hint.answers[0].hint = "a\nb".into();
+        assert!(matches!(set_questions(&mut c, &o, 1, &[bad_hint], 2), Err(StoreError::Invalid)));
+        // The limits.
+        let many_q: Vec<_> = (0..=MAX_QUESTIONS).map(|i| qd(None, &format!("Q{i}"), true, vec![])).collect();
+        assert!(matches!(set_questions(&mut c, &o, 1, &many_q, 2), Err(StoreError::Limit)));
+        let many_a: Vec<_> = (0..=MAX_ANSWERS).map(|i| ad(None, &format!("A{i}"), &[])).collect();
+        assert!(matches!(set_questions(&mut c, &o, 1, &[qd(None, "Q", true, many_a)], 2), Err(StoreError::Limit)));
+        let ids: Vec<String> = (0..=MAX_ANSWER_ROLES).map(|i| format!("m{i}")).collect();
+        for id in &ids {
+            marked(&mut c, &o, id);
+        }
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert!(matches!(set_questions(&mut c, &o, 1, &[qd(None, "Q", true, vec![ad(None, "A", &refs)])], 2), Err(StoreError::Limit)));
+        set_questions(&mut c, &o, 1, &[qd(None, "Q", true, vec![ad(None, "A", &refs[..MAX_ANSWER_ROLES])])], 2).unwrap();
+        // All at their longest is more than a frame holds.
+        let big = |n: usize| -> Vec<QuestionDraft> {
+            (0..MAX_QUESTIONS)
+                .map(|i| {
+                    let mut q = qd(None, &format!("{i}{}", "ä".repeat(60)), true, (0..n).map(|j| ad(None, &format!("{j}{}", "ä".repeat(60)), &[])).collect());
+                    q.hint = "ä".repeat(singularity_protocol::HINT_MAX);
+                    for a in &mut q.answers {
+                        a.hint = "ä".repeat(singularity_protocol::HINT_MAX);
+                    }
+                    q
+                })
+                .collect()
+        };
+        assert!(matches!(set_questions(&mut c, &o, 2, &big(MAX_ANSWERS), 3), Err(StoreError::Limit)));
+        set_questions(&mut c, &o, 2, &big(4), 3).unwrap();
+        // An id that is not there, or that sits under another question.
+        let (rev, _, _) = set_questions(&mut c, &o, 3, &draft(), 4).unwrap();
+        assert!(matches!(set_questions(&mut c, &o, rev, &[qd(Some("nope"), "Q", true, vec![])], 5), Err(StoreError::NotFound)));
+        assert!(matches!(set_questions(&mut c, &o, rev, &[qd(None, "Q", true, vec![ad(Some("nope"), "A", &[])])], 5), Err(StoreError::NotFound)));
+        let wow = answer_id(&c, "WoW");
+        let zeit = question_id(&c, "Zeit");
+        assert!(matches!(set_questions(&mut c, &o, rev, &[qd(Some(&zeit), "Zeit", true, vec![ad(Some(&wow), "WoW", &[])])], 5), Err(StoreError::Invalid)));
+        assert!(matches!(set_questions(&mut c, &o, rev, &[qd(None, "Neu", true, vec![ad(Some(&wow), "WoW", &[])])], 5), Err(StoreError::Invalid)));
+        assert!(matches!(set_questions(&mut c, &o, rev, &[qd(Some(&zeit), "Zeit", true, vec![]), qd(Some(&zeit), "Zeit", true, vec![])], 5), Err(StoreError::Invalid)));
+        // Refusals changed nothing.
+        assert_eq!(questions(&c).unwrap().0, rev);
+        // Emptied, the server has no questions.
+        assert_eq!(set_questions(&mut c, &o, rev, &[], 6).unwrap().0, rev + 1);
+        assert_eq!(snapshot(&c, &a, &|_| false).unwrap().onboarding, OnboardingInfo { questions_rev: rev + 1, has_questions: false, rules_version: None, start_channel: Some(log.id.clone()) });
+        assert_eq!((count(&c, "questions"), count(&c, "answers"), count(&c, "answer_roles")), (0, 0, 0));
+        let lines: Vec<_> = actions(&c, &o).into_iter().filter(|l| l.0 == "questions").collect();
+        assert_eq!(lines.len(), 5, "one line per save");
+        assert_eq!(lines[0].2, "WoW: +g1; EVE: +g1 +g2");
+    }
+
+    #[test]
+    fn answers_give_and_take_exactly_their_roles() {
+        let (_d, mut c) = db();
+        let (o, a, _b, _log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        marked(&mut c, &o, "g2");
+        marked(&mut c, &o, "g3");
+        give(&c, &a, "moderator");
+        let draft = vec![
+            qd(None, "Spiel", false, vec![ad(None, "WoW", &["g1"]), ad(None, "EVE", &["g2"])]),
+            qd(None, "Zeit", true, vec![ad(None, "Abends", &["g3"]), ad(None, "Nachts", &["g3", "g1"])]),
+        ];
+        set_questions(&mut c, &o, 0, &draft, 1).unwrap();
+        let (wow, eve, abends, nachts) = (answer_id(&c, "WoW"), answer_id(&c, "EVE"), answer_id(&c, "Abends"), answer_id(&c, "Nachts"));
+        let sorted = |v: &[&str]| {
+            let mut v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+            v.sort();
+            v
+        };
+        let m = set_answers(&mut c, &a, std::slice::from_ref(&wow), 1).unwrap().0;
+        assert_eq!(m.roles, sorted(&["g1", "member", "moderator"]));
+        assert_eq!(chosen(&c, &a).unwrap(), vec![wow.clone()]);
+        // One answer only to a single-choice question; an answer that is not there.
+        assert!(matches!(set_answers(&mut c, &a, &[wow.clone(), eve.clone()], 1), Err(StoreError::Invalid)));
+        assert!(matches!(set_answers(&mut c, &a, &[wow.clone(), "nope".to_string()], 1), Err(StoreError::NotFound)));
+        assert_eq!(roles_of(&c, &a), sorted(&["g1", "member", "moderator"]), "refusals change nothing");
+        // Several to a multiple-choice one; a role two answers give is held once.
+        set_answers(&mut c, &a, &[eve.clone(), abends.clone(), nachts.clone()], 1).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["g1", "g2", "g3", "member", "moderator"]));
+        set_answers(&mut c, &a, &[eve.clone(), abends.clone()], 1).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["g2", "g3", "member", "moderator"]));
+        let mut want = vec![eve.clone(), abends.clone()];
+        want.sort_by_key(|id| [&wow, &eve, &abends, &nachts].iter().position(|x| *x == id));
+        assert_eq!(chosen(&c, &a).unwrap(), want);
+        // Nothing chosen: the answer roles go, the hand-given and the member role stay.
+        set_answers(&mut c, &a, &[], 1).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["member", "moderator"]));
+        assert!(chosen(&c, &a).unwrap().is_empty());
+        // A role that lost its mark is given by no answer and taken by none.
+        set_role_self_assign(&mut c, &o, "g2", false, 2).unwrap();
+        set_answers(&mut c, &a, std::slice::from_ref(&eve), 1).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["member", "moderator"]));
+        give(&c, &a, "g2");
+        set_answers(&mut c, &a, &[], 1).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["g2", "member", "moderator"]));
+        // A marked role no answer names is not touched either.
+        marked(&mut c, &o, "g4");
+        give(&c, &a, "g4");
+        set_answers(&mut c, &a, std::slice::from_ref(&wow), 1).unwrap();
+        assert_eq!(roles_of(&c, &a), sorted(&["g1", "g2", "g4", "member", "moderator"]));
+        // A member that left answers nothing.
+        assert!(matches!(set_answers(&mut c, "nobody", &[], 1), Err(StoreError::NotFound)));
+    }
+
+    #[test]
+    fn a_role_that_slipped_out_of_the_rule_is_not_given() {
+        // The second check: a marked role changed behind the store's back.
+        let (_d, mut c) = db();
+        let (o, a, _b, _log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        set_questions(&mut c, &o, 0, &[qd(None, "Spiel", true, vec![ad(None, "WoW", &["g1"])])], 1).unwrap();
+        c.execute("UPDATE roles SET perms = ?1 WHERE id = 'g1'", params![perm::KICK_MEMBERS as i64]).unwrap();
+        let wow = answer_id(&c, "WoW");
+        set_answers(&mut c, &a, &[wow], 1).unwrap();
+        assert_eq!(roles_of(&c, &a), vec![ROLE_MEMBER.to_string()]);
+    }
+
+    #[test]
+    fn a_deleted_answer_leaves_its_role_until_the_member_drops_it() {
+        let (_d, mut c) = db();
+        let (o, a, b, _log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        marked(&mut c, &o, "g2");
+        marked(&mut c, &o, "g3");
+        set_questions(&mut c, &o, 0, &[qd(None, "Spiel", true, vec![ad(None, "WoW", &["g1"]), ad(None, "EVE", &["g2"])])], 1).unwrap();
+        let (q, wow, eve) = (question_id(&c, "Spiel"), answer_id(&c, "WoW"), answer_id(&c, "EVE"));
+        set_answers(&mut c, &a, std::slice::from_ref(&wow), 1).unwrap();
+        set_answers(&mut c, &b, std::slice::from_ref(&eve), 1).unwrap();
+        // WoW goes: a keeps g1, its choice is gone.
+        let (rev, changed, _) = set_questions(&mut c, &o, 1, &[qd(Some(&q), "Spiel", true, vec![ad(Some(&eve), "EVE", &["g2"])])], 2).unwrap();
+        assert_eq!((rev, changed), (2, vec![]));
+        assert!(roles_of(&c, &a).contains(&"g1".to_string()));
+        assert!(chosen(&c, &a).unwrap().is_empty());
+        // Dropped by the member itself; not a role an answer gives, not a built-in one.
+        assert!(matches!(drop_self_role(&mut c, &b, "g2"), Err(StoreError::Invalid)), "change the answer instead");
+        assert!(matches!(drop_self_role(&mut c, &a, ROLE_MEMBER), Err(StoreError::Invalid)));
+        assert!(matches!(drop_self_role(&mut c, &a, "moderator"), Err(StoreError::Invalid)));
+        assert!(matches!(drop_self_role(&mut c, &a, "nope"), Err(StoreError::NotFound)));
+        assert!(!drop_self_role(&mut c, &a, "g1").unwrap().roles.contains(&"g1".to_string()));
+        // The roles of a kept answer change: who chose it gets the new ones at once.
+        let (rev, changed, _) = set_questions(&mut c, &o, rev, &[qd(Some(&q), "Spiel", true, vec![ad(Some(&eve), "EVE", &["g3"])])], 3).unwrap();
+        assert_eq!(rev, 3);
+        assert_eq!(changed.iter().map(|m| m.user_id.clone()).collect::<Vec<_>>(), vec![b.clone()]);
+        assert_eq!(changed[0].roles, roles_of(&c, &b));
+        // g2 is named by no answer now: b keeps it (decision 7) and may drop it.
+        assert!(roles_of(&c, &b).contains(&"g3".to_string()) && roles_of(&c, &b).contains(&"g2".to_string()));
+        assert!(!drop_self_role(&mut c, &b, "g2").unwrap().roles.contains(&"g2".to_string()));
+        assert_eq!(chosen(&c, &b).unwrap(), vec![eve.clone()]);
+        let last = actions(&c, &o).into_iter().rfind(|l| l.0 == "questions").unwrap();
+        assert_eq!(last.2, "EVE: +g3 -g2");
+        // A deleted role leaves the answers that named it.
+        delete_role(&mut c, &o, "g3", 4).unwrap();
+        let (_, qs) = questions(&c).unwrap();
+        assert!(qs[0].answers[0].roles.is_empty());
+        // The question goes: every choice of it with it, the roles stay.
+        set_answers(&mut c, &a, std::slice::from_ref(&eve), 1).unwrap();
+        set_questions(&mut c, &o, 3, &[], 5).unwrap();
+        assert_eq!(count(&c, "user_answers"), 0);
+    }
+
+    #[test]
+    fn a_change_to_an_answer_i_did_not_choose_takes_nothing_from_me() {
+        let (_d, mut c) = db();
+        let (o, a, _b, _log, _funk) = access_world(&mut c);
+        for r in ["s", "r", "t"] {
+            marked(&mut c, &o, r);
+        }
+        set_questions(&mut c, &o, 0, &[qd(None, "Spiel", true, vec![ad(None, "A", &[]), ad(None, "C", &["r"]), ad(None, "D", &["t"])])], 1).unwrap();
+        let (q, ans_a, ans_c, ans_d) = (question_id(&c, "Spiel"), answer_id(&c, "A"), answer_id(&c, "C"), answer_id(&c, "D"));
+        // a chose A and D, and holds r without choosing C (given by hand after its choice).
+        set_answers(&mut c, &a, &[ans_a.clone(), ans_d.clone()], 1).unwrap();
+        give(&c, &a, "r");
+        // One save: A gains s, C (not chosen by a) drops r, D drops t.
+        let draft = [qd(Some(&q), "Spiel", true, vec![ad(Some(&ans_a), "A", &["s"]), ad(Some(&ans_c), "C", &[]), ad(Some(&ans_d), "D", &[])])];
+        let (_, changed, _) = set_questions(&mut c, &o, 1, &draft, 2).unwrap();
+        assert_eq!(changed.len(), 1);
+        let roles = roles_of(&c, &a);
+        assert!(roles.contains(&"s".to_string()), "the new role of a chosen answer");
+        assert!(roles.contains(&"r".to_string()), "a role no answer names is not touched");
+        assert!(roles.contains(&"t".to_string()), "nor is one only the chosen answer named");
+    }
+
+    #[test]
+    fn the_log_line_of_a_save_stays_short() {
+        let (_d, mut c) = db();
+        let (o, _a, _b, _log, _funk) = access_world(&mut c);
+        let ids: Vec<String> = (0..MAX_ANSWER_ROLES).map(|i| format!("{i}{}", "x".repeat(60))).collect();
+        for id in &ids {
+            marked(&mut c, &o, id);
+        }
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let answers = (0..MAX_ANSWERS).map(|j| ad(None, &format!("{j}{}", "y".repeat(60)), &refs)).collect();
+        set_questions(&mut c, &o, 0, &[qd(None, "Q", true, answers)], 1).unwrap();
+        let line = actions(&c, &o).into_iter().rfind(|l| l.0 == "questions").unwrap();
+        assert_eq!(line.2.chars().count(), QUESTIONS_DETAIL_MAX);
+        assert!(line.2.ends_with('…'));
+        assert_eq!(capped_detail("kurz"), "kurz");
+    }
+
+    #[test]
+    fn a_leaver_takes_its_choice_along() {
+        let (_d, mut c) = db();
+        let (o, a, b, _log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        set_questions(&mut c, &o, 0, &[qd(None, "Spiel", true, vec![ad(None, "WoW", &["g1"])])], 1).unwrap();
+        let wow = answer_id(&c, "WoW");
+        set_answers(&mut c, &a, std::slice::from_ref(&wow), 1).unwrap();
+        set_answers(&mut c, &b, std::slice::from_ref(&wow), 1).unwrap();
+        assert_eq!(count(&c, "user_answers"), 2);
+        leave(&mut c, &a, 2).unwrap();
+        assert_eq!(count(&c, "user_answers"), 1);
+        remove_member(&mut c, &o, &b, false, None, "", 3).unwrap();
+        assert_eq!(count(&c, "user_answers"), 0);
+    }
+
+    #[test]
+    fn role_opens_names_only_what_the_asker_sees() {
+        let (_d, mut c) = db();
+        let (o, a, b, log, _funk) = access_world(&mut c);
+        marked(&mut c, &o, "g1");
+        let k = log.category_id.clone();
+        // x sets up the questions but does not manage channels.
+        let x = user(&mut c, "X").user_id;
+        rank_role(&c, "onb", perm::MANAGE_ONBOARDING, 50);
+        give(&c, &x, "onb");
+        set_access(&mut c, &o, &cat(&k), &only(&["g1"], &[&x]), 1).unwrap();
+        let stab = create_channel_with(&mut c, &k, ChannelKind::Text, "Stab", &only(&["g1"], &[&b])).unwrap();
+        let offen = create_channel_with(&mut c, &k, ChannelKind::Text, "Offen", &only(&["g1"], &[&x])).unwrap();
+        create_channel_with(&mut c, &k, ChannelKind::Text, "Andere", &only(&["onb"], &[])).unwrap();
+        assert_eq!(role_opens(&c, &x, "g1").unwrap(), (vec![k.clone()], vec![offen.id.clone()], true));
+        assert_eq!(role_opens(&c, &o, "g1").unwrap(), (vec![k.clone()], vec![stab.id.clone(), offen.id.clone()], false));
+        assert_eq!(role_opens(&c, &o, ROLE_MEMBER).unwrap(), (vec![], vec![], false));
+        assert!(matches!(role_opens(&c, &a, "g1"), Err(StoreError::Forbidden)));
+        assert!(matches!(role_opens(&c, &o, "nope"), Err(StoreError::NotFound)));
+    }
+
+    // ---------------------------------------------------------- rules, waiting
+
+    const DAY: i64 = 86400;
+
+    /// A member with a key of its own (`key` repeated), registered at `now`.
+    fn keyed(c: &mut Connection, name: &str, key: u8, now: i64) -> Member {
+        let code = invite(c);
+        register_user(c, &code, name, &[key; SIGN_PUB_LEN], &kp(), now).unwrap()
+    }
+    fn fp_of(key: u8) -> String {
+        member_fingerprint(&[key; SIGN_PUB_LEN], &kp())
+    }
+    fn is_pending(c: &Connection, user: &str) -> bool {
+        member(c, user).unwrap().pending
+    }
+    /// The owner "O" (key 7), the members "A" (key 11) and "B" (key 12),
+    /// all registered at 1 before any rules, and the channels of `text_world`.
+    fn rules_world(c: &mut Connection) -> (String, String, Channel, Channel) {
+        let (o, a, b, log, funk) = access_world(c);
+        // `user` gives everyone the same key; a consent belongs to a key.
+        for (id, key) in [(&a, 11u8), (&b, 12u8)] {
+            c.execute("UPDATE users SET sign_pub = ?2 WHERE id = ?1", params![id, vec![key; SIGN_PUB_LEN]]).unwrap();
+        }
+        (o, a, log, funk)
+    }
+    fn required_q(title: &str, answer: &str) -> QuestionDraft {
+        QuestionDraft { required: true, ..qd(None, title, false, vec![ad(None, answer, &[])]) }
+    }
+
+    #[test]
+    fn without_rules_and_required_questions_nobody_waits() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        // A question that is asked at join but not required changes nothing.
+        set_questions(&mut c, &o, 0, &[qd(None, "Spiel", false, vec![ad(None, "WoW", &[])])], 1).unwrap();
+        let n = keyed(&mut c, "N", 3, 5);
+        assert!(!n.pending && !is_pending(&c, &a));
+        let admitted: Option<i64> = c.query_row("SELECT admitted_at FROM users WHERE id = ?1", params![n.user_id], |r| r.get(0)).unwrap();
+        assert_eq!(admitted, Some(5));
+        assert_eq!(onboarding_info(&c).unwrap().rules_version, None);
+    }
+
+    #[test]
+    fn a_pending_member_holding_the_admin_role_has_nothing() {
+        let (_d, mut c) = db();
+        let (o, a, log, funk) = rules_world(&mut c);
+        give(&c, &a, "moderator");
+        assert_eq!(publish_rules(&mut c, &o, "Sei nett.", RulesAsk::NewMembers, 2).unwrap().0, 1);
+        let w = keyed(&mut c, "W", 3, 3);
+        assert!(w.pending);
+        give(&c, &w.user_id, "admin");
+        // Rights, rank and the lists that count rights by themselves.
+        assert_eq!(perms_of(&c, &w.user_id).unwrap(), 0);
+        assert_eq!(rank_of_user(&c, &w.user_id).unwrap(), 0);
+        assert!(!members_with(&c, perm::SEE_CHANNEL).unwrap().contains(&w.user_id));
+        assert!(members_with(&c, perm::SEE_CHANNEL).unwrap().contains(&a));
+        // Sight: no channel, in no viewer list, even with MANAGE_CHANNELS.
+        for ch in [&log, &funk] {
+            assert!(!sees_channel(&c, &w.user_id, &ch.id).unwrap(), "{}", ch.name);
+            assert!(!visibility(&c).unwrap().viewers_of_channel(&ch.id).contains(&w.user_id));
+        }
+        assert!(!text_readers(&c, &log.id).unwrap().contains(&w.user_id));
+        assert_eq!(visibility(&c).unwrap().visible(&w.user_id), (vec![], vec![]));
+        assert!(matches!(seen_channel(&c, &w.user_id, &log.id), Err(StoreError::NotFound)));
+        // Its snapshot holds itself and nothing else.
+        post_message(&mut c, &o, &log.id, &nonce(1), "hallo", None, &[], 3).unwrap();
+        set_whisper_block(&mut c, &w.user_id, &a, true).unwrap();
+        let s = snapshot(&c, &w.user_id, &|_| true).unwrap();
+        assert!(s.categories.is_empty() && s.channels.is_empty() && s.roles.is_empty() && s.voice.is_empty());
+        assert!(s.text_heads.is_empty() && s.mentions.is_empty() && s.whisper_blocks.is_empty() && s.gif_key.is_none());
+        assert_eq!(s.members.iter().map(|m| m.user_id.as_str()).collect::<Vec<_>>(), vec![w.user_id.as_str()]);
+        assert!(s.members[0].pending && s.members[0].online);
+        assert_eq!(s.onboarding.rules_version, Some(1));
+        assert_eq!((s.server_name.as_str(), s.me.as_str()), ("subraum", w.user_id.as_str()));
+        // The others see it, with the mark.
+        let others = snapshot(&c, &a, &|_| false).unwrap();
+        assert!(others.members.iter().any(|m| m.user_id == w.user_id && m.pending));
+        assert_eq!(others.perms_of(&w.user_id), 0);
+        // It acts on nobody, and a moderator kicks it: rank 0 is below everyone.
+        assert!(matches!(remove_member(&mut c, &w.user_id, &a, false, None, "", 4), Err(StoreError::Forbidden)));
+        assert!(matches!(set_member_roles(&mut c, &w.user_id, &a, &[], 4), Err(StoreError::Forbidden)));
+        remove_member(&mut c, &a, &w.user_id, false, None, "", 4).unwrap();
+        assert!(matches!(perms_of(&c, &w.user_id), Err(StoreError::Left)));
+    }
+
+    #[test]
+    fn consent_and_the_last_required_answer_admit_and_neither_alone() {
+        let (_d, mut c) = db();
+        let (o, _a, _log, _funk) = rules_world(&mut c);
+        set_questions(&mut c, &o, 0, &[required_q("Spiel", "WoW"), qd(None, "Zeit", true, vec![ad(None, "Abends", &[])])], 1).unwrap();
+        // Rules off, a required question on: a new member waits for its answer.
+        let n = keyed(&mut c, "N", 3, 2);
+        assert!(n.pending);
+        let (wow, abends) = (answer_id(&c, "WoW"), answer_id(&c, "Abends"));
+        let (m, admitted) = set_answers(&mut c, &n.user_id, std::slice::from_ref(&abends), 3).unwrap();
+        assert!(m.pending && !admitted, "a question that is not required does not count");
+        let (m, admitted) = set_answers(&mut c, &n.user_id, std::slice::from_ref(&wow), 3).unwrap();
+        assert!(!m.pending && admitted);
+        assert_eq!(perms_of(&c, &n.user_id).unwrap(), perm::MEMBER_DEFAULT);
+        let admitted_at: Option<i64> = c.query_row("SELECT admitted_at FROM users WHERE id = ?1", params![n.user_id], |r| r.get(0)).unwrap();
+        assert_eq!(admitted_at, Some(3));
+        // An admitted member stays admitted when it takes its answer back.
+        let (m, admitted) = set_answers(&mut c, &n.user_id, &[], 4).unwrap();
+        assert!(!m.pending && !admitted);
+
+        // Rules and a required question: both are needed, in either order.
+        assert_eq!(publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 5).unwrap().0, 1);
+        let p = keyed(&mut c, "P", 4, 6);
+        let q = keyed(&mut c, "Q", 5, 6);
+        assert!(matches!(accept_rules(&mut c, &p.user_id, 2, 7), Err(StoreError::Stale)));
+        assert!(matches!(accept_rules(&mut c, &p.user_id, 0, 7), Err(StoreError::Stale)));
+        let (m, admitted) = accept_rules(&mut c, &p.user_id, 1, 7).unwrap();
+        assert!(m.pending && !admitted, "the required answer is missing");
+        let (m, admitted) = set_answers(&mut c, &p.user_id, std::slice::from_ref(&wow), 8).unwrap();
+        assert!(!m.pending && admitted);
+        let (m, admitted) = set_answers(&mut c, &q.user_id, std::slice::from_ref(&wow), 8).unwrap();
+        assert!(m.pending && !admitted, "the consent is missing");
+        let (m, admitted) = accept_rules(&mut c, &q.user_id, 1, 9).unwrap();
+        assert!(!m.pending && admitted);
+        // A second consent to the same version writes nothing new.
+        accept_rules(&mut c, &q.user_id, 1, 10).unwrap();
+        assert_eq!(rules(&c, &q.user_id).unwrap().2, vec![Consent { version: 1, at: 9 }]);
+        // A newer version: who waits must consent to that one.
+        let r = keyed(&mut c, "R", 6, 11);
+        assert_eq!(publish_rules(&mut c, &o, "Regeln 2", RulesAsk::NewMembers, 12).unwrap().0, 2);
+        assert!(matches!(accept_rules(&mut c, &r.user_id, 1, 13), Err(StoreError::Stale)));
+        set_answers(&mut c, &r.user_id, std::slice::from_ref(&wow), 13).unwrap();
+        assert!(accept_rules(&mut c, &r.user_id, 2, 13).unwrap().1);
+    }
+
+    #[test]
+    fn a_removed_required_question_admits_who_only_lacked_it() {
+        let (_d, mut c) = db();
+        let (o, _a, _log, _funk) = rules_world(&mut c);
+        set_questions(&mut c, &o, 0, &[required_q("Spiel", "WoW")], 1).unwrap();
+        let n = keyed(&mut c, "N", 3, 2);
+        assert!(n.pending);
+        let (_, _, admitted) = set_questions(&mut c, &o, 1, &[], 3).unwrap();
+        assert_eq!(admitted.iter().map(|m| m.user_id.as_str()).collect::<Vec<_>>(), vec![n.user_id.as_str()]);
+        assert!(!admitted[0].pending && !is_pending(&c, &n.user_id));
+        // A required question without an answer could never be answered.
+        let bare = QuestionDraft { required: true, ..qd(None, "Leer", false, vec![]) };
+        assert!(matches!(set_questions(&mut c, &o, 2, &[bare], 4), Err(StoreError::Invalid)));
+        // `required` is stored and read.
+        set_questions(&mut c, &o, 2, &[required_q("Spiel", "WoW")], 4).unwrap();
+        assert!(questions(&c).unwrap().1[0].required);
+    }
+
+    #[test]
+    fn publishing_rules_asks_new_members_only_and_is_logged() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        assert!(matches!(publish_rules(&mut c, &a, "Regeln", RulesAsk::NewMembers, 2), Err(StoreError::Forbidden)));
+        assert!(matches!(publish_rules(&mut c, &o, "   ", RulesAsk::NewMembers, 2), Err(StoreError::Invalid)));
+        assert!(matches!(publish_rules(&mut c, &o, &"x".repeat(singularity_protocol::MAX_RULES_CHARS + 1), RulesAsk::NewMembers, 2), Err(StoreError::Invalid)));
+        assert_eq!(publish_rules(&mut c, &o, " Sei nett. ", RulesAsk::NewMembers, 2).unwrap().0, 1);
+        assert!(!is_pending(&c, &a) && !is_pending(&c, &o), "existing members are left alone");
+        assert_eq!(perms_of(&c, &a).unwrap(), perm::MEMBER_DEFAULT);
+        // The text, the version in force, the publisher's consent.
+        let (welcome, text, mine) = rules(&c, &o).unwrap();
+        assert_eq!((welcome.as_str(), text), ("", Some(RulesText { version: 1, text: "Sei nett.".into(), at: 2 })));
+        assert_eq!(mine, vec![Consent { version: 1, at: 2 }]);
+        assert!(rules(&c, &a).unwrap().2.is_empty());
+        assert_eq!(onboarding_info(&c).unwrap().rules_version, Some(1));
+        assert_eq!(publish_rules(&mut c, &o, "Sei nett, bitte.", RulesAsk::NewMembers, 3).unwrap().0, 2);
+        let log = actions(&c, &o);
+        assert_eq!(log.iter().filter(|(a, ..)| a == "rules-publish").map(|(_, _, d)| d.as_str()).collect::<Vec<_>>(), vec!["1", "2"]);
+        // A version number is never used twice, also after the rules were off.
+        retire_rules(&mut c, &o, 4).unwrap();
+        assert_eq!(onboarding_info(&c).unwrap().rules_version, None);
+        assert_eq!(rules(&c, &a).unwrap().1, None);
+        assert_eq!(publish_rules(&mut c, &o, "Wieder da.", RulesAsk::NewMembers, 5).unwrap().0, 3);
+    }
+
+    #[test]
+    fn retiring_rules_admits_who_only_lacked_the_consent() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
+        let only_rules = keyed(&mut c, "R", 3, 3);
+        set_questions(&mut c, &o, 0, &[required_q("Spiel", "WoW")], 4).unwrap();
+        let wow = answer_id(&c, "WoW");
+        let both = keyed(&mut c, "B", 4, 5);
+        assert!(only_rules.pending && both.pending);
+        assert!(matches!(retire_rules(&mut c, &a, 6), Err(StoreError::Forbidden)));
+        let admitted = retire_rules(&mut c, &o, 6).unwrap();
+        // `only_rules` registered before the question: it lacks the answer too.
+        assert!(admitted.is_empty());
+        set_answers(&mut c, &only_rules.user_id, std::slice::from_ref(&wow), 7).unwrap();
+        assert!(!is_pending(&c, &only_rules.user_id), "rules off, answer given");
+        publish_rules(&mut c, &o, "Regeln 2", RulesAsk::NewMembers, 8).unwrap();
+        let lacks_consent = keyed(&mut c, "L", 5, 9);
+        set_answers(&mut c, &lacks_consent.user_id, std::slice::from_ref(&wow), 9).unwrap();
+        assert!(is_pending(&c, &lacks_consent.user_id));
+        let admitted = retire_rules(&mut c, &o, 10).unwrap();
+        assert_eq!(admitted.iter().map(|m| m.user_id.as_str()).collect::<Vec<_>>(), vec![lacks_consent.user_id.as_str()]);
+        assert!(is_pending(&c, &both.user_id), "who still lacks a required answer keeps waiting");
+        // The consents stay, the line is written.
+        assert_eq!(rules(&c, &o).unwrap().2.len(), 2);
+        assert!(actions(&c, &o).iter().any(|(a, ..)| a == "rules-off"));
+        // Off twice is nothing.
+        assert!(retire_rules(&mut c, &o, 11).unwrap().is_empty());
+        assert_eq!(actions(&c, &o).iter().filter(|(a, ..)| a == "rules-off").count(), 2);
+    }
+
+    #[test]
+    fn the_proof_survives_leave_kick_and_ban_and_is_found_by_fingerprint() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        give(&c, &a, "moderator");
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
+        let (l, k, b) = (keyed(&mut c, "L", 3, 3), keyed(&mut c, "K", 4, 3), keyed(&mut c, "B", 5, 3));
+        for (m, at) in [(&l, 4), (&k, 5), (&b, 6)] {
+            assert!(accept_rules(&mut c, &m.user_id, 1, at).unwrap().1);
+        }
+        // Who may read whose proof.
+        let (fp, mine) = consents_of(&c, &l.user_id, &l.user_id).unwrap();
+        assert_eq!((fp, mine), (fp_of(3), vec![Consent { version: 1, at: 4 }]));
+        assert!(matches!(consents_of(&c, &l.user_id, &k.user_id), Err(StoreError::Forbidden)));
+        assert!(matches!(find_consents(&c, &l.user_id, &fp_of(3)), Err(StoreError::Forbidden)));
+        assert_eq!(consents_of(&c, &a, &k.user_id).unwrap().1.len(), 1, "VIEW_AUDIT reads anyone's");
+        assert!(matches!(consents_of(&c, &a, "nobody"), Err(StoreError::NotFound)));
+        leave(&mut c, &l.user_id, 7).unwrap();
+        remove_member(&mut c, &a, &k.user_id, false, None, "", 8).unwrap();
+        remove_member(&mut c, &o, &b.user_id, true, None, "", 9).unwrap();
+        for (m, key, at) in [(&l, 3, 4), (&k, 4, 5), (&b, 5, 6)] {
+            let want = vec![Consent { version: 1, at }];
+            assert_eq!(find_consents(&c, &a, &fp_of(key)).unwrap(), want, "{}", m.name);
+            assert_eq!(find_consents(&c, &a, &fp_of(key).to_lowercase()).unwrap(), want);
+            assert_eq!(consents_of(&c, &a, &m.user_id).unwrap(), (fp_of(key), want), "a former member's proof, by its key");
+        }
+        assert!(find_consents(&c, &a, &fp_of(9)).unwrap().is_empty());
+        // No line in the log for a consent.
+        assert!(!actions(&c, &o).iter().any(|(a, ..)| a.contains("consent") || a == "rules-accept"));
+    }
+
+    #[test]
+    fn a_returning_key_is_a_new_member_and_consents_again() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        give(&c, &a, "moderator");
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
+        let first = keyed(&mut c, "K", 3, 3);
+        accept_rules(&mut c, &first.user_id, 1, 4).unwrap();
+        remove_member(&mut c, &a, &first.user_id, false, None, "", 5).unwrap();
+        let again = keyed(&mut c, "K", 3, 6);
+        assert_ne!(again.user_id, first.user_id);
+        assert!(again.pending, "the old consent does not admit the new member");
+        assert!(rules(&c, &again.user_id).unwrap().2.is_empty(), "mine: the consents of this membership");
+        assert!(accept_rules(&mut c, &again.user_id, 1, 7).unwrap().1);
+        // Both proofs stand side by side.
+        assert_eq!(find_consents(&c, &a, &fp_of(3)).unwrap(), vec![Consent { version: 1, at: 4 }, Consent { version: 1, at: 7 }]);
+    }
+
+    #[test]
+    fn owners_never_wait() {
+        let (_d, mut c) = db();
+        let (o, _a, _log, _funk) = rules_world(&mut c);
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
+        let w = keyed(&mut c, "W", 3, 3);
+        let code = new_owner_code();
+        set_owner_code(&mut c, &code).unwrap();
+        let (m, admitted) = claim_owner(&mut c, &w.user_id, &code, 4).unwrap();
+        assert!(!m.pending && admitted);
+        assert_eq!(perms_of(&c, &w.user_id).unwrap(), perm::ALL);
+        let v = keyed(&mut c, "V", 4, 5);
+        let (old, new, admitted) = transfer_owner(&mut c, &w.user_id, &v.user_id, 6).unwrap();
+        assert!(!new.pending && admitted && !old.pending);
+        assert_eq!(rank_of_user(&c, &v.user_id).unwrap(), singularity_protocol::RANK_OWNER);
+        // Not waiting before: nothing to report.
+        let code = new_owner_code();
+        set_owner_code(&mut c, &code).unwrap();
+        assert!(!claim_owner(&mut c, &o, &code, 7).unwrap().1);
+    }
+
+    #[test]
+    fn leaving_and_removal_leave_the_consents_alone() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        give(&c, &a, "moderator");
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
+        let (l, k) = (keyed(&mut c, "L", 3, 3), keyed(&mut c, "K", 4, 3));
+        accept_rules(&mut c, &l.user_id, 1, 4).unwrap();
+        accept_rules(&mut c, &k.user_id, 1, 4).unwrap();
+        let before = count(&c, "rule_consents");
+        assert_eq!(before, 3);
+        leave(&mut c, &l.user_id, 5).unwrap();
+        remove_member(&mut c, &a, &k.user_id, true, None, "", 5).unwrap();
+        assert_eq!(count(&c, "rule_consents"), before);
+    }
+
+    #[test]
+    fn the_clean_up_takes_who_never_was_admitted_after_the_days() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 0).unwrap();
+        let old = keyed(&mut c, "Alt", 3, 10);
+        let young = keyed(&mut c, "Jung", 4, 10 + DAY);
+        let done = keyed(&mut c, "Fertig", 5, 10);
+        accept_rules(&mut c, &done.user_id, 1, 11).unwrap();
+        // A waiting owner does not exist, but if it did it would stay.
+        let owner_like = keyed(&mut c, "Besitz", 6, 10);
+        c.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?1, 'owner')", params![owner_like.user_id]).unwrap();
+        set_whisper_block(&mut c, &old.user_id, &a, true).unwrap();
+        assert!(sweep_pending(&mut c, 10 + 7 * DAY - 1).unwrap().is_empty(), "not yet");
+        assert_eq!(sweep_pending(&mut c, 10 + 7 * DAY).unwrap(), vec![old.user_id.clone()]);
+        assert!(matches!(perms_of(&c, &old.user_id), Err(StoreError::Left)));
+        assert!(whisper_blocks_of(&c, &old.user_id).unwrap().is_empty());
+        assert!(!is_pending(&c, &done.user_id) && is_pending(&c, &young.user_id) && is_pending(&c, &owner_like.user_id));
+        let line = audit_log(&c, &o).unwrap().into_iter().find(|e| e.action == "pending-removed").unwrap();
+        assert_eq!((line.actor_name.as_str(), line.target.as_str()), ("Server", "Alt"));
+        // It may come back with an invite, as after a kick.
+        keyed(&mut c, "Alt", 3, 10 + 8 * DAY);
+        // 0 days: nobody, ever.
+        set_onboarding(&mut c, &o, "", None, 0, 20).unwrap();
+        assert!(sweep_pending(&mut c, 10 + 400 * DAY).unwrap().is_empty());
+        set_onboarding(&mut c, &o, "", None, 1, 21).unwrap();
+        let mut gone = sweep_pending(&mut c, 10 + 400 * DAY).unwrap();
+        gone.sort();
+        assert_eq!(gone.len(), 2, "the young one and the one that came back");
+        assert!(!gone.contains(&owner_like.user_id));
+    }
+
+    #[test]
+    fn the_proof_is_deleted_a_year_after_the_last_membership_ended() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        give(&c, &a, "moderator");
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 1).unwrap();
+        let gone = keyed(&mut c, "Weg", 3, 1);
+        let back = keyed(&mut c, "Zurück", 4, 1);
+        for m in [&gone, &back] {
+            accept_rules(&mut c, &m.user_id, 1, 2).unwrap();
+        }
+        let left_at = 100;
+        leave(&mut c, &gone.user_id, left_at).unwrap();
+        leave(&mut c, &back.user_id, left_at).unwrap();
+        // The returning key is a live member again: all its proof stays.
+        let again = keyed(&mut c, "Zurück", 4, left_at + 10);
+        accept_rules(&mut c, &again.user_id, 1, left_at + 11).unwrap();
+        // A proof whose key never was a member here.
+        c.execute("INSERT INTO rule_consents (sign_pub, fingerprint, version, at) VALUES (?1, 'X', 1, 1)", params![vec![8u8; SIGN_PUB_LEN]]).unwrap();
+        assert_eq!(sweep_consents(&mut c, left_at + 364 * DAY).unwrap(), 1, "only the stray one");
+        assert_eq!(find_consents(&c, &o, &fp_of(3)).unwrap().len(), 1, "kept at 364 days");
+        assert_eq!(sweep_consents(&mut c, left_at + 365 * DAY).unwrap(), 1);
+        assert!(find_consents(&c, &o, &fp_of(3)).unwrap().is_empty(), "gone at 365 days");
+        assert_eq!(find_consents(&c, &o, &fp_of(4)).unwrap().len(), 2);
+        // The publisher never left: its proof stays for good.
+        assert_eq!(sweep_consents(&mut c, left_at + 3650 * DAY).unwrap(), 0);
+        assert_eq!(rules(&c, &o).unwrap().2.len(), 1);
+    }
+
+    #[test]
+    fn the_admission_settings_are_checked_and_counted() {
+        let (_d, mut c) = db();
+        let (o, a, log, funk) = rules_world(&mut c);
+        assert!(matches!(onboarding(&c, &a), Err(StoreError::Forbidden)));
+        assert!(matches!(set_onboarding(&mut c, &a, "", None, 7, 1), Err(StoreError::Forbidden)));
+        let st = onboarding(&c, &o).unwrap();
+        assert_eq!((st.welcome.as_str(), st.start_channel.clone(), st.pending_days, st.versions.len()), ("", None, 7, 0));
+        assert_eq!((st.accepted, st.waiting, st.members), (0, 0, 3));
+        // The start channel: a text channel that exists.
+        assert!(matches!(set_onboarding(&mut c, &o, "", Some(&funk.id), 7, 1), Err(StoreError::NotFound)));
+        assert!(matches!(set_onboarding(&mut c, &o, "", Some("nope"), 7, 1), Err(StoreError::NotFound)));
+        assert!(matches!(set_onboarding(&mut c, &o, "", None, singularity_protocol::MAX_PENDING_DAYS + 1, 1), Err(StoreError::Invalid)));
+        assert!(matches!(set_onboarding(&mut c, &o, &"x".repeat(singularity_protocol::MAX_WELCOME_CHARS + 1), None, 7, 1), Err(StoreError::Invalid)));
+        set_onboarding(&mut c, &o, " Willkommen! ", Some(&log.id), 14, 1).unwrap();
+        assert!(actions(&c, &o).iter().any(|(a, ..)| a == "onboarding"));
+        assert_eq!(onboarding_info(&c).unwrap().start_channel, Some(log.id.clone()));
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::NewMembers, 2).unwrap();
+        let w = keyed(&mut c, "W", 3, 3);
+        keyed(&mut c, "X", 4, 3);
+        accept_rules(&mut c, &w.user_id, 1, 4).unwrap();
+        let st = onboarding(&c, &o).unwrap();
+        assert_eq!((st.welcome.as_str(), st.start_channel.as_deref(), st.pending_days), ("Willkommen!", Some(log.id.as_str()), 14));
+        assert_eq!(st.versions, vec![RulesVersion { version: 1, at: 2, by_name: "O".into(), due_at: None }]);
+        assert_eq!((st.accepted, st.waiting, st.members), (2, 1, 5));
+        assert_eq!(rules(&c, &w.user_id).unwrap().0, "Willkommen!");
+        // An actor that does not see the channel that is set was shown
+        // none: its `None` keeps the channel; who sees it resets it.
+        let stab = create_channel_with(&mut c, &log.category_id, ChannelKind::Text, "Stab", &only(&[], &[&o])).unwrap();
+        set_onboarding(&mut c, &o, "", Some(&stab.id), 14, 6).unwrap();
+        let x = user(&mut c, "X2").user_id;
+        c.execute("UPDATE users SET pending = 0 WHERE id = ?1", params![x]).unwrap();
+        rank_role(&c, "onb", perm::MANAGE_ONBOARDING, 50);
+        give(&c, &x, "onb");
+        assert_eq!(onboarding(&c, &x).unwrap().start_channel, None, "not shown to who does not see it");
+        set_onboarding(&mut c, &x, "Hallo", None, 14, 7).unwrap();
+        assert_eq!(start_channel_setting(&c).unwrap(), Some(stab.id.clone()), "kept");
+        assert_eq!(onboarding(&c, &o).unwrap().welcome, "Hallo", "the rest is saved");
+        set_onboarding(&mut c, &o, "Hallo", None, 14, 8).unwrap();
+        assert_eq!(start_channel_setting(&c).unwrap(), None, "reset by who sees it");
+        set_onboarding(&mut c, &o, "", Some(&log.id), 14, 9).unwrap();
+        // A deleted start channel is no start channel.
+        delete_channel(&mut c, &log.id).unwrap();
+        assert_eq!(onboarding_info(&c).unwrap().start_channel, None);
+        // ... and `None` resets it, whoever sends it.
+        set_onboarding(&mut c, &x, "", None, 0, 5).unwrap();
+        assert_eq!(start_channel_setting(&c).unwrap(), None);
+        assert_eq!(onboarding(&c, &o).unwrap().pending_days, 0);
+    }
+
+    fn due_of(c: &Connection, user: &str) -> Option<i64> {
+        snapshot(c, user, &|_| false).unwrap().consent_due
+    }
+    fn sorted_ids(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn asking_everyone_with_a_deadline_leaves_rights_alone_until_the_time() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        give(&c, &a, "moderator");
+        let a_before = member(&c, &a).unwrap();
+        let b_id = c.query_row("SELECT id FROM users WHERE name = 'B'", [], |r| r.get::<_, String>(0)).unwrap();
+        // A second owner that never consents.
+        let x = keyed(&mut c, "X", 13, 1).user_id;
+        give(&c, &x, "owner");
+        assert!(matches!(publish_rules(&mut c, &o, "R", RulesAsk::Everyone { days: singularity_protocol::MAX_CONSENT_DAYS + 1 }, 2), Err(StoreError::Invalid)));
+        let at = 100;
+        let due = at + 14 * DAY;
+        let (version, tell) = publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 14 }, at).unwrap();
+        assert_eq!(version, 1);
+        // Told: the admitted members without a consent; not the owners.
+        assert_eq!(sorted_ids(tell), sorted_ids(vec![a.clone(), b_id.clone()]));
+        // A newcomer waits as always and is not told about a deadline.
+        let w = keyed(&mut c, "W", 14, at + 1);
+        assert!(w.pending);
+        assert_eq!(onboarding(&c, &o).unwrap().versions[0].due_at, Some(due));
+        // Until the time nothing changes; the deadline is in my snapshot.
+        let perms = perms_of(&c, &a).unwrap();
+        assert!(enforce_rules(&mut c, due - 1).unwrap().is_empty());
+        assert!(!is_pending(&c, &a) && perms_of(&c, &a).unwrap() == perms);
+        assert_eq!((due_of(&c, &a), due_of(&c, &b_id), due_of(&c, &o), due_of(&c, &x), due_of(&c, &w.user_id)), (Some(due), Some(due), None, None, None));
+        // Who consents in between keeps everything and has no deadline.
+        assert_eq!(accept_rules(&mut c, &b_id, 1, at + DAY).unwrap(), (member(&c, &b_id).unwrap(), false));
+        assert!(!is_pending(&c, &b_id));
+        assert_eq!(due_of(&c, &b_id), None);
+        // At the time exactly those without a consent wait; an owner never.
+        assert_eq!(enforce_rules(&mut c, due).unwrap(), vec![a.clone()]);
+        assert!(is_pending(&c, &a) && !is_pending(&c, &b_id) && !is_pending(&c, &o) && !is_pending(&c, &x));
+        assert_eq!(perms_of(&c, &a).unwrap(), 0);
+        assert_eq!(due_of(&c, &a), None, "a waiting member has no deadline");
+        // Roles are untouched.
+        assert_eq!(member(&c, &a).unwrap().roles, a_before.roles);
+        let line = audit_log(&c, &o).unwrap().into_iter().find(|e| e.action == "rules-enforced").unwrap();
+        assert_eq!((line.actor_name.as_str(), line.detail.as_str()), ("Server", "1"));
+        // A second run changes nothing.
+        assert!(enforce_rules(&mut c, due + DAY).unwrap().is_empty());
+        assert_eq!(actions(&c, &o).iter().filter(|(a, ..)| a == "rules-enforced").count(), 1);
+        // The clean-up never takes who was admitted before.
+        assert!(sweep_pending(&mut c, due + 400 * DAY).unwrap().contains(&w.user_id));
+        assert!(is_pending(&c, &a));
+        // Consenting admits it again, with its roles.
+        assert!(accept_rules(&mut c, &a, 1, due + 2 * DAY).unwrap().1);
+        assert!(!is_pending(&c, &a) && perms_of(&c, &a).unwrap() == perms);
+    }
+
+    #[test]
+    fn asking_everyone_at_once_takes_effect_at_the_publication() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        let b = c.query_row("SELECT id FROM users WHERE name = 'B'", [], |r| r.get::<_, String>(0)).unwrap();
+        let (_, tell) = publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 0 }, 5).unwrap();
+        assert_eq!(sorted_ids(tell), sorted_ids(vec![a.clone(), b.clone()]));
+        assert_eq!(sorted_ids(enforce_rules(&mut c, 5).unwrap()), sorted_ids(vec![a.clone(), b.clone()]));
+        assert!(is_pending(&c, &a) && is_pending(&c, &b) && !is_pending(&c, &o));
+        assert!(enforce_rules(&mut c, 6).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_current_version_decides_about_the_deadline() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 14 }, 2).unwrap();
+        assert_eq!(due_of(&c, &a), Some(2 + 14 * DAY));
+        // A version for new members only cancels the open deadline.
+        let (version, tell) = publish_rules(&mut c, &o, "Regeln, korrigiert", RulesAsk::NewMembers, 3).unwrap();
+        assert_eq!(version, 2);
+        assert!(tell.is_empty(), "nobody is asked");
+        assert_eq!(due_of(&c, &a), None);
+        assert!(enforce_rules(&mut c, 2 + 30 * DAY).unwrap().is_empty());
+        assert!(!is_pending(&c, &a));
+        assert!(!actions(&c, &o).iter().any(|(a, ..)| a == "rules-enforced"));
+        // Without rules nothing is carried out either.
+        publish_rules(&mut c, &o, "Regeln 3", RulesAsk::Everyone { days: 1 }, 4).unwrap();
+        retire_rules(&mut c, &o, 5).unwrap();
+        assert!(enforce_rules(&mut c, 4 + 2 * DAY).unwrap().is_empty());
+        assert!(!is_pending(&c, &a));
+    }
+
+    #[test]
+    fn a_member_admitted_before_needs_the_consent_only() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        let b = c.query_row("SELECT id FROM users WHERE name = 'B'", [], |r| r.get::<_, String>(0)).unwrap();
+        // A required question asked at join, added after A and B were admitted.
+        set_questions(&mut c, &o, 0, &[required_q("Spiel", "WoW")], 1).unwrap();
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 0 }, 2).unwrap();
+        assert_eq!(enforce_rules(&mut c, 2).unwrap().len(), 2);
+        // The consent alone admits A again.
+        assert!(accept_rules(&mut c, &a, 1, 3).unwrap().1);
+        assert!(!is_pending(&c, &a));
+        // Rules off: B, which only lacked the consent, is admitted too.
+        let admitted = retire_rules(&mut c, &o, 4).unwrap();
+        assert_eq!(admitted.iter().map(|m| m.user_id.as_str()).collect::<Vec<_>>(), vec![b.as_str()]);
+        assert!(!is_pending(&c, &b));
+        // A newcomer still needs the answer.
+        publish_rules(&mut c, &o, "Regeln 2", RulesAsk::NewMembers, 5).unwrap();
+        let n = keyed(&mut c, "N", 20, 6);
+        assert!(!accept_rules(&mut c, &n.user_id, 2, 7).unwrap().1);
+        assert!(is_pending(&c, &n.user_id));
+    }
+
+    #[test]
+    fn a_former_owner_waits_from_the_next_tick_after_the_deadline() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        let b = c.query_row("SELECT id FROM users WHERE name = 'B'", [], |r| r.get::<_, String>(0)).unwrap();
+        // A second owner that never consents.
+        let x = keyed(&mut c, "X", 13, 1).user_id;
+        give(&c, &x, "owner");
+        let at = 100;
+        let due = at + 14 * DAY;
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 14 }, at).unwrap();
+        accept_rules(&mut c, &b, 1, at + 1).unwrap();
+        assert_eq!(enforce_rules(&mut c, due).unwrap(), vec![a.clone()]);
+        assert!(!is_pending(&c, &x));
+        // After the deadline X hands its role to B and becomes an admin.
+        transfer_owner(&mut c, &x, &b, due + 10).unwrap();
+        assert_eq!(due_of(&c, &x), Some(due), "past, until the next tick");
+        assert_eq!(enforce_rules(&mut c, due + 11).unwrap(), vec![x.clone()]);
+        assert!(is_pending(&c, &x) && !is_pending(&c, &b));
+        assert_eq!(perms_of(&c, &x).unwrap(), 0);
+        assert_eq!(due_of(&c, &x), None);
+        let enforced = |c: &Connection| actions(c, &o).iter().filter(|(a, ..)| a == "rules-enforced").count();
+        assert_eq!(enforced(&c), 2);
+        // Further ticks change nothing and write no line.
+        for t in [due + 12, due + DAY, due + 30 * DAY] {
+            assert!(enforce_rules(&mut c, t).unwrap().is_empty());
+        }
+        assert_eq!(enforced(&c), 2);
+        // Its consent lets it in again, as an admin.
+        assert!(accept_rules(&mut c, &x, 1, due + 31 * DAY).unwrap().1);
+        assert!(!is_pending(&c, &x) && perms_of(&c, &x).unwrap() != 0);
+    }
+
+    #[test]
+    fn a_newer_deadline_is_carried_out_once_more() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 0 }, 2).unwrap();
+        assert_eq!(enforce_rules(&mut c, 2).unwrap().len(), 2);
+        assert!(accept_rules(&mut c, &a, 1, 3).unwrap().1);
+        // Version 2: who waits already does not start to wait again.
+        let (_, tell) = publish_rules(&mut c, &o, "Regeln 2", RulesAsk::Everyone { days: 0 }, 4).unwrap();
+        assert_eq!(tell, vec![a.clone()], "only the admitted are told");
+        assert_eq!(enforce_rules(&mut c, 4).unwrap(), vec![a.clone()]);
+        assert_eq!(actions(&c, &o).iter().filter(|(a, ..)| a == "rules-enforced").count(), 2);
     }
 }

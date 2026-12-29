@@ -25,6 +25,8 @@ import {
 import { topRole } from "../lib/moderation";
 import { lastReadKey, loadLastRead, markRead, unreadChannels, unreadMark, type TextAction, type TextState } from "../lib/sgtext";
 import { shownCount } from "../lib/notify";
+import { START_WAITED, consentDueText, startFlagKey, startStep, waitingMember } from "../lib/onboarding";
+import { AdmissionPage, RulesDialog, WelcomeDialog } from "./Onboarding";
 import { COLUMN_KEY, COLUMN_NARROW_PX, COLUMN_TITLE, columnOpen, columnShown, type ViewersRev } from "../lib/members";
 import { MemberColumn } from "./MemberColumn";
 import { readMentionPrefs, useMentionSwitches } from "./mentionPrefs";
@@ -32,7 +34,7 @@ import { ChannelTree } from "./ChannelTree";
 import { TextView } from "./TextView";
 import { ConnNotice, UnsavedNotice } from "./ConnNotice";
 import { MemberList } from "./MemberList";
-import { ExportDialog, ServerMenu } from "./ServerMenu";
+import { ExportDialog, LeaveDialog, ServerMenu } from "./ServerMenu";
 import { ChannelIcon, ErrorLine, type Call, asCode } from "./common";
 
 const COMING = "Forum folgt in einem späteren Ausbauschritt.";
@@ -124,6 +126,61 @@ export function ServerView({
   const request = (msg: ClientMsg) => call<ServerMsg>("sg_request", { serverId: view.server_id, msg });
   const onBlock = (userId: string, on: boolean) =>
     call<void>("sg_whisper_block", { serverId: view.server_id, userId, on }).catch((e) => setMenuErr(asCode(e)));
+
+  // Waiting for admission: only the admission page. After joining the
+  // welcome is shown once (a waiting member reads it on that page), and
+  // then, as after an admission, the start channel is opened. The flag
+  // survives a restart of the app (`startStep`).
+  const [leaving, setLeaving] = useState(false);
+  const [readingRules, setReadingRules] = useState(false);
+  const waiting = snap !== null && waitingMember(snap, view.user_id);
+  const joined = me !== undefined;
+  const [startFlag, setStartFlag] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(startFlagKey(view.server_id));
+    } catch {
+      return null;
+    }
+  });
+  const storeStartFlag = (flag: string | null) => {
+    setStartFlag(flag);
+    try {
+      if (flag === null) localStorage.removeItem(startFlagKey(view.server_id));
+      else localStorage.setItem(startFlagKey(view.server_id), flag);
+    } catch {
+      /* ignore */
+    }
+  };
+  const step = joined ? startStep(startFlag, waiting) : "none";
+  const [welcome, setWelcome] = useState<string | null>(null);
+  const openStart = () => {
+    setWelcome(null);
+    storeStartFlag(null);
+    const id = snap?.onboarding.start_channel;
+    if (id) setSelected(id);
+  };
+  useEffect(() => {
+    if (step === "remember") {
+      storeStartFlag(START_WAITED);
+      setSelected(null);
+      setWelcome(null);
+    } else if (step === "open") openStart();
+    else if (step === "welcome" && online && welcome === null) {
+      let current = true;
+      request({ t: "get_rules" }).then(
+        (r) => {
+          if (!current || r.t !== "rules") return;
+          if (r.welcome === "") openStart();
+          else setWelcome(r.welcome);
+        },
+        () => {}, // still owed: asked again at the next opening
+      );
+      return () => {
+        current = false;
+      };
+    }
+    // `request` and the two helpers are new on every render; left out on purpose.
+  }, [step, online, view.server_id]);
 
   // A selection whose channel was deleted falls back to the member list.
   const channel = snap?.channels.find((c) => c.id === selected) ?? null;
@@ -301,12 +358,12 @@ export function ServerView({
           </b>
         </span>
         <span>
-          Online <b>{snap && online ? snap.members.filter((m) => m.online).length : "–"}</b>
+          Online <b>{snap && online && !waiting ? snap.members.filter((m) => m.online).length : "–"}</b>
         </span>
         <span>
           {/* No role is guessed until the own member row is known. */}
           Ich <b>{me ? <bdi>{me.name}</bdi> : "…"}</b>
-          {me && snap && (
+          {me && snap && !waiting && (
             <>
               {" "}
               · <bdi>{topRole(snap, me)?.name ?? "Mitglied"}</bdi>
@@ -314,11 +371,19 @@ export function ServerView({
           )}
         </span>
         <span className="sg-statusend">
-          <ServerMenu view={view} vault={vault} perms={perms} call={call} request={request} onError={setMenuErr} onSettings={onSettings} />
+          <ServerMenu view={view} vault={vault} perms={perms} call={call} request={request} onError={setMenuErr} onSettings={onSettings} greeting={step === "welcome"} />
         </span>
       </div>
-      {(!view.saved || menuErr) && (
+      {(!view.saved || menuErr || (snap?.consent_due != null && !waiting)) && (
         <div className="sg-notices">
+          {snap?.consent_due != null && !waiting && (
+            <div className="sg-notice warn">
+              <span>{consentDueText(snap.consent_due)}</span>{" "}
+              <button type="button" className="btn alt sm" onClick={() => setReadingRules(true)}>
+                Regeln lesen
+              </button>
+            </div>
+          )}
           {!view.saved && (
             <UnsavedNotice
               exportSlot={
@@ -331,53 +396,65 @@ export function ServerView({
           <ErrorLine code={menuErr} />
         </div>
       )}
-      <div className="sg-main">
-        <ChannelTree
-          tree={tree}
-          loaded={snap !== null}
-          canManage={online && (perms & PERM.MANAGE_CHANNELS) !== 0}
-          perms={online ? perms : 0}
-          selected={channel?.id ?? null}
-          unread={unread}
-          mentions={mentionCounts}
-          onSelect={(id) => {
-            setMenuErr(null);
-            setSelected((s) => (s === id ? null : id));
-          }}
-          snapshot={snap}
-          funk={funk}
-          sending={sending}
-          unlisted={unlisted}
-          onVoice={(id) => {
-            setMenuErr(null);
-            onVoice(id);
-          }}
-          me={view.user_id}
-          onPeerVolume={onPeerVolume}
-          onCommander={(userId, on) => call<void>("sg_voice_commander", { serverId: view.server_id, userId, on })}
-          onBlock={(userId, on) => call<void>("sg_whisper_block", { serverId: view.server_id, userId, on })}
-
-          request={request}
-        />
-        <div className="sg-right">{right}</div>
-        {snap && colFor !== null && colShown && (
-          <MemberColumn
-            key={colFor.id}
+      {snap && waiting ? (
+        <div className="sg-main">
+          <div className="sg-right">
+            {!online && <ConnNotice view={view} call={call} />}
+            <AdmissionPage serverId={view.server_id} serverName={view.server_name} snapshot={snap} request={request} call={call} online={online} onLeave={() => setLeaving(true)} />
+          </div>
+        </div>
+      ) : (
+        <div className="sg-main">
+          <ChannelTree
+            tree={tree}
+            loaded={snap !== null}
+            canManage={online && (perms & PERM.MANAGE_CHANNELS) !== 0}
+            perms={online ? perms : 0}
+            selected={channel?.id ?? null}
+            unread={unread}
+            mentions={mentionCounts}
+            onSelect={(id) => {
+              setMenuErr(null);
+              setSelected((s) => (s === id ? null : id));
+            }}
             snapshot={snap}
+            funk={funk}
+            sending={sending}
+            unlisted={unlisted}
+            onVoice={(id) => {
+              setMenuErr(null);
+              onVoice(id);
+            }}
             me={view.user_id}
-            channel={colFor}
-            onBlock={onBlock}
-            confirmed={confirmed}
-            onConfirm={onConfirm}
-            request={online ? request : undefined}
-            online={online}
-            viewersRev={viewersRev[colFor.id] ?? 0}
-            onClose={toggleCol}
+            onPeerVolume={onPeerVolume}
+            onCommander={(userId, on) => call<void>("sg_voice_commander", { serverId: view.server_id, userId, on })}
+            onBlock={(userId, on) => call<void>("sg_whisper_block", { serverId: view.server_id, userId, on })}
+
+            request={request}
           />
-        )}
-      </div>
+          <div className="sg-right">{right}</div>
+          {snap && colFor !== null && colShown && (
+            <MemberColumn
+              key={colFor.id}
+              snapshot={snap}
+              me={view.user_id}
+              channel={colFor}
+              onBlock={onBlock}
+              confirmed={confirmed}
+              onConfirm={onConfirm}
+              request={online ? request : undefined}
+              online={online}
+              viewersRev={viewersRev[colFor.id] ?? 0}
+              onClose={toggleCol}
+            />
+          )}
+        </div>
+      )}
       <div className="encfoot">{encFooterText(funkInE2e(funk, view.server_id))}</div>
+      {snap && step === "welcome" && welcome !== null && <WelcomeDialog serverName={view.server_name} welcome={welcome} snapshot={snap} call={call} onClose={openStart} />}
+      {leaving && <LeaveDialog view={view} call={call} localOnly={false} onExport={() => setExporting(true)} onClose={() => setLeaving(false)} />}
       {exporting && <ExportDialog view={view} call={call} onClose={() => setExporting(false)} />}
+      {readingRules && snap && <RulesDialog snapshot={snap} request={request} call={call} onClose={() => setReadingRules(false)} />}
     </div>
   );
 }
