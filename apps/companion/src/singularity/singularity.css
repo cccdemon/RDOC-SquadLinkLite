@@ -504,6 +504,15 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-colrow .badge { margin-left: 0; padding: 1px 4px; font-size: 9px; flex: none; max-width: none; }
 
 /* "Kanäle & Rollen" and "Aufnahme". */
+/* The dialog's label and input rules (`.sg-dlg label`, width 100% for all
+   but checkboxes) would turn each choice into a dim capitals heading with a
+   full-width radio; these are more specific. */
+.sg-dlg .sg-onb label.sg-check {
+  display: flex; align-items: center; gap: 8px; margin: 4px 0; text-transform: none; letter-spacing: 0;
+  font-family: var(--sans); font-size: 13px; color: var(--txt); accent-color: var(--patina); cursor: pointer;
+}
+.sg-dlg .sg-onb label.sg-check input { width: auto; margin: 0; flex: none; }
+.sg-dlg .sg-onb label.sg-check.off { cursor: default; }
 .sg-q { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 8px 0; min-width: 0; }
 .sg-q legend { font-size: 13px; padding: 0 4px; }
 .sg-a { border-left: 2px solid var(--line); padding-left: 8px; margin: 10px 0; }

@@ -92,7 +92,7 @@ export function InterestsPage(props: { snapshot: Snapshot; me: string; request: 
   const others = !isPreview && loaded ? otherSelfRoles(snapshot, loaded, me) : [];
 
   return (
-    <>
+    <div className="sg-onb">
       {shown === null && !err && <div className="sg-dim">Lade …</div>}
       {shown !== null && shown.length === 0 && <div className="sg-dim">Es gibt keine Fragen.</div>}
       {shown?.map((q) => (
@@ -155,19 +155,22 @@ export function InterestsPage(props: { snapshot: Snapshot; me: string; request: 
           Speichern
         </button>
       )}
-    </>
+    </div>
   );
 }
 
-/** What a marked role opens. Asked once per role shown. */
-function Opens(props: { snapshot: Snapshot; roleId: string; request: Request }) {
+/** What a role opens. Asked once per role shown; `onShown` once the answer
+ *  is on screen. */
+function Opens(props: { snapshot: Snapshot; roleId: string; request: Request; onShown?(): void }) {
   const [reply, setReply] = useState<{ categories: string[]; channels: string[]; more: boolean } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     let current = true;
     props.request({ t: "role_opens", id: props.roleId }).then(
       (m) => {
-        if (current && m.t === "role_opens") setReply(m);
+        if (!current || m.t !== "role_opens") return;
+        setReply(m);
+        props.onShown?.();
       },
       (e) => {
         if (current) setErr(asCode(e));
@@ -191,12 +194,21 @@ function FreeRoles(props: { snapshot: Snapshot; me: string; request: Request }) 
   const [working, setWorking] = useState(false);
   const alive = useAlive();
   const list = markableRoles(snapshot, me);
+  // The role about to be marked; `seen`: what it opens is on screen.
+  const [asking, setAsking] = useState<string | null>(null);
+  const [seen, setSeen] = useState(false);
+  const ask = (id: string | null) => {
+    setErr(null);
+    setSeen(false);
+    setAsking(id);
+  };
   const mark = async (id: string, on: boolean) => {
     if (working) return;
     setErr(null);
     setWorking(true);
     try {
       await request({ t: "set_role_self_assign", id, on });
+      if (alive.current) setAsking(null);
     } catch (e) {
       if (alive.current) setErr(asCode(e));
     } finally {
@@ -212,11 +224,34 @@ function FreeRoles(props: { snapshot: Snapshot; me: string; request: Request }) 
         {list.map(({ role, why }) => (
           <div key={role.id}>
             <label className={`sg-check${why ? " off" : ""}`} title={why ?? undefined}>
-              <input type="checkbox" checked={role.self_assign} disabled={why !== null || working} onChange={(e) => void mark(role.id, e.target.checked)} />
+              <input
+                type="checkbox"
+                checked={role.self_assign || asking === role.id}
+                disabled={why !== null || working}
+                onChange={(e) => {
+                  // Taking the mark away is immediate; setting it is confirmed.
+                  if (role.self_assign) void mark(role.id, false);
+                  else ask(e.target.checked ? role.id : null);
+                }}
+              />
               <bdi>{role.name}</bdi>
             </label>
             {why && <div className="sg-qhint">{why}</div>}
             {role.self_assign && <Opens snapshot={snapshot} roleId={role.id} request={request} />}
+            {!role.self_assign && why === null && asking === role.id && (
+              <div className="sg-notice warn">
+                <Opens snapshot={snapshot} roleId={role.id} request={request} onShown={() => setSeen(true)} />
+                <div>Wer die Rolle wählt, bekommt diesen Zugang.</div>
+                <div className="sg-qtools">
+                  <button type="button" className="sg-link" onClick={() => ask(null)}>
+                    Abbrechen
+                  </button>
+                  <button type="button" className="btn alt sm" disabled={!seen || working} onClick={() => void mark(role.id, true)}>
+                    Als frei wählbar markieren
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         ))}
       </div>
@@ -287,7 +322,7 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
           </div>
         </>
       ) : (
-        <>
+        <div className="sg-onb">
           <FreeRoles snapshot={snapshot} me={me} request={request} />
           <div className="hsec">Fragen</div>
           {offered.length === 0 && <div className="sg-dim">Markiere zuerst oben unter „Frei wählbare Rollen“ eine Rolle.</div>}
@@ -379,7 +414,7 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
               Schließen
             </button>
           </div>
-        </>
+        </div>
       )}
     </Modal>
   );
