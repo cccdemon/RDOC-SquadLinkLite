@@ -93,9 +93,9 @@ commands:
   accept-rules    [--version <n>]
                   agree to the rules; without --version to the ones in force.
                   Prints {\"ok\":true}
-  publish-rules   --file <path> [--days <n>]
+  publish-rules   --file <path> [--ask-days <n>]
                   publish the text of the file as the new rules; with
-                  --days every member must consent within n days (0: at
+                  --ask-days every member must consent within n days (0: at
                   once), else only new members; prints {\"ok\":true}
   consents        --user <user id> | --fp <fingerprint>
                   print {fingerprint,consents}: the proof of consent of a
@@ -220,7 +220,7 @@ fn allowed(cmd: &str) -> Option<&'static [&'static str]> {
         "set-answers" => &["answer"],
         "rules" => &[],
         "accept-rules" => &["version"],
-        "publish-rules" => &["file", "days"],
+        "publish-rules" => &["file", "ask-days"],
         "consents" => &["user", "fp"],
         "mentions" => &[],
         "mentions-read" => &["channel", "upto"],
@@ -927,8 +927,8 @@ async fn run(args: Args) -> Result<(), Failure> {
         "publish-rules" => {
             let path = args.need("file")?;
             let text = std::fs::read_to_string(path).map_err(|e| Failure::Run(format!("reading {path}: {e}")))?;
-            let ask = match args.opt("days") {
-                Some(n) => RulesAsk::Everyone { days: n.parse().map_err(|_| Failure::Usage(format!("--days must be a number, not {n:?}")))? },
+            let ask = match args.opt("ask-days") {
+                Some(n) => RulesAsk::Everyone { days: n.parse().map_err(|_| Failure::Usage(format!("--ask-days must be a number, not {n:?}")))? },
                 None => RulesAsk::NewMembers,
             };
             send(&m, &sid, ClientMsg::PublishRules { text, ask }).await?;

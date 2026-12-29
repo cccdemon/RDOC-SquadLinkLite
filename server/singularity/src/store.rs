@@ -1204,7 +1204,9 @@ fn admit(tx: &Connection, user_id: &str, at: i64) -> R<bool> {
 
 /// Admits the waiting member `user` if nothing is missing any more: its
 /// consent to the rules in force (as this member; nothing when there are
-/// no rules) and an answer to every required question asked at join.
+/// no rules) and an answer to every required question asked at join. A
+/// member that was admitted before and waits again ([`enforce_rules`])
+/// needs the consent only: its roles and answers stay as they were.
 /// True if it stopped waiting now.
 fn admit_if_done(tx: &Connection, user: &str, at: i64) -> R<bool> {
     if !is_pending(tx, user)? {
@@ -1214,6 +1216,10 @@ fn admit_if_done(tx: &Connection, user: &str, at: i64) -> R<bool> {
         if !membership_consents(tx, user)?.iter().any(|x| x.version == current) {
             return Ok(false);
         }
+    }
+    let admitted_before: bool = tx.query_row("SELECT admitted_at IS NOT NULL FROM users WHERE id = ?1", params![user], |r| r.get(0))?;
+    if admitted_before {
+        return admit(tx, user, at);
     }
     let unanswered: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM questions q WHERE q.required = 1 AND q.at_join = 1 AND NOT EXISTS( \
@@ -5519,7 +5525,7 @@ mod tests {
         let (_d, mut c) = db();
         let (o, a, _log, _funk) = rules_world(&mut c);
         give(&c, &a, "moderator");
-        let b = member(&c, &a).unwrap();
+        let a_before = member(&c, &a).unwrap();
         let b_id = c.query_row("SELECT id FROM users WHERE name = 'B'", [], |r| r.get::<_, String>(0)).unwrap();
         // A second owner that never consents.
         let x = keyed(&mut c, "X", 13, 1).user_id;
@@ -5550,7 +5556,7 @@ mod tests {
         assert_eq!(perms_of(&c, &a).unwrap(), 0);
         assert_eq!(due_of(&c, &a), None, "a waiting member has no deadline");
         // Roles are untouched.
-        assert_eq!(member(&c, &a).unwrap().roles, b.roles);
+        assert_eq!(member(&c, &a).unwrap().roles, a_before.roles);
         let line = audit_log(&c, &o).unwrap().into_iter().find(|e| e.action == "rules-enforced").unwrap();
         assert_eq!((line.actor_name.as_str(), line.detail.as_str()), ("Server", "1"));
         // A second run changes nothing.
@@ -5595,6 +5601,29 @@ mod tests {
         retire_rules(&mut c, &o, 5).unwrap();
         assert!(enforce_rules(&mut c, 4 + 2 * DAY).unwrap().is_empty());
         assert!(!is_pending(&c, &a));
+    }
+
+    #[test]
+    fn a_member_admitted_before_needs_the_consent_only() {
+        let (_d, mut c) = db();
+        let (o, a, _log, _funk) = rules_world(&mut c);
+        let b = c.query_row("SELECT id FROM users WHERE name = 'B'", [], |r| r.get::<_, String>(0)).unwrap();
+        // A required question asked at join, added after A and B were admitted.
+        set_questions(&mut c, &o, 0, &[required_q("Spiel", "WoW")], 1).unwrap();
+        publish_rules(&mut c, &o, "Regeln", RulesAsk::Everyone { days: 0 }, 2).unwrap();
+        assert_eq!(enforce_rules(&mut c, 2).unwrap().len(), 2);
+        // The consent alone admits A again.
+        assert!(accept_rules(&mut c, &a, 1, 3).unwrap().1);
+        assert!(!is_pending(&c, &a));
+        // Rules off: B, which only lacked the consent, is admitted too.
+        let admitted = retire_rules(&mut c, &o, 4).unwrap();
+        assert_eq!(admitted.iter().map(|m| m.user_id.as_str()).collect::<Vec<_>>(), vec![b.as_str()]);
+        assert!(!is_pending(&c, &b));
+        // A newcomer still needs the answer.
+        publish_rules(&mut c, &o, "Regeln 2", RulesAsk::NewMembers, 5).unwrap();
+        let n = keyed(&mut c, "N", 20, 6);
+        assert!(!accept_rules(&mut c, &n.user_id, 2, 7).unwrap().1);
+        assert!(is_pending(&c, &n.user_id));
     }
 
     #[test]
