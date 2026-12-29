@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use singularity_protocol::{Member, ServerMsg, ERR_LEFT};
+use singularity_protocol::{Member, ServerMsg, Snapshot, ERR_LEFT};
 use tokio::sync::{mpsc, Notify};
 
 /// Identifies one connection, so a superseded connection's cleanup cannot
@@ -213,6 +213,26 @@ impl Hub {
         if let Some(e) = self.inner.lock().unwrap().conns.get_mut(user_id) {
             e.pending = on;
         }
+    }
+
+    /// Lets the waiting member in and queues its `snapshot`, under one
+    /// lock: `online` of every member in it is read here (the member
+    /// itself counts as online in its own view), and the mark is cleared
+    /// in the same step. So nothing the hub sends can fall between them:
+    /// what was sent before is reflected in the snapshot, what is sent
+    /// after is queued behind it. False if the member is not connected.
+    pub fn admit_with(&self, user_id: &str, mut snapshot: Snapshot) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if !g.conns.contains_key(user_id) {
+            return false;
+        }
+        for m in &mut snapshot.members {
+            m.online = m.user_id == user_id || g.online(&m.user_id);
+        }
+        let Some(e) = g.conns.get_mut(user_id) else { return false };
+        e.pending = false;
+        e.tx.send(ServerMsg::Snapshot { snapshot });
+        true
     }
 
     /// Whether the user's connection waits for its admission; false when
@@ -948,6 +968,47 @@ mod tests {
         hub.broadcast(&renamed(4));
         assert_eq!(p.try_recv().unwrap(), renamed(4));
         let _ = wid;
+    }
+
+    /// The snapshot of an admission carries the presence of the moment it
+    /// is queued, and what is sent after it comes after it.
+    #[test]
+    fn admit_with_reads_presence_under_the_lock_and_lets_in_in_one_step() {
+        let hub = Hub::new();
+        let (tp, mut p) = chan();
+        hub.attach_held("p", tp);
+        let (tx, _x) = chan();
+        let (xid, _) = hub.attach("x", tx);
+        // Read while "x" was not online yet ...
+        let mut snap = singularity_protocol::Snapshot {
+            server_id: "s".into(),
+            server_name: "S".into(),
+            me: "p".into(),
+            categories: vec![],
+            channels: vec![],
+            roles: vec![],
+            members: vec![member("p"), member("x")],
+            voice: vec![],
+            whisper_blocks: vec![],
+            text_heads: vec![],
+            mentions: vec![],
+            gif_key: None,
+            password_set: false,
+            onboarding: singularity_protocol::OnboardingInfo { questions_rev: 0, has_questions: false, rules_version: None, start_channel: None },
+        };
+        // ... and "x" is announced before the snapshot is queued: the
+        // waiting connection does not get the Presence, the snapshot has it.
+        assert!(hub.announce("x", xid, &online("x")));
+        assert!(p.try_recv().is_err());
+        assert!(hub.admit_with("p", snap.clone()));
+        assert!(!hub.is_pending("p"));
+        hub.broadcast(&renamed(1));
+        for m in &mut snap.members {
+            m.online = true;
+        }
+        assert_eq!(p.try_recv().unwrap(), ServerMsg::Snapshot { snapshot: snap.clone() });
+        assert_eq!(p.try_recv().unwrap(), renamed(1), "what comes after, after it");
+        assert!(!hub.admit_with("gone", snap));
     }
 
     #[test]

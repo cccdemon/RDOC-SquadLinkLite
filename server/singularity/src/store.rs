@@ -1350,6 +1350,9 @@ pub fn onboarding(c: &Connection, actor_id: &str) -> R<OnboardingSettings> {
 /// Sets the welcome, the start channel and the days a member may wait
 /// (`MANAGE_ONBOARDING`). The start channel is a text channel the actor
 /// sees (`NotFound` otherwise); the days at most [`MAX_PENDING_DAYS`].
+/// `None` goes back to the default, except when the channel that is set
+/// is one the actor does not see: [`onboarding`] showed it none, so its
+/// `None` is not a choice and the channel stays.
 pub fn set_onboarding(c: &mut Connection, actor_id: &str, welcome: &str, start: Option<&str>, days: u32, at: i64) -> R<()> {
     let welcome = clean_welcome(welcome).ok_or(StoreError::Invalid)?;
     if days > MAX_PENDING_DAYS {
@@ -1365,7 +1368,19 @@ pub fn set_onboarding(c: &mut Connection, actor_id: &str, welcome: &str, start: 
     meta_set(&tx, WELCOME_KEY, &welcome)?;
     match start {
         Some(id) => meta_set(&tx, START_CHANNEL_KEY, id)?,
-        None => meta_del(&tx, START_CHANNEL_KEY)?,
+        None => {
+            let hidden = match meta_get(&tx, START_CHANNEL_KEY)? {
+                Some(id) => match get_channel(&tx, &id) {
+                    Ok(_) => !sees_channel(&tx, actor_id, &id)?,
+                    Err(StoreError::NotFound) => false,
+                    Err(e) => return Err(e),
+                },
+                None => false,
+            };
+            if !hidden {
+                meta_del(&tx, START_CHANNEL_KEY)?;
+            }
+        }
     }
     meta_set(&tx, PENDING_DAYS_KEY, &days.to_string())?;
     audit(&tx, actor_id, "onboarding", "Aufnahme", &days.to_string(), at)?;
@@ -5384,10 +5399,27 @@ mod tests {
         assert_eq!(st.versions, vec![RulesVersion { version: 1, at: 2, by_name: "O".into() }]);
         assert_eq!((st.accepted, st.waiting, st.members), (2, 1, 5));
         assert_eq!(rules(&c, &w.user_id).unwrap().0, "Willkommen!");
+        // An actor that does not see the channel that is set was shown
+        // none: its `None` keeps the channel; who sees it resets it.
+        let stab = create_channel_with(&mut c, &log.category_id, ChannelKind::Text, "Stab", &only(&[], &[&o])).unwrap();
+        set_onboarding(&mut c, &o, "", Some(&stab.id), 14, 6).unwrap();
+        let x = user(&mut c, "X2").user_id;
+        c.execute("UPDATE users SET pending = 0 WHERE id = ?1", params![x]).unwrap();
+        rank_role(&c, "onb", perm::MANAGE_ONBOARDING, 50);
+        give(&c, &x, "onb");
+        assert_eq!(onboarding(&c, &x).unwrap().start_channel, None, "not shown to who does not see it");
+        set_onboarding(&mut c, &x, "Hallo", None, 14, 7).unwrap();
+        assert_eq!(start_channel_setting(&c).unwrap(), Some(stab.id.clone()), "kept");
+        assert_eq!(onboarding(&c, &o).unwrap().welcome, "Hallo", "the rest is saved");
+        set_onboarding(&mut c, &o, "Hallo", None, 14, 8).unwrap();
+        assert_eq!(start_channel_setting(&c).unwrap(), None, "reset by who sees it");
+        set_onboarding(&mut c, &o, "", Some(&log.id), 14, 9).unwrap();
         // A deleted start channel is no start channel.
         delete_channel(&mut c, &log.id).unwrap();
         assert_eq!(onboarding_info(&c).unwrap().start_channel, None);
-        set_onboarding(&mut c, &o, "", None, 0, 5).unwrap();
+        // ... and `None` resets it, whoever sends it.
+        set_onboarding(&mut c, &x, "", None, 0, 5).unwrap();
+        assert_eq!(start_channel_setting(&c).unwrap(), None);
         assert_eq!(onboarding(&c, &o).unwrap().pending_days, 0);
     }
 }

@@ -918,7 +918,7 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
         let _order = st.mutate.lock().await;
         view(st).await;
     }
-    let welcomed = match snapshot_of(st, &user_id).await {
+    let welcomed = match welcome_snapshot(st, &user_id).await {
         Ok(Some(snapshot)) => conn.send(&ServerMsg::Welcome { user_id: user_id.clone(), snapshot }).await,
         Ok(None) => {
             // Refused and gone without a trace: the departure is reported
@@ -972,42 +972,58 @@ async fn session(mut conn: Conn, st: &AppState, joined: Joined, guard: GateGuard
     }
 }
 
-/// The snapshot `user_id` is sent: in its `Welcome`, and again when it is
-/// let in ([`admit`]). One function for both, so the two cannot drift.
-/// `None`: the user has left.
+/// What only an admitted member's snapshot carries besides the store's
+/// part, gathered before the database job that reads the snapshot.
+#[derive(Clone)]
+struct Extras {
+    voice: VoiceHub,
+    gif_key: Option<String>,
+    password_set: bool,
+}
+
+impl Extras {
+    fn of(st: &AppState) -> Self {
+        Extras { voice: st.voice.clone(), gif_key: st.gif_key.clone(), password_set: st.password.read().unwrap().is_some() }
+    }
+}
+
+/// THE snapshot of `user_id`, read inside a database job: for its
+/// `Welcome` ([`welcome_snapshot`]) and when it is let in ([`admit`]).
+/// One function for both, so the two cannot drift. `None`: the user has
+/// left.
 ///
-/// The same database job that checks the departure reads whether the
-/// member waits for its admission and sets the hub's mark from it, before
-/// the snapshot is read: a change committed before the job is in the
-/// snapshot, an event sent after it reaches the connection exactly when
-/// it is admitted. A waiting member gets the bare snapshot of the store
-/// (the server, itself, the state of the admission) and nothing of what
-/// is added here.
-async fn snapshot_of(st: &AppState, user_id: &str) -> anyhow::Result<Option<Snapshot>> {
-    let hub = st.hub.clone();
-    let uid = user_id.to_string();
-    let read = st
-        .db
-        .call(move |c| {
-            if store::user_for_login(c, &uid)?.left {
-                return Ok(None);
-            }
-            let pending = store::is_pending(c, &uid)?;
-            hub.set_pending(&uid, pending);
-            Ok(Some((store::snapshot(c, &uid, &|id| id == uid || hub.is_online(id))?, pending)))
-        })
-        .await?;
-    let Some((mut snapshot, pending)) = read else { return Ok(None) };
+/// `hold`: set the hub's waiting mark from the database before the
+/// snapshot is read (the `Welcome`): a change committed before the job is
+/// in the snapshot, an event sent after it reaches the connection exactly
+/// when it is admitted. A waiting member gets the bare snapshot of the
+/// store (the server, itself, the state of the admission) and nothing of
+/// `Extras`.
+fn read_snapshot(c: &rusqlite::Connection, hub: &Hub, x: &Extras, uid: &str, hold: bool) -> anyhow::Result<Option<Snapshot>> {
+    if store::user_for_login(c, uid)?.left {
+        return Ok(None);
+    }
+    let pending = store::is_pending(c, uid)?;
+    if hold {
+        hub.set_pending(uid, pending);
+    }
+    let mut snapshot = store::snapshot(c, uid, &|id| id == uid || hub.is_online(id))?;
     if !pending {
         // Read after `attach`, like the presence: a later change reaches us as an event.
         // Only who stands in a channel this member sees: to it, anyone
         // in a hidden channel is not in voice.
-        snapshot.voice = st.voice.states().into_iter().filter(|v| snapshot.channels.iter().any(|c| c.id == v.channel_id)).collect();
+        snapshot.voice = x.voice.states().into_iter().filter(|v| snapshot.channels.iter().any(|c| c.id == v.channel_id)).collect();
         // Only a member that is logged in and let in learns the operator's key.
-        snapshot.gif_key = st.gif_key.clone();
-        snapshot.password_set = st.password.read().unwrap().is_some();
+        snapshot.gif_key = x.gif_key.clone();
+        snapshot.password_set = x.password_set;
     }
     Ok(Some(snapshot))
+}
+
+/// The snapshot for the `Welcome`, which is written to the socket ahead of
+/// everything queued. Sets the hub's waiting mark ([`read_snapshot`]).
+async fn welcome_snapshot(st: &AppState, user_id: &str) -> anyhow::Result<Option<Snapshot>> {
+    let (hub, x, uid) = (st.hub.clone(), Extras::of(st), user_id.to_string());
+    st.db.call(move |c| read_snapshot(c, &hub, &x, &uid, true)).await
 }
 
 /// Tells the others about this connection, after its Welcome. The hub decides
@@ -1345,19 +1361,35 @@ fn allowed_while_pending(msg: &ClientMsg) -> bool {
 /// The member stopped waiting (the store said so in the transaction that
 /// let it in). Caller holds `st.mutate`.
 ///
-/// Its connection is taken off hold, the view (which now holds it) is
-/// brought up to date (`resync` skips it: it has no "before"), and it is
-/// sent its whole snapshot, read as at `Welcome` ([`snapshot_of`]); then
-/// everyone hears the member with `pending: false`.
+/// The view (which now holds it) is brought up to date (`resync` skips
+/// it: it has no "before"); then its whole snapshot is read as at
+/// `Welcome` ([`read_snapshot`]) and, in the same database job, handed to
+/// the hub, which queues it and takes the connection off hold under one
+/// lock ([`Hub::admit_with`]). So nothing the hub sends can fall between
+/// the read and the queueing: what came before is in the snapshot, what
+/// comes after is queued behind it. Then everyone hears the member with
+/// `pending: false`.
 async fn admit(st: &AppState, member: Member) {
     let user_id = member.user_id.clone();
-    st.hub.set_pending(&user_id, false);
     view(st).await;
-    match snapshot_of(st, &user_id).await {
-        Ok(Some(snapshot)) => st.hub.send_to(&user_id, ServerMsg::Snapshot { snapshot }),
+    let (hub, x, uid) = (st.hub.clone(), Extras::of(st), user_id.clone());
+    let read = st
+        .db
+        .call(move |c| {
+            let Some(snapshot) = read_snapshot(c, &hub, &x, &uid, false)? else { return Ok(false) };
+            hub.admit_with(&uid, snapshot);
+            Ok(true)
+        })
+        .await;
+    match read {
+        Ok(true) => {}
         // Gone in the meantime: its departure is told by whoever made it.
-        Ok(None) => return,
-        Err(e) => tracing::warn!(user = %user_id, "snapshot at admission: {e:#}"),
+        Ok(false) => return,
+        Err(e) => {
+            tracing::warn!(user = %user_id, "snapshot at admission: {e:#}");
+            // Let in all the same; it reads a fresh snapshot at its next login.
+            st.hub.set_pending(&user_id, false);
+        }
     }
     st.hub.broadcast_member(member);
 }
@@ -8092,6 +8124,10 @@ pub(crate) mod tests {
         assert!(!me_in(&snap).pending && snap.onboarding.rules_version.is_none());
         assert!(!snap.channels.is_empty());
         assert!(heard_pending(&heard(&mut w.o).await, &nid, false));
+        // What happens after the admission comes after the snapshot.
+        let (_late, late_id) = member(&run, "Spät").await;
+        let got = heard(&mut n).await;
+        assert!(got.iter().any(|m| matches!(m, ServerMsg::MemberUpserted { member } if member.user_id == late_id && member.online)), "{got:?}");
         // Off already: nothing to do, and no error.
         assert!(is_ok(&answer(&mut w.o, ClientMsg::RetireRules).await));
     }
@@ -8219,7 +8255,8 @@ pub(crate) mod tests {
         assert!(fn_body("onboarding_for").contains("seen.start_channel("));
         // The whole snapshot is read in one place, for `Welcome` and admission alike.
         assert_eq!(code.matches("store::snapshot(").count(), 1);
-        assert!(fn_body("snapshot_of").contains("store::snapshot("));
+        assert!(fn_body("read_snapshot").contains("store::snapshot("));
+        assert_eq!(code.matches("read_snapshot(c,").count(), 2, "Welcome and admission");
         // What is still broadcast is for everyone (the hub checks each one again).
         for line in senders(".broadcast(") {
             assert!(
