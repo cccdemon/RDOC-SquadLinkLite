@@ -1,6 +1,6 @@
 # subraum: Erledigt und offen
 
-Stand: 2026-12-28, 21:25 UTC. Diese Seite ist der Überblick. Einzelheiten
+Stand: 2026-12-29, 16:11 UTC. Diese Seite ist der Überblick. Einzelheiten
 stehen in der Anforderungsliste
 ([`superpowers/plans/2026-12-25-anforderungen.md`](superpowers/plans/2026-12-25-anforderungen.md),
 Nummern A1 bis B21) und in den einzelnen Plänen unter `superpowers/plans/`.
@@ -12,6 +12,15 @@ von keinem Menschen in der App geprüft.
 **Pflege:** Wer etwas abschließt, ausrollt oder neu aufnimmt, ändert hier die
 Zeile und das Datum oben. Neue Anforderungen kommen zuerst in die
 Anforderungsliste, dann hierher.
+
+**Board:** Aus dieser Datei entsteht das Kachel-Board (`node tools/board/build.mjs`,
+Ergebnis `docs/board.html`). Jede Zeile mit Kästchen ist eine Kachel. Der
+unsichtbare Kommentar am Zeilenende trägt, was das Board zusätzlich braucht:
+`id` (Name der Kachel), `titel` (nur wenn der Zeilenanfang nicht taugt), `nach` (braucht zuerst), `prüft` (nimmt diese Kacheln
+ab), `stand` (`offen`, `geplant`, `arbeit`, `gemacht`, `fertig`; nur wenn das
+Kästchen nicht reicht) und `wer`. Eine Aufgabe je Zeile. „Gemacht“ heißt
+gebaut, aber noch von keinem Menschen geprüft: Das gilt von selbst, solange
+eine offene Zeile sie mit `prüft` nennt.
 
 ## 1. Was läuft wo
 
@@ -25,29 +34,29 @@ Anforderungsliste, dann hierher.
 ## 2. Erledigt
 
 ### Mesh (serverlos)
-- [x] App 0.4.0 veröffentlicht: Sprach-Mesh, PQC-Schlüsseltausch, Kanäle, Stream-Deck-Plugin
-- [x] Audit vom 2026-10-18 samt Entscheidungen umgesetzt (`docs/AUDIT-2026-10-18.md`)
-- [x] Kanal-Sprechtasten (Plan `2026-12-21-channel-talk-hotkeys.md`; die Kästchen im Plan sind nicht abgehakt)
-- [x] Mesh-Protokoll 3 auf `main` (noch nicht veröffentlicht, siehe 4.1)
+- [x] App 0.4.0 veröffentlicht: Sprach-Mesh, PQC-Schlüsseltausch, Kanäle, Stream-Deck-Plugin <!-- id: MESH-040 -->
+- [x] Audit vom 2026-10-18 samt Entscheidungen umgesetzt (`docs/AUDIT-2026-10-18.md`) <!-- id: AUDIT -->
+- [x] Kanal-Sprechtasten (Plan `2026-12-21-channel-talk-hotkeys.md`; die Kästchen im Plan sind nicht abgehakt) <!-- id: SPRECHTASTEN -->
+- [x] Mesh-Protokoll 3 auf `main` (noch nicht veröffentlicht, siehe 4.1) <!-- id: MESH-P3 | nach: MESH-040 -->
 
 ### Server-Modus „Singularity“
-- [x] Teil 1 Fundament: Mitglieder, Rollen, Kanalbaum, Einladungen, Besitzer-Code
-- [x] Teil 2 Funk: Sprache über den Server, UDP und WebSocket-Rückfall, E2E-Kanäle
-- [x] Teil 3 Flüstern: Flüsterlisten, Sperren, Führungskreis (bis auf die Handprüfung, siehe 4.2)
-- [x] Teil 4a Text: Textkanäle, Chat im Funkkanal, Bearbeiten, Löschen, Suche
-- [x] Teil 4b Dateien, Teil 4c Linkvorschau und GIF-Suche
-- [x] Moderation: Rang, Kick, Bann, Verschieben, Serverpasswort (Protokoll 10)
-- [x] A1: Stummschalten durch Moderatoren, Adress-Sperre, Besitz übertragen (Protokoll 11)
-- [x] B1: Sichtbarkeit von Kategorien und Kanälen (Protokoll 12)
-- [x] B2: Kanalsymbole (am Bildschirm ungesehen)
-- [x] B3 Stufe 1: Erwähnungen mit @ und # (nur Oberfläche; am Bildschirm ungesehen)
-- [x] B8: Rangregel beim Löschen fremder Nachrichten
-- [x] B11 Schritt 1: Bedienbarkeit, Auswahl aus der Prüfung (Plan `2026-12-25-singularity-bedienbarkeit-1.md`, 18 von 18)
-- [x] B15 Schritt 1: Chat-Gestaltung, Emoji, Formatierung, Syntaxfarben (Plan `2026-12-25-singularity-chat-1.md`, 15 von 15)
-- [x] Dateien per Ziehen-und-Ablegen und Einfügen, Chat-Knopf in der Funkleiste
+- [x] Teil 1 Fundament: Mitglieder, Rollen, Kanalbaum, Einladungen, Besitzer-Code <!-- id: T1 -->
+- [x] Teil 2 Funk: Sprache über den Server, UDP und WebSocket-Rückfall, E2E-Kanäle <!-- id: T2 | nach: T1 -->
+- [x] Teil 3 Flüstern: Flüsterlisten, Sperren, Führungskreis (bis auf die Handprüfung, siehe 4.2) <!-- id: T3 | nach: T2 -->
+- [x] Teil 4a Text: Textkanäle, Chat im Funkkanal, Bearbeiten, Löschen, Suche <!-- id: T4A | nach: T3 -->
+- [x] Teil 4b Dateien, Teil 4c Linkvorschau und GIF-Suche <!-- id: T4B | nach: T4A -->
+- [x] Moderation: Rang, Kick, Bann, Verschieben, Serverpasswort (Protokoll 10) <!-- id: MOD | nach: T4A -->
+- [x] A1: Stummschalten durch Moderatoren, Adress-Sperre, Besitz übertragen (Protokoll 11) <!-- id: A1 | nach: MOD -->
+- [x] B1: Sichtbarkeit von Kategorien und Kanälen (Protokoll 12) <!-- id: B1 | nach: A1 -->
+- [x] B2: Kanalsymbole (am Bildschirm ungesehen) <!-- id: B2 -->
+- [x] B3 Stufe 1: Erwähnungen mit @ und # (nur Oberfläche; am Bildschirm ungesehen) <!-- id: B3-1 | titel: B3 Stufe 1: Erwähnungen mit @ und # | nach: T4A -->
+- [x] B8: Rangregel beim Löschen fremder Nachrichten <!-- id: B8 | nach: B1 -->
+- [x] B11 Schritt 1: Bedienbarkeit, Auswahl aus der Prüfung (Plan `2026-12-25-singularity-bedienbarkeit-1.md`, 18 von 18) <!-- id: B11-1 | titel: B11 Schritt 1: Bedienbarkeit | nach: B7 | stand: gemacht -->
+- [x] B15 Schritt 1: Chat-Gestaltung, Emoji, Formatierung, Syntaxfarben (Plan `2026-12-25-singularity-chat-1.md`, 15 von 15) <!-- id: B15-1 | titel: B15 Schritt 1: Chat-Gestaltung | nach: T4A | stand: gemacht -->
+- [x] Dateien per Ziehen-und-Ablegen und Einfügen, Chat-Knopf in der Funkleiste <!-- id: ABLEGEN | nach: T4B -->
 
 ### Korrekturen vom 2026-12-28
-- [x] Windows-Build wieder grün: nach Tauri 2.13 passten die eigenen WebView2-Versionen nicht mehr, und ein Windows-Feature fehlte (`3ce4a17`). War seit 2026-12-25 rot, weil die Testsuite nur unter Linux baut. Windows-App 0.5.0 in `test-build/0.5.0-p13-3ce4a17/`
+- [x] Windows-Build wieder grün: nach Tauri 2.13 passten die eigenen WebView2-Versionen nicht mehr, und ein Windows-Feature fehlte (`3ce4a17`). War seit 2026-12-25 rot, weil die Testsuite nur unter Linux baut. Windows-App 0.5.0 in `test-build/0.5.0-p13-3ce4a17/` <!-- id: WIN-BUILD | nach: TAURI -->
 
 ### Korrekturen vom 2026-12-25 abends
 - [x] Mesh-Client prüft beim festgelegten Zertifikat jetzt auch die Signatur des Handshakes (`signaling.rs`)
@@ -55,80 +64,86 @@ Anforderungsliste, dann hierher.
 - [x] Leerzeichen vor „·“ in der Fußzeile zur Verschlüsselung (am Bildschirm ungesehen)
 
 ### Pläne und Entwürfe vom 2026-12-25 abends (nur Dokumente, nichts gebaut)
-- [x] Plan Protokoll 13 (`plans/2026-12-26-singularity-protokoll-13.md`), acht Entscheidungen offen
-- [x] Entwurf Forum auf die Entscheidungen umgearbeitet, sechs Punkte offen
-- [x] Entwurf Bildschirmübertragung umgearbeitet, sechs Punkte offen
-- [x] Bot-Entwurf auf die HTTP-Schnittstelle mit Token umgearbeitet, sieben Punkte offen
-- [x] Entwurf und Plan Community-Einstieg (`plans/2026-12-26-singularity-onboarding.md`)
+- [x] Plan Protokoll 13 (`plans/2026-12-26-singularity-protokoll-13.md`), acht Entscheidungen offen <!-- id: PLAN-P13 -->
+- [x] Entwurf Forum auf die Entscheidungen umgearbeitet, sechs Punkte offen <!-- id: ENTWURF-B4 -->
+- [x] Entwurf Bildschirmübertragung umgearbeitet, sechs Punkte offen <!-- id: ENTWURF-B5 -->
+- [x] Bot-Entwurf auf die HTTP-Schnittstelle mit Token umgearbeitet, sieben Punkte offen <!-- id: ENTWURF-BOTS -->
+- [x] Entwurf und Plan Community-Einstieg (`plans/2026-12-26-singularity-onboarding.md`) <!-- id: PLAN-B9 -->
 
 ### Prüfungen und Dokumente
 - [x] Sicherheitsprüfung (`plans/2026-12-22-security-review.md`, 36 von 39; die drei offenen stehen in 4.2 und 4.5)
-- [x] B7: Bedienbarkeits-Prüfung, 68 Befunde (`specs/2026-12-25-bedienbarkeit-review.md`)
+- [x] B7: Bedienbarkeits-Prüfung, 68 Befunde (`specs/2026-12-25-bedienbarkeit-review.md`) <!-- id: B7 -->
 - [x] Codex-Dokumente gegengeprüft; daraus der Fehler bei Dateiübertragungen behoben (`4d8f87e`)
-- [x] B12: Projektdoku, erste Fassung in `docs/projekt/` (Pflegeregeln von Torsten nicht bestätigt)
-- [x] B13, B14: Gestaltungs- und Flüsterfragen entschieden
-- [x] B21: Kosten der Mobil-Stores recherchiert (99 USD im Jahr bei Apple, 25 USD einmalig bei Google; `specs/2026-12-25-steam-signatur-stores-design.md`)
+- [x] B12: Projektdoku, erste Fassung in `docs/projekt/` (Pflegeregeln von Torsten nicht bestätigt) <!-- id: B12 -->
+- [x] Aufgabenboard: Kacheln mit Abhängigkeiten, erzeugt aus dieser Datei (`tools/board/`), Pflegeregel in `CLAUDE.md` (2026-12-29) <!-- id: BOARD -->
+- [x] B13, B14: Gestaltungs- und Flüsterfragen entschieden <!-- id: B13 | titel: B13, B14 Gestaltungs- und Flüsterfragen -->
+- [x] B21: Kosten der Mobil-Stores recherchiert (99 USD im Jahr bei Apple, 25 USD einmalig bei Google; `specs/2026-12-25-steam-signatur-stores-design.md`) <!-- id: B21 -->
 
 ### Website und Aufräumen (2026-12-25)
-- [x] subraum.cc: Statustabelle, laufende Arbeiten, Docker-Anleitung für den Server, sechs neue Bildschirmfotos in zwei Gruppen
+- [x] subraum.cc: Statustabelle, laufende Arbeiten, Docker-Anleitung für den Server, sechs neue Bildschirmfotos in zwei Gruppen <!-- id: WEBSITE | titel: Website subraum.cc überarbeitet -->
 - [x] Alle Zweige in `main` zusammengeführt und gelöscht
 
 ### Abhängigkeiten mit Sicherheitsmeldungen (2026-12-25)
-- [x] `rusqlite` 0.44, `serde_json`, `tokio`, `url`, `cookie`, `rustix`, `quick-xml`; im Plugin `ws`, `semver` (`777b679`)
-- [x] Dieselben drei (`serde_json`, `tokio`, `url`) in der Produktion ausgerollt
-- [x] Tauri 2.13: behebt `tao` und `glib` (`d34842a`); die echte Linux-App startet damit unter Xvfb, das Fenster lädt (`e2e/desktop.sh`)
-- [x] Mesh auf `webrtc` 0.21 umgestellt: `curve25519-dalek` 4 und `crypto-bigint` sind weg; der OSV-Abgleich meldet keine Lücke mit Korrektur mehr. Geprüft mit Tests (macOS, Linux) und einem 3-Teilnehmer-Mesh in Containern; echte Geräte stehen aus (siehe 4.2)
-- [x] `x25519-dalek` und `ed25519-dalek` 3, also `curve25519-dalek` 5.1 für unsere eigenen Schlüssel (`676945c`), auf LXC 115 ausgerollt
+- [x] `rusqlite` 0.44, `serde_json`, `tokio`, `url`, `cookie`, `rustix`, `quick-xml`; im Plugin `ws`, `semver` (`777b679`) <!-- id: LIBS | titel: Bibliotheken mit Sicherheitsmeldungen -->
+- [x] Dieselben drei (`serde_json`, `tokio`, `url`) in der Produktion ausgerollt <!-- id: LIBS-PROD | titel: Bibliotheken in der Produktion ausgerollt | nach: LIBS -->
+- [x] Tauri 2.13: behebt `tao` und `glib` (`d34842a`); die echte Linux-App startet damit unter Xvfb, das Fenster lädt (`e2e/desktop.sh`) <!-- id: TAURI -->
+- [x] Mesh auf `webrtc` 0.21 umgestellt: `curve25519-dalek` 4 und `crypto-bigint` sind weg; der OSV-Abgleich meldet keine Lücke mit Korrektur mehr. Geprüft mit Tests (macOS, Linux) und einem 3-Teilnehmer-Mesh in Containern; echte Geräte stehen aus (siehe 4.2) <!-- id: WEBRTC -->
+- [x] `x25519-dalek` und `ed25519-dalek` 3, also `curve25519-dalek` 5.1 für unsere eigenen Schlüssel (`676945c`), auf LXC 115 ausgerollt <!-- id: DALEK | titel: Eigene Schlüssel auf neue dalek-Versionen -->
 
 ## 3. In Arbeit
 
-- [~] **Protokoll 13:** gebaut, geprüft, auf `main`, auf LXC 115 ausgerollt (21:38 UTC), macOS-App in `test-build/0.5.0-p13-f71e4ac/`. Reaktionen, Erwähnungen mit Zähler, Systemmeldung und Ton, Mitgliederspalte; Test Server gegen Client mit 47 Prüfungen. **Am Bildschirm hat es niemand gesehen, der Ton wurde nie gehört.** Offen ist nur noch deine Prüfung nach der Liste „Am Bildschirm zu prüfen“ am Ende des Plans.
+- [~] **Protokoll 13** (Plan `plans/2026-12-26-singularity-protokoll-13.md`): gebaut, geprüft, auf `main`, auf LXC 115 ausgerollt (21:38 UTC), macOS-App in `test-build/0.5.0-p13-f71e4ac/`. Reaktionen, Erwähnungen mit Zähler, Systemmeldung und Ton, Mitgliederspalte; Test Server gegen Client mit 47 Prüfungen. **Am Bildschirm hat es niemand gesehen, der Ton wurde nie gehört.** Offen ist nur noch deine Prüfung nach der Liste „Am Bildschirm zu prüfen“ am Ende des Plans. <!-- id: P13 | nach: PLAN-P13, B1, B3-1, B11-1, B15-1 -->
 
 ## 4. Offen
 
 ### 4.1 Veröffentlichung
-- [ ] App-Version mit Mesh-Protokoll 3 veröffentlichen; erst danach darf die Produktion von `main` gebaut werden
-- [ ] Der Server-Modus ist als experimentell hinter einem Schalter; über eine Veröffentlichung ist nicht entschieden
+- [ ] App-Version mit Mesh-Protokoll 3 veröffentlichen; erst danach darf die Produktion von `main` gebaut werden <!-- id: REL-MESH | titel: App mit Mesh-Protokoll 3 veröffentlichen | nach: MESH-P3, P-MESH -->
+- [ ] Der Server-Modus ist als experimentell hinter einem Schalter; über eine Veröffentlichung ist nicht entschieden <!-- id: REL-SM | titel: Server-Modus veröffentlichen | nach: P-UI, P-T3, P-P13, REL-MESH | wer: Torsten -->
 
 ### 4.2 Prüfungen durch Torsten (niemand hat es bisher laufen sehen)
-- [ ] Am Bildschirm: Text, Dateien, Suche, Linkvorschau, GIF-Suche, Moderation, Serverpasswort, Ziehen-und-Ablegen, Chat-Knopf, Kanalsymbole, Erwähnungen, Sichtbarkeit
-- [ ] Handprüfung Teil 3 mit drei Personen, mindestens eine unter Windows (elf Punkte im Plan `2026-12-22-singularity-3-fluestern.md`, Schritt 4)
-- [ ] **Mesh nach der `webrtc`-Umstellung mit echten Geräten:** zwei bis drei Personen, mindestens eine unter Windows, mindestens eine hinter einem anderen Router; hören und gehört werden, Neuverbindung nach WLAN aus und an, serverloser 1:1-Modus. Vor jeder Veröffentlichung nötig.
+- [ ] Am Bildschirm: Text, Dateien, Suche, Linkvorschau, GIF-Suche, Moderation, Serverpasswort, Ziehen-und-Ablegen, Chat-Knopf, Kanalsymbole, Erwähnungen, Sichtbarkeit <!-- id: P-UI | titel: Server-Modus am Bildschirm prüfen | prüft: T4A, T4B, MOD, A1, B1, B2, B3-1, ABLEGEN -->
+- [ ] Handprüfung Teil 3 mit drei Personen, mindestens eine unter Windows (elf Punkte im Plan `2026-12-22-singularity-3-fluestern.md`, Schritt 4) <!-- id: P-T3 | prüft: T3 -->
+- [ ] Protokoll 13 am Bildschirm und mit Ton prüfen: Liste „Am Bildschirm zu prüfen“ am Ende des Plans `2026-12-26-singularity-protokoll-13.md` <!-- id: P-P13 | prüft: P13 -->
+- [ ] **Mesh nach der `webrtc`-Umstellung mit echten Geräten:** zwei bis drei Personen, mindestens eine unter Windows, mindestens eine hinter einem anderen Router; hören und gehört werden, Neuverbindung nach WLAN aus und an, serverloser 1:1-Modus. Vor jeder Veröffentlichung nötig. <!-- id: P-MESH | prüft: WEBRTC -->
 - [ ] Sendesperre nach echter Netzunterbrechung (WLAN länger als 15 s aus)
 - [ ] Dependabot-Seite auf GitHub ansehen: stimmt die Zahl der Meldungen mit unserem Stand überein
-- [ ] Nach den Bibliothekswechseln auf LXC 115: Login, Text, Datei, Funk einmal von Hand
+- [ ] Nach den Bibliothekswechseln auf LXC 115: Login, Text, Datei, Funk einmal von Hand <!-- id: P-LIBS | titel: Testserver nach Bibliothekswechsel prüfen | prüft: LIBS, DALEK -->
 
 ### 4.3 Geplant oder entschieden, noch nicht gebaut
-- [ ] **Protokoll 13:** B3 Stufe 2 (Erwähnungen mit Hinweis in der App, Systemmeldung und Ton; Rollen und @alle), Reaktionen, Mitgliederspalte. Plan liegt vor (`superpowers/plans/2026-12-26-singularity-protokoll-13.md`, 13 Aufgaben), **alle acht Fragen am 2026-12-25 entschieden**, nichts gebaut. Das ist der nächste Bauschritt.
-- [ ] **B4 Forum** (Teil 5): Entwurf ist umgearbeitet, alle Punkte entschieden (Moderation bearbeitet überall). Nächster Schritt: Plan. Beginnt bei Protokoll 14.
-- [ ] **B5 Bildschirmübertragung** (Teil 8): Entwurf ist umgearbeitet; drei Punkte entschieden, drei (Pflicht-Codec, Webview ohne Decoder, C-Bibliothek im Paket) warten auf vier Vorversuche. Nächster Schritt: die Vorversuche, dann Plan
-- [ ] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): Plan liegt vor (12 Aufgaben), Festlegungen entschieden (Nachweis ein Jahr nach Austritt gelöscht), nichts gebaut
-- [ ] **A2 und B6 Bots:** Entwurf ist umgearbeitet, alle Punkte entschieden (volle Moderation als zweite Lieferung, Übergangszeit bei neuer Schnittstellen-Version). Nächster Schritt: Entwurf an die Entscheidungen angleichen, dann Plan
-- [ ] **B11, B15:** die weiteren Schritte nach Schritt 1
-- [ ] **B19 Steam** und **B20 Signieren der Pakete:** entschieden und geplant (`plans/2026-12-25-steam-signatur.md`), nichts gebaut. Teil A (Herkunftsnachweis mit Build-Bescheinigungen und cosign) kann sofort beginnen; Windows wartet auf das Zertifikat, Steam auf Konto, Impressum und den veröffentlichten Server-Modus
-- [ ] **B16 Personalisierbare Einladungslinks:** Entwurf fehlt
-- [ ] **Fehler im Discord melden** (Entwurf vom 2026-11-23): kein Plan, kein Code, steht nicht in der Anforderungsliste
-- [ ] **Singularity-Cloud** (Plan von Codex, 16 Punkte): nicht begonnen, nicht beauftragt
-- [~] **Teil 6 Rechte, Moderation, Betrieb:** Stummschalten, Kick und Bann sind gebaut; offen sind Rechte je Kanal, Melden, das Kubernetes-Manifest und die Prüfung gegen die Store-Richtlinie. Kein eigener Entwurf.
-- [ ] **Teil 7 Föderation:** kein Entwurf (vorbereitet sind Nachrichten-Kennungen und Ereignisse)
+- [ ] **B4 Forum** (Teil 5): Entwurf ist umgearbeitet, alle Punkte entschieden (Moderation bearbeitet überall). Nächster Schritt: Plan. Beginnt bei Protokoll 14. <!-- id: B4 | nach: ENTWURF-B4, P13 -->
+- [ ] **B5 Vorversuche zur Bildschirmübertragung:** vier Versuche zu Codec, Webview ohne Decoder und C-Bibliothek im Paket. Nächster Schritt. <!-- id: B5-V -->
+- [ ] **B5 Bildschirmübertragung** (Teil 8): Entwurf ist umgearbeitet; drei Punkte entschieden, drei (Pflicht-Codec, Webview ohne Decoder, C-Bibliothek im Paket) warten auf die Vorversuche. Danach Plan <!-- id: B5 | nach: E-B5 -->
+- [ ] **B9 Community-Einstieg** (Regeln, Interessen, automatische Rollen): Plan liegt vor (12 Aufgaben), Festlegungen entschieden (Nachweis ein Jahr nach Austritt gelöscht), nichts gebaut <!-- id: B9 | nach: PLAN-B9, B1, P13 | stand: geplant -->
+- [ ] **A2 und B6 Bots:** Entwurf ist umgearbeitet, alle Punkte entschieden (volle Moderation als zweite Lieferung, Übergangszeit bei neuer Schnittstellen-Version). Nächster Schritt: Entwurf an die Entscheidungen angleichen, dann Plan <!-- id: A2 | nach: ENTWURF-BOTS -->
+- [ ] **B11, B15:** die weiteren Schritte nach Schritt 1 <!-- id: B11 | titel: B11, B15 weitere Schritte (Bedienbarkeit, Chat) | nach: B11-1, B15-1 -->
+- [ ] **B20 Herkunftsnachweis der Pakete** (Teil A): Build-Bescheinigungen und cosign für alle Pakete; entschieden und geplant (`plans/2026-12-25-steam-signatur.md`), nichts gebaut. Kann sofort beginnen <!-- id: B20-A | stand: geplant -->
+- [ ] **B20 Windows-Installer signieren** (Teil B): derselbe Plan, nichts gebaut. Wartet auf das Zertifikat <!-- id: B20-B | nach: OV | stand: geplant -->
+- [ ] **B19 Steam** (Teil C): derselbe Plan, nichts gebaut. Wartet auf Konto, Impressum und den veröffentlichten Server-Modus <!-- id: B19 | nach: STEAM-KONTO, IMPRESSUM, REL-SM | stand: geplant -->
+- [ ] **B16 Personalisierbare Einladungslinks:** Entwurf fehlt <!-- id: B16 -->
+- [ ] **Fehler im Discord melden** (Entwurf vom 2026-11-23): kein Plan, kein Code, steht nicht in der Anforderungsliste <!-- id: DISCORD -->
+- [ ] **Singularity-Cloud** (Plan von Codex, 16 Punkte): nicht begonnen, nicht beauftragt <!-- id: CLOUD -->
+- [~] **Teil 6 Rechte, Moderation, Betrieb:** Stummschalten, Kick und Bann sind gebaut; offen sind Rechte je Kanal, Melden, das Kubernetes-Manifest und die Prüfung gegen die Store-Richtlinie. Kein eigener Entwurf. <!-- id: T6 | nach: MOD, A1 -->
+- [ ] **Teil 7 Föderation:** kein Entwurf (vorbereitet sind Nachrichten-Kennungen und Ereignisse) <!-- id: T7 | nach: T4A -->
 
 ### 4.4 Abhängigkeiten ohne Sicherheitsgrund
-- [ ] B17 Rest: `cpal`, `axum`, `tokio-tungstenite`, `rand`, `rcgen`, `ml-kem` und die übrigen Krypto-Pakete auf neue Hauptversionen
-- [ ] B18: React 19, TypeScript 7, Vite 8
+- [ ] B17 Rest: `cpal`, `axum`, `tokio-tungstenite`, `rand`, `rcgen`, `ml-kem` und die übrigen Krypto-Pakete auf neue Hauptversionen <!-- id: B17 | nach: LIBS, WEBRTC, DALEK -->
+- [ ] B18: React 19, TypeScript 7, Vite 8 <!-- id: B18 -->
 
 ### 4.5 Entscheidungen, die bei Torsten liegen
-- [ ] Bildschirmübertragung: Pflicht-Codec, Webview ohne Decoder, C-Bibliothek im Paket (erst nach den Vorversuchen)
+- [ ] Bildschirmübertragung: Pflicht-Codec, Webview ohne Decoder, C-Bibliothek im Paket (erst nach den Vorversuchen) <!-- id: E-B5 | titel: B5 Entscheidungen nach den Vorversuchen | nach: B5-V, ENTWURF-B5 -->
 - [ ] SUB-07 und SUB-02 aus der Sicherheitsprüfung
 - [x] Build-Bescheinigungen (attestations) in den Workflows: ja, zusammen mit cosign (2026-12-25, B20)
-- [ ] Für B19 und B20 zu erledigen: OV-Zertifikat für Windows kaufen; Steamworks-Konto anlegen, 100 USD zahlen, App-ID nennen; Android-Signierschlüssel erzeugen und sichern (Plan `2026-12-25-steam-signatur.md`, Schritte B1, C1 bis C4, D1)
+- [ ] OV-Zertifikat für Windows kaufen (Plan `2026-12-25-steam-signatur.md`, Schritt B1) <!-- id: OV -->
+- [ ] Steamworks-Konto anlegen, 100 USD zahlen, App-ID nennen (derselbe Plan, Schritte C1 bis C4) <!-- id: STEAM-KONTO -->
+- [ ] Android-Signierschlüssel erzeugen und sichern (derselbe Plan, Schritt D1) <!-- id: ANDROID-KEY -->
 - [ ] e2e-Skripte in der CI laufen lassen
-- [ ] KLIPY-Produktivzugang für die GIF-Suche
-- [ ] Pflegeregeln für `docs/projekt/` bestätigen
+- [ ] KLIPY-Produktivzugang für die GIF-Suche <!-- id: KLIPY | nach: T4B -->
+- [ ] Pflegeregeln für `docs/projekt/` bestätigen <!-- id: PFLEGE | nach: B12 -->
 
 ### 4.6 Bekannte Mängel und Kleinigkeiten
-- [ ] B10 Doku aufräumen: 28 gesammelte Widersprüche; `docs/projekt/Stand.md` ist veraltet
+- [ ] B10 Doku aufräumen: 28 gesammelte Widersprüche; `docs/projekt/Stand.md` ist veraltet <!-- id: B10 -->
 - [~] Kanalnamen im Baum: mehr Platz geschaffen und Tooltip ergänzt; lange Namen in einer vollen Funkzeile werden weiter gekürzt (mehr braucht eine Gestaltungsentscheidung, etwa ein Symbol statt des Worts „Chat“)
 - [ ] TURN ist nicht in Betrieb; der Schalter in der App bewirkt nichts
-- [ ] Impressum (einziger offener Punkt des Audits)
+- [ ] Impressum (einziger offener Punkt des Audits) <!-- id: IMPRESSUM -->
 - [ ] Messung zum Bündeln von Sprachpaketen (`Enhancements.md`), zurückgestellt
-- [ ] macOS-, Android- und Flatpak-Pakete sind unsigniert (Plan in B20; macOS bei Apple erst mit dem iOS-Build)
+- [ ] macOS-, Android- und Flatpak-Pakete sind unsigniert (Plan in B20; macOS bei Apple erst mit dem iOS-Build) <!-- id: UNSIGNIERT | nach: B20-A, ANDROID-KEY -->

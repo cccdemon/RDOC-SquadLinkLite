@@ -18,6 +18,27 @@ which does signaling only (SDP/ICE relay, roster, session PIN) and never sees me
 
 Full design rationale: `docs/ARCHITECTURE.md`. User-facing docs: `README.md`.
 
+## Task board (dashboard): record everything there
+
+The project has a dashboard that shows every task as a tile (open, planned, in
+progress, built but unverified, finished) with its dependencies:
+https://claude.ai/artifact/CyHB5zyTZYB5ePLZZdVLhX (private to the owner),
+locally `docs/board.html` (untracked). **Owner rule (2026-12-29): everything is
+recorded there and it is always kept current.** That covers new requirements,
+ideas, bugs, plans, decisions that wait for the owner, checks, rollouts and
+releases, however small.
+
+- Never edit the board itself. Its source is `docs/ToDo-und-Done.md`: every
+  checkbox line is a tile. The format is described at the top of that file.
+- New work gets its own line at once, before it is started, with `id` and
+  `nach` (dependencies) in the comment at the end of the line.
+- Change the line when the state changes: started, built, verified, blocked.
+- After each change to that file or to the register, in the same session: run
+  `node tools/board/build.mjs` (a reference to a missing tile is an error), then
+  republish `docs/board.html` as `index.html` to the artifact
+  `60f024d6-9f80-406d-a7b8-222929a0e0fa` (`publish_files`). If that tool is
+  missing, tell the user that the online copy is out of date.
+
 ## Commands
 
 Frontend + Tauri app (from `apps/companion`, pnpm — **not** npm):

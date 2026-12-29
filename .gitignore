@@ -36,3 +36,6 @@ apps/companion/src-tauri/gen/schemas/linux-schema.json
 
 # superpowers scratch (brainstorm mockups, plan-execution ledgers)
 .superpowers/
+
+# Task board, generated from docs/ToDo-und-Done.md (tools/board/build.mjs)
+/docs/board.html

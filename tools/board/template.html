@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8">
+<title>subraum Aufgabenboard</title>
+<meta name="claude:search" content="Kanban board of all tasks of the subraum project, as tiles in five columns: open, planned, in progress, built but unverified, finished. Search and filter tiles, see what blocks what, and click a tile to see its dependency chain, ordered left to right with arrows. Dark graphite and copper. Also: task board, roadmap, Aufgabenboard, Kacheln.">
+<meta name="viewport" content="width=device-width">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=Michroma&display=swap">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#f2f2f0,#121416);--lane:light-dark(#e4e4e0,#1a1e21);--tile:light-dark(#fff,#2b3135);
+--ink:light-dark(#121416,#f2f2f0);--dim:light-dark(#535d65,#a9b4bd);--line:light-dark(#c3c6c5,#434b51);
+--copper:light-dark(#8a5418,#e0a868);--err:light-dark(#b3232d,#ee8088);
+--offen:light-dark(#69747d,#8b97a1);--geplant:light-dark(#2f6f9f,#79aedc);--arbeit:light-dark(#a8641a,#e0a868);--gemacht:light-dark(#1d7f7f,#4fb5b5);--fertig:light-dark(#2f7d3d,#63c271)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "IBM Plex Sans",system-ui,sans-serif;overflow-x:clip}
+header{padding:28px max(20px,2vw) 18px}
+h1{font:400 clamp(22px,3vw,34px)/1.15 Michroma,"IBM Plex Sans",sans-serif;margin:0 0 6px}
+header p{margin:0;color:var(--dim)}
+.bar{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
+input,button{font:inherit;color:inherit;min-height:44px;border:1px solid var(--line);border-radius:6px;background:var(--tile);padding:8px 14px}
+input{flex:1 1 220px;max-width:380px}
+button{cursor:pointer}button[aria-pressed=true]{background:var(--copper);border-color:var(--copper);color:var(--bg)}
+:focus-visible{outline:3px solid var(--copper);outline-offset:2px}
+#chain{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:14px}#chain[hidden]{display:none}
+.scroll{overflow-x:auto;padding:0 max(20px,2vw) 40px}
+#board{position:relative;display:grid;grid-template-columns:repeat(5,minmax(248px,1fr));gap:14px;align-items:start;min-width:1300px}
+section{background:var(--lane);border-radius:10px;padding:0 10px 10px;overflow:clip}
+h2{display:flex;justify-content:space-between;font-size:18px;font-weight:600;margin:0 -10px;padding:10px 14px 0;border-top:5px solid var(--c)}
+section>p{margin:0 4px 10px;font-size:14px;color:var(--dim)}
+article{position:relative;background:var(--tile);border-radius:7px;padding:12px;margin-top:10px;cursor:pointer;overflow-wrap:anywhere}
+article.sel{outline:3px solid var(--copper)}
+h3{font-size:16px;line-height:1.3;font-weight:600;margin:0}
+h3 button{all:unset;cursor:pointer}h3 button:focus-visible{outline:3px solid var(--copper)}
+article p{margin:6px 0 0;font-size:14px;line-height:1.45;color:var(--dim)}
+article:not(.sel) .d{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.meta{font-size:13px}.block{color:var(--err);font-weight:600}.who{color:var(--copper);font-weight:600}
+.dep{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px;font-size:13px;align-items:center;color:var(--dim)}
+.dep button{min-height:28px;padding:2px 8px;font-size:13px;line-height:1.3;text-align:start;background:var(--lane);color:var(--ink);border-left:4px solid var(--c)}
+svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible;z-index:2}
+path.e{fill:none;stroke:var(--copper);stroke-width:2.5}path.h{fill:var(--copper)}
+#board.path{display:flex;padding-top:4px;gap:56px;min-width:0;width:max-content}.path>div{width:250px;flex:none}.path article{border:1px solid var(--line);margin:0 0 14px;z-index:3}.path .sel{z-index:3}.state{color:var(--c);font-weight:600}
+.none{padding:4px;font-size:14px;color:var(--dim)}
+@media(max-width:600px){#board{grid-template-columns:repeat(5,82vw);min-width:0;width:max-content}.scroll{scroll-snap-type:x proximity}section{scroll-snap-align:center}}
+</style></head><body>
+<header>
+<h1>subraum Aufgaben</h1>
+<p id="sum"></p>
+<div class="bar">
+<input id="q" type="search" placeholder="Aufgabe suchen" aria-label="Aufgabe suchen">
+<button id="f-ready" aria-pressed="false">Kann beginnen</button>
+<button id="f-block" aria-pressed="false">Blockiert</button>
+<button id="f-who" aria-pressed="false">Liegt bei Torsten</button>
+</div>
+<div id="chain" hidden><span id="chaintext"></span><button id="all">Alle Kacheln zeigen</button></div>
+</header>
+<div class="scroll"><main id="board"></main></div>
+<script>
+{
+const {stand,tasks}=/*DATA*/null;
+const COLS=[["offen","Offen","Noch kein fertiger Plan"],["geplant","Geplant","Plan liegt vor, nicht begonnen"],["arbeit","In Arbeit","Begonnen oder teilweise gebaut"],["gemacht","Gemacht","Gebaut, von keinem Menschen geprüft"],["fertig","Fertig","Abgeschlossen"]];
+const $=i=>document.getElementById(i),by=new Map(tasks.map(t=>[t.id,t]));
+const esc=s=>s.replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
+const plain=s=>esc(s.replace(/\*\*|`/g,"").replace(/\[([^\]]+)\]\([^)]+\)/g,"$1"));
+const after=new Map(tasks.map(t=>[t.id,[]]));
+for(const t of tasks)for(const d of t.needs)after.get(d).push(t.id);
+const FILTER={"f-ready":t=>["offen","geplant"].includes(t.state)&&!t.blockedBy.length,"f-block":t=>t.blockedBy.length>0,"f-who":t=>t.who==="Torsten"&&t.state!=="fertig"};
+let st={q:"",f:"",sel:""};
+try{st={...st,...JSON.parse(sessionStorage.getItem("board")||"{}")}}catch{}
+if(!by.has(st.sel))st.sel="";
+const walk=(id,next,out=new Set())=>{for(const n of next(id))if(!out.has(n)){out.add(n);walk(n,next,out)}return out};
+const built=t=>["fertig","gemacht"].includes(t.state),NAME=Object.fromEntries(COLS);
+// What comes before stops at built tasks: their own past no longer matters.
+const chain=id=>new Set([id,...walk(id,i=>i!==id&&built(by.get(i))?[]:by.get(i).needs),...walk(id,i=>after.get(i))]);
+// Direct steps only: a need that another need already implies gets no arrow.
+const steps=(id,set)=>{const n=by.get(id).needs.filter(d=>set.has(d));return n.filter(d=>!n.some(o=>o!==d&&walk(o,i=>by.get(i).needs).has(d)))};
+function levels(set){
+  const lv=new Map(),at=id=>{if(!lv.has(id))lv.set(id,Math.max(-1,...by.get(id).needs.filter(d=>set.has(d)).map(at))+1);return lv.get(id)};
+  const out=[];for(const id of set)(out[at(id)]??=[]).push(by.get(id));return out;
+}
+const chips=(label,ids)=>ids.length?`<div class="dep">${label}${ids.map(i=>`<button data-go="${esc(i)}" style="--c:var(--${by.get(i).state})">${plain(by.get(i).title)}</button>`).join("")}</div>`:"";
+const tile=t=>`<article data-id="${esc(t.id)}" class="${t.id===st.sel?"sel":""}"><h3><button data-go="${esc(t.id)}">${plain(t.title)}</button></h3>
+<p class="meta">${plain(t.area)}${t.who?` · <span class="who">${esc(t.who)}</span>`:""}</p>
+${t.blockedBy.length?`<p class="block">Blockiert, wartet auf ${t.blockedBy.length===1?"eine Aufgabe":t.blockedBy.length+" Aufgaben"}</p>`:""}
+${t.detail?`<p class="d">${plain(t.detail)}</p>`:""}${chips("Braucht",t.needs)}${chips("Danach",after.get(t.id))}</article>`;
+const small=t=>`<article data-id="${esc(t.id)}" class="${t.id===st.sel?"sel":""}" style="--c:var(--${t.state})"><h3><button data-go="${esc(t.id)}">${plain(t.title)}</button></h3>
+<p class="meta"><span class="state">${NAME[t.state]}</span>${t.who?` · <span class="who">${esc(t.who)}</span>`:""}${t.blockedBy.length?' · <span class="block">Blockiert</span>':""}</p>${t.id===st.sel&&t.detail?`<p>${plain(t.detail)}</p>`:""}</article>`;
+function lines(){
+  $("board").querySelector("svg")?.remove();
+  if(!st.sel)return;
+  const o=$("board").getBoundingClientRect(),el=new Map([...document.querySelectorAll("article")].map(a=>[a.dataset.id,a.getBoundingClientRect()]));
+  let p="";
+  const set=new Set(el.keys());
+  for(const [id,b] of el)for(const d of steps(id,set)){
+    const a=el.get(d);if(!a)continue;
+    const x1=a.right-o.left,y1=a.top-o.top+22,x2=b.left-o.left,y2=b.top-o.top+22,k=Math.max(20,(x2-x1)/2);
+    p+=`<path class="e" d="M${x1} ${y1}C${x1+k} ${y1} ${x2-k} ${y2} ${x2-7} ${y2}"/><path class="h" d="M${x2} ${y2}l-9 -6v12z"/>`;
+  }
+  $("board").insertAdjacentHTML("beforeend",`<svg aria-hidden="true">${p}</svg>`);
+}
+function draw(){
+  const q=st.q.trim().toLowerCase(),set=st.sel?chain(st.sel):null;
+  const show=tasks.filter(t=>set?set.has(t.id):(!st.f||FILTER[st.f](t))&&(!q||[t.id,t.title,t.detail,t.area].join(" ").toLowerCase().includes(q)));
+  $("board").className=set?"path":"";
+  if(set)$("board").innerHTML=levels(set).map(l=>`<div>${l.map(small).join("")}</div>`).join("");
+  else $("board").innerHTML=COLS.map(([k,name,sub])=>{const l=show.filter(t=>t.state===k);return `<section style="--c:var(--${k})"><h2><span>${name}</span><span>${l.length}</span></h2><p>${sub}</p>${l.map(tile).join("")||'<div class="none">Keine Kachel</div>'}</section>`}).join("");
+  for(const f in FILTER)$(f).setAttribute("aria-pressed",st.f===f);
+  $("chain").hidden=!set;
+  if(set)$("chaintext").textContent=set.size>1?`Kette von „${by.get(st.sel).title.replace(/\*\*|`/g,"")}“: links zuerst, Pfeile zeigen auf das, was danach kommt.`:"Diese Aufgabe hat keine eingetragenen Abhängigkeiten.";
+  lines();
+  try{sessionStorage.setItem("board",JSON.stringify(st))}catch{}
+}
+$("sum").textContent=`Stand: ${stand}. ${tasks.length} Aufgaben, ${tasks.filter(FILTER["f-block"]).length} blockiert, ${tasks.filter(FILTER["f-ready"]).length} können beginnen.`;
+$("q").value=st.q;
+$("q").addEventListener("input",e=>{st.q=e.target.value;st.sel="";draw()});
+for(const f in FILTER)$(f).addEventListener("click",()=>{st.f=st.f===f?"":f;st.sel="";draw()});
+$("all").addEventListener("click",()=>{st.sel="";draw()});
+$("board").addEventListener("click",e=>{
+  const id=(e.target.closest("[data-go]")?.dataset.go)??e.target.closest("article")?.dataset.id;
+  if(!id)return;
+  st.sel=st.sel===id?"":id;draw();
+  const a=document.querySelector("article.sel");
+  if(a){a.scrollIntoView({block:"nearest",inline:"center"});a.querySelector("button").focus({preventScroll:true})}
+});
+addEventListener("keydown",e=>{if(e.key==="Escape"&&st.sel){st.sel="";draw()}});
+addEventListener("resize",lines);document.fonts?.ready.then(lines);
+// Opened from disk: pick up a rebuilt board when the tab comes back.
+if(location.protocol==="file:")document.addEventListener("visibilitychange",()=>{if(!document.hidden)location.reload()});
+draw();
+}
+</script></body></html>
