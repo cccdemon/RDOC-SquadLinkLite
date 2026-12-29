@@ -86,17 +86,17 @@ Rust tests live in `#[cfg(test)]` modules inside the source files — there is
 no separate test dir. Every module in companion-core, server/init and
 src-tauri has one (src-tauri needs its own `cargo test` from its directory —
 it is out of the workspace). Counts on
-`main` (2026-12-25): init 145,
-singularity-protocol 76, subraum-singularity 402 + 4 on macOS (with
-`test-hooks`, as `test-all.sh` runs it; three more tests exist on Linux only),
-singularity-client 287 + 30 (sg-load),
-src-tauri 133; companion-core 227 (after the webrtc 0.21 port) and protocol 18. Where a function's env/IO access got in
+`main` (2026-12-25): init 145; on the admission branch (2026-12-29, Linux,
+Docker): singularity-protocol 87, subraum-singularity 453 + 4 (with
+`test-hooks`, as `test-all.sh` runs it; three of them exist on Linux only),
+singularity-client 292 + 30 (sg-load),
+src-tauri 135; companion-core 227 (after the webrtc 0.21 port) and protocol 18. Where a function's env/IO access got in
 the way, the pattern is a `from_values`/`parse_x(path)` split (auth, turn,
 tls, manifest) or a pure extraction (`terminal_error_text`,
 `keyless_warn_due`, the IPC validators in src-tauri) — follow it rather than
 mocking. Server WS tests use the `spawn_server`/`join`/`next_msg`/`send_raw`
 helpers in `main.rs`. Frontend tests: `apps/companion/src/lib/*.test.ts`
-(vitest, 454). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
+(vitest, 503). Stream Deck: `streamdeck-plugin/test/*.test.mjs` over
 `bin/lib.js` (node:test, 59) plus `test-harness.mjs`.
 
 ## Build hosts
@@ -136,6 +136,17 @@ bash e2e/text.sh          # text channels and the chat of a voice channel:
                           # while connected (`sg-smoke watch`).
                           # Not part of test-all.sh.
                           # IMG=subraum-rust-local bash e2e/text.sh
+bash e2e/onboarding.sh    # admission (protocol 14): self-assignable roles
+                          # and one question (Warcrafter / Citizen), the
+                          # start channel, rules with a waiting member that
+                          # answers `pending`, a restart, the proof found by
+                          # fingerprint after leaving, `--ask-days 0`.
+                          # Not part of test-all.sh.
+                          # On Git Bash, text.sh needs TMPDIR=C:/… (a
+                          # Windows path): its /tmp vault dirs are not what
+                          # docker mounts, so the files it writes there are
+                          # missing in the container (onboarding.sh converts
+                          # the path itself).
 bash e2e/whisper.sh       # whisper lists, blocks and the command circle: a
                           # Singularity server and up to five headless
                           # members (`sg-smoke voice`), each in its own
@@ -390,11 +401,16 @@ selection and mic gain versus a webview-based client).
   `clean_name`, `member_fingerprint`, the `perm` bits) plus, in `voice.rs`, the
   voice wire format (datagram/bundle packing, nonce and AAD layout) so server,
   client and `sg-load` share one implementation. It has its **own**
-  `SINGULARITY_PROTOCOL_VERSION` (13
-  since reactions, mention counters with roles and everyone, and the
-  viewers of a restricted channel were added on 2026-12-25, schema 12
-  (`plans/2026-12-26-singularity-protokoll-13.md`; built up to the UI, the
-  UI unseen on a screen); 12 was the
+  `SINGULARITY_PROTOCOL_VERSION` (14
+  since the admission of new members, 2026-12-29: self-assignable roles
+  and questions, rules with the waiting mark and the proof of consent,
+  asking everyone again with a deadline, welcome and start channel;
+  schema 15 in three steps, `plans/2026-12-26-singularity-onboarding.md`,
+  built up to the UI, the UI unseen on a screen, not rolled out; the
+  forum spec's "begins at 14" now means the next free number); 13 was
+  reactions, mention counters with roles and everyone, and the viewers
+  of a restricted channel, schema 12
+  (`plans/2026-12-26-singularity-protokoll-13.md`); 12 was the
   visibility of categories and channels, schema 11; 11 was the mute by a moderator, address bans and the owner
   transfer; 10 was roles with a rank, kick, ban, moving members
   and the settable server password; what the test
@@ -407,7 +423,7 @@ selection and mic gain versus a webview-based client).
   no `#[serde(default)]` on wire types.
 - **`server/singularity`** — `subraum-singularity`, the persistent self-hosted
   server (EXPERIMENTAL, behind the app's `sa.servermode` switch: members,
-  roles and moderation, channel tree and visibility, invites, owner code,
+  roles and moderation, channel tree and visibility, admission, invites, owner code,
   voice "Funk" with whisper, text, files, link previews). axum WS, SQLCipher
   DB (`db.rs`, `store.rs`), own self-signed TLS (`tls.rs`), per-IP throttling
   (`throttle.rs`), connected members (`hub.rs`), files and their tickets
@@ -717,6 +733,55 @@ filter without repeating that measurement.
     lists. Spec and plan:
     `docs/superpowers/specs/2026-12-25-singularity-sichtbarkeit-design.md`,
     `plans/2026-12-25-singularity-sichtbarkeit.md`.
+- **Singularity admission rules** (protocol 14): a member waits
+  (`users.pending`) while rules are in force it has not consented to, or a
+  required at-join question is unanswered, and again when a version that
+  asks everyone passes its deadline without its consent.
+  - **The mask:** a waiting member has no rights, rank 0 and no view. Four
+    readers apply it, nothing else: `store::perms_of` (0),
+    `store::rank_of_user` (0), `store::members_with` and `store::load_view`
+    (`u.pending = 0`, so it is not in `Visibility` at all and sees nothing,
+    even with `MANAGE_CHANNELS`). Its roles stay stored; `Snapshot::perms_of`
+    and `rank_of` mirror the mask on the client. Its snapshot is bare
+    (itself, `onboarding`, nothing else); admission and waiting again
+    reach it as a whole `ServerMsg::Snapshot`, read by `ws::read_snapshot`
+    and nowhere else.
+  - **What a waiting member may send** is `ws::allowed_while_pending`, a
+    `match` without a catch-all (Ping, SetName, Leave, ClaimOwner,
+    GetRules, AcceptRules, GetQuestions, SetAnswers); everything else
+    answers `pending` before it reaches a handler. A new `ClientMsg` must
+    be placed there.
+  - **"Everyone" in `hub::for_everyone` means every admitted member:**
+    `broadcast` and the other fan-outs skip waiting connections.
+    `OnboardingChanged` is not for everyone: `ws::onboarding_for` builds it
+    per member (its start channel is resolved per viewer).
+  - **Self-assignable roles:** `may_self_assign` (not built-in, rank 0, no
+    right outside `perm::SELF_ASSIGN_ALLOWED`: see, join, speak, write,
+    attach, open threads) is checked at marking and again whenever an answer
+    gives the role. The test `every_right_is_sorted_into_allowed_or_forbidden`
+    walks every bit of `perm::ALL`: a new right fails it until it is sorted
+    into the allow list or `NEVER_SELF_ASSIGNED`. Marking does not change
+    rank or rights; the role must already qualify.
+  - **`MANAGE_ONBOARDING`** (bit 21; owner and admin by default) amounts
+    to: marking any role that qualifies and taking it (so reaching what it
+    opens), the questions, the rules (a version for everyone at once makes
+    every member without consent wait and leave voice), welcome, start
+    channel and the clean-up days. Owners never wait.
+  - **The proof of consent** (`rule_consents`: key, fingerprint, version,
+    time; no reference to `users`) is kept while the key is a member and
+    one year after it left (`store::sweep_consents`, owner decision), then
+    deleted; the deploy README tells operators to name it in their privacy
+    statement. Readers: the member itself and `VIEW_AUDIT`, also by
+    fingerprint. A member re-admitted after a deadline needs its consent
+    only, no new required answers.
+  - **Start channel** (owner requirement B22): `Visibility::start_channel`
+    is the one resolution: the configured channel if it is a text channel
+    the member sees, else the first text channel in tree order it sees,
+    else none. The admin page sets it or resets it to "Standard"; a
+    configured channel the actor does not see is reported as none and
+    kept. Spec and plan:
+    `docs/superpowers/specs/2026-12-25-singularity-onboarding-design.md`,
+    `plans/2026-12-26-singularity-onboarding.md`; e2e: `bash e2e/onboarding.sh`.
 - **A display name never identifies a whisper target** (user rule, 2026-12-23):
   names only help choosing. A whisper list stores user ids and pins each
   person's fingerprint (`WhisperList.pins`); a person that shows another

@@ -6,6 +6,17 @@ Server und ist pro Kanal in zwei Modi schaltbar: Im Standard kann der Betreiber
 mithören, im verschlüsselten Modus nicht (Abschnitt [Funk](#funk)). Text (ab
 Teil 4) ist für den Betreiber lesbar.
 
+**Update (Aufnahme neuer Mitglieder: frei wählbare Rollen, Fragen,
+Regeln, Willkommen, Startkanal):** Protokoll 14, Schema 15. Die Umstellung
+läuft in drei Schritten (13, 14, 15) beim ersten Start durch und nur in eine
+Richtung: vorher das Daten-Volume sichern, ein Zurück gibt es nur mit der
+Sicherung. Server und Clients müssen zusammen aktualisiert werden. Besitzer
+und Admin bekommen das neue Recht „Einstieg verwalten“. Niemand muss durch
+die Umstellung warten: Solange keine Regeln veröffentlicht und keine
+Pflichtfragen gestellt sind, verhält sich der Server wie vorher. Was der
+Server zu einer Zustimmung speichert und was du als Betreiber dazu tun
+musst, steht unter [Aufnahme](#aufnahme).
+
 **Update (Reaktionen, Erwähnungen mit Zähler, Mitgliederspalte):** Protokoll
 13, Schema 12. Die Umstellung legt Tabellen für Reaktionen und ungelesene
 Erwähnungen an und gibt jeder eingebauten Rolle, auch „Mitglied“, das neue
@@ -546,6 +557,53 @@ Was die Sichtbarkeit **nicht** leistet:
   das Flüstern dieser Person.
 - Rechte je Kanal („alle lesen, nur manche schreiben“) gibt es nicht: Wer
   einen Kanal sieht, darf darin, was seine Rollen ihm überall erlauben.
+
+## Aufnahme
+
+Eingestellt wird das in der App (Server-Menü, „Aufnahme“, Recht „Einstieg
+verwalten“; von Haus aus Besitzer und Admin).
+
+- **Frei wählbare Rollen und Fragen.** Eine Rolle ohne Rechte außer Sehen,
+  Beitreten, Sprechen, Schreiben, Anhängen, Threads und mit Rang 0 kann als
+  „frei wählbar“ markiert werden. Antworten auf die Fragen geben solche
+  Rollen. Wer eine solche Rolle in der Freigabe eines Kanals nennt, öffnet
+  den Kanal damit für jeden, der sie wählt; die App warnt davor, der Server
+  verhindert es nicht.
+- **Regeln.** Sind Regeln veröffentlicht, wartet ein neues Mitglied, bis es
+  zugestimmt hat: Es sieht nichts als die Regeln und die Fragen, keine
+  Kanäle, keine Mitglieder, keine Rollen. Eine neue Fassung gilt für neue
+  Mitglieder, oder alle werden gefragt, mit Frist oder sofort; wer nach der
+  Frist nicht zugestimmt hat, wartet wieder (und verlässt den Funk), bis er
+  zustimmt. Besitzer warten nie.
+- **Aufräumen.** Wer nach der eingestellten Zahl von Tagen (Standard 7, 0
+  heißt nie) noch nie aufgenommen wurde, wird vom Server entfernt, mit
+  Eintrag „Server“ im Moderationsprotokoll.
+- **Startkanal.** Ein neues Mitglied landet nach der Aufnahme im
+  Startkanal: von Haus aus im ersten Textkanal, den es sieht; in der App
+  lässt sich ein anderer einstellen und wieder auf „Standard“ setzen. Wer
+  den eingestellten Kanal nicht sieht, landet im Standard.
+
+**Der Nachweis der Zustimmung (für Betreiber).** Stimmt ein Mitglied den
+Regeln zu, speichert der Server dazu den öffentlichen Schlüssel des
+Mitglieds, dessen Fingerabdruck, die Fassung und die Zeit, nichts weiter
+(keinen Namen). Dieser Nachweis bleibt, solange der Schlüssel Mitglied ist,
+und **noch ein Jahr, nachdem das Mitglied den Server verlassen hat oder
+entfernt wurde**; danach löscht der Server ihn von selbst. Lesen dürfen ihn
+das Mitglied selbst und wer das Moderationsprotokoll lesen darf, auch über
+den Fingerabdruck eines früheren Mitglieds. **Deine Datenschutzerklärung als
+Betreiber muss diesen Nachweis und die Frist von einem Jahr nennen.**
+
+Früher löschen geht nur von Hand, in der Datenbank:
+
+1. Sichern wie unter [Sicherung](#sicherung) und den Server angehalten
+   lassen.
+2. Die Datei mit dem Werkzeug `sqlcipher` öffnen (nicht im Image, etwa
+   `apt install sqlcipher` auf dem Host): `sqlcipher singularity.db`, dann
+   `PRAGMA key = '<DATA_KEY>';`
+3. `DELETE FROM rule_consents WHERE fingerprint = 'XXXX XXXX XXXX XXXX XXXX';`
+   (der Fingerabdruck in Großbuchstaben, wie die App ihn zeigt), dann
+   `.quit`.
+4. Server wieder starten.
 
 ## Wartung
 

@@ -28,6 +28,15 @@ Raumdock (RDOC) — Kontakt: <kontakt@raumdock.org>
 
 - **Signaling-Server** (`subraum.cc`): vermittelt den Verbindungsaufbau.
   Sieht keine entschlüsselten Audio- oder Chat-Inhalte.
+- **Singularity-Server** (Server-Modus, experimentell): ein Server, den eine
+  Gruppe selbst betreibt; verantwortlich für die Daten dort ist dessen
+  Betreiber. Hat ein solcher Server Regeln und stimmst du ihnen zu, speichert
+  er als Nachweis deinen öffentlichen Schlüssel, dessen Fingerabdruck, die
+  Fassung der Regeln und die Zeit deiner Zustimmung, keinen Namen. Der
+  Nachweis bleibt, solange du Mitglied bist, und noch ein Jahr, nachdem du
+  den Server verlassen hast oder entfernt wurdest; dann löscht der Server
+  ihn. Sehen können ihn du selbst und wer auf diesem Server das
+  Moderationsprotokoll lesen darf.
 - **Update-Prüfung**: die App fragt die öffentliche GitHub-Releases-API ab, um auf
   neue Versionen hinzuweisen. Dabei werden keine personenbezogenen Daten übertragen.
 
