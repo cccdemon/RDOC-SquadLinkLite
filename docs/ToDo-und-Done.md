@@ -1,6 +1,6 @@
 # subraum: Erledigt und offen
 
-Stand: 2026-12-29, 18:52 UTC. Diese Seite ist der Überblick. Einzelheiten
+Stand: 2026-12-30, 20:01 UTC. Diese Seite ist der Überblick. Einzelheiten
 stehen in der Anforderungsliste
 ([`superpowers/plans/2026-12-25-anforderungen.md`](superpowers/plans/2026-12-25-anforderungen.md),
 Nummern A1 bis B21) und in den einzelnen Plänen unter `superpowers/plans/`.
@@ -117,6 +117,9 @@ eine offene Zeile sie mit `prüft` nennt.
 - [x] **B9 in `main` übernommen** (`fb65b61`, 2026-12-29); CI: Testsuite, Windows, Linux grün <!-- id: B9-MERGE | nach: B9 -->
 - [x] **B9 auf LXC 115 ausgerollt** (2026-12-29, 18:45 UTC, Image `b9-fb65b61`, Daten behalten); Windows-App 0.5.0 mit Protokoll 14 in `test-build/0.5.0-p14-fb65b61/` <!-- id: B9-ROLL | nach: B9-MERGE -->
 - [ ] **B9 am Bildschirm prüfen:** Aufnahme-Seite, Regeln, Fragen, „Kanäle & Rollen“, Startkanal, Willkommen, Frist mit Funk-Abbruch <!-- id: P-B9 | prüft: B9 | nach: B9-ROLL | wer: Torsten -->
+- [ ] **B23 Servereinstellungen als Seite** über die volle App-Breite, Abschnitte links (Allgemein, Aufnahme, Rollen, Einladungen, Bannliste, Protokoll); Zahnrad-Menü nur noch Persönliches. Entwurf liegt vor, wartet auf Freigabe <!-- id: B23 | nach: B9 | stand: geplant -->
+- [ ] **B24 Regeln immer abrufbar:** feste Zeile „§ Regeln“ oben im Kanalbaum, solange Regeln gelten <!-- id: B24 | nach: B9 | stand: geplant -->
+- [ ] **B23 Bedienbarkeit prüfen:** Lesbarkeit, Tastatur, schmales Fenster (Agent aus dem Code, dann Torsten am Bildschirm) <!-- id: P-B23 | prüft: B23 | nach: B23 -->
 - [x] **B9 Teil 1:** frei wählbare Rollen, Fragen und Antworten, Seiten „Kanäle & Rollen“ und „Aufnahme“ (Aufgaben 1 bis 5, je geprüft; am Bildschirm ungesehen) <!-- id: B9-1 | nach: PLAN-B9 | stand: gemacht -->
 - [x] **B9 Teil 2:** Regeln, Wartemarke, Willkommen, Nachweis der Zustimmung (ein Jahr nach Austritt gelöscht), Aufräumen (Aufgaben 6 bis 9, je geprüft; am Bildschirm ungesehen). Der Willkommenstext erscheint auch ohne Regeln einmal nach dem ersten Beitritt <!-- id: B9-2 | nach: B9-1 | stand: gemacht -->
 - [x] **B9 Standard-Startkanal** (Torsten, 2026-12-29: „Es muss einen Default-Startkanal geben – den Startkanal muss man ändern können“): ohne Einstellung der erste Textkanal, den das Mitglied sieht; in „Aufnahme“ änderbar und auf „Standard“ zurücksetzbar (Aufgaben 7 und 9; am Bildschirm ungesehen) <!-- id: B9-START | nach: B9-1 | stand: gemacht -->
