@@ -141,8 +141,15 @@
 .sg-ch.sel .sg-kind { color: var(--txt); border-color: var(--steel); }
 .sg-chicon { flex: none; color: var(--dim); vertical-align: -3px; }
 .sg-ch.sel .sg-chicon, .sg-ch.in .sg-chicon { color: var(--txt); }
-/* The rules row: a sign as wide as the channel icons, so the names line up. */
+/* The rules row: a sign as wide as the channel icons, so the names line up.
+   No frame and a line under it: it opens a dialog, it is not a channel. */
 .sg-rulesicon { width: 15px; text-align: center; font-family: var(--mono); }
+.sg-ch.sg-rulesrow, .sg-ch.sg-rulesrow:hover { border-color: transparent; border-bottom-color: var(--line); border-radius: 0; margin-bottom: 4px; }
+.sg-ch.sg-rulesrow:hover .sg-chname { text-decoration: underline; text-underline-offset: 2px; }
+.sg-rulesnew {
+  margin-left: auto; padding-right: 6px; flex: none; font-family: var(--mono); font-size: 10px;
+  text-transform: uppercase; letter-spacing: 0.07em; color: var(--warn);
+}
 .sg-ttlname { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .sg-inch { display: inline-flex; align-items: center; gap: 4px; }
 /* Drop position while dragging: a Patina line on the edge it will land on. */
@@ -217,6 +224,7 @@
 }
 .sg-menu button:hover, .sg-menu button:focus-visible { background: var(--bg); }
 .sg-menu button.danger { color: var(--err); }
+.sg-menusep { height: 1px; background: var(--steel); margin: 4px 6px; flex: none; }
 .sg-menu button i { font-style: normal; font-family: var(--mono); font-size: 10px; color: var(--patina); }
 
 /* Invites. */
@@ -543,9 +551,11 @@ button.sg-mention-ch:hover { text-decoration: underline; }
   display: flex; align-items: center; gap: 12px; flex: none;
   padding: 8px 14px; border-bottom: 1px solid var(--line);
 }
-.sg-sethead h2 { margin: 0; font-size: 15px; font-weight: 600; flex: 1; min-width: 0; }
+.sg-sethead h2 { margin: 0; font-size: 17px; font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg-setsrv { color: var(--dim); font-weight: 400; }
 .sg-setclose { font-size: 14px; padding: 4px 8px; }
-.sg-setbody { flex: 1; min-height: 0; display: grid; grid-template-columns: 200px minmax(0, 1fr); }
+/* As wide as the channel tree, so the dividing line does not jump. */
+.sg-setbody { flex: 1; min-height: 0; display: grid; grid-template-columns: 250px minmax(0, 1fr); }
 .sg-setnav {
   border-right: 1px solid var(--line); padding: 10px;
   display: flex; flex-direction: column; gap: 5px; overflow-y: auto; min-height: 0;
@@ -555,20 +565,36 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-setinner {
   max-width: 960px; margin: 0 auto; padding: 16px 20px 32px; box-sizing: border-box;
   display: flex; flex-direction: column; gap: 12px; font-size: 13px; line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 .sg-page-sec { min-width: 0; }
 .sg-page-sec + .sg-page-sec { border-top: 1px solid var(--line); padding-top: 18px; margin-top: 8px; }
 .sg-page-sec > h3 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
+/* A part of a section with its own heading ("Allgemein": name, password). */
+.sg-page-sec > h4.sg-sech { margin: 4px 0 4px; font-size: 14px; font-weight: 600; }
 /* The dialog's own title repeats the section heading above it. */
-.sg-page-sec > h4:first-of-type, .sg-page-sec > form > h4:first-child { display: none; }
+.sg-page-sec > .sg-sech + h4, .sg-page-sec > form > h4:first-child { display: none; }
 /* Running text at a readable length. */
 .sg-page-sec .sg-dim, .sg-page-sec .sg-s, .sg-page-sec .sg-hint, .sg-page-sec .sg-notice,
 .sg-page-sec > div:not([class]), .sg-page-sec .sg-onb > div:not([class]) { max-width: 72ch; }
 .sg-page-sec .sg-dim { font-size: 12px; }
+.sg-page-sec .sg-s { font-size: 12px; }
+/* Lists read in the text font; machine text (fingerprints, addresses) keeps
+   the mono font. */
+.sg-page-sec .sg-invmeta { font-family: var(--sans); font-size: 13px; }
+.sg-page-sec .sg-invstate { font-size: 11px; }
+.sg-page-sec .mono { font-family: var(--mono); font-size: 12px; }
+.sg-page-sec .sg-link { font-size: 12px; padding: 4px 0; }
+.sg-page-sec .sg-link.sg-danger { color: var(--err); }
+.sg-page-sec .sg-inv.sel { border-color: var(--patina); background: var(--fill); }
 /* The dialog's form rules (.sg-dlg label / input), for the page. */
 .sg-page-sec label {
   display: block; font-family: var(--mono); font-size: 11px; text-transform: uppercase;
   letter-spacing: 0.07em; color: var(--dim); margin: 14px 0 4px;
+}
+/* A field name of more than two words reads as a phrase, not in capitals. */
+.sg-page-sec label.sg-lbl-long, .sg-page-sec .sg-kinds legend {
+  font-family: var(--sans); font-size: 12px; text-transform: none; letter-spacing: 0; color: var(--txt);
 }
 .sg-page-sec input:not([type="checkbox"]):not([type="radio"]),
 .sg-page-sec select { width: 100%; max-width: 480px; box-sizing: border-box; }
@@ -576,18 +602,68 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-page-sec .sg-onb textarea { max-width: 72ch; }
 .sg-page-sec .sg-onb .sg-rules { max-width: 72ch; }
 .sg-page-sec .sg-invform { max-width: 480px; }
+/* The one field one wants to see whole before passing it on. */
+.sg-page-sec .sg-created input { max-width: none; }
+.sg-page-sec .sg-onb textarea { background: var(--panel); }
 /* Checkbox and radio rows stay a line of normal text with the box in front. */
 .sg-page-sec label.sg-check, .sg-page-sec label.sg-ck {
   display: flex; align-items: center; gap: 8px; margin: 4px 0; text-transform: none; letter-spacing: 0;
   font-family: var(--sans); font-size: 13px; color: var(--txt); accent-color: var(--patina); cursor: pointer;
 }
 .sg-page-sec label.sg-check input, .sg-page-sec label.sg-ck input { width: auto; margin: 0; flex: none; }
+.sg-page-sec label.sg-check > *, .sg-page-sec label.sg-ck > * { min-width: 0; }
 .sg-page-sec label.sg-check.off, .sg-page-sec label.sg-ck.sg-soon { cursor: default; }
 .sg-page-sec .sg-kinds { flex-wrap: wrap; }
 .sg-page-sec .sg-kinds label.sg-ck { margin: 0; }
-.sg-page-sec .hsec { margin: 18px 0 6px; }
+/* Parts within a section: a line above, the text font, half bold, so the long
+   sections have places to stop at, apart from the mono field names. */
+.sg-page-sec .hsec {
+  margin: 22px 0 6px; padding-top: 12px; border-top: 1px solid var(--line);
+  font-family: var(--sans); font-size: 13px; font-weight: 600; text-transform: none; letter-spacing: 0; color: var(--txt);
+}
+.sg-page-sec .hsec.sg-roleedttl { margin-top: 0; padding-top: 0; border-top: none; font-size: 14px; }
 /* A full-width button over 960 px reads as a bar: sized to its word. */
 .sg-page-sec .btn.sg-wide { width: auto; min-width: 200px; }
+/* Copper only on the one next step: a block's button is Patina until the
+   block holds something to save (.sg-due). */
+.sg-page-sec .btn.primary:not(.sg-due) { background: transparent; border-color: var(--patina); color: var(--patina); }
+.sg-page-sec .btn.primary:not(.sg-due):hover:not(:disabled) { background: var(--fill); border-color: var(--patina); }
+/* Load error with "Erneut laden"; the jump line of "Aufnahme". */
+.sg-loaderr { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
+.sg-loaderr .err.sg-err { margin-top: 0; }
+.sg-loaderr .btn.sm { margin-top: 0; }
+.sg-jumps { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; }
+.sg-jumps .btn.sm.sg-jumpprev { margin: 0 0 0 auto; }
+/* Rules text and its preview side by side where there is room. */
+.sg-rulesed > div { min-width: 0; }
+@media (min-width: 1100px) {
+  .sg-page-sec .sg-rulesed.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+  .sg-page-sec .sg-rulesed.two textarea { max-width: none; }
+  .sg-page-sec .sg-rulesed.two .sg-rulesprev { position: sticky; top: 0; }
+  .sg-page-sec .sg-rulesed.two .sg-rules { max-width: none; max-height: 70vh; overflow-y: auto; }
+}
+/* Roles: the list beside the editor where the width allows it; else the
+   editor alone. */
+@media (min-width: 900px) {
+  .sg-page-sec .sg-roles.editing { display: grid; grid-template-columns: minmax(220px, 280px) minmax(0, 1fr); gap: 24px; align-items: start; }
+  .sg-page-sec .sg-roles.editing .sg-checks { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+}
+@media (max-width: 899px) {
+  .sg-page-sec .sg-roles.editing .sg-roleslist { display: none; }
+}
+/* The moderation log: one line per entry, columns, stripes instead of frames. */
+.sg-audit { width: 100%; border-collapse: collapse; margin-top: 8px; }
+.sg-audit th {
+  text-align: left; font-family: var(--mono); font-size: 11px; font-weight: 400; text-transform: uppercase;
+  letter-spacing: 0.07em; color: var(--dim); padding: 4px 8px; border-bottom: 1px solid var(--line);
+}
+.sg-audit td { padding: 5px 8px; vertical-align: top; }
+.sg-audit tbody tr:nth-child(even) { background: rgba(255, 255, 255, 0.035); }
+.sg-audit td.sg-audit-at { font-family: var(--mono); font-size: 12px; color: var(--dim); white-space: nowrap; width: 1%; }
+/* Questions at a readable width; the roles of an answer side by side. */
+.sg-page-sec .sg-q { max-width: 72ch; }
+.sg-page-sec .sg-a { display: flex; flex-wrap: wrap; column-gap: 16px; }
+.sg-page-sec .sg-a > :not(label.sg-check) { flex-basis: 100%; }
 /* Long lists grow with the page, which scrolls; the rights of a role fill
    the width in columns. */
 .sg-page-sec .sg-invlist, .sg-page-sec .sg-checks { max-height: none; overflow: visible; }
@@ -598,7 +674,7 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 @media (max-width: 900px) {
   .sg-setbody { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .sg-setnav {
-    flex-direction: row; overflow-x: auto; overflow-y: hidden;
+    flex-direction: row; flex-wrap: wrap; overflow: visible;
     border-right: none; border-bottom: 1px solid var(--line); padding: 8px 10px;
   }
   .sg-setnav .sg-ch { flex: none; }

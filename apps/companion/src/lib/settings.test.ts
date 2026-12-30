@@ -8,6 +8,7 @@ import {
   UI_SCALE_DEFAULT,
   duckAmountFromStored,
   firstSection,
+  leaveQuestion,
   leaveStep,
   mergeStoredConfig,
   nextSection,
@@ -197,5 +198,43 @@ describe("leaveStep", () => {
     expect(leaveStep({ kind: "section", to: "bans" }, "roles", false)).toBe("go");
     expect(leaveStep({ kind: "close" }, "roles", false)).toBe("go");
     expect(leaveStep({ kind: "close" }, null, false)).toBe("go");
+  });
+});
+
+describe("pageDirty with a note", () => {
+  it("counts a one-time thing on screen as something to ask about", () => {
+    expect(pageDirty({ invites: { note: "Der Link wird nur jetzt angezeigt." } })).toBe(true);
+  });
+});
+
+describe("leaveStep away", () => {
+  it("asks before another tab while dirty and goes otherwise", () => {
+    const go = () => {};
+    expect(leaveStep({ kind: "away", go }, "roles", true)).toBe("ask");
+    expect(leaveStep({ kind: "away", go }, "roles", false)).toBe("go");
+  });
+});
+
+describe("leaveQuestion", () => {
+  it("speaks of unsaved input and names the section", () => {
+    const q = leaveQuestion({ roles: true }, "roles");
+    expect(q.title).toBe("Änderungen verwerfen?");
+    expect(q.text).toContain("„Rollen“");
+    expect(q.discard).toBe("Verwerfen");
+    expect(q.stay).toBe("Weiter bearbeiten");
+  });
+  it("does not call a saved invite unsaved: its note says what goes", () => {
+    const q = leaveQuestion({ invites: { note: "Der Einladungslink wird nur jetzt angezeigt." } }, "invites");
+    expect(q.title).toBe("Weitergehen?");
+    expect(q.text).toBe("Der Einladungslink wird nur jetzt angezeigt.");
+    expect(q.text).not.toContain("nicht gespeichert");
+  });
+  it("adds the note when there is unsaved input as well", () => {
+    const q = leaveQuestion({ a: true, b: { note: "Link." } }, "invites");
+    expect(q.title).toBe("Änderungen verwerfen?");
+    expect(q.text.endsWith(" Link.")).toBe(true);
+  });
+  it("ignores clean reports", () => {
+    expect(leaveQuestion({ a: false, b: true }, "general").title).toBe("Änderungen verwerfen?");
   });
 });

@@ -76,6 +76,7 @@ export function ServerView({
   open,
   onOpened,
   onShown,
+  guard,
 }: {
   view: View;
   vault: VaultStatus | null;
@@ -103,6 +104,9 @@ export function ServerView({
   onOpened(): void;
   /** Tells which channel the right pane shows; null = the member list. */
   onShown(channelId: string | null): void;
+  /** Receives, while the settings page is open, a way to ask it before
+   *  another tab replaces this view (unsaved input); null otherwise. */
+  guard?(ask: ((go: () => void) => void) | null): void;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
   // The settings page; `selected` stays as it was, so closing returns to it.
@@ -406,7 +410,8 @@ export function ServerView({
             request={request}
             onError={setMenuErr}
             onSettings={onSettings}
-            onServerSettings={() => setSettingsOpen(true)}
+            serverSettingsOpen={pageShown}
+            onServerSettings={() => (pageShown ? setCloseAsk((n) => n + 1) : setSettingsOpen(true))}
             greeting={step === "welcome"}
           />
         </span>
@@ -442,7 +447,10 @@ export function ServerView({
         </div>
       ) : pageShown && snap ? (
         <div className="sg-main">
-          <SettingsPage view={view} snapshot={snap} me={view.user_id} request={request} call={call} closeAsk={closeAsk} onClose={() => setSettingsOpen(false)} />
+          <SettingsPage view={view} snapshot={snap} me={view.user_id} request={request} call={call} closeAsk={closeAsk}
+            guard={guard}
+            onClose={() => setSettingsOpen(false)}
+          />
         </div>
       ) : (
         <div className="sg-main">
@@ -471,6 +479,7 @@ export function ServerView({
             onCommander={(userId, on) => call<void>("sg_voice_commander", { serverId: view.server_id, userId, on })}
             onBlock={(userId, on) => call<void>("sg_whisper_block", { serverId: view.server_id, userId, on })}
             onRules={snap && showRulesLine(snap, view.user_id) ? () => setReadingRules(true) : undefined}
+            rulesDue={snap?.consent_due != null}
             request={request}
           />
           <div className="sg-right">{right}</div>

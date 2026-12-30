@@ -131,17 +131,46 @@ export function nextSection(current: SettingsSection | null, perms: number): Set
   return firstSection(perms);
 }
 
+/** What a dialog of the open section reported last: nothing unsaved
+ *  (false), unsaved input (true), or something that is only on screen now
+ *  and is lost when the page goes on, with the sentence that says what
+ *  (the one-time invite link). */
+export type DirtyMark = boolean | { note: string };
+
 /** Whether any dialog of the open section holds unsaved input. Each dialog
  *  reports under its own key, so one that saves cannot clear another's mark. */
-export function pageDirty(flags: Readonly<Record<string, boolean>>): boolean {
-  return Object.values(flags).some(Boolean);
+export function pageDirty(flags: Readonly<Record<string, DirtyMark>>): boolean {
+  return Object.values(flags).some((f) => f !== false);
 }
+
+/** Where the page is asked to go: another section, closed (✕, Escape,
+ *  the Funk bar's "Chat"), or away with the whole server view (another tab;
+ *  `go` does that once the question is answered). */
+export type PageLeave = { kind: "close" } | { kind: "section"; to: SettingsSection } | { kind: "away"; go(): void };
 
 /** What leaving the open section does: nothing when it is the same section,
  *  the question "Änderungen verwerfen?" while it is dirty, else go. */
-export type PageLeave = { kind: "close" } | { kind: "section"; to: SettingsSection };
-
 export function leaveStep(leave: PageLeave, current: SettingsSection | null, dirty: boolean): "stay" | "ask" | "go" {
   if (leave.kind === "section" && leave.to === current) return "stay";
   return dirty ? "ask" : "go";
+}
+
+/** The question before leaving a dirty section. Unsaved input is "verwerfen";
+ *  a one-time thing on screen (already saved on the server) is not called
+ *  unsaved, its note says what goes. */
+export function leaveQuestion(
+  flags: Readonly<Record<string, DirtyMark>>,
+  section: SettingsSection | null,
+): { title: string; text: string; discard: string; stay: string } {
+  const unsaved = Object.values(flags).some((f) => f === true);
+  const note = Object.values(flags).find((f): f is { note: string } => typeof f === "object");
+  const where = section ? SECTION_LABEL[section] : "";
+  if (note && !unsaved) return { title: "Weitergehen?", text: note.note, discard: "Weitergehen", stay: "Zurück" };
+  const extra = note ? ` ${note.note}` : "";
+  return {
+    title: "Änderungen verwerfen?",
+    text: `In „${where}“ ist etwas nicht gespeichert. Es geht verloren, wenn du weitergehst.${extra}`,
+    discard: "Verwerfen",
+    stay: "Weiter bearbeiten",
+  };
 }

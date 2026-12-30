@@ -4,21 +4,21 @@
 // right the open section. The sections are the existing dialogs, placed in
 // the page through `InPage` (their `Modal` renders as a section there).
 //
-// Closing (✕, Escape) and switching sections ask first while a dialog of the
-// open section holds unsaved input. The sections follow the live snapshot: a
+// Closing (✕, Escape), switching sections and switching to another tab
+// (through `guard`) ask first while a dialog of the open section holds
+// unsaved input or a one-time invite link. The sections follow the live snapshot: a
 // right that goes away takes its section with it.
 
 import { useEffect, useRef, useState } from "react";
-import { leaveStep, nextSection, pageDirty, settingsSections, SECTION_LABEL, type PageLeave, type SettingsSection } from "../lib/settings";
+import { leaveQuestion, leaveStep, nextSection, pageDirty, settingsSections, SECTION_LABEL, type DirtyMark, type PageLeave, type SettingsSection } from "../lib/settings";
 import { permsOf, type ClientMsg, type ServerMsg, type ServerView, type Snapshot } from "../lib/singularity";
-import { InPage, Modal, NameDialog, type Call } from "./common";
+import { InPage, Modal, NameDialog, PageOnline, type Call, type PageSlot } from "./common";
 import { ConnNotice } from "./ConnNotice";
 import { InvitesDialog } from "./InvitesDialog";
 import { AuditDialog, BansDialog, PasswordDialog, RolesDialog } from "./Moderation";
 import { OnboardingDialog } from "./Onboarding";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
-type Slot = { onDirty(dirty: boolean): void };
 
 const NOOP = () => {};
 
@@ -26,17 +26,23 @@ const NOOP = () => {};
  *  reported last: the flags of a section are OR-ed, so one dialog saving
  *  does not clear another's mark. */
 function useDirtyFlags() {
-  const [flags, setFlags] = useState<Record<string, boolean>>({});
-  const slots = useRef(new Map<string, Slot>());
-  const slot = (key: string): Slot => {
+  const [flags, setFlags] = useState<Record<string, DirtyMark>>({});
+  const slots = useRef(new Map<string, PageSlot>());
+  const slot = (key: string, sub = false): PageSlot => {
     let s = slots.current.get(key);
     if (!s) {
-      s = { onDirty: (dirty) => setFlags((f) => ((f[key] ?? false) === dirty ? f : { ...f, [key]: dirty })) };
+      s = {
+        sub,
+        onDirty: (dirty, note) => {
+          const mark: DirtyMark = dirty ? (note ? { note } : true) : false;
+          setFlags((f) => (JSON.stringify(f[key] ?? false) === JSON.stringify(mark) ? f : { ...f, [key]: mark }));
+        },
+      };
       slots.current.set(key, s);
     }
     return s;
   };
-  return { dirty: pageDirty(flags), slot };
+  return { flags, dirty: pageDirty(flags), slot };
 }
 
 export function SettingsPage(props: {
@@ -48,6 +54,9 @@ export function SettingsPage(props: {
   /** Moves on when something outside asks the page to close (the Funk bar's
    *  "Chat"); the page asks first if something is unsaved. */
   closeAsk?: number;
+  /** Hands the shell a way to ask before it shows another tab (null when
+   *  the page goes): `ask(go)` runs `go` now, or after "Verwerfen". */
+  guard?(ask: ((go: () => void) => void) | null): void;
   onClose(): void;
 }) {
   const { view, snapshot, me, request, call } = props;
@@ -57,16 +66,25 @@ export function SettingsPage(props: {
   // Re-evaluated on every snapshot: a section whose right is gone is never
   // drawn again (the page itself is closed by the server view once none is left).
   const section = nextSection(chosen, perms);
-  const { dirty, slot } = useDirtyFlags();
+  const { flags, dirty, slot } = useDirtyFlags();
   const [asking, setAsking] = useState<PageLeave | null>(null);
   const nav = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const online = view.conn.state === "online";
   const refocus = useRef(false);
+  const root = useRef<HTMLDivElement>(null);
+  // Moves on each time the connection comes back: the open lists load again.
+  const [epoch, setEpoch] = useState(0);
+  const wasOnline = useRef(online);
+  useEffect(() => {
+    if (online && !wasOnline.current) setEpoch((n) => n + 1);
+    wasOnline.current = online;
+  }, [online]);
 
   const go = (leave: PageLeave) => {
     setAsking(null);
     if (leave.kind === "close") props.onClose();
+    else if (leave.kind === "away") leave.go();
     else {
       // After the question the focus was on its button, which is gone.
       refocus.current = asking !== null;
@@ -97,17 +115,30 @@ export function SettingsPage(props: {
     focusEntry();
   }, [section]);
 
-  // Escape closes the page, but not while a dialog or menu lies over it:
-  // that one closes itself (and has handled the key already).
+  // Escape closes the page, but not while a dialog or menu lies over it
+  // (that one closes itself and has handled the key already), the app's own
+  // settings window included, and only for a key pressed in the page or with
+  // the focus nowhere: Escape in the status line or a key capture is theirs.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (document.querySelector(".sg-modal, .sg-menu")) return;
+      if (document.querySelector(".sg-modal, .sg-menu, .settings-overlay")) return;
+      const t = e.target;
+      if (!(t instanceof Node) || !(t === document.body || root.current?.contains(t))) return;
       e.preventDefault();
       leaveRef.current({ kind: "close" });
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
+  // The shell asks through this before another tab replaces the page.
+  const guardRef = useRef(props.guard);
+  guardRef.current = props.guard;
+  useEffect(() => {
+    const ask = (go: () => void) => leaveRef.current({ kind: "away", go });
+    guardRef.current?.(ask);
+    return () => guardRef.current?.(null);
   }, []);
 
   const closeSeen = useRef(props.closeAsk);
@@ -117,25 +148,28 @@ export function SettingsPage(props: {
     leaveRef.current({ kind: "close" });
   }, [props.closeAsk]);
 
+  const question = leaveQuestion(flags, section);
+
   let body: JSX.Element | null = null;
   switch (section) {
     case "general":
       body = (
-        <>
-          <InPage.Provider value={slot("server-name")}>
+        <section className="sg-page-sec sg-page-group" aria-label="Allgemein">
+          <h3 className="sg-sech">Allgemein</h3>
+          <InPage.Provider value={slot("server-name", true)}>
             <NameDialog
               title="Servername"
-              label="Servername"
+              label="Name"
               initial={view.server_name}
               submitLabel="Ändern"
               onSubmit={(name) => request({ t: "set_server_name", name })}
               onClose={NOOP}
             />
           </InPage.Provider>
-          <InPage.Provider value={slot("password")}>
+          <InPage.Provider value={slot("password", true)}>
             <PasswordDialog snapshot={snapshot} request={request} onClose={NOOP} />
           </InPage.Provider>
-        </>
+        </section>
       );
       break;
     case "onboarding":
@@ -178,9 +212,11 @@ export function SettingsPage(props: {
   }
 
   return (
-    <div className="sg-settings">
+    <div ref={root} className="sg-settings">
       <div className="sg-sethead">
-        <h2>Servereinstellungen</h2>
+        <h2>
+          Servereinstellungen <span className="sg-setsrv">· <bdi>{view.server_name}</bdi></span>
+        </h2>
         <button type="button" className="sg-ibtn sg-setclose" title="Schließen (Esc)" aria-label="Servereinstellungen schließen" onClick={() => leave({ kind: "close" })}>
           ✕
         </button>
@@ -198,20 +234,20 @@ export function SettingsPage(props: {
         <div ref={content} className="sg-setcontent">
           <div className="sg-setinner">
             {!online && <ConnNotice view={view} call={call} />}
-            {body}
+            <PageOnline.Provider value={epoch}>{body}</PageOnline.Provider>
           </div>
         </div>
       </div>
       {asking && (
-        <Modal label="Änderungen verwerfen?" onClose={stay}>
-          <h4>Änderungen verwerfen?</h4>
-          <div className="sg-s sg-s0">In „{section ? SECTION_LABEL[section] : ""}“ ist etwas nicht gespeichert. Es geht verloren, wenn du weitergehst.</div>
+        <Modal label={question.title} onClose={stay}>
+          <h4>{question.title}</h4>
+          <div className="sg-s sg-s0 sg-asktext">{question.text}</div>
           <div className="sg-btnrow sg-gap">
             <button type="button" className="btn sm sg-danger" onClick={() => go(asking)}>
-              Verwerfen
+              {question.discard}
             </button>
-            <button type="button" className="sg-link" autoFocus onClick={stay}>
-              Abbrechen
+            <button type="button" className="btn alt sm" autoFocus onClick={stay}>
+              {question.stay}
             </button>
           </div>
         </Modal>

@@ -51,7 +51,7 @@ import {
   type EditorQuestion,
 } from "../lib/onboarding";
 import type { ClientMsg, Consent, Question, RulesText, ServerMsg, Snapshot } from "../lib/singularity";
-import { ErrorLine, Modal, asCode, useAlive, useInPage, type Call } from "./common";
+import { ErrorLine, Modal, asCode, useAlive, useInPage, useOnReconnect, type Call } from "./common";
 import { MarkdownText } from "./TextView";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
@@ -583,7 +583,9 @@ function FreeRoles(props: { snapshot: Snapshot; me: string; request: Request }) 
   };
   return (
     <>
-      <div className="hsec">Frei wählbare Rollen</div>
+      <div className="hsec" data-jump="roles">
+        Frei wählbare Rollen
+      </div>
       <div className="sg-dim">{SELF_ASSIGN_NOTE}</div>
       {list.length === 0 && <div className="sg-dim">Noch keine eigene Rolle. Lege sie im Dialog „Rollen“ an.</div>}
       <div className="sg-checks">
@@ -636,8 +638,11 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
   const [dirty, setDirty] = useState(false);
   const [preview, setPreview] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  // A failed load is shown where the content is missing, with "Erneut laden".
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
   const rev = useRef(0);
+  const root = useRef<HTMLDivElement>(null);
   const alive = useAlive();
   // The settings as the server has them; what I changed is kept apart, so a
   // reload does not overwrite it.
@@ -670,13 +675,26 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
   const fail = (e: unknown) => {
     if (alive.current) setErr(asCode(e));
   };
+  const failLoad = (e: unknown) => {
+    if (alive.current) setLoadErr(asCode(e));
+  };
   useEffect(() => {
-    load().catch(fail);
+    load().catch(failLoad);
   }, []); // once per opening
   useEffect(() => {
-    loadSettings().catch(fail);
+    loadSettings().catch(failLoad);
     // Again when the rules change.
   }, [version]);
+  // Loads only what is missing, so nothing typed is overwritten.
+  const retry = () => {
+    setLoadErr(null);
+    if (draft === null) load().catch(failLoad);
+    if (settings === null) loadSettings().catch(failLoad);
+  };
+  useOnReconnect(() => {
+    if (loadErr !== null) retry();
+  });
+  const jump = (key: string) => root.current?.querySelector(`[data-jump="${key}"]`)?.scrollIntoView({ block: "start" });
 
   const edit = (next: EditorQuestion[]) => {
     setDraft(next);
@@ -794,9 +812,39 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
           </div>
         </>
       ) : (
-        <div className="sg-onb">
-          <div className="hsec">Regeln</div>
-          {settings === null && !err && <div className="sg-dim">Lade …</div>}
+        <div className="sg-onb" ref={root}>
+          {inPage && (
+            <nav className="sg-jumps" aria-label="Teile von Aufnahme">
+              {(
+                [
+                  ["rules", "Regeln"],
+                  ["welcome", "Willkommen"],
+                  ["start", "Startkanal"],
+                  ["roles", "Frei wählbare Rollen"],
+                  ["questions", "Fragen"],
+                ] as const
+              ).map(([key, label]) => (
+                <button key={key} type="button" className="sg-link" onClick={() => jump(key)}>
+                  {label}
+                </button>
+              ))}
+              <button type="button" className="btn alt sm sg-jumpprev" disabled={draft === null || settings === null} onClick={() => setPreview(true)}>
+                So sieht es ein neues Mitglied
+              </button>
+            </nav>
+          )}
+          {loadErr && (
+            <div className="sg-loaderr">
+              <ErrorLine code={loadErr} />
+              <button type="button" className="btn alt sm" onClick={retry}>
+                Erneut laden
+              </button>
+            </div>
+          )}
+          <div className="hsec" data-jump="rules">
+            Regeln
+          </div>
+          {settings === null && !loadErr && <div className="sg-dim">Lade …</div>}
           {settings !== null && (
             <>
               <label className="sg-check">
@@ -818,18 +866,22 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
               )}
               {rulesOn && !askOff && (
                 <>
-                  <textarea aria-label="Regeltext" rows={8} placeholder="Regeltext" value={rulesText} onChange={(e) => setRulesDraft(e.target.value)} />
-                  <div className={`sg-dim${textLength(rulesText) > MAX_RULES_CHARS ? " bad" : ""}`}>
-                    {textLength(rulesText)} / {MAX_RULES_CHARS} Zeichen
-                  </div>
-                  {textLength(rulesText) > 0 && (
-                    <>
-                      <div className="sg-dim">Vorschau</div>
-                      <div className="sg-rules">
-                        <MarkdownText text={rulesText.trim()} snapshot={snapshot} call={call} />
+                  <div className={`sg-rulesed${textLength(rulesText) > 0 ? " two" : ""}`}>
+                    <div>
+                      <textarea aria-label="Regeltext" rows={8} placeholder="Regeltext" value={rulesText} onChange={(e) => setRulesDraft(e.target.value)} />
+                      <div className={`sg-dim${textLength(rulesText) > MAX_RULES_CHARS ? " bad" : ""}`}>
+                        {textLength(rulesText)} / {MAX_RULES_CHARS} Zeichen
                       </div>
-                    </>
-                  )}
+                    </div>
+                    {textLength(rulesText) > 0 && (
+                      <div className="sg-rulesprev">
+                        <div className="sg-dim">Vorschau</div>
+                        <div className="sg-rules">
+                          <MarkdownText text={rulesText.trim()} snapshot={snapshot} call={call} />
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   {rulesBad && rulesDraft !== null && <div className="sg-notice warn">{rulesBad}</div>}
                   <fieldset className="sg-kinds">
                     <legend>Wen die neue Fassung fragt</legend>
@@ -847,8 +899,13 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
                     </>
                   )}
                   <div className={ask === "now" ? "sg-notice warn" : "sg-dim"}>{askNote(ask)}</div>
-                  <button type="button" className="btn primary sg-wide" disabled={working || rulesBad !== null || !rulesNew || asked === null} onClick={() => void publish()}>
-                    Veröffentlichen
+                  <button
+                    type="button"
+                    className={`btn primary sg-wide${rulesNew && rulesBad === null ? " sg-due" : ""}`}
+                    disabled={working || rulesBad !== null || !rulesNew || asked === null}
+                    onClick={() => void publish()}
+                  >
+                    Regeln veröffentlichen
                   </button>
                 </>
               )}
@@ -860,10 +917,16 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
                 </div>
               ))}
 
-              <div className="hsec">Willkommen</div>
+              <div className="hsec" data-jump="welcome">
+                Willkommen
+              </div>
               <textarea aria-label="Willkommenstext" rows={4} placeholder="Willkommenstext (optional)" value={welcome} onChange={(e) => setChanged((c) => ({ ...c, welcome: e.target.value }))} />
               {welcomeBad && <div className="sg-notice warn">{welcomeBad}</div>}
-              <label htmlFor="sg-start">Startkanal</label>
+              <div className="hsec" data-jump="start">
+                Startkanal
+              </div>
+              <div className="sg-dim">Hier landet ein neues Mitglied nach der Aufnahme. Standard: der erste Textkanal, den es sieht.</div>
+              <label htmlFor="sg-start">Kanal</label>
               <select id="sg-start" value={start} onChange={(e) => setChanged((c) => ({ ...c, start: e.target.value }))}>
                 <option value="">Standard (erster Textkanal)</option>
                 {textChannels.map((c) => (
@@ -874,19 +937,28 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
               </select>
 
               <div className="hsec">Aufräumen</div>
-              <label htmlFor="sg-days">Wartende nach … Tagen entfernen</label>
+              <label htmlFor="sg-days" className="sg-lbl-long">
+                Wartende entfernen nach (Tagen)
+              </label>
               <input id="sg-days" type="number" min={0} max={MAX_PENDING_DAYS} value={days} onChange={(e) => setChanged((c) => ({ ...c, days: e.target.value }))} />
               <div className="sg-dim">0 = nie. Gilt für neue Mitglieder, die nie aufgenommen wurden.</div>
               {daysBad && <div className="sg-notice warn">{daysBad}</div>}
-              <button type="button" className="btn primary sg-wide" disabled={!settingsDirty || working || welcomeBad !== null || daysBad !== null} onClick={() => void saveSettings()}>
-                Willkommen und Aufräumen speichern
+              <button
+                type="button"
+                className={`btn primary sg-wide${settingsDirty ? " sg-due" : ""}`}
+                disabled={!settingsDirty || working || welcomeBad !== null || daysBad !== null}
+                onClick={() => void saveSettings()}
+              >
+                Willkommen, Startkanal und Aufräumen speichern
               </button>
             </>
           )}
           <FreeRoles snapshot={snapshot} me={me} request={request} />
-          <div className="hsec">Fragen</div>
+          <div className="hsec" data-jump="questions">
+            Fragen
+          </div>
           {offered.length === 0 && <div className="sg-dim">Markiere zuerst oben unter „Frei wählbare Rollen“ eine Rolle.</div>}
-          {draft === null && !err && <div className="sg-dim">Lade …</div>}
+          {draft === null && !loadErr && <div className="sg-dim">Lade …</div>}
           {draft?.map((q, i) => (
             <fieldset key={q.key} className="sg-q">
               <legend>Frage {i + 1}</legend>
@@ -967,7 +1039,7 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
           )}
           {problem && <div className="sg-notice warn">{problem}</div>}
           <ErrorLine code={err} />
-          <button type="button" className="btn primary sg-wide" disabled={!dirty || working || problem !== null} onClick={() => void save()}>
+          <button type="button" className={`btn primary sg-wide${dirty ? " sg-due" : ""}`} disabled={!dirty || working || problem !== null} onClick={() => void save()}>
             {working ? "Bitte warten …" : "Fragen speichern"}
           </button>
           <div className="sg-row">

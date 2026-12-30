@@ -1,7 +1,7 @@
 // Small shared pieces of the Singularity UI: the invoke signature, error lines
 // and fingerprint formatting. Every value shown here is a React text child.
 
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { cleanName, errorPayload, errorText, fileErrorText, kindLabel, type ChannelKind } from "../lib/singularity";
 
@@ -113,8 +113,30 @@ function useEscape(onClose: () => void) {
 
 /** Set by the settings page around one of its sections: the next `Modal`
  *  below is that section's content, not an overlay. `onDirty` hears whether
- *  it holds something that must not be dropped silently. */
-export const InPage = createContext<null | { onDirty(dirty: boolean): void }>(null);
+ *  it holds something that must not be dropped silently, and `note` what it
+ *  is when it is not unsaved input (the one-time invite link). `sub`: the
+ *  section is one part of a page section with its own heading (Allgemein),
+ *  so its title is a level lower. */
+export type PageSlot = { onDirty(dirty: boolean, note?: string): void; sub?: boolean };
+export const InPage = createContext<null | PageSlot>(null);
+
+/** Moves on each time the connection of the server shown on the settings
+ *  page comes back: lists loaded there load again. 0 outside the page. */
+export const PageOnline = createContext(0);
+
+/** Runs `again` whenever the settings page's connection came back (not on
+ *  the first render). */
+export function useOnReconnect(again: () => void) {
+  const epoch = useContext(PageOnline);
+  const ref = useRef(again);
+  ref.current = again;
+  const seen = useRef(epoch);
+  useEffect(() => {
+    if (epoch === seen.current) return;
+    seen.current = epoch;
+    ref.current();
+  }, [epoch]);
+}
 
 /** True in a dialog component placed as a section of the settings page (read
  *  above its `Modal`, which clears the context for what it holds): it then
@@ -124,7 +146,15 @@ export function useInPage(): boolean {
   return useContext(InPage) !== null;
 }
 
-type ModalProps = { label: string; onClose(): void; dismissable?: boolean; children: ReactNode };
+type ModalProps = {
+  label: string;
+  onClose(): void;
+  dismissable?: boolean;
+  /** On the settings page, while not dismissable: what goes when the page
+   *  goes on, if it is not unsaved input (asked about in other words). */
+  pendingNote?: string;
+  children: ReactNode;
+};
 
 /** A dialog over the server view: scrim plus a `.sg-dlg` card, portalled to
  *  `document.body` so no ancestor (e.g. the mono, nowrap status line) can
@@ -135,23 +165,24 @@ type ModalProps = { label: string; onClose(): void; dismissable?: boolean; child
  *  Inside `InPage` it is a section of that page instead (`PageSection`). */
 export function Modal(props: ModalProps) {
   const page = useContext(InPage);
-  return page ? <PageSection {...props} onDirty={page.onDirty} /> : <Overlay {...props} />;
+  return page ? <PageSection {...props} onDirty={page.onDirty} sub={page.sub === true} /> : <Overlay {...props} />;
 }
 
 /** A dialog's content in the flow of a page: no portal, no scrim and no
  *  Escape handler (the page owns closing). Dialogs opened from inside are
  *  overlays again. */
-function PageSection(props: ModalProps & { onDirty(dirty: boolean): void }) {
+function PageSection(props: ModalProps & { onDirty(dirty: boolean, note?: string): void; sub: boolean }) {
   const dirty = props.dismissable === false;
+  const note = props.pendingNote;
   const report = useRef(props.onDirty);
   report.current = props.onDirty;
   useEffect(() => {
-    report.current(dirty);
-  }, [dirty]);
+    report.current(dirty, dirty ? note : undefined);
+  }, [dirty, note]);
   useEffect(() => () => report.current(false), []);
   return (
-    <section className="sg-page-sec" aria-label={props.label}>
-      <h3>{props.label}</h3>
+    <section className={`sg-page-sec${props.sub ? " sg-page-sub" : ""}`} aria-label={props.label}>
+      {props.sub ? <h4 className="sg-sech">{props.label}</h4> : <h3 className="sg-sech">{props.label}</h3>}
       <InPage.Provider value={null}>{props.children}</InPage.Provider>
     </section>
   );
@@ -184,6 +215,8 @@ export interface MenuItem {
   danger?: boolean;
   /** A toggle: rendered as menuitemcheckbox with AN / AUS. */
   checked?: boolean;
+  /** Starts a new group: a line above it. */
+  group?: boolean;
 }
 
 /** Small own context menu at a viewport point, portalled to `document.body`
@@ -236,7 +269,8 @@ export function Menu(props: {
 
   return createPortal(
     <div ref={ref} className="sg-menu" role="menu" aria-label={props.label} style={{ left: pos.x, top: pos.y }} onKeyDown={onKey}>
-      {props.items.map((it, i) => (
+      {props.items.map((it, i) => [
+        it.group && i > 0 ? <div key={`sep${i}`} className="sg-menusep" role="separator" /> : null,
         <button
           key={i}
           type="button"
@@ -250,8 +284,8 @@ export function Menu(props: {
         >
           <span>{it.label}</span>
           {it.checked !== undefined && <i>{it.checked ? "AN" : "AUS"}</i>}
-        </button>
-      ))}
+        </button>,
+      ])}
     </div>,
     document.body,
   );
@@ -284,6 +318,7 @@ export function NameDialog(props: {
   onClose(): void;
 }) {
   const inPage = useInPage();
+  const fieldId = useId();
   const [name, setName] = useState(props.initial ?? "");
   const [kind, setKind] = useState<ChannelKind>("voice");
   const [err, setErr] = useState<string | null>(null);
@@ -334,9 +369,9 @@ export function NameDialog(props: {
       <form onSubmit={submit}>
         <h4>{props.title}</h4>
         {props.note && <div className="sg-s sg-s0">{props.note}</div>}
-        <label htmlFor="sg-name-in">{props.label}</label>
+        <label htmlFor={fieldId}>{props.label}</label>
         <input
-          id="sg-name-in"
+          id={fieldId}
           autoFocus={!inPage}
           autoComplete="off"
           spellCheck={false}
@@ -366,7 +401,7 @@ export function NameDialog(props: {
             Gespeichert.
           </div>
         )}
-        <button className="btn primary sg-wide" type="submit" disabled={working || props.blocked === true}>
+        <button className={`btn primary sg-wide${dirty ? " sg-due" : ""}`} type="submit" disabled={working || props.blocked === true}>
           {working ? "Bitte warten …" : props.submitLabel}
         </button>
         {!inPage && (

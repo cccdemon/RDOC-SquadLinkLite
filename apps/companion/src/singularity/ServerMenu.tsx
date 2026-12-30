@@ -10,7 +10,7 @@
 import { broadMuteKey, muteKey } from "../lib/notify";
 import { readMentionPrefs, setMentionSwitch, useMentionSwitches } from "./mentionPrefs";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { interestsDue, onboardingFlagKey, waitingMember } from "../lib/onboarding";
+import { interestsDue, onboardingFlagKey, showRulesLine, waitingMember } from "../lib/onboarding";
 import { InterestsPage, RulesDialog } from "./Onboarding";
 import { settingsSections } from "../lib/settings";
 import { type ClientMsg, type ServerMsg, type ServerView, type VaultStatus } from "../lib/singularity";
@@ -43,8 +43,10 @@ export function ServerMenu(props: {
   onError(code: string): void;
   /** Opens the app's settings (audio, keys, whisper lists). */
   onSettings(): void;
-  /** Opens the page "Servereinstellungen". */
+  /** Opens the page "Servereinstellungen", or asks it to close when open. */
   onServerSettings(): void;
+  /** The page "Servereinstellungen" is open. */
+  serverSettingsOpen?: boolean;
   /** The welcome is due: "Kanäle & Rollen" waits its turn. */
   greeting: boolean;
 }) {
@@ -99,13 +101,14 @@ export function ServerMenu(props: {
     // `request` is a new function on every render and is left out on purpose.
   }, [online, loaded, waiting, props.greeting, hasQuestions, view.server_id]);
 
-  const items: MenuItem[] = [
-    { label: "Einstellungen", onSelect: props.onSettings },
-    { label: "Anzeigename ändern", onSelect: () => setDialog("name") },
-  ];
-  if (!waiting && view.snapshot && view.snapshot.onboarding.rules_version !== null) items.push({ label: "Regeln", onSelect: () => setDialog("rules") });
+  // Groups, each after a line: settings (the app's, the server's), me on
+  // this server, the mention switches, identity and passphrase, leaving.
+  const items: MenuItem[] = [{ label: "App-Einstellungen", onSelect: props.onSettings }];
+  if (settingsSections(perms).length > 0)
+    items.push({ label: props.serverSettingsOpen ? "Servereinstellungen schließen" : "Servereinstellungen", onSelect: props.onServerSettings });
+  items.push({ label: "Anzeigename ändern", group: true, onSelect: () => setDialog("name") });
+  if (view.snapshot && showRulesLine(view.snapshot, view.user_id)) items.push({ label: "Regeln", onSelect: () => setDialog("rules") });
   if (!waiting && hasQuestions) items.push({ label: "Kanäle & Rollen", onSelect: () => setDialog("interests") });
-  if (settingsSections(perms).length > 0) items.push({ label: "Servereinstellungen", onSelect: props.onServerSettings });
   // Mentions, on this device and for this server only (decisions D3, D4):
   // "stumm" turns off the notification, the sound, the "@ n" mark and the
   // highlight of the message.
@@ -113,6 +116,7 @@ export function ServerMenu(props: {
   const mp = readMentionPrefs(view.server_id);
   items.push({
     label: "Erwähnungen dieses Servers stumm",
+    group: true,
     checked: mp.muted,
     onSelect: () => setMentionSwitch(muteKey(view.server_id), mp.muted ? null : "1"),
   });
@@ -121,7 +125,7 @@ export function ServerMenu(props: {
     checked: mp.broadMuted,
     onSelect: () => setMentionSwitch(broadMuteKey(view.server_id), mp.broadMuted ? null : "1"),
   });
-  items.push({ label: "Besitzer-Code eingeben", onSelect: () => setDialog("owner") });
+  items.push({ label: "Besitzer-Code eingeben", group: true, onSelect: () => setDialog("owner") });
   items.push({ label: "Identität exportieren", onSelect: () => setDialog("export") });
   if (vault?.unlocked) items.push({ label: "Passphrase ändern", onSelect: () => setDialog("passphrase") });
   if (vault?.unlocked && vault.remember_available) {
@@ -136,8 +140,8 @@ export function ServerMenu(props: {
   }
   items.push(
     online
-      ? { label: "Server verlassen", danger: true, onSelect: () => setDialog("leave") }
-      : { label: "Nur lokal entfernen", danger: true, onSelect: () => setDialog("remove-local") },
+      ? { label: "Server verlassen", danger: true, group: true, onSelect: () => setDialog("leave") }
+      : { label: "Nur lokal entfernen", danger: true, group: true, onSelect: () => setDialog("remove-local") },
   );
 
   const close = () => {

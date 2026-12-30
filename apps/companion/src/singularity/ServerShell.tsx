@@ -282,6 +282,11 @@ export function ServerShell(props: {
   }, []);
 
   const [tab, setTabState] = useState<string>(storedTab);
+  // While a server's settings page is open: asks it before another tab
+  // replaces it (only the shown server view is mounted, so unsaved input
+  // there would go without a word).
+  const leaveGuard = useRef<((go: () => void) => void) | null>(null);
+  const guarded = (go: () => void) => (leaveGuard.current ? leaveGuard.current(go) : go());
   const setTab = (t: string) => {
     setTabState(t);
     try {
@@ -305,7 +310,7 @@ export function ServerShell(props: {
     } else {
       setLinkNotice(null);
       setPrefill((p) => ({ link: pendingLink, seq: (p?.seq ?? 0) + 1 }));
-      setTab(ADD);
+      guarded(() => setTab(ADD));
     }
     onLinkConsumed();
   }, [pendingLink, onLinkConsumed, failure]);
@@ -355,8 +360,14 @@ export function ServerShell(props: {
     !!funk && !funkChatOpen && unreadChannels(views[funk.serverId]?.snapshot?.text_heads ?? [], readLastRead(funk.serverId)).has(funk.channelId);
   const openFunkChat = () => {
     if (!funk) return;
-    setOpenChat({ serverId: funk.serverId, channelId: funk.channelId });
-    setTab(funk.serverId);
+    const f = funk;
+    const show = () => {
+      setOpenChat({ serverId: f.serverId, channelId: f.channelId });
+      setTab(f.serverId);
+    };
+    // The same server's page asks through `open`; another server's view goes.
+    if (f.serverId === shown) show();
+    else guarded(show);
   };
 
   // ------------------------------------------------------------------ funk
@@ -627,7 +638,10 @@ export function ServerShell(props: {
       role="tab"
       aria-selected={shown === id}
       className={`sg-tab${shown === id ? " on" : ""}`}
-      onClick={() => setTab(id)}
+      onClick={() => {
+        if (id === shown) setTab(id);
+        else guarded(() => setTab(id));
+      }}
     >
       {label}
       {unread && <span className="sg-tabdot" role="img" aria-label="Ungelesene Nachrichten" title="Ungelesene Nachrichten" />}
@@ -701,6 +715,9 @@ export function ServerShell(props: {
         open={openChat && openChat.serverId === sid ? openChat.channelId : null}
         onOpened={() => setOpenChat(null)}
         onShown={(channelId) => setShownChannel({ serverId: sid, channelId })}
+        guard={(ask) => {
+          leaveGuard.current = ask;
+        }}
       />
     );
   }

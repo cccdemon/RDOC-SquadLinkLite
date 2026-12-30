@@ -100,6 +100,8 @@ export function ChannelTree(props: {
   onBlock(userId: string, on: boolean): Promise<void>;
   /** Given while there are rules to read: the fixed row above the channels. */
   onRules?(): void;
+  /** A version of the rules waits for my consent: the rules row says "neu". */
+  rulesDue?: boolean;
   request: Request;
 }) {
   const { tree, canManage, perms, selected, request, funk } = props;
@@ -411,13 +413,15 @@ export function ChannelTree(props: {
       }}
     >
       {props.onRules && (
-        // Looks like a channel row, but opens a dialog: never selected.
-        <div className="sg-ch">
+        // Not a channel: no frame, a line under it, opens a dialog and is
+        // never selected.
+        <div className="sg-ch sg-rulesrow">
           <button type="button" className="sg-chbtn" aria-haspopup="dialog" onClick={props.onRules}>
             <span className="sg-chicon sg-rulesicon" aria-hidden="true">
               §
             </span>
             <span className="sg-chname">Regeln</span>
+            {props.rulesDue && <span className="sg-rulesnew">neu</span>}
           </button>
         </div>
       )}
