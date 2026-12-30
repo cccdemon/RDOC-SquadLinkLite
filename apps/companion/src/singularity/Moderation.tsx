@@ -16,6 +16,7 @@ import {
   assignableRoles,
   auditText,
   cleanReason,
+  filterAudit,
   editableRoles,
   mayShapeRole,
   moveTargets,
@@ -26,7 +27,7 @@ import {
 } from "../lib/moderation";
 import { SELF_ASSIGN_ALLOWED, normalizeFingerprint } from "../lib/onboarding";
 import { ConsentLines } from "./Onboarding";
-import { ChannelIcon, ErrorLine, Modal, asCode, useAlive } from "./common";
+import { ChannelIcon, ErrorLine, Modal, asCode, useAlive, useInPage, useOnReconnect } from "./common";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 
@@ -219,18 +220,33 @@ export function MoveDialog(props: { snapshot: Snapshot; target: Member; request:
 
 export function PasswordDialog(props: { snapshot: Snapshot; request: Request; onClose(): void }) {
   const { snapshot, request } = props;
+  const inPage = useInPage();
   const [password, setPassword] = useState("");
   const [show, setShow] = useState(false);
   const [local, setLocal] = useState<string | null>(null);
-  const cmd = useCommand(props.onClose);
+  // On the settings page the dialog stays open after saving and says so.
+  const [saved, setSaved] = useState(false);
+  // Removing opens the server to everyone with an invite: asked once more.
+  const [removeAsk, setRemoveAsk] = useState(false);
+  const cmd = useCommand(() => {
+    setPassword("");
+    setSaved(true);
+    setRemoveAsk(false);
+    props.onClose();
+  });
+  const send = (pw: string | null) => {
+    setSaved(false);
+    void cmd.run(() => request({ t: "set_server_password", password: pw }));
+  };
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const problem = passwordProblem(password);
     setLocal(problem);
-    if (problem === null) void cmd.run(() => request({ t: "set_server_password", password }));
+    if (problem === null) send(password);
   };
   return (
-    <Modal label="Serverpasswort" onClose={props.onClose}>
+    // A typed password is not dropped by Escape or a stray click.
+    <Modal label="Serverpasswort" onClose={props.onClose} dismissable={password === ""}>
       <h4>Serverpasswort</h4>
       <div>
         {snapshot.password_set
@@ -245,8 +261,11 @@ export function PasswordDialog(props: { snapshot: Snapshot; request: Request; on
           type={show ? "text" : "password"}
           autoComplete="new-password"
           value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          autoFocus
+          onChange={(e) => {
+            setPassword(e.target.value);
+            setSaved(false);
+          }}
+          autoFocus={!inPage}
         />
         <label className="sg-check">
           <input type="checkbox" checked={show} onChange={(e) => setShow(e.target.checked)} />
@@ -254,15 +273,33 @@ export function PasswordDialog(props: { snapshot: Snapshot; request: Request; on
         </label>
         {local && <div className="sg-notice warn">{local}</div>}
         <ErrorLine code={cmd.err} />
-        <button className="btn primary sg-wide" type="submit" disabled={cmd.working}>
+        {saved && (
+          <div className="sg-hint" role="status">
+            Gespeichert.
+          </div>
+        )}
+        <button className={`btn primary sg-wide${password !== "" ? " sg-due" : ""}`} type="submit" disabled={cmd.working}>
           {snapshot.password_set ? "Passwort ändern" : "Passwort setzen"}
         </button>
-        {snapshot.password_set && (
+        {snapshot.password_set && !removeAsk && (
           <div className="sg-row">
             <span />
-            <button type="button" className="sg-link sg-danger" disabled={cmd.working} onClick={() => void cmd.run(() => request({ t: "set_server_password", password: null }))}>
+            <button type="button" className="sg-link sg-danger" disabled={cmd.working} onClick={() => setRemoveAsk(true)}>
               Passwort entfernen
             </button>
+          </div>
+        )}
+        {snapshot.password_set && removeAsk && (
+          <div className="sg-notice warn">
+            <div>Ohne Passwort genügt eine Einladung zum Beitreten.</div>
+            <div className="sg-btnrow sg-gap">
+              <button type="button" className="btn sm sg-danger" disabled={cmd.working} onClick={() => send(null)}>
+                Wirklich entfernen
+              </button>
+              <button type="button" className="sg-link" autoFocus onClick={() => setRemoveAsk(false)}>
+                Abbrechen
+              </button>
+            </div>
           </div>
         )}
       </form>
@@ -286,20 +323,56 @@ function draftOf(r: Role): Draft {
 
 export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Request; onClose(): void }) {
   const { snapshot, me, request } = props;
+  const inPage = useInPage();
   const myRank = rankOf(snapshot, me);
   const myPerms = permsOf(snapshot, me);
   const editable = editableRoles(snapshot, me);
   const [draft, setDraft] = useState<Draft | null>(null);
+  // The role as it was opened: what differs from it is unsaved.
+  const [orig, setOrig] = useState<Draft | null>(null);
   const [local, setLocal] = useState<string | null>(null);
   const [deleteAsk, setDeleteAsk] = useState(false);
-  const cmd = useCommand(() => {
+  // Leaving the editor with unsaved changes asks: to the list ("back") or
+  // to another role.
+  const [leaveAsk, setLeaveAsk] = useState<Draft | "back" | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  // After the editor closes: the focus goes to the button that opened it.
+  const refocus = useRef<string | null>(null);
+  // The open role was just deleted: its button is not the one to return to.
+  const deleted = useRef(false);
+  const closeEditor = () => {
+    refocus.current = (deleted.current ? null : draft?.id) ?? "new";
+    deleted.current = false;
     setDraft(null);
     setDeleteAsk(false);
-  });
-  const open = (d: Draft) => {
+    setLeaveAsk(null);
+  };
+  const cmd = useCommand(closeEditor);
+  useEffect(() => {
+    if (draft !== null || refocus.current === null) return;
+    const key = refocus.current;
+    refocus.current = null;
+    const button = (k: string) => root.current?.querySelector<HTMLButtonElement>(`[data-role-open="${CSS.escape(k)}"]`);
+    // A deleted role has no button left: "new role" takes the focus.
+    (button(key) ?? button("new"))?.focus();
+  }, [draft]);
+  const dirty = draft !== null && orig !== null && (draft.name !== orig.name || draft.rank !== orig.rank || draft.perms !== orig.perms);
+  const show = (d: Draft) => {
     setLocal(null);
     setDeleteAsk(false);
+    setLeaveAsk(null);
     setDraft(d);
+    setOrig(d);
+  };
+  const open = (d: Draft) => {
+    // The role already open stays as it is.
+    if (draft !== null && d.id !== null && d.id === draft.id) return;
+    if (dirty) setLeaveAsk(d);
+    else show(d);
+  };
+  const back = () => {
+    if (dirty) setLeaveAsk("back");
+    else closeEditor();
   };
   const save = (e: FormEvent) => {
     e.preventDefault();
@@ -320,111 +393,156 @@ export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Re
       request(id === null ? { t: "create_role", name, perms: draft.perms, rank } : { t: "update_role", id, name, perms: draft.perms, rank }),
     );
   };
-  return (
-    <Modal label="Rollen" onClose={props.onClose}>
-      <h4>Rollen</h4>
-      {draft === null ? (
-        <>
-          <div className="sg-dim">
-            Wer einen höheren Rang hat, steht über den anderen: Entfernen, Bannen, Verschieben und Rollen vergeben geht nur nach unten. Dein Rang: {myRank}.
-          </div>
-          <div className="sg-invlist">
-            {rolesByRank(snapshot.roles).map((r) => {
-              const can = editable.some((x) => x.id === r.id);
-              const holders = snapshot.members.filter((m) => m.roles.includes(r.id)).length;
-              return (
-                <div key={r.id} className="sg-inv">
-                  <div className="sg-invmeta">
-                    <span>
-                      <bdi>{r.name}</bdi>
-                      {r.builtin && <span className="sg-dim"> · fest eingebaut</span>}
-                      {r.self_assign && <span className="sg-invstate"> FREI WÄHLBAR</span>}
-                    </span>
-                    <span className="sg-dim">
-                      Rang {r.rank} · {holders} {holders === 1 ? "Mitglied" : "Mitglieder"}
-                    </span>
-                  </div>
-                  {can && (
-                    <button type="button" className="btn alt sm" onClick={() => open(draftOf(r))}>
-                      Bearbeiten
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-          <button type="button" className="btn primary sg-wide" onClick={() => open({ id: null, name: "", rank: "100", perms: 31 & myPerms, builtin: false, selfAssign: false })}>
-            Neue Rolle
-          </button>
-        </>
-      ) : (
-        <form onSubmit={save}>
-          <label htmlFor="sg-role-name">Name</label>
-          <input id="sg-role-name" autoComplete="off" maxLength={64} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} autoFocus />
-          <label htmlFor="sg-role-rank">Rang (0 bis {Math.min(RANK_MAX, myRank - 1)})</label>
-          <input
-            id="sg-role-rank"
-            inputMode="numeric"
-            autoComplete="off"
-            value={draft.rank}
-            disabled={draft.builtin || draft.selfAssign}
-            onChange={(e) => setDraft({ ...draft, rank: e.target.value })}
-          />
-          {draft.builtin && <div className="sg-dim">Der Rang einer fest eingebauten Rolle ist fest.</div>}
-          {draft.selfAssign && (
-            <div className="sg-notice">
-              Diese Rolle ist frei wählbar: Ihr Rang und die weiteren Rechte sind gesperrt. Nimm zuerst unter „Aufnahme“ die Marke weg.
+  const newRole = (): Draft => ({ id: null, name: "", rank: "100", perms: 31 & myPerms, builtin: false, selfAssign: false });
+  // On the page the list stays beside the editor (side by side where the
+  // width allows it); in a dialog it is one or the other.
+  const showList = draft === null || inPage;
+  const editingName = draft?.id === null ? null : snapshot.roles.find((r) => r.id === draft?.id)?.name ?? draft?.name ?? "";
+
+  const list = (
+    <div className="sg-roleslist">
+      <div className="sg-dim">
+        Wer einen höheren Rang hat, steht über den anderen: Entfernen, Bannen, Verschieben und Rollen vergeben geht nur nach unten. Dein Rang: {myRank}.
+      </div>
+      <div className="sg-invlist">
+        {rolesByRank(snapshot.roles).map((r) => {
+          const can = editable.some((x) => x.id === r.id);
+          const holders = snapshot.members.filter((m) => m.roles.includes(r.id)).length;
+          return (
+            <div key={r.id} className={`sg-inv${draft?.id === r.id ? " sel" : ""}`}>
+              <div className="sg-invmeta">
+                <span>
+                  <bdi>{r.name}</bdi>
+                  {r.builtin && <span className="sg-dim"> · fest eingebaut</span>}
+                  {r.self_assign && <span className="sg-invstate"> FREI WÄHLBAR</span>}
+                </span>
+                <span className="sg-dim">
+                  Rang {r.rank} · {holders} {holders === 1 ? "Mitglied" : "Mitglieder"}
+                </span>
+              </div>
+              {can && (
+                <button
+                  type="button"
+                  className="btn alt sm"
+                  data-role-open={r.id}
+                  aria-pressed={inPage ? draft?.id === r.id : undefined}
+                  onClick={() => open(draftOf(r))}
+                >
+                  Bearbeiten
+                </button>
+              )}
             </div>
-          )}
-          <div className="hsec">Rechte</div>
-          <div className="sg-checks">
-            {PERM_LIST.map((p) => {
-              const mineToo = (myPerms & p.bit) !== 0;
-              const locked = draft.selfAssign && (SELF_ASSIGN_ALLOWED & p.bit) === 0;
-              const why = !mineToo ? "Dieses Recht hast du selbst nicht." : locked ? "Nicht für eine frei wählbare Rolle." : undefined;
-              return (
-                <label key={p.bit} className={`sg-check${why ? " off" : ""}`} title={why}>
-                  <input
-                    type="checkbox"
-                    checked={(draft.perms & p.bit) !== 0}
-                    disabled={!mineToo || locked}
-                    onChange={(e) => setDraft({ ...draft, perms: e.target.checked ? draft.perms | p.bit : draft.perms & ~p.bit })}
-                  />
-                  {p.label}
-                </label>
-              );
-            })}
-          </div>
-          {local && <div className="sg-notice warn">{local}</div>}
-          <ErrorLine code={cmd.err} />
-          <button className="btn primary sg-wide" type="submit" disabled={cmd.working}>
-            {draft.id === null ? "Anlegen" : "Speichern"}
-          </button>
-          <div className="sg-row">
-            <button type="button" className="sg-link" onClick={() => setDraft(null)}>
-              Zurück
+          );
+        })}
+      </div>
+      <button type="button" className="btn alt sg-wide" data-role-open="new" onClick={() => open(newRole())}>
+        Neue Rolle
+      </button>
+    </div>
+  );
+
+  return (
+    <Modal label="Rollen" onClose={props.onClose} dismissable={!dirty}>
+      <h4>Rollen</h4>
+      <div ref={root} className={`sg-roles${draft !== null ? " editing" : ""}`}>
+        {showList && list}
+        {draft !== null && (
+          <form className="sg-roleed" onSubmit={save}>
+            <div className="hsec sg-roleedttl">
+              {draft.id === null ? (
+                "Neue Rolle"
+              ) : (
+                <>
+                  Rolle „<bdi>{editingName}</bdi>“ bearbeiten
+                </>
+              )}
+            </div>
+            <label htmlFor="sg-role-name">Name</label>
+            <input id="sg-role-name" autoComplete="off" maxLength={64} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} autoFocus />
+            <label htmlFor="sg-role-rank">Rang (0 bis {Math.min(RANK_MAX, myRank - 1)})</label>
+            <input
+              id="sg-role-rank"
+              inputMode="numeric"
+              autoComplete="off"
+              value={draft.rank}
+              disabled={draft.builtin || draft.selfAssign}
+              onChange={(e) => setDraft({ ...draft, rank: e.target.value })}
+            />
+            {draft.builtin && <div className="sg-dim">Der Rang einer fest eingebauten Rolle ist fest.</div>}
+            {draft.selfAssign && (
+              <div className="sg-notice">
+                Diese Rolle ist frei wählbar: Ihr Rang und die weiteren Rechte sind gesperrt. Nimm zuerst unter „Aufnahme“ die Marke weg.
+              </div>
+            )}
+            <div className="hsec">Rechte</div>
+            <div className="sg-checks">
+              {PERM_LIST.map((p) => {
+                const mineToo = (myPerms & p.bit) !== 0;
+                const locked = draft.selfAssign && (SELF_ASSIGN_ALLOWED & p.bit) === 0;
+                const why = !mineToo ? "Dieses Recht hast du selbst nicht." : locked ? "Nicht für eine frei wählbare Rolle." : undefined;
+                return (
+                  <label key={p.bit} className={`sg-check${why ? " off" : ""}`} title={why}>
+                    <input
+                      type="checkbox"
+                      checked={(draft.perms & p.bit) !== 0}
+                      disabled={!mineToo || locked}
+                      onChange={(e) => setDraft({ ...draft, perms: e.target.checked ? draft.perms | p.bit : draft.perms & ~p.bit })}
+                    />
+                    {p.label}
+                  </label>
+                );
+              })}
+            </div>
+            <div className="sg-dim">Grau: Rechte, die du selbst nicht hast{draft.selfAssign ? ", oder die eine frei wählbare Rolle nicht haben kann" : ""}.</div>
+            {local && <div className="sg-notice warn">{local}</div>}
+            <ErrorLine code={cmd.err} />
+            {leaveAsk !== null && (
+              <div className="sg-notice warn" role="alert">
+                <div>Die Änderungen an dieser Rolle sind nicht gespeichert. Verwerfen?</div>
+                <div className="sg-btnrow sg-gap">
+                  <button type="button" className="btn sm sg-danger" onClick={() => (leaveAsk === "back" ? closeEditor() : show(leaveAsk))}>
+                    Verwerfen
+                  </button>
+                  <button type="button" className="btn alt sm" autoFocus onClick={() => setLeaveAsk(null)}>
+                    Weiter bearbeiten
+                  </button>
+                </div>
+              </div>
+            )}
+            <button className={`btn primary sg-wide${dirty || draft.id === null ? " sg-due" : ""}`} type="submit" disabled={cmd.working}>
+              {draft.id === null ? "Anlegen" : "Speichern"}
             </button>
-            {draft.id !== null && !draft.builtin && !deleteAsk && (
-              <button type="button" className="sg-link sg-danger" onClick={() => setDeleteAsk(true)}>
-                Rolle löschen
+            <div className="sg-row">
+              <button type="button" className="sg-link" onClick={back}>
+                {inPage ? "Schließen" : "Zurück"}
               </button>
-            )}
-            {draft.id !== null && deleteAsk && (
-              <button
-                type="button"
-                className="btn sm sg-danger"
-                disabled={cmd.working}
-                onClick={() => {
-                  const id = draft.id;
-                  if (id !== null) void cmd.run(() => request({ t: "delete_role", id }));
-                }}
-              >
-                Wirklich löschen
-              </button>
-            )}
-          </div>
-        </form>
-      )}
+              {draft.id !== null && !draft.builtin && !deleteAsk && (
+                <button type="button" className="sg-link sg-danger" onClick={() => setDeleteAsk(true)}>
+                  Rolle löschen
+                </button>
+              )}
+              {draft.id !== null && deleteAsk && (
+                <button
+                  type="button"
+                  className="btn sm sg-danger"
+                  disabled={cmd.working}
+                  onClick={() => {
+                    const id = draft.id;
+                    if (id === null) return;
+                    void cmd.run(async () => {
+                      const r = await request({ t: "delete_role", id });
+                      deleted.current = true;
+                      return r;
+                    });
+                  }}
+                >
+                  Wirklich löschen
+                </button>
+              )}
+            </div>
+          </form>
+        )}
+      </div>
     </Modal>
   );
 }
@@ -449,7 +567,31 @@ function useLoaded<T>(load: () => Promise<T>): { data: T | null; err: string | n
   useEffect(() => {
     reload(); // once per opening
   }, []);
+  // A list holds no input: it loads again when the connection is back.
+  useOnReconnect(reload);
   return { data, err, reload };
+}
+
+/** A load error with the way to try again; above a loaded list the way to
+ *  load it again. */
+function ListState(props: { err: string | null; loading: boolean; onReload(): void }) {
+  if (props.err)
+    return (
+      <div className="sg-loaderr">
+        <ErrorLine code={props.err} />
+        <button type="button" className="btn alt sm" onClick={props.onReload}>
+          Erneut laden
+        </button>
+      </div>
+    );
+  if (props.loading) return <div className="sg-dim">Lade …</div>;
+  return (
+    <div className="sg-btnrow">
+      <button type="button" className="btn alt sm" onClick={props.onReload}>
+        Aktualisieren
+      </button>
+    </div>
+  );
 }
 
 export function BansDialog(props: { request: Request; onClose(): void }) {
@@ -462,13 +604,18 @@ export function BansDialog(props: { request: Request; onClose(): void }) {
   });
   const [err, setErr] = useState<string | null>(null);
   const [lifting, setLifting] = useState<string | null>(null);
+  // Lifting lets the person back in: asked once more, per entry.
+  const [liftAsk, setLiftAsk] = useState<string | null>(null);
   const lift = async (id: string) => {
     if (lifting) return;
     setLifting(id);
     setErr(null);
     try {
       await request({ t: "unban", id });
-      if (alive.current) list.reload();
+      if (alive.current) {
+        setLiftAsk(null);
+        list.reload();
+      }
     } catch (e) {
       if (alive.current) setErr(asCode(e));
     } finally {
@@ -482,9 +629,8 @@ export function BansDialog(props: { request: Request; onClose(): void }) {
         Gesperrt ist der Schlüssel, nicht der Name, und bei manchen Einträgen zusätzlich eine Adresse. Wer den Bann aufhebt, hebt beides auf und lässt die
         Person mit einer Einladung wieder herein.
       </div>
-      <ErrorLine code={list.err} />
+      <ListState err={list.err} loading={list.data === null} onReload={list.reload} />
       <ErrorLine code={err} />
-      {list.data === null && !list.err && <div className="sg-dim">Lade …</div>}
       {list.data !== null && list.data.length === 0 && <div className="sg-dim">Niemand ist gebannt.</div>}
       <div className="sg-invlist">
         {(list.data ?? []).map((b) => (
@@ -504,9 +650,20 @@ export function BansDialog(props: { request: Request; onClose(): void }) {
               </span>
               {banAddressText(b) && <span className="sg-dim mono">{banAddressText(b)}</span>}
             </div>
-            <button type="button" className="btn alt sm" disabled={lifting !== null} onClick={() => void lift(b.id)}>
-              Aufheben
-            </button>
+            {liftAsk === b.id ? (
+              <span className="sg-btnrow">
+                <button type="button" className="btn sm sg-danger" disabled={lifting !== null} onClick={() => void lift(b.id)}>
+                  Wirklich aufheben
+                </button>
+                <button type="button" className="sg-link" autoFocus onClick={() => setLiftAsk(null)}>
+                  Abbrechen
+                </button>
+              </span>
+            ) : (
+              <button type="button" className="btn alt sm" disabled={lifting !== null} onClick={() => setLiftAsk(b.id)}>
+                Aufheben
+              </button>
+            )}
           </div>
         ))}
       </div>
@@ -535,7 +692,9 @@ function ConsentLookup({ request }: { request: Request }) {
   };
   return (
     <form onSubmit={search}>
-      <label htmlFor="sg-consent-fp">Zustimmung zu den Regeln: Fingerabdruck</label>
+      <label htmlFor="sg-consent-fp" className="sg-lbl-long">
+        Fingerabdruck des Mitglieds
+      </label>
       <input id="sg-consent-fp" className="mono" autoComplete="off" spellCheck={false} placeholder="AB12 CD34 EF56 7890 ABCD" value={raw} onChange={(e) => setRaw(e.target.value)} />
       <div className="sg-btnrow sg-gap">
         <button type="submit" className="btn alt sm" disabled={!fingerprint}>
@@ -560,26 +719,62 @@ export function AuditDialog(props: { request: Request; onClose(): void }) {
     if (r.t !== "audit") throw `error:unerwartete Antwort (${r.t})`;
     return r.entries;
   });
+  const [query, setQuery] = useState("");
+  const shown = filterAudit(list.data ?? [], query);
   return (
     <Modal label="Moderationsprotokoll" onClose={props.onClose}>
       <h4>Moderationsprotokoll</h4>
       <div className="sg-dim">Die letzten 200 Einträge, neueste zuerst. Namen stehen so da, wie sie zum Zeitpunkt lauteten.</div>
-      <ConsentLookup request={request} />
-      <ErrorLine code={list.err} />
-      {list.data === null && !list.err && <div className="sg-dim">Lade …</div>}
+      <ListState err={list.err} loading={list.data === null} onReload={list.reload} />
       {list.data !== null && list.data.length === 0 && <div className="sg-dim">Noch keine Einträge.</div>}
-      <div className="sg-invlist">
-        {(list.data ?? []).map((e) => (
-          <div key={e.id} className="sg-inv">
-            <div className="sg-invmeta">
-              <span>
-                <bdi>{e.actor_name}</bdi> <bdi>{auditText(e)}</bdi>
-              </span>
-              <span className="sg-dim">{when(e.at)}</span>
-            </div>
-          </div>
-        ))}
-      </div>
+      {list.data !== null && list.data.length > 0 && (
+        <>
+          <label htmlFor="sg-audit-q">Filtern</label>
+          <input
+            id="sg-audit-q"
+            type="search"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Name oder Wort"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              // Escape empties a filled filter first; only then does it close.
+              if (e.key !== "Escape" || query === "") return;
+              e.preventDefault();
+              e.stopPropagation();
+              setQuery("");
+            }}
+          />
+          {shown.length === 0 && <div className="sg-dim">Kein Eintrag passt.</div>}
+          {shown.length > 0 && (
+            <table className="sg-audit">
+              <thead>
+                <tr>
+                  <th scope="col">Zeit</th>
+                  <th scope="col">Wer</th>
+                  <th scope="col">Was</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((e) => (
+                  <tr key={e.id}>
+                    <td className="sg-audit-at">{when(e.at)}</td>
+                    <td>
+                      <bdi>{e.actor_name}</bdi>
+                    </td>
+                    <td>
+                      <bdi>{auditText(e)}</bdi>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </>
+      )}
+      <div className="hsec">Zustimmung zu den Regeln nachweisen</div>
+      <ConsentLookup request={request} />
     </Modal>
   );
 }

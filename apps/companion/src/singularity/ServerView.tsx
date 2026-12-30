@@ -6,6 +6,9 @@
 // pane; forum does not exist yet. While the server is not online the right
 // pane is replaced by the connection notice; the tree keeps the last known
 // structure.
+//
+// "Servereinstellungen" from the gear menu takes the place of tree, right
+// pane and member column; closing it shows the channel that was open.
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -25,7 +28,7 @@ import {
 import { topRole } from "../lib/moderation";
 import { lastReadKey, loadLastRead, markRead, unreadChannels, unreadMark, type TextAction, type TextState } from "../lib/sgtext";
 import { shownCount } from "../lib/notify";
-import { START_WAITED, consentDueText, startFlagKey, startStep, waitingMember } from "../lib/onboarding";
+import { START_WAITED, consentDueText, showRulesLine, startFlagKey, startStep, waitingMember } from "../lib/onboarding";
 import { AdmissionPage, RulesDialog, WelcomeDialog } from "./Onboarding";
 import { COLUMN_KEY, COLUMN_NARROW_PX, COLUMN_TITLE, columnOpen, columnShown, type ViewersRev } from "../lib/members";
 import { MemberColumn } from "./MemberColumn";
@@ -35,6 +38,8 @@ import { TextView } from "./TextView";
 import { ConnNotice, UnsavedNotice } from "./ConnNotice";
 import { MemberList } from "./MemberList";
 import { ExportDialog, LeaveDialog, ServerMenu } from "./ServerMenu";
+import { SettingsPage } from "./SettingsPage";
+import { settingsSections } from "../lib/settings";
 import { ChannelIcon, ErrorLine, type Call, asCode } from "./common";
 
 const COMING = "Forum folgt in einem späteren Ausbauschritt.";
@@ -71,6 +76,7 @@ export function ServerView({
   open,
   onOpened,
   onShown,
+  guard,
 }: {
   view: View;
   vault: VaultStatus | null;
@@ -98,13 +104,23 @@ export function ServerView({
   onOpened(): void;
   /** Tells which channel the right pane shows; null = the member list. */
   onShown(channelId: string | null): void;
+  /** Receives, while the settings page is open, a way to ask it before
+   *  another tab replaces this view (unsaved input); null otherwise. */
+  guard?(ask: ((go: () => void) => void) | null): void;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
+  // The settings page; `selected` stays as it was, so closing returns to it.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // Moves on to ask an open page to close (it asks about unsaved input).
+  const [closeAsk, setCloseAsk] = useState(0);
+  const settingsOpenRef = useRef(settingsOpen);
+  settingsOpenRef.current = settingsOpen;
   const onOpenedRef = useRef(onOpened);
   onOpenedRef.current = onOpened;
   useEffect(() => {
     if (open === null) return;
     setSelected(open);
+    if (settingsOpenRef.current) setCloseAsk((n) => n + 1);
     onOpenedRef.current();
   }, [open]);
   const [exporting, setExporting] = useState(false);
@@ -113,6 +129,19 @@ export function ServerView({
   const snap = view.snapshot;
   const me = snap?.members.find((m) => m.user_id === view.user_id);
   const perms = snap ? permsOf(snap, view.user_id) : 0;
+  const settingsAllowed = settingsSections(perms).length > 0;
+  // The page closes itself when no section is allowed any more (a role was
+  // taken, or the member waits again); the focus goes back to the gear.
+  const root = useRef<HTMLDivElement>(null);
+  const pageShown = settingsOpen && settingsAllowed && snap !== null;
+  const wasShown = useRef(pageShown);
+  useEffect(() => {
+    if (settingsOpen && !settingsAllowed) setSettingsOpen(false);
+  }, [settingsOpen, settingsAllowed]);
+  useEffect(() => {
+    if (wasShown.current && !pageShown) root.current?.querySelector<HTMLButtonElement>(".sg-gear")?.focus();
+    wasShown.current = pageShown;
+  }, [pageShown]);
   // Stable per structure: ChannelTree closes an open menu when `tree`
   // changes, and voice-state deltas (someone joins, mutes) keep the
   // categories and channels arrays, so they must not close it.
@@ -184,7 +213,9 @@ export function ServerView({
 
   // A selection whose channel was deleted falls back to the member list.
   const channel = snap?.channels.find((c) => c.id === selected) ?? null;
-  const shownId = channel?.id ?? null;
+  // While the settings page covers it, no channel is shown (not read, and its
+  // mentions still notify).
+  const shownId = pageShown ? null : (channel?.id ?? null);
   const onShownRef = useRef(onShown);
   onShownRef.current = onShown;
   useEffect(() => onShownRef.current(shownId), [shownId]);
@@ -350,7 +381,7 @@ export function ServerView({
   }
 
   return (
-    <div className="sg-view">
+    <div ref={root} className="sg-view">
       <div className="sg-status">
         <span>
           Server <b>
@@ -371,7 +402,18 @@ export function ServerView({
           )}
         </span>
         <span className="sg-statusend">
-          <ServerMenu view={view} vault={vault} perms={perms} call={call} request={request} onError={setMenuErr} onSettings={onSettings} greeting={step === "welcome"} />
+          <ServerMenu
+            view={view}
+            vault={vault}
+            perms={perms}
+            call={call}
+            request={request}
+            onError={setMenuErr}
+            onSettings={onSettings}
+            serverSettingsOpen={pageShown}
+            onServerSettings={() => (pageShown ? setCloseAsk((n) => n + 1) : setSettingsOpen(true))}
+            greeting={step === "welcome"}
+          />
         </span>
       </div>
       {(!view.saved || menuErr || (snap?.consent_due != null && !waiting)) && (
@@ -403,6 +445,13 @@ export function ServerView({
             <AdmissionPage serverId={view.server_id} serverName={view.server_name} snapshot={snap} request={request} call={call} online={online} onLeave={() => setLeaving(true)} />
           </div>
         </div>
+      ) : pageShown && snap ? (
+        <div className="sg-main">
+          <SettingsPage view={view} snapshot={snap} me={view.user_id} request={request} call={call} closeAsk={closeAsk}
+            guard={guard}
+            onClose={() => setSettingsOpen(false)}
+          />
+        </div>
       ) : (
         <div className="sg-main">
           <ChannelTree
@@ -429,7 +478,8 @@ export function ServerView({
             onPeerVolume={onPeerVolume}
             onCommander={(userId, on) => call<void>("sg_voice_commander", { serverId: view.server_id, userId, on })}
             onBlock={(userId, on) => call<void>("sg_whisper_block", { serverId: view.server_id, userId, on })}
-
+            onRules={snap && showRulesLine(snap, view.user_id) ? () => setReadingRules(true) : undefined}
+            rulesDue={snap?.consent_due != null}
             request={request}
           />
           <div className="sg-right">{right}</div>

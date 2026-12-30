@@ -3,12 +3,20 @@ import {
   DSP_DEFAULT,
   DUCK_AMOUNT_DEFAULT,
   RADIO_DEFAULT,
+  SECTION_LABEL,
   UI_SCALES,
   UI_SCALE_DEFAULT,
   duckAmountFromStored,
+  firstSection,
+  leaveQuestion,
+  leaveStep,
   mergeStoredConfig,
+  nextSection,
+  pageDirty,
+  settingsSections,
   uiScaleFromStored,
 } from "./settings";
+import { PERM } from "./singularity";
 
 describe("uiScaleFromStored", () => {
   it("accepts every listed scale", () => {
@@ -117,5 +125,116 @@ describe("duckAmountFromStored", () => {
   it("returns a whole number, as the Rust command takes a u32", () => {
     expect(duckAmountFromStored("12.4")).toBe(12);
     expect(duckAmountFromStored("99.6")).toBe(100);
+  });
+});
+
+const ALL_RIGHTS = Object.values(PERM).reduce((a, b) => a | b, 0);
+
+describe("server settings sections", () => {
+  it("offers nothing without rights", () => {
+    expect(settingsSections(0)).toEqual([]);
+    expect(settingsSections(PERM.WRITE | PERM.MANAGE_CHANNELS)).toEqual([]);
+  });
+
+  it("offers all six in order with all rights", () => {
+    expect(settingsSections(ALL_RIGHTS)).toEqual(["general", "onboarding", "roles", "invites", "bans", "audit"]);
+    expect(settingsSections(ALL_RIGHTS).map((s) => SECTION_LABEL[s])).toEqual([
+      "Allgemein",
+      "Aufnahme",
+      "Rollen",
+      "Einladungen",
+      "Bannliste",
+      "Moderationsprotokoll",
+    ]);
+  });
+
+  it("gates each section on its own right", () => {
+    expect(settingsSections(PERM.MANAGE_SERVER)).toEqual(["general"]);
+    expect(settingsSections(PERM.MANAGE_ONBOARDING)).toEqual(["onboarding"]);
+    expect(settingsSections(PERM.MANAGE_ROLES)).toEqual(["roles"]);
+    expect(settingsSections(PERM.MANAGE_INVITES)).toEqual(["invites"]);
+    expect(settingsSections(PERM.BAN_MEMBERS)).toEqual(["bans"]);
+    expect(settingsSections(PERM.VIEW_AUDIT)).toEqual(["audit"]);
+  });
+
+  it("opens the first allowed section", () => {
+    expect(firstSection(0)).toBeNull();
+    expect(firstSection(ALL_RIGHTS)).toBe("general");
+    expect(firstSection(PERM.VIEW_AUDIT | PERM.MANAGE_INVITES)).toBe("invites");
+  });
+
+  it("keeps the current section while it is allowed", () => {
+    expect(nextSection("bans", ALL_RIGHTS)).toBe("bans");
+  });
+
+  it("falls back to the first allowed section, or none", () => {
+    expect(nextSection("roles", PERM.VIEW_AUDIT)).toBe("audit");
+    expect(nextSection(null, PERM.MANAGE_ROLES)).toBe("roles");
+    expect(nextSection("roles", 0)).toBeNull();
+    expect(nextSection(null, 0)).toBeNull();
+  });
+});
+
+describe("pageDirty", () => {
+  it("is false without reports and when every report is clean", () => {
+    expect(pageDirty({})).toBe(false);
+    expect(pageDirty({ name: false, password: false })).toBe(false);
+  });
+  it("is true when one dialog of the section is dirty", () => {
+    expect(pageDirty({ name: false, password: true })).toBe(true);
+  });
+});
+
+describe("leaveStep", () => {
+  it("stays on a click on the open section, dirty or not", () => {
+    expect(leaveStep({ kind: "section", to: "roles" }, "roles", true)).toBe("stay");
+    expect(leaveStep({ kind: "section", to: "roles" }, "roles", false)).toBe("stay");
+  });
+  it("asks before leaving a dirty section or closing over it", () => {
+    expect(leaveStep({ kind: "section", to: "bans" }, "roles", true)).toBe("ask");
+    expect(leaveStep({ kind: "close" }, "roles", true)).toBe("ask");
+  });
+  it("goes when nothing is unsaved", () => {
+    expect(leaveStep({ kind: "section", to: "bans" }, "roles", false)).toBe("go");
+    expect(leaveStep({ kind: "close" }, "roles", false)).toBe("go");
+    expect(leaveStep({ kind: "close" }, null, false)).toBe("go");
+  });
+});
+
+describe("pageDirty with a note", () => {
+  it("counts a one-time thing on screen as something to ask about", () => {
+    expect(pageDirty({ invites: { note: "Der Link wird nur jetzt angezeigt." } })).toBe(true);
+  });
+});
+
+describe("leaveStep away", () => {
+  it("asks before another tab while dirty and goes otherwise", () => {
+    const go = () => {};
+    expect(leaveStep({ kind: "away", go }, "roles", true)).toBe("ask");
+    expect(leaveStep({ kind: "away", go }, "roles", false)).toBe("go");
+  });
+});
+
+describe("leaveQuestion", () => {
+  it("speaks of unsaved input and names the section", () => {
+    const q = leaveQuestion({ roles: true }, "roles");
+    expect(q.title).toBe("Änderungen verwerfen?");
+    expect(q.text).toContain("„Rollen“");
+    expect(q.discard).toBe("Verwerfen");
+    expect(q.stay).toBe("Weiter bearbeiten");
+  });
+  it("does not call a saved invite unsaved: its note says what goes", () => {
+    const q = leaveQuestion({ invites: { note: "Der Einladungslink wird nur jetzt angezeigt." } }, "invites");
+    expect(q.title).toBe("Weitergehen?");
+    expect(q.text).toBe("Der Einladungslink wird nur jetzt angezeigt.");
+    expect(q.text).not.toContain("nicht gespeichert");
+  });
+  it("adds the note when there is unsaved input as well", () => {
+    const q = leaveQuestion({ a: true, b: { note: "Link." } }, "invites");
+    expect(q.title).toBe("Änderungen verwerfen?");
+    expect(q.text.endsWith(" Link.")).toBe(true);
+  });
+  it("ignores clean reports", () => {
+    expect(leaveQuestion({ a: false, b: true }, "general").title).toBe("Änderungen verwerfen?");
   });
 });

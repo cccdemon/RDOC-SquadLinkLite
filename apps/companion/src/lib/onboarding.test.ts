@@ -46,6 +46,7 @@ import {
   askNote,
   consentDueText,
   rulesAsk,
+  showRulesLine,
 } from "./onboarding";
 
 const role = (id: string, more: Partial<Role> = {}): Role => ({ id, name: id, perms: 1, builtin: false, rank: 0, self_assign: true, ...more });
@@ -414,5 +415,19 @@ describe("existing members consent again", () => {
     expect(askNote("new")).toBe("Wer schon Mitglied ist, wird nicht gefragt. Für Tippfehler und Ergänzungen.");
     expect(askNote("deadline")).toBe("Alle bekommen einen Hinweis und behalten ihre Rechte bis zum Ablauf der Frist. Wer bis dahin nicht zustimmt, wartet wieder auf die Aufnahme.");
     expect(askNote("now")).toBe("Wer nicht zugestimmt hat, wartet sofort wieder auf die Aufnahme. Wer gerade im Funk ist, fliegt heraus.");
+  });
+});
+
+describe("the rules line of the tree", () => {
+  const withRules = (s: Snapshot): Snapshot => ({ ...s, onboarding: { ...s.onboarding, rules_version: 1 } });
+  it("is not there without rules", () => {
+    expect(showRulesLine(snap([]), "u")).toBe(false);
+  });
+  it("is not there while I wait for admission", () => {
+    const s = withRules(snap([]));
+    expect(showRulesLine({ ...s, members: s.members.map((m) => ({ ...m, pending: true })) }, "u")).toBe(false);
+  });
+  it("is there while rules are in force", () => {
+    expect(showRulesLine(withRules(snap([])), "u")).toBe(true);
   });
 });

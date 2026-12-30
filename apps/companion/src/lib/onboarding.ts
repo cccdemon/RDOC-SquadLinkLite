@@ -238,6 +238,12 @@ export function waitingMember(s: Snapshot, me: string): boolean {
   return s.members.some((m) => m.user_id === me && m.pending);
 }
 
+/** The fixed "Regeln" row above the channels: rules are in force and I am not
+ *  waiting (the admission page shows them then). */
+export function showRulesLine(s: Snapshot, me: string): boolean {
+  return s.onboarding.rules_version !== null && !waitingMember(s, me);
+}
+
 export interface Admission {
   /** "none": no rules; "ask": I have not consented to the version in force. */
   rules: "none" | "ask" | "done";

@@ -98,6 +98,10 @@ export function ChannelTree(props: {
   onCommander(userId: string, on: boolean): Promise<void>;
   /** Block or allow a member's direct whisper to me. */
   onBlock(userId: string, on: boolean): Promise<void>;
+  /** Given while there are rules to read: the fixed row above the channels. */
+  onRules?(): void;
+  /** A version of the rules waits for my consent: the rules row says "neu". */
+  rulesDue?: boolean;
   request: Request;
 }) {
   const { tree, canManage, perms, selected, request, funk } = props;
@@ -408,6 +412,19 @@ export function ChannelTree(props: {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) endDrag();
       }}
     >
+      {props.onRules && (
+        // Not a channel: no frame, a line under it, opens a dialog and is
+        // never selected.
+        <div className="sg-ch sg-rulesrow">
+          <button type="button" className="sg-chbtn" aria-haspopup="dialog" onClick={props.onRules}>
+            <span className="sg-chicon sg-rulesicon" aria-hidden="true">
+              §
+            </span>
+            <span className="sg-chname">Regeln</span>
+            {props.rulesDue && <span className="sg-rulesnew">neu</span>}
+          </button>
+        </div>
+      )}
       {props.loaded && tree.length === 0 && <div className="sg-dim">Noch keine Kanäle.</div>}
       {tree.map((t, ci) => (
         <div key={t.category.id} className="sg-catblock">

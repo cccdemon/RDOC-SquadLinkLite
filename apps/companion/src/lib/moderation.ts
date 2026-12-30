@@ -220,3 +220,14 @@ export function auditText(e: AuditEntry): string {
   const f = Object.prototype.hasOwnProperty.call(ACTIONS, e.action) ? ACTIONS[e.action] : null;
   return f ? f(e) : `${e.action}: ${e.target} ${e.detail}`.trim();
 }
+
+/** The log entries whose actor or text contain every word of `query`, case
+ *  ignored; an empty query keeps all. Filters what is loaded, nothing more. */
+export function filterAudit(entries: readonly AuditEntry[], query: string): AuditEntry[] {
+  const words = query.toLocaleLowerCase("de-DE").split(/\s+/).filter((w) => w !== "");
+  if (words.length === 0) return [...entries];
+  return entries.filter((e) => {
+    const hay = `${e.actor_name} ${auditText(e)}`.toLocaleLowerCase("de-DE");
+    return words.every((w) => hay.includes(w));
+  });
+}

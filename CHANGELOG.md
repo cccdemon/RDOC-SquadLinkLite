@@ -389,6 +389,25 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 - **Server-Verbindung trotz totem IPv6-Eintrag.** Hat ein Server eine IPv6-Adresse im DNS, die nicht erreichbar ist, probiert die App nach 2 Sekunden die nächste Adresse, statt nach 10 Sekunden mit „no answer“ aufzugeben.
 
 ### Geändert
+- **Server-Modus: Servereinstellungen als eigene Seite über die volle
+  Breite.** Servername, Serverpasswort, Aufnahme, Rollen, Einladungen,
+  Bannliste und Moderationsprotokoll öffnen sich nicht mehr als kleine
+  Fenster, sondern als eine Seite anstelle von Kanalbaum und Text; links die
+  Abschnitte, die deine Rechte erlauben. ✕ oder Escape führt zurück in den
+  Kanal, in dem du warst. Wer etwas Ungespeichertes stehen hat, wird vor dem
+  Wechsel des Abschnitts, dem Schließen und dem Wechsel zu einem anderen
+  Reiter gefragt; ein eben erzeugter Einladungslink ebenso. Das
+  Moderationsprotokoll ist eine Tabelle mit Filter, in „Aufnahme“ führt eine
+  Sprungleiste zu Regeln, Willkommen, Startkanal, Rollen und Fragen, und in
+  breiten Fenstern stehen Rollenliste und Editor nebeneinander. Passwort
+  entfernen, Bann aufheben und Einladung widerrufen fragen jetzt einmal nach.
+- **Server-Modus: Zahnrad-Menü aufgeräumt.** Oben „App-Einstellungen“
+  (Audio, Tasten) und „Servereinstellungen“, darunter durch Linien getrennt
+  Anzeigename, Regeln und „Kanäle & Rollen“, die Erwähnungs-Schalter,
+  Besitzer-Code, Identität und Passphrase, ganz unten das Verlassen.
+- **Server-Modus: „§ Regeln“ im Kanalbaum.** Solange auf einem Server Regeln
+  gelten, steht über den Kanälen eine Zeile „§ Regeln“, die sie jederzeit
+  zeigt; wartet eine neue Fassung auf deine Zustimmung, steht dort „neu“.
 - **Server-Modus: Bedienbarkeit, die erste Runde.**
   - Angefangener Text, Anhänge, das Antwortziel und fehlgeschlagene
     Nachrichten bleiben je Kanal erhalten, wenn du den Kanal wechselst oder

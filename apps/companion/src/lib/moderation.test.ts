@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { PERM, applyDelta, type Member, type Role, type Snapshot } from "./singularity";
 import { banAddressText, mayDeleteMessage, mayRemoveReaction, passwordProblem } from "./moderation";
-import { PERM_LIST, assignableRoles, auditText, cleanReason, editableRoles, mayShapeRole, memberActions, moveTargets, rankOf, rolesToSet, topRole } from "./moderation";
+import { PERM_LIST, assignableRoles, auditText, filterAudit, cleanReason, editableRoles, mayShapeRole, memberActions, moveTargets, rankOf, rolesToSet, topRole } from "./moderation";
 
 const ALL = 2 ** 22 - 1;
 const MOD = 31 | PERM.MUTE_MEMBERS | PERM.KICK_MEMBERS | PERM.BAN_MEMBERS | PERM.MANAGE_INVITES | PERM.MANAGE_MESSAGES | PERM.MOVE_MEMBERS | PERM.VIEW_AUDIT;
@@ -229,5 +229,22 @@ describe("moderation", () => {
     s = applyDelta(s, { t: "role_deleted", id: "r1" });
     expect(s.roles.some((r) => r.id === "r1")).toBe(false);
     expect(s.members.find((m) => m.user_id === "rl")?.roles).toEqual(["member"]);
+  });
+});
+
+describe("filterAudit", () => {
+  const log = [
+    { id: 1, at: 1, actor_name: "Anna", action: "voice-mute", target: "Bert", detail: "" },
+    { id: 2, at: 2, actor_name: "Carl", action: "owner-transfer", target: "Dora", detail: "" },
+  ];
+  it("keeps everything for an empty or blank query", () => {
+    expect(filterAudit(log, "")).toHaveLength(2);
+    expect(filterAudit(log, "   ")).toHaveLength(2);
+  });
+  it("matches actor and text, case ignored, every word", () => {
+    expect(filterAudit(log, "anna").map((e) => e.id)).toEqual([1]);
+    expect(filterAudit(log, "BESITZ").map((e) => e.id)).toEqual([2]);
+    expect(filterAudit(log, "carl dora").map((e) => e.id)).toEqual([2]);
+    expect(filterAudit(log, "anna dora")).toEqual([]);
   });
 });
