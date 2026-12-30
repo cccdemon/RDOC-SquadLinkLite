@@ -141,6 +141,8 @@
 .sg-ch.sel .sg-kind { color: var(--txt); border-color: var(--steel); }
 .sg-chicon { flex: none; color: var(--dim); vertical-align: -3px; }
 .sg-ch.sel .sg-chicon, .sg-ch.in .sg-chicon { color: var(--txt); }
+/* The rules row: a sign as wide as the channel icons, so the names line up. */
+.sg-rulesicon { width: 15px; text-align: center; font-family: var(--mono); }
 .sg-ttlname { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .sg-inch { display: inline-flex; align-items: center; gap: 4px; }
 /* Drop position while dragging: a Patina line on the edge it will land on. */

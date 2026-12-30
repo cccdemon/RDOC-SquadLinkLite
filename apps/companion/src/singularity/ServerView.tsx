@@ -28,7 +28,7 @@ import {
 import { topRole } from "../lib/moderation";
 import { lastReadKey, loadLastRead, markRead, unreadChannels, unreadMark, type TextAction, type TextState } from "../lib/sgtext";
 import { shownCount } from "../lib/notify";
-import { START_WAITED, consentDueText, startFlagKey, startStep, waitingMember } from "../lib/onboarding";
+import { START_WAITED, consentDueText, showRulesLine, startFlagKey, startStep, waitingMember } from "../lib/onboarding";
 import { AdmissionPage, RulesDialog, WelcomeDialog } from "./Onboarding";
 import { COLUMN_KEY, COLUMN_NARROW_PX, COLUMN_TITLE, columnOpen, columnShown, type ViewersRev } from "../lib/members";
 import { MemberColumn } from "./MemberColumn";
@@ -470,7 +470,7 @@ export function ServerView({
             onPeerVolume={onPeerVolume}
             onCommander={(userId, on) => call<void>("sg_voice_commander", { serverId: view.server_id, userId, on })}
             onBlock={(userId, on) => call<void>("sg_whisper_block", { serverId: view.server_id, userId, on })}
-
+            onRules={snap && showRulesLine(snap, view.user_id) ? () => setReadingRules(true) : undefined}
             request={request}
           />
           <div className="sg-right">{right}</div>
