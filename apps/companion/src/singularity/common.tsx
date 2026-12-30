@@ -1,7 +1,7 @@
 // Small shared pieces of the Singularity UI: the invoke signature, error lines
 // and fingerprint formatting. Every value shown here is a React text child.
 
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { cleanName, errorPayload, errorText, fileErrorText, kindLabel, type ChannelKind } from "../lib/singularity";
 
@@ -111,12 +111,45 @@ function useEscape(onClose: () => void) {
   }, []);
 }
 
+/** Set by the settings page around one of its sections: the next `Modal`
+ *  below is that section's content, not an overlay. `onDirty` hears whether
+ *  it holds something that must not be dropped silently. */
+export const InPage = createContext<null | { onDirty(dirty: boolean): void }>(null);
+
+type ModalProps = { label: string; onClose(): void; dismissable?: boolean; children: ReactNode };
+
 /** A dialog over the server view: scrim plus a `.sg-dlg` card, portalled to
  *  `document.body` so no ancestor (e.g. the mono, nowrap status line) can
  *  leak text styles into it. Escape and a click on the scrim close it, unless
  *  `dismissable` is false (a one-time code is on screen): then only the
- *  dialog's own close button does. */
-export function Modal(props: { label: string; onClose(): void; dismissable?: boolean; children: ReactNode }) {
+ *  dialog's own close button does.
+ *
+ *  Inside `InPage` it is a section of that page instead (`PageSection`). */
+export function Modal(props: ModalProps) {
+  const page = useContext(InPage);
+  return page ? <PageSection {...props} onDirty={page.onDirty} /> : <Overlay {...props} />;
+}
+
+/** A dialog's content in the flow of a page: no portal, no scrim and no
+ *  Escape handler (the page owns closing). Dialogs opened from inside are
+ *  overlays again. */
+function PageSection(props: ModalProps & { onDirty(dirty: boolean): void }) {
+  const dirty = props.dismissable === false;
+  const report = useRef(props.onDirty);
+  report.current = props.onDirty;
+  useEffect(() => {
+    report.current(dirty);
+  }, [dirty]);
+  useEffect(() => () => report.current(false), []);
+  return (
+    <section className="sg-page-sec" aria-label={props.label}>
+      <h3>{props.label}</h3>
+      <InPage.Provider value={null}>{props.children}</InPage.Provider>
+    </section>
+  );
+}
+
+function Overlay(props: ModalProps) {
   const dismissable = props.dismissable !== false;
   useEscape(() => {
     if (dismissable) props.onClose();

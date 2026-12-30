@@ -1,6 +1,9 @@
 // Persisted settings: display scale, capture DSP and the receive-side radio
 // effect. Pure parsing/validation of stored values; localStorage access stays
-// in App.tsx so these run under node (vitest) as well.
+// in App.tsx so these run under node (vitest) as well. At the end: which
+// sections the Singularity server settings page offers.
+
+import { PERM } from "./singularity";
 
 // Display size. Scales the whole webview, not just type: the stylesheet is
 // px-based, so lifting a root font size would move the text and leave every
@@ -86,4 +89,44 @@ export function mergeStoredConfig<T extends object>(defaults: T, raw: string | n
   } catch {
     return { ...defaults };
   }
+}
+
+// Server settings page: its sections in the order shown, each with the right
+// that opens it. This only decides what is offered; the server checks every
+// command again.
+export type SettingsSection = "general" | "onboarding" | "roles" | "invites" | "bans" | "audit";
+
+export const SECTION_LABEL: Record<SettingsSection, string> = {
+  general: "Allgemein",
+  onboarding: "Aufnahme",
+  roles: "Rollen",
+  invites: "Einladungen",
+  bans: "Bannliste",
+  audit: "Moderationsprotokoll",
+};
+
+const SECTION_RIGHTS: readonly (readonly [SettingsSection, number])[] = [
+  ["general", PERM.MANAGE_SERVER],
+  ["onboarding", PERM.MANAGE_ONBOARDING],
+  ["roles", PERM.MANAGE_ROLES],
+  ["invites", PERM.MANAGE_INVITES],
+  ["bans", PERM.BAN_MEMBERS],
+  ["audit", PERM.VIEW_AUDIT],
+];
+
+/** The sections these rights allow, in order. */
+export function settingsSections(perms: number): SettingsSection[] {
+  return SECTION_RIGHTS.filter(([, right]) => (perms & right) !== 0).map(([section]) => section);
+}
+
+/** The section that opens first; null when none is allowed. */
+export function firstSection(perms: number): SettingsSection | null {
+  return settingsSections(perms)[0] ?? null;
+}
+
+/** The section to show after the rights changed: the current one while it is
+ *  still allowed, else the first allowed one, else none. */
+export function nextSection(current: SettingsSection | null, perms: number): SettingsSection | null {
+  if (current !== null && settingsSections(perms).includes(current)) return current;
+  return firstSection(perms);
 }
