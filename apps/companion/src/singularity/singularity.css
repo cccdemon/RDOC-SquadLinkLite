@@ -561,7 +561,7 @@ button.sg-mention-ch:hover { text-decoration: underline; }
   display: flex; flex-direction: column; gap: 5px; overflow-y: auto; min-height: 0;
 }
 .sg-setnav .sg-chbtn { padding: 7px 0 7px 10px; }
-.sg-setcontent { min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.sg-setcontent { min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; container: sg-setcontent / inline-size; }
 .sg-setinner {
   max-width: 960px; margin: 0 auto; padding: 16px 20px 32px; box-sizing: border-box;
   display: flex; flex-direction: column; gap: 12px; font-size: 13px; line-height: 1.45;
@@ -643,12 +643,13 @@ button.sg-mention-ch:hover { text-decoration: underline; }
   .sg-page-sec .sg-rulesed.two .sg-rules { max-width: none; max-height: 70vh; overflow-y: auto; }
 }
 /* Roles: the list beside the editor where the width allows it; else the
-   editor alone. */
-@media (min-width: 900px) {
+   editor alone. By the width of the content column, not the window: 870px
+   leaves the editor at least 520px beside a 280px list. */
+@container sg-setcontent (min-width: 870px) {
   .sg-page-sec .sg-roles.editing { display: grid; grid-template-columns: minmax(220px, 280px) minmax(0, 1fr); gap: 24px; align-items: start; }
   .sg-page-sec .sg-roles.editing .sg-checks { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
 }
-@media (max-width: 899px) {
+@container sg-setcontent (max-width: 869.98px) {
   .sg-page-sec .sg-roles.editing .sg-roleslist { display: none; }
 }
 /* The moderation log: one line per entry, columns, stripes instead of frames. */

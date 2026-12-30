@@ -638,8 +638,11 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
   const [dirty, setDirty] = useState(false);
   const [preview, setPreview] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  // A failed load is shown where the content is missing, with "Erneut laden".
-  const [loadErr, setLoadErr] = useState<string | null>(null);
+  // A failed load is shown where the content is missing, with "Erneut laden";
+  // which one failed is kept, so that exactly that one is loaded again.
+  const [failed, setFailed] = useState<{ questions?: string; settings?: string }>({});
+  const loadErr = failed.settings ?? failed.questions ?? null;
+  const loaded = (what: "questions" | "settings") => setFailed((f) => ({ ...f, [what]: undefined }));
   const [working, setWorking] = useState(false);
   const rev = useRef(0);
   const root = useRef<HTMLDivElement>(null);
@@ -663,6 +666,7 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
     rev.current = r.rev;
     setDraft(draftOfQuestions(r.questions));
     setDirty(false);
+    loaded("questions");
   };
   const loadSettings = async () => {
     const o = await request({ t: "get_onboarding" });
@@ -671,29 +675,46 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
     if (!alive.current) return;
     setSettings(o);
     setInForce(r.rules);
+    loaded("settings");
   };
   const fail = (e: unknown) => {
     if (alive.current) setErr(asCode(e));
   };
-  const failLoad = (e: unknown) => {
-    if (alive.current) setLoadErr(asCode(e));
+  const failLoad = (what: "questions" | "settings") => (e: unknown) => {
+    if (alive.current) setFailed((f) => ({ ...f, [what]: asCode(e) }));
   };
   useEffect(() => {
-    load().catch(failLoad);
+    load().catch(failLoad("questions"));
   }, []); // once per opening
   useEffect(() => {
-    loadSettings().catch(failLoad);
+    loadSettings().catch(failLoad("settings"));
     // Again when the rules change.
   }, [version]);
-  // Loads only what is missing, so nothing typed is overwritten.
+  // The settings and rules are kept apart from what I changed, and the
+  // questions can only fail before there is a draft: nothing typed is lost.
   const retry = () => {
-    setLoadErr(null);
-    if (draft === null) load().catch(failLoad);
-    if (settings === null) loadSettings().catch(failLoad);
+    setFailed({});
+    if (failed.questions !== undefined) load().catch(failLoad("questions"));
+    if (failed.settings !== undefined) loadSettings().catch(failLoad("settings"));
   };
   useOnReconnect(() => {
     if (loadErr !== null) retry();
   });
+  // On the page Escape leaves the preview first, the page only after that.
+  // In the capture phase, so that it comes before the page's own handler.
+  useEffect(() => {
+    if (!inPage || !preview) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (document.querySelector(".sg-modal, .sg-menu, .settings-overlay")) return;
+      const t = e.target;
+      if (!(t === document.body || (t instanceof Element && t.closest(".sg-settings")))) return;
+      e.preventDefault();
+      setPreview(false);
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [inPage, preview]);
   const jump = (key: string) => root.current?.querySelector(`[data-jump="${key}"]`)?.scrollIntoView({ block: "start" });
 
   const edit = (next: EditorQuestion[]) => {

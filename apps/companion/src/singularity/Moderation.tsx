@@ -338,8 +338,11 @@ export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Re
   const root = useRef<HTMLDivElement>(null);
   // After the editor closes: the focus goes to the button that opened it.
   const refocus = useRef<string | null>(null);
+  // The open role was just deleted: its button is not the one to return to.
+  const deleted = useRef(false);
   const closeEditor = () => {
-    refocus.current = draft?.id ?? "new";
+    refocus.current = (deleted.current ? null : draft?.id) ?? "new";
+    deleted.current = false;
     setDraft(null);
     setDeleteAsk(false);
     setLeaveAsk(null);
@@ -349,7 +352,9 @@ export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Re
     if (draft !== null || refocus.current === null) return;
     const key = refocus.current;
     refocus.current = null;
-    root.current?.querySelector<HTMLButtonElement>(`[data-role-open="${CSS.escape(key)}"]`)?.focus();
+    const button = (k: string) => root.current?.querySelector<HTMLButtonElement>(`[data-role-open="${CSS.escape(k)}"]`);
+    // A deleted role has no button left: "new role" takes the focus.
+    (button(key) ?? button("new"))?.focus();
   }, [draft]);
   const dirty = draft !== null && orig !== null && (draft.name !== orig.name || draft.rank !== orig.rank || draft.perms !== orig.perms);
   const show = (d: Draft) => {
@@ -523,7 +528,12 @@ export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Re
                   disabled={cmd.working}
                   onClick={() => {
                     const id = draft.id;
-                    if (id !== null) void cmd.run(() => request({ t: "delete_role", id }));
+                    if (id === null) return;
+                    void cmd.run(async () => {
+                      const r = await request({ t: "delete_role", id });
+                      deleted.current = true;
+                      return r;
+                    });
                   }}
                 >
                   Wirklich löschen
@@ -720,7 +730,22 @@ export function AuditDialog(props: { request: Request; onClose(): void }) {
       {list.data !== null && list.data.length > 0 && (
         <>
           <label htmlFor="sg-audit-q">Filtern</label>
-          <input id="sg-audit-q" type="search" autoComplete="off" spellCheck={false} placeholder="Name oder Wort" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input
+            id="sg-audit-q"
+            type="search"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Name oder Wort"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              // Escape empties a filled filter first; only then does it close.
+              if (e.key !== "Escape" || query === "") return;
+              e.preventDefault();
+              e.stopPropagation();
+              setQuery("");
+            }}
+          />
           {shown.length === 0 && <div className="sg-dim">Kein Eintrag passt.</div>}
           {shown.length > 0 && (
             <table className="sg-audit">
