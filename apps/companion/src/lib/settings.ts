@@ -130,3 +130,18 @@ export function nextSection(current: SettingsSection | null, perms: number): Set
   if (current !== null && settingsSections(perms).includes(current)) return current;
   return firstSection(perms);
 }
+
+/** Whether any dialog of the open section holds unsaved input. Each dialog
+ *  reports under its own key, so one that saves cannot clear another's mark. */
+export function pageDirty(flags: Readonly<Record<string, boolean>>): boolean {
+  return Object.values(flags).some(Boolean);
+}
+
+/** What leaving the open section does: nothing when it is the same section,
+ *  the question "Änderungen verwerfen?" while it is dirty, else go. */
+export type PageLeave = { kind: "close" } | { kind: "section"; to: SettingsSection };
+
+export function leaveStep(leave: PageLeave, current: SettingsSection | null, dirty: boolean): "stay" | "ask" | "go" {
+  if (leave.kind === "section" && leave.to === current) return "stay";
+  return dirty ? "ask" : "go";
+}

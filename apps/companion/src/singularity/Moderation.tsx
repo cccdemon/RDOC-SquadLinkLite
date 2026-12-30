@@ -26,7 +26,7 @@ import {
 } from "../lib/moderation";
 import { SELF_ASSIGN_ALLOWED, normalizeFingerprint } from "../lib/onboarding";
 import { ConsentLines } from "./Onboarding";
-import { ChannelIcon, ErrorLine, Modal, asCode, useAlive } from "./common";
+import { ChannelIcon, ErrorLine, Modal, asCode, useAlive, useInPage } from "./common";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 
@@ -219,18 +219,30 @@ export function MoveDialog(props: { snapshot: Snapshot; target: Member; request:
 
 export function PasswordDialog(props: { snapshot: Snapshot; request: Request; onClose(): void }) {
   const { snapshot, request } = props;
+  const inPage = useInPage();
   const [password, setPassword] = useState("");
   const [show, setShow] = useState(false);
   const [local, setLocal] = useState<string | null>(null);
-  const cmd = useCommand(props.onClose);
+  // On the settings page the dialog stays open after saving and says so.
+  const [saved, setSaved] = useState(false);
+  const cmd = useCommand(() => {
+    setPassword("");
+    setSaved(true);
+    props.onClose();
+  });
+  const send = (pw: string | null) => {
+    setSaved(false);
+    void cmd.run(() => request({ t: "set_server_password", password: pw }));
+  };
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const problem = passwordProblem(password);
     setLocal(problem);
-    if (problem === null) void cmd.run(() => request({ t: "set_server_password", password }));
+    if (problem === null) send(password);
   };
   return (
-    <Modal label="Serverpasswort" onClose={props.onClose}>
+    // A typed password is not dropped by Escape or a stray click.
+    <Modal label="Serverpasswort" onClose={props.onClose} dismissable={password === ""}>
       <h4>Serverpasswort</h4>
       <div>
         {snapshot.password_set
@@ -245,8 +257,11 @@ export function PasswordDialog(props: { snapshot: Snapshot; request: Request; on
           type={show ? "text" : "password"}
           autoComplete="new-password"
           value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          autoFocus
+          onChange={(e) => {
+            setPassword(e.target.value);
+            setSaved(false);
+          }}
+          autoFocus={!inPage}
         />
         <label className="sg-check">
           <input type="checkbox" checked={show} onChange={(e) => setShow(e.target.checked)} />
@@ -254,13 +269,18 @@ export function PasswordDialog(props: { snapshot: Snapshot; request: Request; on
         </label>
         {local && <div className="sg-notice warn">{local}</div>}
         <ErrorLine code={cmd.err} />
+        {saved && (
+          <div className="sg-hint" role="status">
+            Gespeichert.
+          </div>
+        )}
         <button className="btn primary sg-wide" type="submit" disabled={cmd.working}>
           {snapshot.password_set ? "Passwort ändern" : "Passwort setzen"}
         </button>
         {snapshot.password_set && (
           <div className="sg-row">
             <span />
-            <button type="button" className="sg-link sg-danger" disabled={cmd.working} onClick={() => void cmd.run(() => request({ t: "set_server_password", password: null }))}>
+            <button type="button" className="sg-link sg-danger" disabled={cmd.working} onClick={() => send(null)}>
               Passwort entfernen
             </button>
           </div>
@@ -290,6 +310,8 @@ export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Re
   const myPerms = permsOf(snapshot, me);
   const editable = editableRoles(snapshot, me);
   const [draft, setDraft] = useState<Draft | null>(null);
+  // The role as it was opened: what differs from it is unsaved.
+  const [orig, setOrig] = useState<Draft | null>(null);
   const [local, setLocal] = useState<string | null>(null);
   const [deleteAsk, setDeleteAsk] = useState(false);
   const cmd = useCommand(() => {
@@ -300,7 +322,9 @@ export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Re
     setLocal(null);
     setDeleteAsk(false);
     setDraft(d);
+    setOrig(d);
   };
+  const dirty = draft !== null && orig !== null && (draft.name !== orig.name || draft.rank !== orig.rank || draft.perms !== orig.perms);
   const save = (e: FormEvent) => {
     e.preventDefault();
     if (!draft) return;
@@ -321,7 +345,7 @@ export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Re
     );
   };
   return (
-    <Modal label="Rollen" onClose={props.onClose}>
+    <Modal label="Rollen" onClose={props.onClose} dismissable={!dirty}>
       <h4>Rollen</h4>
       {draft === null ? (
         <>

@@ -51,7 +51,7 @@ import {
   type EditorQuestion,
 } from "../lib/onboarding";
 import type { ClientMsg, Consent, Question, RulesText, ServerMsg, Snapshot } from "../lib/singularity";
-import { ErrorLine, Modal, asCode, useAlive, type Call } from "./common";
+import { ErrorLine, Modal, asCode, useAlive, useInPage, type Call } from "./common";
 import { MarkdownText } from "./TextView";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
@@ -631,6 +631,7 @@ type Settings = Extract<ServerMsg, { t: "onboarding" }>;
 
 export function OnboardingDialog(props: { snapshot: Snapshot; me: string; request: Request; call: Call; onClose(): void }) {
   const { snapshot, me, request, call } = props;
+  const inPage = useInPage();
   const [draft, setDraft] = useState<EditorQuestion[] | null>(null);
   const [dirty, setDirty] = useState(false);
   const [preview, setPreview] = useState(false);
@@ -973,9 +974,11 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
             <button type="button" className="sg-link" disabled={draft === null || settings === null} onClick={() => setPreview(true)}>
               So sieht es ein neues Mitglied
             </button>
-            <button type="button" className="sg-link" onClick={props.onClose}>
-              Schließen
-            </button>
+            {!inPage && (
+              <button type="button" className="sg-link" onClick={props.onClose}>
+                Schließen
+              </button>
+            )}
           </div>
         </div>
       )}

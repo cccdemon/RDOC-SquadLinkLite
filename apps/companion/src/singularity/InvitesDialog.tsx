@@ -5,7 +5,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { inviteLink, type ClientMsg, type Invite, type ServerMsg, type ServerView } from "../lib/singularity";
-import { ErrorLine, Modal, asCode, useAlive } from "./common";
+import { ErrorLine, Modal, asCode, useAlive, useInPage } from "./common";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 
@@ -40,6 +40,7 @@ function wholeIn(raw: string, min: number, max: number): number | null | undefin
 
 export function InvitesDialog(props: { view: ServerView; request: Request; onClose(): void }) {
   const { view, request } = props;
+  const inPage = useInPage();
   const alive = useAlive();
   const [invites, setInvites] = useState<Invite[] | null>(null);
   const [listErr, setListErr] = useState<string | null>(null);
@@ -165,6 +166,15 @@ export function InvitesDialog(props: { view: ServerView; request: Request; onClo
             </>
           )}
           <div className="sg-s">Dieser Link wird nur jetzt angezeigt.</div>
+          {/* On the settings page nothing closes the dialog: this puts the
+              link away, so leaving the page no longer asks. */}
+          {inPage && (
+            <div className="sg-btnrow sg-gap">
+              <button type="button" className="sg-link" onClick={() => setCreated(null)}>
+                Link ausblenden
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -222,11 +232,13 @@ export function InvitesDialog(props: { view: ServerView; request: Request; onClo
           })}
         </div>
       )}
-      <div className="sg-row">
-        <button type="button" className="sg-link" onClick={props.onClose}>
-          Schließen
-        </button>
-      </div>
+      {!inPage && (
+        <div className="sg-row">
+          <button type="button" className="sg-link" onClick={props.onClose}>
+            Schließen
+          </button>
+        </div>
+      )}
     </Modal>
   );
 }

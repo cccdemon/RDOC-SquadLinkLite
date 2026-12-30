@@ -1,6 +1,8 @@
 // The server menu (the gear in the status line) and the dialogs behind it:
-// display name, server name, invites, owner code, identity export,
-// passphrase change, "remember passphrase", leaving.
+// display name, rules, "Kanäle & Rollen", owner code, identity export,
+// passphrase change, "remember passphrase", leaving. What concerns the server
+// itself (name, password, admission, roles, invites, bans, the log) is the
+// page "Servereinstellungen" (SettingsPage), opened from here.
 //
 // Passphrases and the owner code live only in the dialog's state and go with
 // it when it closes.
@@ -9,16 +11,15 @@ import { broadMuteKey, muteKey } from "../lib/notify";
 import { readMentionPrefs, setMentionSwitch, useMentionSwitches } from "./mentionPrefs";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { interestsDue, onboardingFlagKey, waitingMember } from "../lib/onboarding";
-import { InterestsPage, OnboardingDialog, RulesDialog } from "./Onboarding";
-import { PERM, type ClientMsg, type ServerMsg, type ServerView, type VaultStatus } from "../lib/singularity";
+import { InterestsPage, RulesDialog } from "./Onboarding";
+import { settingsSections } from "../lib/settings";
+import { type ClientMsg, type ServerMsg, type ServerView, type VaultStatus } from "../lib/singularity";
 import { ErrorLine, LOCAL_REMOVE_TEXT, Menu, Modal, NameDialog, asCode, isBusy, useAlive, type Call, type MenuItem } from "./common";
-import { InvitesDialog } from "./InvitesDialog";
-import { AuditDialog, BansDialog, PasswordDialog, RolesDialog } from "./Moderation";
 import { VaultDialog } from "./VaultDialog";
 
 type Request = (msg: ClientMsg) => Promise<ServerMsg>;
 
-type Dialog = "rules" | "interests" | "onboarding" | "name" | "server-name" | "invites" | "password" | "roles" | "bans" | "audit" | "owner" | "export" | "passphrase" | "leave" | "remove-local";
+type Dialog = "rules" | "interests" | "name" | "owner" | "export" | "passphrase" | "leave" | "remove-local";
 
 const MIN_PASS = 8;
 // Leaving is final in Part 1: the server answers every later login of this
@@ -42,6 +43,8 @@ export function ServerMenu(props: {
   onError(code: string): void;
   /** Opens the app's settings (audio, keys, whisper lists). */
   onSettings(): void;
+  /** Opens the page "Servereinstellungen". */
+  onServerSettings(): void;
   /** The welcome is due: "Kanäle & Rollen" waits its turn. */
   greeting: boolean;
 }) {
@@ -102,13 +105,7 @@ export function ServerMenu(props: {
   ];
   if (!waiting && view.snapshot && view.snapshot.onboarding.rules_version !== null) items.push({ label: "Regeln", onSelect: () => setDialog("rules") });
   if (!waiting && hasQuestions) items.push({ label: "Kanäle & Rollen", onSelect: () => setDialog("interests") });
-  if (perms & PERM.MANAGE_ONBOARDING) items.push({ label: "Aufnahme", onSelect: () => setDialog("onboarding") });
-  if (perms & PERM.MANAGE_SERVER) items.push({ label: "Servername ändern", onSelect: () => setDialog("server-name") });
-  if (perms & PERM.MANAGE_SERVER) items.push({ label: "Serverpasswort", onSelect: () => setDialog("password") });
-  if (perms & PERM.MANAGE_INVITES) items.push({ label: "Einladungen", onSelect: () => setDialog("invites") });
-  if (perms & PERM.MANAGE_ROLES) items.push({ label: "Rollen", onSelect: () => setDialog("roles") });
-  if (perms & PERM.BAN_MEMBERS) items.push({ label: "Bannliste", onSelect: () => setDialog("bans") });
-  if (perms & PERM.VIEW_AUDIT) items.push({ label: "Moderationsprotokoll", onSelect: () => setDialog("audit") });
+  if (settingsSections(perms).length > 0) items.push({ label: "Servereinstellungen", onSelect: props.onServerSettings });
   // Mentions, on this device and for this server only (decisions D3, D4):
   // "stumm" turns off the notification, the sound, the "@ n" mark and the
   // highlight of the message.
@@ -173,9 +170,6 @@ export function ServerMenu(props: {
     case "rules":
       dialogEl = view.snapshot ? <RulesDialog snapshot={view.snapshot} request={request} call={call} onClose={close} /> : null;
       break;
-    case "onboarding":
-      dialogEl = view.snapshot ? <OnboardingDialog snapshot={view.snapshot} me={view.user_id} request={request} call={call} onClose={close} /> : null;
-      break;
     case "name":
       dialogEl = (
         <NameDialog
@@ -187,33 +181,6 @@ export function ServerMenu(props: {
           onClose={close}
         />
       );
-      break;
-    case "server-name":
-      dialogEl = (
-        <NameDialog
-          title="Servername ändern"
-          label="Servername"
-          initial={view.server_name}
-          submitLabel="Ändern"
-          onSubmit={(name) => request({ t: "set_server_name", name })}
-          onClose={close}
-        />
-      );
-      break;
-    case "invites":
-      dialogEl = <InvitesDialog view={view} request={request} onClose={close} />;
-      break;
-    case "password":
-      dialogEl = view.snapshot ? <PasswordDialog snapshot={view.snapshot} request={request} onClose={close} /> : null;
-      break;
-    case "roles":
-      dialogEl = view.snapshot ? <RolesDialog snapshot={view.snapshot} me={view.user_id} request={request} onClose={close} /> : null;
-      break;
-    case "bans":
-      dialogEl = <BansDialog request={request} onClose={close} />;
-      break;
-    case "audit":
-      dialogEl = <AuditDialog request={request} onClose={close} />;
       break;
     case "owner":
       dialogEl = <OwnerDialog request={request} onClose={close} />;

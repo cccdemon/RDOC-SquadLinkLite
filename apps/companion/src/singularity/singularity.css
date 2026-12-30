@@ -527,3 +527,80 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-onb textarea { width: 100%; box-sizing: border-box; resize: vertical; font: inherit; color: var(--txt); background: var(--fill); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
 .sg-onb select { width: 100%; background: var(--fill); color: var(--txt); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: inherit; }
 .sg-onb .sg-dim.bad { color: var(--err); }
+
+/* ── "Servereinstellungen": a page in place of tree, text and member column.
+   The section list is a column of rows like the channel tree (.sg-ch /
+   .sg-chbtn), not a settings sidebar; the content is
+   centred and held to a readable width: running text 72ch, lists and
+   editors 960 px. The sections are the dialogs' content (`Modal` inside
+   `InPage` renders a `section.sg-page-sec`, not a `.sg-dlg`), so the
+   dialog's form rules are repeated here for the page, and the 380 px card
+   width never applies. Below 900 px the list becomes a tab row on top. ── */
+.sg-settings { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.sg-sethead {
+  display: flex; align-items: center; gap: 12px; flex: none;
+  padding: 8px 14px; border-bottom: 1px solid var(--line);
+}
+.sg-sethead h2 { margin: 0; font-size: 15px; font-weight: 600; flex: 1; min-width: 0; }
+.sg-setclose { font-size: 14px; padding: 4px 8px; }
+.sg-setbody { flex: 1; min-height: 0; display: grid; grid-template-columns: 200px minmax(0, 1fr); }
+.sg-setnav {
+  border-right: 1px solid var(--line); padding: 10px;
+  display: flex; flex-direction: column; gap: 5px; overflow-y: auto; min-height: 0;
+}
+.sg-setnav .sg-chbtn { padding: 7px 0 7px 10px; }
+.sg-setcontent { min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.sg-setinner {
+  max-width: 960px; margin: 0 auto; padding: 16px 20px 32px; box-sizing: border-box;
+  display: flex; flex-direction: column; gap: 12px; font-size: 13px; line-height: 1.45;
+}
+.sg-page-sec { min-width: 0; }
+.sg-page-sec + .sg-page-sec { border-top: 1px solid var(--line); padding-top: 18px; margin-top: 8px; }
+.sg-page-sec > h3 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
+/* The dialog's own title repeats the section heading above it. */
+.sg-page-sec > h4:first-of-type, .sg-page-sec > form > h4:first-child { display: none; }
+/* Running text at a readable length. */
+.sg-page-sec .sg-dim, .sg-page-sec .sg-s, .sg-page-sec .sg-hint, .sg-page-sec .sg-notice,
+.sg-page-sec > div:not([class]), .sg-page-sec .sg-onb > div:not([class]) { max-width: 72ch; }
+.sg-page-sec .sg-dim { font-size: 12px; }
+/* The dialog's form rules (.sg-dlg label / input), for the page. */
+.sg-page-sec label {
+  display: block; font-family: var(--mono); font-size: 11px; text-transform: uppercase;
+  letter-spacing: 0.07em; color: var(--dim); margin: 14px 0 4px;
+}
+.sg-page-sec input:not([type="checkbox"]):not([type="radio"]),
+.sg-page-sec select { width: 100%; max-width: 480px; box-sizing: border-box; }
+.sg-page-sec .sg-onb select { max-width: 480px; }
+.sg-page-sec .sg-onb textarea { max-width: 72ch; }
+.sg-page-sec .sg-onb .sg-rules { max-width: 72ch; }
+.sg-page-sec .sg-invform { max-width: 480px; }
+/* Checkbox and radio rows stay a line of normal text with the box in front. */
+.sg-page-sec label.sg-check, .sg-page-sec label.sg-ck {
+  display: flex; align-items: center; gap: 8px; margin: 4px 0; text-transform: none; letter-spacing: 0;
+  font-family: var(--sans); font-size: 13px; color: var(--txt); accent-color: var(--patina); cursor: pointer;
+}
+.sg-page-sec label.sg-check input, .sg-page-sec label.sg-ck input { width: auto; margin: 0; flex: none; }
+.sg-page-sec label.sg-check.off, .sg-page-sec label.sg-ck.sg-soon { cursor: default; }
+.sg-page-sec .sg-kinds { flex-wrap: wrap; }
+.sg-page-sec .sg-kinds label.sg-ck { margin: 0; }
+.sg-page-sec .hsec { margin: 18px 0 6px; }
+/* A full-width button over 960 px reads as a bar: sized to its word. */
+.sg-page-sec .btn.sg-wide { width: auto; min-width: 200px; }
+/* Long lists grow with the page, which scrolls; the rights of a role fill
+   the width in columns. */
+.sg-page-sec .sg-invlist, .sg-page-sec .sg-checks { max-height: none; overflow: visible; }
+.sg-page-sec .sg-checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 2px 16px; }
+.sg-page-sec .sg-invmeta { overflow-wrap: anywhere; }
+.sg-page-sec .sg-admission { width: auto; margin: 0; }
+.sg-page-sec .sg-row { justify-content: flex-start; flex-wrap: wrap; }
+@media (max-width: 900px) {
+  .sg-setbody { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .sg-setnav {
+    flex-direction: row; overflow-x: auto; overflow-y: hidden;
+    border-right: none; border-bottom: 1px solid var(--line); padding: 8px 10px;
+  }
+  .sg-setnav .sg-ch { flex: none; }
+  .sg-setnav .sg-chbtn { padding: 6px 10px; }
+  .sg-setnav .sg-chname { overflow: visible; }
+  .sg-setinner { padding: 14px 16px 28px; }
+}

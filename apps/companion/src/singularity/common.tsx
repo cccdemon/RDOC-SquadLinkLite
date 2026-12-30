@@ -116,6 +116,14 @@ function useEscape(onClose: () => void) {
  *  it holds something that must not be dropped silently. */
 export const InPage = createContext<null | { onDirty(dirty: boolean): void }>(null);
 
+/** True in a dialog component placed as a section of the settings page (read
+ *  above its `Modal`, which clears the context for what it holds): it then
+ *  takes no focus on opening, offers no close button of its own and stays
+ *  open after saving. */
+export function useInPage(): boolean {
+  return useContext(InPage) !== null;
+}
+
 type ModalProps = { label: string; onClose(): void; dismissable?: boolean; children: ReactNode };
 
 /** A dialog over the server view: scrim plus a `.sg-dlg` card, portalled to
@@ -275,11 +283,24 @@ export function NameDialog(props: {
   onSubmit(name: string, kind: ChannelKind): Promise<unknown>;
   onClose(): void;
 }) {
+  const inPage = useInPage();
   const [name, setName] = useState(props.initial ?? "");
   const [kind, setKind] = useState<ChannelKind>("voice");
   const [err, setErr] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
   const alive = useAlive();
+  // On the settings page: the name as last known saved, so typed input
+  // counts as unsaved, and a rename by someone else replaces the field while
+  // nothing was typed.
+  const [base, setBase] = useState(props.initial ?? "");
+  const [saved, setSaved] = useState(false);
+  useEffect(() => {
+    if (!inPage) return;
+    const next = props.initial ?? "";
+    if (name === base) setName(next);
+    setBase(next);
+  }, [props.initial]);
+  const dirty = inPage && name !== base;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -290,10 +311,17 @@ export function NameDialog(props: {
       return;
     }
     setErr(null);
+    setSaved(false);
     setWorking(true);
     try {
       await props.onSubmit(clean, kind);
-      if (alive.current) props.onClose();
+      if (!alive.current) return;
+      if (inPage) {
+        setWorking(false);
+        setBase(clean);
+        setName(clean);
+        setSaved(true);
+      } else props.onClose();
     } catch (e2) {
       if (!alive.current) return;
       setErr(asCode(e2));
@@ -302,19 +330,22 @@ export function NameDialog(props: {
   };
 
   return (
-    <Modal label={props.title} onClose={props.onClose}>
+    <Modal label={props.title} onClose={props.onClose} dismissable={!dirty}>
       <form onSubmit={submit}>
         <h4>{props.title}</h4>
         {props.note && <div className="sg-s sg-s0">{props.note}</div>}
         <label htmlFor="sg-name-in">{props.label}</label>
         <input
           id="sg-name-in"
-          autoFocus
+          autoFocus={!inPage}
           autoComplete="off"
           spellCheck={false}
           maxLength={256}
           value={name}
-          onChange={(e) => setName(e.target.value)}
+          onChange={(e) => {
+            setName(e.target.value);
+            setSaved(false);
+          }}
         />
         {props.withKind && (
           <fieldset className="sg-kinds">
@@ -330,14 +361,21 @@ export function NameDialog(props: {
         )}
         {props.extra}
         <ErrorLine code={err} />
+        {saved && (
+          <div className="sg-hint" role="status">
+            Gespeichert.
+          </div>
+        )}
         <button className="btn primary sg-wide" type="submit" disabled={working || props.blocked === true}>
           {working ? "Bitte warten …" : props.submitLabel}
         </button>
-        <div className="sg-row">
-          <button type="button" className="sg-link" onClick={props.onClose}>
-            Abbrechen
-          </button>
-        </div>
+        {!inPage && (
+          <div className="sg-row">
+            <button type="button" className="sg-link" onClick={props.onClose}>
+              Abbrechen
+            </button>
+          </div>
+        )}
       </form>
     </Modal>
   );

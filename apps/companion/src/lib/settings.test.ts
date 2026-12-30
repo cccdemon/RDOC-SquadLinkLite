@@ -8,8 +8,10 @@ import {
   UI_SCALE_DEFAULT,
   duckAmountFromStored,
   firstSection,
+  leaveStep,
   mergeStoredConfig,
   nextSection,
+  pageDirty,
   settingsSections,
   uiScaleFromStored,
 } from "./settings";
@@ -169,5 +171,31 @@ describe("server settings sections", () => {
     expect(nextSection(null, PERM.MANAGE_ROLES)).toBe("roles");
     expect(nextSection("roles", 0)).toBeNull();
     expect(nextSection(null, 0)).toBeNull();
+  });
+});
+
+describe("pageDirty", () => {
+  it("is false without reports and when every report is clean", () => {
+    expect(pageDirty({})).toBe(false);
+    expect(pageDirty({ name: false, password: false })).toBe(false);
+  });
+  it("is true when one dialog of the section is dirty", () => {
+    expect(pageDirty({ name: false, password: true })).toBe(true);
+  });
+});
+
+describe("leaveStep", () => {
+  it("stays on a click on the open section, dirty or not", () => {
+    expect(leaveStep({ kind: "section", to: "roles" }, "roles", true)).toBe("stay");
+    expect(leaveStep({ kind: "section", to: "roles" }, "roles", false)).toBe("stay");
+  });
+  it("asks before leaving a dirty section or closing over it", () => {
+    expect(leaveStep({ kind: "section", to: "bans" }, "roles", true)).toBe("ask");
+    expect(leaveStep({ kind: "close" }, "roles", true)).toBe("ask");
+  });
+  it("goes when nothing is unsaved", () => {
+    expect(leaveStep({ kind: "section", to: "bans" }, "roles", false)).toBe("go");
+    expect(leaveStep({ kind: "close" }, "roles", false)).toBe("go");
+    expect(leaveStep({ kind: "close" }, null, false)).toBe("go");
   });
 });
