@@ -398,13 +398,13 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   Wechsel des Abschnitts, dem Schließen und dem Wechsel zu einem anderen
   Reiter gefragt; ein eben erzeugter Einladungslink ebenso. Das
   Moderationsprotokoll ist eine Tabelle mit Filter, in „Aufnahme“ führt eine
-  Sprungleiste zu Regeln, Willkommen, Startkanal, Rollen und Fragen, und
-  Rollenliste und Editor stehen nebeneinander. Passwort entfernen, Bann
-  aufheben und Einladung widerrufen fragen jetzt einmal nach.
+  Sprungleiste zu Regeln, Willkommen, Startkanal, Rollen und Fragen, und in
+  breiten Fenstern stehen Rollenliste und Editor nebeneinander. Passwort
+  entfernen, Bann aufheben und Einladung widerrufen fragen jetzt einmal nach.
 - **Server-Modus: Zahnrad-Menü aufgeräumt.** Oben „App-Einstellungen“
   (Audio, Tasten) und „Servereinstellungen“, darunter durch Linien getrennt
-  Anzeigename und Regeln, die Erwähnungs-Schalter, Identität und
-  Passphrase, ganz unten das Verlassen.
+  Anzeigename, Regeln und „Kanäle & Rollen“, die Erwähnungs-Schalter,
+  Besitzer-Code, Identität und Passphrase, ganz unten das Verlassen.
 - **Server-Modus: „§ Regeln“ im Kanalbaum.** Solange auf einem Server Regeln
   gelten, steht über den Kanälen eine Zeile „§ Regeln“, die sie jederzeit
   zeigt; wartet eine neue Fassung auf deine Zustimmung, steht dort „neu“.
