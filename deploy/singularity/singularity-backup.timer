@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily backup of the Singularity server's data
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Backup of the Singularity server's data (keeps 7 days)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /opt/singularity/backup.sh
