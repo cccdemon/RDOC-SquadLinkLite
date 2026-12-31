@@ -37,11 +37,11 @@ fn probe(b: &dyn Backend) -> bool {
 mod os {
     use super::*;
 
-    pub struct KeyringBackend;
+    pub struct KeyringBackend(pub &'static str);
 
     impl KeyringBackend {
-        fn entry() -> Option<keyring::Entry> {
-            keyring::Entry::new(KEYSTORE_SERVICE, KEYSTORE_ACCOUNT)
+        fn entry(&self) -> Option<keyring::Entry> {
+            keyring::Entry::new(self.0, KEYSTORE_ACCOUNT)
                 .map_err(|e| tracing::debug!("keyring entry: {e}"))
                 .ok()
         }
@@ -49,7 +49,7 @@ mod os {
 
     impl Backend for KeyringBackend {
         fn read(&self) -> Result<Zeroizing<String>, ReadErr> {
-            let Some(e) = Self::entry() else { return Err(ReadErr::Other) };
+            let Some(e) = self.entry() else { return Err(ReadErr::Other) };
             match e.get_password() {
                 Ok(v) => Ok(Zeroizing::new(v)),
                 Err(keyring::Error::NoEntry) => Err(ReadErr::NoEntry),
@@ -60,11 +60,11 @@ mod os {
             }
         }
         fn write(&self, value: &str) -> bool {
-            let Some(e) = Self::entry() else { return false };
+            let Some(e) = self.entry() else { return false };
             e.set_password(value).map_err(|e| tracing::debug!("keyring write: {e}")).is_ok()
         }
         fn delete(&self) {
-            if let Some(e) = Self::entry() {
+            if let Some(e) = self.entry() {
                 if let Err(e) = e.delete_credential() {
                     tracing::debug!("keyring delete: {e}");
                 }
@@ -78,7 +78,7 @@ mod os {
 mod os {
     use super::*;
 
-    pub struct KeyringBackend;
+    pub struct KeyringBackend(#[allow(dead_code)] pub &'static str);
 
     impl Backend for KeyringBackend {
         fn read(&self) -> Result<Zeroizing<String>, ReadErr> {
@@ -99,7 +99,13 @@ pub struct OsKeystore {
 
 impl OsKeystore {
     pub fn new() -> OsKeystore {
-        OsKeystore { backend: Box::new(os::KeyringBackend), available: std::sync::OnceLock::new() }
+        Self::for_service(KEYSTORE_SERVICE)
+    }
+
+    /// Under another service name: two apps on one machine (the released one
+    /// and the beta) must not overwrite each other's passphrase.
+    pub fn for_service(service: &'static str) -> OsKeystore {
+        OsKeystore { backend: Box::new(os::KeyringBackend(service)), available: std::sync::OnceLock::new() }
     }
 }
 

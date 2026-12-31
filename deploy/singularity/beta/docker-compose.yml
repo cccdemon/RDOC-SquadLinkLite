@@ -1,0 +1,22 @@
+# subraum-Server (Beta): fertiges Image, nichts zu bauen. Linux, amd64.
+#
+# Start:  cp .env.example .env   # DATA_KEY setzen!
+#         docker compose up -d
+# Alles Weitere steht in LIESMICH.md.
+
+name: subraum-server
+
+services:
+  singularity:
+    # `beta` ist immer die neueste. Eine feste Version: SUBRAUM_VERSION=0.5.0-beta.1
+    image: ghcr.io/cccdemon/subraum-singularity:${SUBRAUM_VERSION:-beta}
+    env_file: .env
+    ports:
+      - "8443:8443/tcp"
+      - "8443:8443/udp"
+    volumes:
+      - singularity-data:/data
+    restart: unless-stopped
+
+volumes:
+  singularity-data:

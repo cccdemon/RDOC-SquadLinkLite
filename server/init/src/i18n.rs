@@ -473,7 +473,7 @@ pub fn home(l: Lang, base: &str, shots: usize) -> (&'static str, String) {
         renamed = t.renamed,
         hero_link = r.hero_link,
         status_href = "#status",
-        road = road_sections(&r),
+        road = road_sections(l, &r),
         diagram = topology_svg(&t),
         planes_eyebrow = t.planes_eyebrow,
         p2p_tag = t.p2p_tag,
@@ -733,7 +733,7 @@ fn home_text(l: Lang) -> HomeText {
 /// State of each row of the status table, as an index into `RoadText::states`
 /// (released, in test, built, in progress, in design, planned). It lives here once and not per
 /// language, so a translation cannot disagree about what is released.
-const ROAD_STATE: [usize; 17] = [0, 2, 1, 1, 1, 1, 1, 1, 1, 1, 3, 4, 4, 4, 4, 5, 5];
+const ROAD_STATE: [usize; 17] = [0, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 1, 4, 4, 5, 5];
 
 /// Every string of the two sections "development status" and "target picture"
 /// on the home page. The claims in it are bound by the project rules: voice is
@@ -769,8 +769,8 @@ struct RoadText {
     in_h: &'static str,
     in_notice: &'static str,
     in_intro: &'static str,
-    in_steps: [&'static str; 6],
     in_notes: [(&'static str, &'static str); 4],
+    in_beta: &'static str,
     in_more: &'static str,
 }
 
@@ -819,25 +819,9 @@ fn server_svg(t: &RoadText) -> String {
     )
 }
 
-/// The branch the installation guide builds from, and the operator guide in it.
-const SERVER_BRANCH: &str = "main";
-
-/// The commands of the installation guide, one block per step. They are the
-/// same in every language and follow `deploy/singularity/README.md`.
-fn install_commands() -> [String; 6] {
-    [
-        format!("git clone {GITHUB_URL}.git\ncd RDOC-SquadLinkLite\ngit checkout {SERVER_BRANCH}"),
-        "cd deploy/singularity\ncp .env.example .env".to_string(),
-        "docker compose up -d --build".to_string(),
-        "docker compose logs singularity | grep &quot;TLS fingerprint&quot;".to_string(),
-        "docker compose exec singularity subraum-singularity invite\n\nsubraum://s/&lt;host&gt;:8443/&lt;code&gt;?fp=&lt;sha256&gt;".to_string(),
-        "docker compose exec singularity subraum-singularity owner-code".to_string(),
-    ]
-}
-
 /// The three sections (status, target picture, installation), ready to place
 /// in the home page.
-fn road_sections(t: &RoadText) -> String {
+fn road_sections(l: Lang, t: &RoadText) -> String {
     let rows: String = t
         .rows
         .iter()
@@ -858,12 +842,6 @@ fn road_sections(t: &RoadText) -> String {
         .now
         .iter()
         .map(|(label, text)| format!(r#"<div><span class="k">{label}</span><span class="v">{text}</span></div>"#))
-        .collect();
-    let steps: String = t
-        .in_steps
-        .iter()
-        .zip(install_commands())
-        .map(|(text, cmd)| format!(r#"<li>{text}<pre class="cmd">{cmd}</pre></li>"#))
         .collect();
     let notes: String = t
         .in_notes
@@ -900,9 +878,9 @@ fn road_sections(t: &RoadText) -> String {
 <h2>{in_h}</h2>
 <p class="prose note">{in_notice}</p>
 <p class="prose">{in_intro}</p>
-<ol class="steps">{steps}</ol>
+<p><a class="dl" href="/beta?lang={lc}">{in_beta}</a></p>
 <div class="spec road">{notes}</div>
-<p class="prose"><a href="{GITHUB_URL}/blob/{SERVER_BRANCH}/deploy/singularity/README.md">{in_more}</a></p>
+<p class="prose"><a href="{GITHUB_URL}/blob/main/deploy/singularity/README.md">{in_more}</a></p>
 </section>
 "#,
         now_h = t.now_h,
@@ -910,6 +888,8 @@ fn road_sections(t: &RoadText) -> String {
         in_h = t.in_h,
         in_notice = t.in_notice,
         in_intro = t.in_intro,
+        lc = l.code(),
+        in_beta = t.in_beta,
         in_more = t.in_more,
         st_eyebrow = t.st_eyebrow,
         st_h = t.st_h,
@@ -934,7 +914,7 @@ fn road_text(l: Lang) -> RoadText {
     match l {
         Lang::En => RoadText {
             hero_link: "In development: Singularity, a persistent server you host yourself. Status, target picture and installation ↓",
-            st_eyebrow: "Development status · <b>25 December 2026</b>",
+            st_eyebrow: "Development status · <b>31 December 2026</b>",
             st_h: "What exists and what we are building",
             st_intro: "The released app is version 0.4.0: the serverless mesh this page describes above. Since then we have been building Singularity next to it: a community server you host yourself, with channels, roles and history that stay when everyone is offline. None of it is released yet. “In test” means: it runs on our test server and in development builds of the app (0.5.0), as an experimental mode that is off by default. Large parts of the interface have only been checked by automated tests so far, not in daily use.",
             states: ["released", "in test", "built", "in progress", "in design", "planned"],
@@ -949,9 +929,9 @@ fn road_text(l: Lang) -> RoadText {
                 ("Roles and moderation", "Roles with a rank, admin and moderator built in. Mute, kick, ban by key and by address, move members, server password, moderation log. Rights per channel and reporting do not exist yet."),
                 ("Private channels", "Categories and channels only for certain roles or members. Who has no access learns nothing about them. Who may manage channels sees all of them."),
                 ("Comfort in chat", "Mentions with @ and #, emoji picker, formatting bar, coloured code blocks, channel symbols. Unsent text survives a channel change and a lost connection."),
-                ("Notifications, reactions, member column", "The next protocol step: a counter and a notice for mentions, emoji reactions, and a member column per channel, sorted by role. Its plan is being written now."),
+                ("Notifications, reactions, member column", "A counter and a notice for mentions, emoji reactions, and a member column per channel, sorted by role."),
                 ("Forum", "Topics with a title, replies and attachments, in numbered pages. The questions are decided; the design is being reworked to match."),
-                ("Community onboarding", "New members first accept the rules and choose interests that assign roles. Admins set it up in the app. Decided; the plan is missing."),
+                ("Community onboarding", "New members first accept the rules and answer questions that assign roles. Admins set it up in the app."),
                 ("Bots", "Programs that read and answer, always marked as a bot, through an interface of their own with a token. No bot in voice. The design is being reworked."),
                 ("Screen sharing", "Share a screen or a single window into a voice channel, from 480p to 4K, with royalty-free codecs only. The operator limits quality and bandwidth. Experiments and measurements first, then the plan."),
                 ("Invite links with a chosen name", "A short link of your own choice for your server instead of a random code. Registered; design open."),
@@ -983,34 +963,27 @@ fn road_text(l: Lang) -> RoadText {
             vi_out: "What it will not become: an account system with e-mail and password, a camera video service, or a replacement for the mesh.",
             now_h: "What we are working on right now",
             now: [
-                ("Next step", "The plan for mention notifications, reactions and the member column per channel."),
-                ("Designs", "Forum, community onboarding, bots and screen sharing are being reworked after the decisions taken; then each gets a plan."),
+                ("Next step", "The beta: more people try the server mode, and what they find gets fixed first."),
+                ("Designs", "Forum, bots and screen sharing are being reworked after the decisions taken; then each gets a plan."),
                 ("Hardening", "Findings from a review of architecture and security. Most recent: file transfers now use a bounded amount of memory on the server."),
                 ("Before a release", "Check the interface on screen, test voice and whisper with several people on Windows, Linux and macOS, clean up the documentation."),
             ],
             in_eyebrow: "Host it yourself",
             in_h: "Set up a server with Docker",
-            in_notice: "Singularity is not released yet. The released app 0.4.0 cannot connect to a server. This guide describes the development state: server and app must speak exactly the same protocol, so both must be built from the same state. Any update may convert the database, and only in one direction: back it up first.",
+            in_notice: "Singularity is not released yet, but there is a beta: an app for Windows and a finished server package. The released app 0.4.0 cannot connect to a server. Server and app must speak exactly the same protocol, so use both from the beta. Any update may convert the database, and only in one direction: back it up first.",
             in_intro: "You need a Linux host with Docker and Docker Compose, a public address, and port 8443 for both TCP and UDP.",
-            in_steps: [
-                "Get the source. The server is built from the repository; there is no ready-made image yet.",
-                "Create the configuration and set <code>DATA_KEY</code> in the file <code>.env</code>: the key of the database, at least 16 characters. Without it the server does not start. If it is lost, the data is lost.",
-                "Build and start the server. The data lives in the volume <code>singularity-data</code>.",
-                "Read the fingerprint of the certificate. On its first start the server creates a certificate of its own; the fingerprint goes into the invite link.",
-                "Create an invite and pass it on as a link. Joining works only with an invite.",
-                "Join with the link in the app (Settings, Expert, switch on server mode), then fetch the owner code and enter it in the server menu. The code works once and never appears in the log.",
-            ],
             in_notes: [
                 ("Ports", "TCP 8443 for the connection, UDP 8443 for voice. UDP never passes a reverse proxy or a CDN proxy. If UDP is blocked, voice falls back to the normal connection and is slower."),
                 ("Reverse proxy", "With <code>docker-compose.proxy.yml</code> Caddy sits in front and obtains a public certificate. The link then needs no fingerprint."),
                 ("Backup", "Back up the volume and the <code>DATA_KEY</code> together. Database and files are encrypted on disk."),
                 ("Responsibility", "As the operator you can read text and files and, in standard mode, listen to voice. Tell your members."),
             ],
+            in_beta: "To the beta and the server package",
             in_more: "All settings, voice, moderation and backup: the operator guide in the repository (German)",
         },
         Lang::De => RoadText {
             hero_link: "In Entwicklung: Singularity, ein dauerhafter Server zum Selbsthosten. Stand, Zielbild und Installation ↓",
-            st_eyebrow: "Entwicklungsstand · <b>25. Dezember 2026</b>",
+            st_eyebrow: "Entwicklungsstand · <b>31. Dezember 2026</b>",
             st_h: "Was es gibt und woran wir bauen",
             st_intro: "Veröffentlicht ist Version 0.4.0: das serverlose Mesh, das diese Seite oben beschreibt. Seitdem bauen wir daneben Singularity: einen Community-Server zum Selbsthosten, mit Kanälen, Rollen und Verlauf, die bleiben, wenn alle offline sind. Davon ist noch nichts veröffentlicht. „Im Test“ heißt: Es läuft auf unserem Testserver und in Entwicklungs-Builds der App (0.5.0), als experimenteller Modus, der standardmäßig aus ist. Große Teile der Oberfläche sind bisher nur automatisch geprüft, nicht im Alltag.",
             states: ["veröffentlicht", "im Test", "gebaut", "in Arbeit", "im Entwurf", "geplant"],
@@ -1025,9 +998,9 @@ fn road_text(l: Lang) -> RoadText {
                 ("Rollen und Moderation", "Rollen mit Rang, Admin und Moderator ab Werk. Stummschalten, Kick, Bann nach Schlüssel und nach Adresse, Mitglieder verschieben, Serverpasswort, Moderationsprotokoll. Rechte je Kanal und Melden gibt es noch nicht."),
                 ("Private Kanäle", "Kategorien und Kanäle nur für bestimmte Rollen oder Mitglieder. Wer keinen Zugang hat, erfährt nichts von ihnen. Wer Kanäle verwalten darf, sieht alle."),
                 ("Komfort im Chat", "Erwähnungen mit @ und #, Emoji-Auswahl, Formatierungsleiste, farbige Codeblöcke, Kanalsymbole. Angefangener Text bleibt bei Kanalwechsel und Verbindungsabriss erhalten."),
-                ("Benachrichtigungen, Reaktionen, Mitgliederspalte", "Der nächste Protokollschritt: Zähler und Hinweis bei Erwähnungen, Reaktionen mit Emoji und eine Mitgliederspalte je Kanal, sortiert nach Rollen. Der Plan dafür entsteht gerade."),
+                ("Benachrichtigungen, Reaktionen, Mitgliederspalte", "Zähler und Hinweis bei Erwähnungen, Reaktionen mit Emoji und eine Mitgliederspalte je Kanal, sortiert nach Rollen."),
                 ("Forum", "Themen mit Titel, Antworten und Anhängen, in nummerierten Seiten. Die Fragen sind entschieden, der Entwurf wird darauf umgestellt."),
-                ("Community-Einstieg", "Neue Mitglieder stimmen erst den Regeln zu und wählen Interessen, die Rollen vergeben. Admins stellen das in der App ein. Entschieden, der Plan fehlt."),
+                ("Community-Einstieg", "Neue Mitglieder stimmen erst den Regeln zu und beantworten Fragen, die Rollen vergeben. Admins stellen das in der App ein."),
                 ("Bots", "Programme, die mitlesen und antworten, immer als Bot erkennbar, über eine eigene Schnittstelle mit Token. Kein Bot im Funk. Der Entwurf wird umgearbeitet."),
                 ("Bildschirmfreigabe", "Einen Bildschirm oder ein einzelnes Fenster in einen Funkkanal freigeben, von 480p bis 4K, nur mit lizenzfreien Codecs. Der Betreiber begrenzt Stufe und Bandbreite. Erst Versuche und Messung, dann der Plan."),
                 ("Einladungslinks mit eigenem Namen", "Ein kurzer, selbst gewählter Link für den eigenen Server statt eines zufälligen Codes. Aufgenommen, Entwurf offen."),
@@ -1059,34 +1032,27 @@ fn road_text(l: Lang) -> RoadText {
             vi_out: "Was daraus nicht wird: ein Kontosystem mit E-Mail und Passwort, ein Dienst für Kamera-Video oder ein Ersatz für das Mesh.",
             now_h: "Woran wir gerade arbeiten",
             now: [
-                ("Nächster Schritt", "Der Plan für Benachrichtigungen bei Erwähnungen, Reaktionen und die Mitgliederspalte je Kanal."),
-                ("Entwürfe", "Forum, Community-Einstieg, Bots und Bildschirmfreigabe werden nach den getroffenen Entscheidungen umgearbeitet; danach bekommt jedes einen Plan."),
+                ("Nächster Schritt", "Die Beta: Mehr Leute testen den Server-Modus, und was sie finden, wird zuerst behoben."),
+                ("Entwürfe", "Forum, Bots und Bildschirmfreigabe werden nach den getroffenen Entscheidungen umgearbeitet; danach bekommt jedes einen Plan."),
                 ("Härtung", "Befunde aus einer Durchsicht von Architektur und Sicherheit. Zuletzt: Dateiübertragungen belegen auf dem Server nur noch begrenzt Arbeitsspeicher."),
                 ("Vor einem Release", "Die Oberfläche am Bildschirm prüfen, Funk und Flüstern mit mehreren Leuten unter Windows, Linux und macOS testen, die Dokumentation bereinigen."),
             ],
             in_eyebrow: "Selbst hosten",
             in_h: "Einen Server mit Docker aufsetzen",
-            in_notice: "Singularity ist noch nicht veröffentlicht. Die veröffentlichte App 0.4.0 kann sich nicht mit einem Server verbinden. Diese Anleitung beschreibt den Entwicklungsstand: Server und App müssen genau dasselbe Protokoll sprechen, also aus demselben Stand gebaut sein. Jedes Update kann die Datenbank umstellen, und zwar nur in eine Richtung: vorher sichern.",
+            in_notice: "Singularity ist noch nicht veröffentlicht, aber es gibt eine Beta: eine App für Windows und ein fertiges Server-Paket. Die veröffentlichte App 0.4.0 kann sich nicht mit einem Server verbinden. Server und App müssen genau dasselbe Protokoll sprechen, also nimm beide aus der Beta. Jedes Update kann die Datenbank umstellen, und zwar nur in eine Richtung: vorher sichern.",
             in_intro: "Du brauchst einen Linux-Host mit Docker und Docker Compose, eine öffentliche Adresse und den Port 8443, für TCP und für UDP.",
-            in_steps: [
-                "Quelltext holen. Der Server wird aus dem Repository gebaut; ein fertiges Image gibt es noch nicht.",
-                "Konfiguration anlegen und in der Datei <code>.env</code> den Wert <code>DATA_KEY</code> setzen: den Schlüssel der Datenbank, mindestens 16 Zeichen. Ohne ihn startet der Server nicht. Geht er verloren, sind die Daten verloren.",
-                "Server bauen und starten. Die Daten liegen im Volume <code>singularity-data</code>.",
-                "Fingerabdruck des Zertifikats ablesen. Der Server erzeugt beim ersten Start ein eigenes Zertifikat; der Fingerabdruck gehört in den Einladungslink.",
-                "Eine Einladung erzeugen und als Link weitergeben. Beitreten geht nur mit Einladung.",
-                "In der App mit dem Link beitreten (Einstellungen, Experte, Server-Modus einschalten), dann den Besitzer-Code holen und im Server-Menü eingeben. Der Code gilt einmal und steht nie im Log.",
-            ],
             in_notes: [
                 ("Ports", "TCP 8443 für die Verbindung, UDP 8443 für Funk. UDP geht nie durch einen Reverse-Proxy und nie durch einen CDN-Proxy. Ist UDP gesperrt, läuft Funk langsamer über die normale Verbindung."),
                 ("Reverse-Proxy", "Mit <code>docker-compose.proxy.yml</code> steht Caddy davor und holt ein öffentliches Zertifikat. Der Link braucht dann keinen Fingerabdruck."),
                 ("Sicherung", "Das Volume und den <code>DATA_KEY</code> zusammen sichern. Datenbank und Dateien sind auf dem Datenträger verschlüsselt."),
                 ("Verantwortung", "Als Betreiber kannst du Text und Dateien lesen und im Standard-Modus den Funk mithören. Sag das deinen Mitgliedern."),
             ],
+            in_beta: "Zur Beta und zum Server-Paket",
             in_more: "Alle Einstellungen, Funk, Moderation und Sicherung: die Betreiber-Anleitung im Repository",
         },
         Lang::It => RoadText {
             hero_link: "In sviluppo: Singularity, un server permanente da ospitare in proprio. Stato, obiettivo e installazione ↓",
-            st_eyebrow: "Stato dello sviluppo · <b>25 dicembre 2026</b>",
+            st_eyebrow: "Stato dello sviluppo · <b>31 dicembre 2026</b>",
             st_h: "Cosa esiste e cosa stiamo costruendo",
             st_intro: "La versione pubblicata è la 0.4.0: la mesh senza server descritta qui sopra. Da allora costruiamo accanto Singularity: un server per community da ospitare in proprio, con canali, ruoli e cronologia che restano quando tutti sono offline. Niente di tutto questo è ancora pubblicato. «In test» significa: gira sul nostro server di test e nelle build di sviluppo dell'app (0.5.0), come modalità sperimentale disattivata per impostazione predefinita. Gran parte dell'interfaccia è stata finora verificata solo con test automatici, non nell'uso quotidiano.",
             states: ["pubblicato", "in test", "costruito", "in corso", "in progetto", "previsto"],
@@ -1101,9 +1067,9 @@ fn road_text(l: Lang) -> RoadText {
                 ("Ruoli e moderazione", "Ruoli con un rango, admin e moderatore già presenti. Silenziare, espellere, bandire per chiave e per indirizzo, spostare i membri, password del server, registro di moderazione. Diritti per canale e segnalazioni non esistono ancora."),
                 ("Canali privati", "Categorie e canali solo per certi ruoli o membri. Chi non ha accesso non ne sa nulla. Chi può gestire i canali li vede tutti."),
                 ("Comodità in chat", "Menzioni con @ e #, selettore di emoji, barra di formattazione, blocchi di codice colorati, simboli dei canali. Il testo non inviato resta al cambio di canale e alla perdita della connessione."),
-                ("Notifiche, reazioni, colonna dei membri", "Il prossimo passo del protocollo: contatore e avviso per le menzioni, reazioni con emoji e una colonna dei membri per canale, ordinata per ruolo. Il piano è in scrittura."),
+                ("Notifiche, reazioni, colonna dei membri", "Contatore e avviso per le menzioni, reazioni con emoji e una colonna dei membri per canale, ordinata per ruolo."),
                 ("Forum", "Argomenti con titolo, risposte e allegati, in pagine numerate. Le questioni sono decise; il progetto viene adeguato."),
-                ("Ingresso nella community", "I nuovi membri accettano prima le regole e scelgono interessi che assegnano ruoli. Gli admin lo impostano nell'app. Deciso; manca il piano."),
+                ("Ingresso nella community", "I nuovi membri accettano prima le regole e rispondono a domande che assegnano ruoli. Gli admin lo impostano nell'app."),
                 ("Bot", "Programmi che leggono e rispondono, sempre riconoscibili come bot, tramite un'interfaccia propria con token. Nessun bot nella voce. Il progetto viene rielaborato."),
                 ("Condivisione dello schermo", "Condividere uno schermo o una singola finestra in un canale vocale, da 480p a 4K, solo con codec senza royalty. Il gestore limita qualità e banda. Prima prove e misure, poi il piano."),
                 ("Link di invito con un nome scelto", "Un link breve scelto da te per il tuo server al posto di un codice casuale. Registrato; progetto aperto."),
@@ -1135,34 +1101,27 @@ fn road_text(l: Lang) -> RoadText {
             vi_out: "Cosa non diventerà: un sistema di account con e-mail e password, un servizio di video da webcam o un sostituto della mesh.",
             now_h: "A cosa lavoriamo in questo momento",
             now: [
-                ("Prossimo passo", "Il piano per le notifiche delle menzioni, le reazioni e la colonna dei membri per canale."),
-                ("Progetti", "Forum, ingresso nella community, bot e condivisione dello schermo vengono rielaborati secondo le decisioni prese; poi ognuno riceve un piano."),
+                ("Prossimo passo", "La beta: più persone provano la modalità server, e ciò che trovano viene corretto per primo."),
+                ("Progetti", "Forum, bot e condivisione dello schermo vengono rielaborati secondo le decisioni prese; poi ognuno riceve un piano."),
                 ("Consolidamento", "Rilievi di una revisione di architettura e sicurezza. Il più recente: i trasferimenti di file occupano sul server una quantità limitata di memoria."),
                 ("Prima di una versione", "Verificare l'interfaccia a schermo, provare voce e sussurro con più persone su Windows, Linux e macOS, riordinare la documentazione."),
             ],
             in_eyebrow: "Ospitalo tu",
             in_h: "Installare un server con Docker",
-            in_notice: "Singularity non è ancora pubblicato. L'app pubblicata 0.4.0 non può collegarsi a un server. Questa guida descrive lo stato di sviluppo: server e app devono parlare esattamente lo stesso protocollo, quindi vanno costruiti dallo stesso stato. Ogni aggiornamento può convertire il database, e in una sola direzione: prima fai una copia.",
+            in_notice: "Singularity non è ancora pubblicato, ma c'è una beta: un'app per Windows e un pacchetto server pronto. L'app pubblicata 0.4.0 non può collegarsi a un server. Server e app devono parlare esattamente lo stesso protocollo, quindi usa entrambi dalla beta. Ogni aggiornamento può convertire il database, e in una sola direzione: prima fai una copia.",
             in_intro: "Ti serve un host Linux con Docker e Docker Compose, un indirizzo pubblico e la porta 8443, per TCP e per UDP.",
-            in_steps: [
-                "Scarica il codice sorgente. Il server si costruisce dal repository; non esiste ancora un'immagine pronta.",
-                "Crea la configurazione e imposta <code>DATA_KEY</code> nel file <code>.env</code>: la chiave del database, almeno 16 caratteri. Senza di essa il server non parte. Se va persa, i dati sono persi.",
-                "Costruisci e avvia il server. I dati stanno nel volume <code>singularity-data</code>.",
-                "Leggi l'impronta del certificato. Al primo avvio il server crea un proprio certificato; l'impronta va nel link di invito.",
-                "Crea un invito e passalo come link. Si entra solo con un invito.",
-                "Entra con il link nell'app (Impostazioni, Esperto, attiva la modalità server), poi richiedi il codice del proprietario e inseriscilo nel menu del server. Il codice vale una volta e non compare mai nel log.",
-            ],
             in_notes: [
                 ("Porte", "TCP 8443 per la connessione, UDP 8443 per la voce. L'UDP non passa mai da un reverse proxy né da un proxy CDN. Se l'UDP è bloccato, la voce ripiega sulla connessione normale ed è più lenta."),
                 ("Reverse proxy", "Con <code>docker-compose.proxy.yml</code> Caddy sta davanti e ottiene un certificato pubblico. Il link allora non ha bisogno dell'impronta."),
                 ("Copia di sicurezza", "Salva insieme il volume e il <code>DATA_KEY</code>. Database e file sono cifrati su disco."),
                 ("Responsabilità", "Come gestore puoi leggere testo e file e, in modalità standard, ascoltare la voce. Dillo ai tuoi membri."),
             ],
+            in_beta: "Alla beta e al pacchetto server",
             in_more: "Tutte le impostazioni, voce, moderazione e copie: la guida per i gestori nel repository (in tedesco)",
         },
         Lang::Es => RoadText {
             hero_link: "En desarrollo: Singularity, un servidor permanente que alojas tú mismo. Estado, objetivo e instalación ↓",
-            st_eyebrow: "Estado del desarrollo · <b>25 de diciembre de 2026</b>",
+            st_eyebrow: "Estado del desarrollo · <b>31 de diciembre de 2026</b>",
             st_h: "Qué existe y qué estamos construyendo",
             st_intro: "La versión publicada es la 0.4.0: la malla sin servidor que esta página describe arriba. Desde entonces construimos junto a ella Singularity: un servidor de comunidad que alojas tú mismo, con canales, roles e historial que permanecen cuando todos están desconectados. Nada de eso está publicado todavía. «En pruebas» significa: funciona en nuestro servidor de pruebas y en compilaciones de desarrollo de la app (0.5.0), como modo experimental desactivado por defecto. Gran parte de la interfaz solo se ha comprobado hasta ahora con pruebas automáticas, no en el uso diario.",
             states: ["publicado", "en pruebas", "construido", "en curso", "en diseño", "previsto"],
@@ -1177,9 +1136,9 @@ fn road_text(l: Lang) -> RoadText {
                 ("Roles y moderación", "Roles con rango, admin y moderador de serie. Silenciar, expulsar, vetar por clave y por dirección, mover miembros, contraseña del servidor, registro de moderación. Los permisos por canal y las denuncias aún no existen."),
                 ("Canales privados", "Categorías y canales solo para ciertos roles o miembros. Quien no tiene acceso no sabe nada de ellos. Quien puede gestionar canales los ve todos."),
                 ("Comodidad en el chat", "Menciones con @ y #, selector de emoji, barra de formato, bloques de código en color, símbolos de canal. El texto sin enviar se conserva al cambiar de canal y al perder la conexión."),
-                ("Avisos, reacciones, columna de miembros", "El siguiente paso del protocolo: contador y aviso de menciones, reacciones con emoji y una columna de miembros por canal, ordenada por rol. Su plan se está escribiendo."),
+                ("Avisos, reacciones, columna de miembros", "Contador y aviso de menciones, reacciones con emoji y una columna de miembros por canal, ordenada por rol."),
                 ("Foro", "Temas con título, respuestas y adjuntos, en páginas numeradas. Las cuestiones están decididas; el diseño se está adaptando."),
-                ("Entrada a la comunidad", "Los miembros nuevos aceptan primero las normas y eligen intereses que asignan roles. Los admins lo configuran en la app. Decidido; falta el plan."),
+                ("Entrada a la comunidad", "Los miembros nuevos aceptan primero las normas y responden preguntas que asignan roles. Los admins lo configuran en la app."),
                 ("Bots", "Programas que leen y responden, siempre marcados como bot, mediante una interfaz propia con token. Ningún bot en la voz. El diseño se está rehaciendo."),
                 ("Compartir pantalla", "Compartir una pantalla o una sola ventana en un canal de voz, de 480p a 4K, solo con códecs libres de regalías. El operador limita la calidad y el ancho de banda. Primero pruebas y mediciones, después el plan."),
                 ("Enlaces de invitación con nombre propio", "Un enlace corto elegido por ti para tu servidor en lugar de un código aleatorio. Registrado; diseño abierto."),
@@ -1211,34 +1170,27 @@ fn road_text(l: Lang) -> RoadText {
             vi_out: "En qué no se convertirá: un sistema de cuentas con correo y contraseña, un servicio de vídeo de cámara ni un sustituto de la malla.",
             now_h: "En qué trabajamos ahora mismo",
             now: [
-                ("Siguiente paso", "El plan para los avisos de menciones, las reacciones y la columna de miembros por canal."),
-                ("Diseños", "Foro, entrada a la comunidad, bots y compartir pantalla se rehacen según las decisiones tomadas; después cada uno recibe un plan."),
+                ("Siguiente paso", "La beta: más gente prueba el modo servidor, y lo que encuentran se corrige primero."),
+                ("Diseños", "Foro, bots y compartir pantalla se rehacen según las decisiones tomadas; después cada uno recibe un plan."),
                 ("Refuerzo", "Hallazgos de una revisión de arquitectura y seguridad. El más reciente: las transferencias de archivos ocupan en el servidor una cantidad limitada de memoria."),
                 ("Antes de una versión", "Comprobar la interfaz en pantalla, probar la voz y el susurro con varias personas en Windows, Linux y macOS, ordenar la documentación."),
             ],
             in_eyebrow: "Alójalo tú mismo",
             in_h: "Instalar un servidor con Docker",
-            in_notice: "Singularity aún no está publicado. La app publicada 0.4.0 no puede conectarse a un servidor. Esta guía describe el estado de desarrollo: servidor y app deben hablar exactamente el mismo protocolo, así que ambos se compilan desde el mismo estado. Cualquier actualización puede convertir la base de datos, y solo en un sentido: haz antes una copia.",
+            in_notice: "Singularity aún no está publicado, pero hay una beta: una app para Windows y un paquete de servidor listo. La app publicada 0.4.0 no puede conectarse a un servidor. Servidor y app deben hablar exactamente el mismo protocolo, así que usa ambos de la beta. Cualquier actualización puede convertir la base de datos, y solo en un sentido: haz antes una copia.",
             in_intro: "Necesitas un host Linux con Docker y Docker Compose, una dirección pública y el puerto 8443, para TCP y para UDP.",
-            in_steps: [
-                "Obtén el código fuente. El servidor se compila desde el repositorio; todavía no hay una imagen lista.",
-                "Crea la configuración y define <code>DATA_KEY</code> en el archivo <code>.env</code>: la clave de la base de datos, al menos 16 caracteres. Sin ella el servidor no arranca. Si se pierde, los datos se pierden.",
-                "Compila e inicia el servidor. Los datos están en el volumen <code>singularity-data</code>.",
-                "Lee la huella del certificado. En su primer arranque el servidor crea un certificado propio; la huella va en el enlace de invitación.",
-                "Crea una invitación y pásala como enlace. Solo se entra con invitación.",
-                "Entra con el enlace en la app (Ajustes, Experto, activa el modo servidor), luego obtén el código de propietario e introdúcelo en el menú del servidor. El código vale una vez y nunca aparece en el registro.",
-            ],
             in_notes: [
                 ("Puertos", "TCP 8443 para la conexión, UDP 8443 para la voz. El UDP nunca pasa por un proxy inverso ni por un proxy CDN. Si el UDP está bloqueado, la voz recurre a la conexión normal y es más lenta."),
                 ("Proxy inverso", "Con <code>docker-compose.proxy.yml</code> Caddy va delante y obtiene un certificado público. El enlace ya no necesita la huella."),
                 ("Copia de seguridad", "Guarda juntos el volumen y el <code>DATA_KEY</code>. La base de datos y los archivos están cifrados en disco."),
                 ("Responsabilidad", "Como operador puedes leer el texto y los archivos y, en modo estándar, escuchar la voz. Díselo a tus miembros."),
             ],
+            in_beta: "A la beta y al paquete del servidor",
             in_more: "Todos los ajustes, voz, moderación y copias: la guía del operador en el repositorio (en alemán)",
         },
         Lang::Fr => RoadText {
             hero_link: "En développement : Singularity, un serveur permanent à héberger soi-même. État, objectif et installation ↓",
-            st_eyebrow: "État du développement · <b>25 décembre 2026</b>",
+            st_eyebrow: "État du développement · <b>31 décembre 2026</b>",
             st_h: "Ce qui existe et ce que nous construisons",
             st_intro: "La version publiée est la 0.4.0 : le maillage sans serveur que cette page décrit plus haut. Depuis, nous construisons à côté Singularity : un serveur de communauté à héberger soi-même, avec des canaux, des rôles et un historique qui restent quand tout le monde est hors ligne. Rien de cela n'est encore publié. « En test » signifie : cela tourne sur notre serveur de test et dans des builds de développement de l'app (0.5.0), comme mode expérimental désactivé par défaut. Une grande partie de l'interface n'a été vérifiée jusqu'ici que par des tests automatiques, pas dans l'usage quotidien.",
             states: ["publié", "en test", "construit", "en cours", "en conception", "prévu"],
@@ -1253,9 +1205,9 @@ fn road_text(l: Lang) -> RoadText {
                 ("Rôles et modération", "Des rôles avec un rang, admin et modérateur fournis. Rendre muet, expulser, bannir par clé et par adresse, déplacer des membres, mot de passe du serveur, journal de modération. Les droits par canal et les signalements n'existent pas encore."),
                 ("Canaux privés", "Des catégories et des canaux réservés à certains rôles ou membres. Qui n'y a pas accès n'en apprend rien. Qui peut gérer les canaux les voit tous."),
                 ("Confort dans le chat", "Mentions avec @ et #, sélecteur d'emoji, barre de mise en forme, blocs de code en couleur, symboles de canal. Le texte non envoyé est conservé lors d'un changement de canal et d'une perte de connexion."),
-                ("Notifications, réactions, colonne des membres", "La prochaine étape du protocole : compteur et avis pour les mentions, réactions par emoji et une colonne des membres par canal, triée par rôle. Son plan est en cours d'écriture."),
+                ("Notifications, réactions, colonne des membres", "Compteur et avis pour les mentions, réactions par emoji et une colonne des membres par canal, triée par rôle."),
                 ("Forum", "Des sujets avec un titre, des réponses et des pièces jointes, en pages numérotées. Les questions sont tranchées ; la conception est adaptée."),
-                ("Accueil dans la communauté", "Les nouveaux membres acceptent d'abord les règles et choisissent des centres d'intérêt qui attribuent des rôles. Les admins le règlent dans l'app. Décidé ; le plan manque."),
+                ("Accueil dans la communauté", "Les nouveaux membres acceptent d'abord les règles et répondent à des questions qui attribuent des rôles. Les admins le règlent dans l'app."),
                 ("Bots", "Des programmes qui lisent et répondent, toujours signalés comme bot, par une interface propre avec jeton. Aucun bot dans la voix. La conception est reprise."),
                 ("Partage d'écran", "Partager un écran ou une seule fenêtre dans un canal vocal, de 480p à 4K, uniquement avec des codecs libres de droits. L'exploitant limite la qualité et le débit. D'abord des essais et des mesures, puis le plan."),
                 ("Liens d'invitation au nom choisi", "Un lien court que tu choisis pour ton serveur à la place d'un code aléatoire. Enregistré ; conception ouverte."),
@@ -1287,29 +1239,22 @@ fn road_text(l: Lang) -> RoadText {
             vi_out: "Ce que cela ne deviendra pas : un système de comptes avec e-mail et mot de passe, un service de vidéo par caméra ou un remplaçant du maillage.",
             now_h: "Ce sur quoi nous travaillons en ce moment",
             now: [
-                ("Prochaine étape", "Le plan pour les notifications de mentions, les réactions et la colonne des membres par canal."),
-                ("Conceptions", "Forum, accueil dans la communauté, bots et partage d'écran sont repris d'après les décisions prises ; chacun reçoit ensuite un plan."),
+                ("Prochaine étape", "La bêta : plus de monde essaie le mode serveur, et ce qu'ils trouvent est corrigé en premier."),
+                ("Conceptions", "Forum, bots et partage d'écran sont repris d'après les décisions prises ; chacun reçoit ensuite un plan."),
                 ("Durcissement", "Les constats d'une revue d'architecture et de sécurité. Le plus récent : les transferts de fichiers occupent sur le serveur une quantité de mémoire limitée."),
                 ("Avant une version", "Vérifier l'interface à l'écran, tester la voix et le chuchotement à plusieurs sous Windows, Linux et macOS, mettre de l'ordre dans la documentation."),
             ],
             in_eyebrow: "Héberge-le toi-même",
             in_h: "Installer un serveur avec Docker",
-            in_notice: "Singularity n'est pas encore publié. L'app publiée 0.4.0 ne peut pas se connecter à un serveur. Ce guide décrit l'état de développement : le serveur et l'app doivent parler exactement le même protocole, donc être construits à partir du même état. Toute mise à jour peut convertir la base de données, et dans un seul sens : fais d'abord une sauvegarde.",
+            in_notice: "Singularity n'est pas encore publié, mais il y a une bêta : une app pour Windows et un paquet serveur prêt à l'emploi. L'app publiée 0.4.0 ne peut pas se connecter à un serveur. Le serveur et l'app doivent parler exactement le même protocole, prends donc les deux dans la bêta. Toute mise à jour peut convertir la base de données, et dans un seul sens : fais d'abord une sauvegarde.",
             in_intro: "Il te faut un hôte Linux avec Docker et Docker Compose, une adresse publique et le port 8443, en TCP et en UDP.",
-            in_steps: [
-                "Récupère le code source. Le serveur se construit à partir du dépôt ; il n'existe pas encore d'image toute prête.",
-                "Crée la configuration et définis <code>DATA_KEY</code> dans le fichier <code>.env</code> : la clé de la base de données, 16 caractères au moins. Sans elle le serveur ne démarre pas. Si elle est perdue, les données sont perdues.",
-                "Construis et démarre le serveur. Les données sont dans le volume <code>singularity-data</code>.",
-                "Relève l'empreinte du certificat. À son premier démarrage le serveur crée son propre certificat ; l'empreinte va dans le lien d'invitation.",
-                "Crée une invitation et transmets-la sous forme de lien. On ne rejoint qu'avec une invitation.",
-                "Rejoins avec le lien dans l'app (Réglages, Expert, active le mode serveur), puis récupère le code de propriétaire et saisis-le dans le menu du serveur. Le code sert une fois et n'apparaît jamais dans le journal.",
-            ],
             in_notes: [
                 ("Ports", "TCP 8443 pour la connexion, UDP 8443 pour la voix. L'UDP ne traverse jamais un proxy inverse ni un proxy CDN. Si l'UDP est bloqué, la voix se replie sur la connexion normale et est plus lente."),
                 ("Proxy inverse", "Avec <code>docker-compose.proxy.yml</code>, Caddy se place devant et obtient un certificat public. Le lien n'a alors plus besoin de l'empreinte."),
                 ("Sauvegarde", "Sauvegarde ensemble le volume et le <code>DATA_KEY</code>. La base de données et les fichiers sont chiffrés sur le disque."),
                 ("Responsabilité", "En tant qu'exploitant tu peux lire le texte et les fichiers et, en mode standard, écouter la voix. Dis-le à tes membres."),
             ],
+            in_beta: "Vers la bêta et le paquet serveur",
             in_more: "Tous les réglages, voix, modération et sauvegarde : le guide de l'exploitant dans le dépôt (en allemand)",
         },
     }
@@ -1382,6 +1327,7 @@ struct DlText {
     deck_note: &'static str,
     verify: &'static str,
     none: &'static str,
+    beta: &'static str,
 }
 
 fn dl_text(l: Lang) -> DlText {
@@ -1403,6 +1349,7 @@ fn dl_text(l: Lang) -> DlText {
             deck_note: "Plugin for the Elgato Stream Deck (6.4 or newer): hold-to-talk, mute, channels, volume. The keys show live status. Double-click the file to install it. It needs a running subraum 0.3 or newer.",
             verify: "SHA-256:",
             none: "No builds available yet. Check back after the next release.",
+            beta: "Try the server mode early: the beta",
         },
         Lang::De => DlText {
             title: "Downloads",
@@ -1421,6 +1368,7 @@ fn dl_text(l: Lang) -> DlText {
             deck_note: "Plugin für das Elgato Stream Deck (ab 6.4): Push-to-Talk halten, Mikro, Kanäle, Lautstärke. Die Tasten zeigen den Live-Status. Doppelklick auf die Datei installiert das Plugin. Es braucht ein laufendes subraum ab 0.3.",
             verify: "SHA-256:",
             none: "Noch keine Builds verfügbar. Schau nach dem nächsten Release wieder vorbei.",
+            beta: "Den Server-Modus vorab testen: die Beta",
         },
         Lang::It => DlText {
             title: "Download",
@@ -1439,6 +1387,7 @@ fn dl_text(l: Lang) -> DlText {
             deck_note: "Plugin per Elgato Stream Deck (da 6.4): push-to-talk, microfono, canali, volume. I tasti mostrano lo stato live. Fai doppio clic sul file per installarlo. Richiede subraum 0.3 o successivo in esecuzione.",
             verify: "SHA-256:",
             none: "Nessuna build disponibile. Torna dopo la prossima release.",
+            beta: "Prova in anteprima la modalità server: la beta",
         },
         Lang::Es => DlText {
             title: "Descargas",
@@ -1457,6 +1406,7 @@ fn dl_text(l: Lang) -> DlText {
             deck_note: "Plugin para Elgato Stream Deck (desde 6.4): pulsar para hablar, micrófono, canales, volumen. Las teclas muestran el estado en vivo. Haz doble clic en el archivo para instalarlo. Requiere subraum 0.3 o posterior en ejecución.",
             verify: "SHA-256:",
             none: "Aún no hay compilaciones. Vuelve tras la próxima versión.",
+            beta: "Prueba antes el modo servidor: la beta",
         },
         Lang::Fr => DlText {
             title: "Téléchargements",
@@ -1475,6 +1425,7 @@ fn dl_text(l: Lang) -> DlText {
             deck_note: "Plugin pour l'Elgato Stream Deck (à partir de 6.4) : appuyer-pour-parler, micro, canaux, volume. Les touches affichent l'état en direct. Double-cliquez sur le fichier pour l'installer. Il faut un subraum 0.3 ou plus récent en cours d'exécution.",
             verify: "SHA-256 :",
             none: "Aucune version disponible pour l'instant. Revenez après la prochaine release.",
+            beta: "Essaie le mode serveur en avance : la bêta",
         },
     }
 }
@@ -1523,8 +1474,11 @@ pub fn downloads(l: Lang, base: &str, version: Option<&str>, arts: &[Artifact]) 
 <p class="lede">{intro}</p>
 <p>{store}</p>
 <p class="muted prose">{store_note}</p>
+<p class="prose"><a href="/beta?lang={lc}">{beta}</a></p>
 </section>
 "#,
+        lc = l.code(),
+        beta = t.beta,
         ver = ver,
         title = t.title,
         intro = t.intro,
@@ -2115,9 +2069,9 @@ mod tests {
             assert_eq!(body.matches("<figure class=\"diagram\">").count(), 2, "{}: mesh and server schematic", l.code());
             assert!(body.contains("href=\"#status\"") && body.contains("id=\"status\"") && body.contains("id=\"target\""), "{}", l.code());
             assert_eq!(body.matches("class=\"st\"").count(), ROAD_STATE.len(), "{}: one state per status row", l.code());
-            assert_eq!(body.matches("<li>").count(), 9, "{}: three steps to talk, six to install a server", l.code());
-            assert!(body.contains("id=\"server\"") && body.contains("docker compose up -d --build"), "{}: the installation guide", l.code());
-            assert_eq!(body.matches("<pre class=\"cmd\">").count(), 6, "{}: one command block per installation step", l.code());
+            assert_eq!(body.matches("<li>").count(), 3, "{}: three steps to talk", l.code());
+            assert!(body.contains("id=\"server\"") && body.contains(&format!("href=\"/beta?lang={}\"", l.code())), "{}: the server section points to the beta", l.code());
+            assert!(!body.contains("git clone"), "{}: a server built from main may not fit the beta app", l.code());
             assert_eq!(body.matches("class=\"v yes\"").count(), 3, "{}: three visible spec rows", l.code());
             assert_eq!(body.matches("class=\"v no\"").count(), 3, "{}: three never-seen spec rows", l.code());
             assert_eq!(body.matches("<figure class=\"shot\">").count(), 6, "{}", l.code());
@@ -2224,6 +2178,7 @@ mod tests {
             let (title, body) = downloads(l, "https://x.test", None, &[]);
             assert!(!title.is_empty());
             assert!(body.contains("<b>n/a</b>"), "{}: version unknown", l.code());
+            assert!(body.contains(&format!("href=\"/beta?lang={}\"", l.code())), "{}", l.code());
             assert!(body.contains(STORE_URL));
             assert!(!body.contains("class=\"arts\""), "{}", l.code());
             assert!(body.contains(dl_text(l).none), "{}", l.code());
@@ -2286,7 +2241,7 @@ mod tests {
                 ("title", t.title), ("intro", t.intro), ("store_btn", t.store_btn), ("store_note", t.store_note),
                 ("win", t.win), ("win_note", t.win_note), ("linux", t.linux), ("linux_note", t.linux_note),
                 ("android", t.android), ("android_note", t.android_note), ("macos", t.macos), ("macos_note", t.macos_note),
-                ("deck", t.deck), ("deck_note", t.deck_note), ("verify", t.verify), ("none", t.none),
+                ("deck", t.deck), ("deck_note", t.deck_note), ("verify", t.verify), ("none", t.none), ("beta", t.beta),
             ] {
                 assert!(!s.trim().is_empty(), "{}: {name} empty", l.code());
             }

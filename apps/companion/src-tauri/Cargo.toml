@@ -10,6 +10,11 @@ edition = "2021"
 name = "subraum_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# The beta app: installed beside the released one, updates itself. Switched on
+# by `tauri.beta.conf.json`, never by hand (see src/channel.rs).
+beta = ["dep:tauri-plugin-updater"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -41,6 +46,9 @@ tauri-plugin-single-instance = "2"
 # OS notification for a mention (Singularity, protocol 13). Desktop only: the
 # Android build must not pull it in.
 tauri-plugin-notification = "2"
+# The beta's self-update (feature `beta`). native-tls: Schannel on Windows, no
+# second rustls provider in the process.
+tauri-plugin-updater = { version = "2", optional = true, default-features = false, features = ["native-tls"] }
 
 # Configurable PTT via Windows Raw Input — keeps firing while a fullscreen /
 # elevated game holds the foreground (a WH_KEYBOARD_LL hook does not).

@@ -78,6 +78,8 @@ import { TX_IDLE, controlTransmitting, isTransmitting, transmitIntent, transmitT
 import { ServerShell } from "./singularity/ServerShell";
 import { Modal } from "./singularity/common";
 import { useServerMode } from "./singularity/useServerMode";
+import { UpdateBar, UpdateSettings, useBetaUpdate } from "./singularity/UpdateBar";
+import { BETA } from "./lib/channel";
 
 // Fixed binding slots, their storage keys and how the shell is told about them.
 const FIXED_SLOTS: Slot[] = ["ptt", "ptt2", "chanPrev", "chanNext"];
@@ -889,9 +891,10 @@ export default function App() {
 
   // Update check: compare the newest GitHub release (prereleases included) to the
   // running version; if newer, surface it with the changelog. Skipped in Store
-  // builds — the Microsoft Store handles updates (self-update violates policy).
+  // builds — the Microsoft Store handles updates (self-update violates policy) —
+  // and in the beta, which updates itself (UpdateBar).
   useEffect(() => {
-    if (storeBuild) return;
+    if (storeBuild || BETA) return;
     (async () => {
       try {
         const cur = await getVersion();
@@ -1525,6 +1528,7 @@ PIN: ${sessionInfo.pin}`);
 
   // Singularity server mode (sa.servermode, default off); also routes subraum://s/ links.
   const sgMode = useServerMode(setLog);
+  const betaUpdate = useBetaUpdate();
 
   // subraum:// deep link (from Rust) → auto-connect with the carried creds.
   useEffect(() => {
@@ -1599,6 +1603,7 @@ PIN: ${sessionInfo.pin}`);
         <button className={settingsTab === "simple" ? "on" : ""} onClick={() => setSettingsTab("simple")}>Einfach</button>
         <button className={settingsTab === "expert" ? "on" : ""} onClick={() => setSettingsTab("expert")}>Experte</button>
       </div>
+      {BETA && <UpdateSettings update={betaUpdate} version={appVersion} />}
       <div ref={setSgSettingsSlot} />
 
       {settingsTab === "simple" && (
@@ -1720,7 +1725,7 @@ PIN: ${sessionInfo.pin}`);
 
       {settingsTab === "expert" && (
         <>
-          {sgMode.supported && (
+          {sgMode.supported && !BETA && (
             <>
               <label className="ckrow">
                 <input type="checkbox" checked={sgMode.on} onChange={(e) => sgMode.setOn(e.target.checked)} />{" "}
@@ -2015,6 +2020,7 @@ PIN: ${sessionInfo.pin}`);
         onNoticeDismissed={sgMode.dismissNotice}
         settings={showSettings ? deviceSettings : null}
         settingsSlot={showSettings ? sgSettingsSlot : null}
+        banner={BETA ? <UpdateBar update={betaUpdate} inVoice={funkInfo !== null} /> : null}
         onSettings={() => setShowSettings(true)}
         onCloseSettings={() => setShowSettings(false)}
       />

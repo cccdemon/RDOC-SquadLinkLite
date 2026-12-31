@@ -12,9 +12,11 @@ use companion_core::serverless::Serverless;
 use companion_core::{start, Engine, EngineConfig, Sink, UiEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+mod channel;
 mod control;
 mod funk;
 mod singularity;
+mod update;
 
 struct AppState {
     engine: Mutex<Option<Engine>>,
@@ -1660,7 +1662,7 @@ pub fn run() {
     #[cfg(desktop)]
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            if let Some(url) = argv.iter().find(|a| is_deeplink(a)) {
+            if let Some(url) = argv.iter().find(|a| !channel::BETA && is_deeplink(a)) {
                 let _ = app.emit("deeplink", url.clone());
             }
         }));
@@ -1668,6 +1670,10 @@ pub fn run() {
         // OS notification for a mention (Singularity). Its permissions are in
         // `capabilities/desktop.json`, which names the desktop platforms only.
         builder = builder.plugin(tauri_plugin_notification::init());
+        #[cfg(feature = "beta")]
+        {
+            builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+        }
     }
     builder
         .plugin(tauri_plugin_deep_link::init())
@@ -1749,16 +1755,17 @@ pub fn run() {
             singularity::install(app.handle());
             // Cold start: stash the launch URL for the webview to drain on mount
             // (Windows delivers deep links via argv).
-            if let Some(url) = std::env::args().find(|a| is_deeplink(a)) {
+            if let Some(url) = std::env::args().find(|a| !channel::BETA && is_deeplink(a)) {
                 *pending_deeplink().lock().unwrap() = Some(url);
             }
             // Register both schemes at runtime (dev + portable runs; the NSIS/MSI
             // installer also registers them). In an MSIX/Store build the package
             // manifest declares the protocols, so skip the registry write.
             // on_open_url covers warm relaunch (macOS); a running instance is reached
-            // via single-instance above.
+            // via single-instance above. The beta leaves both schemes to the
+            // released app beside it.
             #[cfg(any(windows, target_os = "linux"))]
-            if !is_packaged() {
+            if !is_packaged() && !channel::BETA {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 let _ = app.deep_link().register_all();
             }
@@ -1862,7 +1869,9 @@ pub fn run() {
             singularity::sg_file_upload,
             singularity::sg_file_image,
             singularity::sg_file_save,
-            singularity::sg_voice_current
+            singularity::sg_voice_current,
+            update::beta_check,
+            update::beta_install
         ])
         .run(tauri::generate_context!())
         .expect("error running tauri app");

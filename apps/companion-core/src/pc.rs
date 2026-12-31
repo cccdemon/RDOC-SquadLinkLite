@@ -63,6 +63,8 @@ pub(crate) fn stun_servers() -> Vec<RTCIceServer> {
 /// What the application wants to hear from one peer connection. Every method
 /// runs ON the connection's driver task: return quickly and spawn anything
 /// that waits, or the connection stalls.
+// The macro marks its generated futures `#[must_use]`, which they already are.
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub(crate) trait Events: Send + Sync + 'static {
     /// A local ICE candidate was gathered (trickle).

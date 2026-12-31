@@ -53,6 +53,10 @@ if [[ "${1:-}" == "--native" ]]; then
     (cd apps/companion/src-tauri && cargo clippy --all-targets -- -D warnings) || fail=1
     stage "tauri: test"
     (cd apps/companion/src-tauri && cargo test) || fail=1
+    # The beta app is the same source with one feature more (tauri.beta.conf.json).
+    stage "tauri: clippy + test, beta"
+    (cd apps/companion/src-tauri && cargo clippy --all-targets --features beta -- -D warnings) || fail=1
+    (cd apps/companion/src-tauri && cargo test --features beta) || fail=1
   fi
 
   if want frontend; then

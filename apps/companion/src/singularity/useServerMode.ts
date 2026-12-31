@@ -3,10 +3,12 @@
 // (`sg_supported`, the only sg_* command sent while the mode is off), and the
 // routing of `subraum://s/…` deep links. Switching the mode off sends
 // `sg_lock` once: every server is disconnected and the vault locked again.
+// In the beta it is always on: that app is server mode and nothing else.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { errorText, parseServerLink, type ServerLink } from "../lib/singularity";
+import { BETA } from "../lib/channel";
 import { asCode } from "./common";
 
 const KEY = "sa.servermode";
@@ -39,6 +41,7 @@ export interface ServerMode {
 
 export function useServerMode(notice: (text: string) => void): ServerMode {
   const [on, setOnState] = useState(() => {
+    if (BETA) return true;
     try {
       return localStorage.getItem(KEY) === "1";
     } catch {

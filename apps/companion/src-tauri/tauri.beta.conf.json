@@ -1,0 +1,37 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "subraum beta",
+  "mainBinaryName": "subraum-beta",
+  "identifier": "org.raumdock.subraum.beta",
+  "build": {
+    "beforeBuildCommand": "pnpm build:beta",
+    "features": ["beta"]
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "subraum beta",
+        "width": 960,
+        "height": 800,
+        "minWidth": 720,
+        "minHeight": 600,
+        "dragDropEnabled": false
+      }
+    ]
+  },
+  "plugins": {
+    "deep-link": { "desktop": { "schemes": [] } },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZBRkE3MzFGOTc5RTU2QUIKUldTclZwNlhIM1A2YXJOVHJTR0UyaUd5aUNZVEl4RERzdU1Vb01QU2l2cERYY0pqQlA2QUtCN04K",
+      "requireSignedVersion": true,
+      "endpoints": ["https://github.com/cccdemon/RDOC-SquadLinkLite/releases/download/beta/latest.json"],
+      "windows": { "installMode": "passive" }
+    }
+  },
+  "bundle": {
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
+    "windows": { "nsis": { "installMode": "currentUser" } }
+  }
+}

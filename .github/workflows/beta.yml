@@ -1,0 +1,185 @@
+name: Publish beta
+
+# Builds the beta (Windows app that updates itself, Linux server image) from
+# main and puts it on the rolling prerelease `beta`, where subraum.cc/beta and
+# the installed beta apps look. By hand only.
+#
+# The tag is exactly `beta`, without a number: the released app reports every
+# release whose tag holds x.y.z, and pull-installer.sh mirrors the highest one.
+#
+# The job `publish` waits for an approval (environment `beta`). Until then
+# nothing is offered: the installer is there as a workflow artifact to try, and
+# with a new Singularity protocol the public test server is updated first.
+
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: "Was ist neu? (Deutsch, steht so in der App)"
+        required: true
+        type: string
+
+concurrency:
+  group: beta
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/cccdemon/subraum-singularity
+
+jobs:
+  suite:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/test.yml
+
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        run: |
+          node --test tools/beta/latest.test.mjs
+          base=$(jq -er .version apps/companion/src-tauri/tauri.conf.json)
+          version="$base-beta.$GITHUB_RUN_NUMBER"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "### subraum beta $version, Protokoll $(node tools/beta/latest.mjs proto)" >> "$GITHUB_STEP_SUMMARY"
+
+  app:
+    needs: [suite, version]
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/companion/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/companion/src-tauri -> target
+      - name: Install frontend deps
+        working-directory: apps/companion
+        run: pnpm install --frozen-lockfile
+      - name: Generate app icons
+        working-directory: apps/companion
+        run: pnpm tauri icon src/subraum.png
+      - name: Build and sign the installer
+        working-directory: apps/companion
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.BETA_SIGNING_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.BETA_SIGNING_PASSWORD }}
+        run: |
+          printf '{"version":"%s"}' "$VERSION" > src-tauri/beta-version.json
+          pnpm tauri build --config src-tauri/tauri.beta.conf.json --config src-tauri/beta-version.json
+      - name: Collect
+        shell: bash
+        run: |
+          mkdir out
+          cd apps/companion/src-tauri/target/release/bundle/nsis
+          name="subraum-beta_${VERSION}_x64-setup.exe"
+          cp *"${VERSION}"_x64-setup.exe "$GITHUB_WORKSPACE/out/$name"
+          cp *"${VERSION}"_x64-setup.exe.sig "$GITHUB_WORKSPACE/out/$name.sig"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: beta-app
+          if-no-files-found: error
+          path: out/
+
+  server:
+    needs: [suite, version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      # Only the versioned tag: `beta` moves in `publish`.
+      - name: Build and push the image
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker build -f server/singularity/Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            -t "$IMAGE:$VERSION" .
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$VERSION"
+      - name: Pack the server package
+        run: |
+          mkdir -p pack/subraum-server
+          cp deploy/singularity/beta/docker-compose.yml deploy/singularity/beta/LIESMICH.md \
+             deploy/singularity/.env.example LICENSE pack/subraum-server/
+          (cd pack && zip -r ../subraum-server-beta.zip subraum-server)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: beta-server
+          if-no-files-found: error
+          path: subraum-server-beta.zip
+
+  publish:
+    needs: [version, app, server]
+    runs-on: ubuntu-latest
+    environment: beta
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      NOTES: ${{ inputs.notes }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dl
+          merge-multiple: true
+      - name: Prepare the files
+        run: |
+          app="subraum-beta_${VERSION}_x64-setup.exe"
+          mkdir out
+          cp "dl/$app" "out/$app"
+          cp "dl/$app" out/subraum-beta-setup.exe
+          cp dl/subraum-server-beta.zip out/
+          node tools/beta/latest.mjs json "$VERSION" \
+            "https://github.com/$GH_REPO/releases/download/beta/$app" "dl/$app.sig" > latest.json
+          (cd out && sha256sum * > ../SHA256SUMS-beta.txt)
+          mv SHA256SUMS-beta.txt out/
+          {
+            echo "Testversion **$VERSION**, gebaut aus $GITHUB_SHA. Laden und Anleitung: https://subraum.cc/beta"
+            echo
+            printf '%s\n' "$NOTES"
+            echo
+            echo "Unsigniert: Windows SmartScreen warnt beim ersten Start. Kann Fehler haben, Daten können verloren gehen."
+          } > notes.md
+      - name: Create the release on the first run
+        run: |
+          if ! gh release view beta >/dev/null 2>&1; then
+            gh release create beta --prerelease --latest=false --target "$GITHUB_SHA" --title "subraum beta" --notes-file notes.md
+          fi
+      - name: Upload, latest.json last
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:beta" "$IMAGE:$VERSION"
+          gh release upload beta out/* --clobber
+          gh release edit beta --prerelease --title "subraum beta $VERSION" --notes-file notes.md
+          gh release upload beta latest.json --clobber
+      - name: Remove installers beyond the newest three
+        run: |
+          gh release view beta --json assets --jq '.assets[].name' | node tools/beta/latest.mjs stale |
+            while read -r name; do gh release delete-asset beta "$name" --yes; done
