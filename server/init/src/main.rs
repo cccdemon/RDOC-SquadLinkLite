@@ -18,6 +18,7 @@
 //! Subcommand: `init-connection mint <room>` prints that room's join token.
 
 mod auth;
+mod beta;
 mod i18n;
 mod sessions;
 mod tls;
@@ -358,6 +359,7 @@ fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(home))
         .route("/get", get(downloads_page))
+        .route("/beta", get(beta_page))
         .route("/privacy", get(privacy))
         .route("/legal", get(legal))
         .route("/license", get(license_page))
@@ -718,6 +720,8 @@ padding:.05rem .4rem;flex:0 0 9.5rem;text-align:center}
 /* A command to copy: mono on the surface, scrolls sideways instead of wrapping. */
 .cmd{font-family:var(--mono);font-size:.8125rem;line-height:1.5;background:var(--surface);
 color:var(--ink);padding:.6rem .8rem;margin:.5rem 0 0;overflow-x:auto;white-space:pre}
+/* One click marks all of it: the page has no script to copy with. */
+.cmd.all{user-select:all;-webkit-user-select:all}
 /* A notice that must not be skimmed: framed, in ink. */
 .note{border:1px solid var(--dim);padding:.7rem .9rem}
 .spec.road+h3{margin-top:2rem}
@@ -907,7 +911,7 @@ fn footer(base: &str, lang: Lang) -> String {
     let n = i18n::nav(lang);
     let lc = lang.code();
     format!(
-        r#"<a href="{base}/get?lang={lc}">{}</a><a href="/privacy?lang={lc}">{}</a><a href="/legal?lang={lc}">{}</a><a href="/license?lang={lc}">{}</a><a href="/changelog?lang={lc}">Changelog</a><a href="{gh}">GitHub</a><a class="rdoc" href="{rd}" aria-label="RDOC"><img class="on-dark" src="/assets/rdoc.svg" alt="RDOC" width="150" height="32"><img class="on-light" src="/assets/rdoc-light.svg" alt="RDOC" width="150" height="32"></a>"#,
+        r#"<a href="{base}/get?lang={lc}">{}</a><a href="/beta?lang={lc}">Beta</a><a href="/privacy?lang={lc}">{}</a><a href="/legal?lang={lc}">{}</a><a href="/license?lang={lc}">{}</a><a href="/changelog?lang={lc}">Changelog</a><a href="{gh}">GitHub</a><a class="rdoc" href="{rd}" aria-label="RDOC"><img class="on-dark" src="/assets/rdoc.svg" alt="RDOC" width="150" height="32"><img class="on-light" src="/assets/rdoc-light.svg" alt="RDOC" width="150" height="32"></a>"#,
         n[0], n[1], n[2], n[3], gh = i18n::GITHUB_URL, rd = i18n::RAUMDOCK_URL
     )
 }
@@ -1054,6 +1058,16 @@ async fn downloads_page(RawQuery(q): RawQuery, headers: HeaderMap) -> Response {
     let (version, arts) = load_manifest();
     let (title, body) = i18n::downloads(lang, &public_base(), version.as_deref(), &arts);
     page(shell(lang, ui, "/get", title, &body), chose, ui)
+}
+
+/// The beta: app and server on the GitHub release `beta`, and the invite to the
+/// public test server from `BETA_INVITE_URL` (absent or malformed = not shown).
+async fn beta_page(RawQuery(q): RawQuery, headers: HeaderMap) -> Response {
+    let lang = lang_of(&q, &headers);
+    let (ui, chose) = ui_of(&q, &headers);
+    let invite = beta::invite(std::env::var("BETA_INVITE_URL").ok());
+    let (title, body) = beta::page(lang, invite.as_deref());
+    page(shell(lang, ui, "/beta", title, &body), chose, ui)
 }
 
 fn downloads_dir() -> String {
@@ -2049,6 +2063,7 @@ mod ws_tests {
             ("/license", "PolyForm Noncommercial License 1.0.0"),
             ("/changelog", "<h1>Changelog</h1>"),
             ("/get", "<h1>Downloads</h1>"),
+            ("/beta", "<h1>Beta</h1>"),
         ] {
             let (st, headers, body) = http(&url, "GET", path, "", "").await;
             assert_eq!(st, 200, "{path}");
@@ -2426,7 +2441,7 @@ mod unit_tests {
     fn footer_links_every_page_in_the_current_language() {
         let f = footer("https://x.test", Lang::Fr);
         assert!(f.contains("href=\"https://x.test/get?lang=fr\">Télécharger</a>"));
-        for path in ["/privacy", "/legal", "/license", "/changelog"] {
+        for path in ["/beta", "/privacy", "/legal", "/license", "/changelog"] {
             assert!(f.contains(&format!("href=\"{path}?lang=fr\"")), "{path}");
         }
         assert!(f.contains(i18n::GITHUB_URL) && f.contains(i18n::RAUMDOCK_URL));

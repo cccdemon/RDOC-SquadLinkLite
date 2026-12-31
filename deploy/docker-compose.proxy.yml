@@ -36,6 +36,10 @@ services:
       #   docker network inspect deploy_default -f '{{(index .IPAM.Config 0).Gateway}}'
       # An invalid entry is a start error.
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      # The invite to the public test server shown on /beta, a subraum://s/ link.
+      # Unset or malformed: the page does not mention the test server. Abused:
+      # revoke it in the app, put a new one into .env, `up -d` again.
+      - BETA_INVITE_URL=${BETA_INVITE_URL:-}
       # Where pull-installer.sh writes manifest.json (the /get download page).
       - DOWNLOADS_DIR=/srv/downloads/subraum
     # Read-only view of the Caddy download folder so /get can list artifacts +
