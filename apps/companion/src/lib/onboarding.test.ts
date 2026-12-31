@@ -7,6 +7,13 @@ import {
   SELF_ASSIGN_ALLOWED,
   addAnswer,
   addQuestion,
+  addYesNoQuestion,
+  answerRoleChoices,
+  fitProblem,
+  fitRole,
+  holdersOf,
+  rolesToMark,
+  selfAssignReasons,
   answersToSend,
   badRoles,
   changeAnswer,
@@ -123,7 +130,8 @@ describe("the editor's draft", () => {
     expect(removeQuestion(d, d[0].key).map((q) => q.id)).toEqual(["q2"]);
   });
   it("finds roles the server would refuse on an answer", () => {
-    expect(badRoles(["wow", "plain", "gone"], roles)).toEqual(["plain", "gone"]);
+    // "plain" is harmless and only not marked yet: saving marks it.
+    expect(badRoles(["wow", "plain", "raid", "gone"], roles)).toEqual(["raid", "gone"]);
     expect(badRoles(["x"], [role("x", { rank: 1 })])).toEqual(["x"]);
   });
   it("reports problems before sending", () => {
@@ -135,7 +143,8 @@ describe("the editor's draft", () => {
     expect(draftProblem(changeQuestion(d, q, { hint: "h".repeat(141) }), roles)).toContain("Hinweis");
     expect(draftProblem(changeAnswer(d, q, a, { title: "" }), roles)).toContain("Antwort 1");
     expect(draftProblem(changeAnswer(d, q, a, { hint: "a\nb" }), roles)).toContain("Hinweis");
-    expect(draftProblem(toggleAnswerRole(d, q, a, "plain", true), roles)).toContain("nicht (mehr) frei wählbar");
+    expect(draftProblem(toggleAnswerRole(d, q, a, "raid", true), roles)).toContain("passt nicht");
+    expect(draftProblem(toggleAnswerRole(d, q, a, "plain", true), roles)).toBeNull();
     expect(draftProblem(changeAnswer(d, q, a, { roles: ["1", "2", "3", "4", "5", "6"] }), roles)).toContain("höchstens 5 Rollen");
     let many = d;
     for (let i = many.length; i <= MAX_QUESTIONS; i++) many = addQuestion(many);
@@ -191,7 +200,7 @@ describe("the page around the answers", () => {
   it("offers to mark only custom roles, and says why not", () => {
     const list = markableRoles(snap([]), "o");
     expect(list.map((e) => e.role.id)).toEqual(["raid", "eve", "plain", "wow"]);
-    expect(list.find((e) => e.role.id === "raid")?.why).toContain("Rang 0");
+    expect(list.find((e) => e.role.id === "raid")?.why).toBe("Passt nicht: Rang 5 statt 0.");
     expect(list.find((e) => e.role.id === "wow")?.why).toBeNull();
     expect(markableRoles(snap([]), "u").every((e) => e.why !== null)).toBe(true);
   });
@@ -429,5 +438,50 @@ describe("the rules line of the tree", () => {
   });
   it("is there while rules are in force", () => {
     expect(showRulesLine(withRules(snap([])), "u")).toBe(true);
+  });
+});
+
+describe("roles at an answer (B26)", () => {
+  const citizen = role("citizen", { rank: 100, perms: PERM.SEE_CHANNEL | PERM.WRITE | PERM.MENTION_ROLES, self_assign: false });
+  it("names every reason a role does not fit", () => {
+    expect(selfAssignReasons(roles[1])).toEqual([]);
+    expect(selfAssignReasons(roles[0])).toEqual(["eingebaute Rolle"]);
+    expect(selfAssignReasons(citizen)).toEqual(["Rang 100 statt 0", "Recht „Rollen und alle erwähnen“ ist nicht frei wählbar"]);
+  });
+  it("offers my custom roles below my rank, fitting or not", () => {
+    expect(answerRoleChoices(snap([]), "o").map((r) => r.id)).toEqual(["raid", "eve", "plain", "wow"]);
+    expect(answerRoleChoices(snap([]), "u")).toEqual([]);
+  });
+  it("makes a role fit: rank 0, only the allowed rights", () => {
+    expect(fitRole(citizen)).toEqual({ rank: 0, perms: PERM.SEE_CHANNEL | PERM.WRITE });
+    expect(maySelfAssign({ ...citizen, ...fitRole(citizen) })).toBe(true);
+  });
+  it("says why I may not make a role fit", () => {
+    const all = 2 ** 22 - 1;
+    expect(fitProblem(citizen, 1000, all)).toBeNull();
+    expect(fitProblem(citizen, 200, all & ~PERM.MANAGE_ROLES)).toContain("Rollen verwalten");
+    expect(fitProblem(citizen, 100, all)).toContain("nicht unter deinem Rang");
+    // Removing a right I do not hold is refused by update_role.
+    expect(fitProblem(citizen, 200, all & ~PERM.MENTION_ROLES)).toContain("selbst nicht hast");
+    expect(fitProblem(roles[0], 2000, all)).toContain("eingebaute");
+  });
+  it("marks on saving the harmless roles that are not marked yet, once each", () => {
+    let d = addYesNoQuestion([]);
+    d = toggleAnswerRole(d, d[0].key, d[0].answers[0].key, "plain", true);
+    d = toggleAnswerRole(d, d[0].key, d[0].answers[0].key, "wow", true);
+    d = toggleAnswerRole(d, d[0].key, d[0].answers[1].key, "plain", true);
+    d = toggleAnswerRole(d, d[0].key, d[0].answers[1].key, "raid", true);
+    expect(rolesToMark(d, roles)).toEqual(["plain"]);
+  });
+  it("adds a yes/no question", () => {
+    const d = addYesNoQuestion([]);
+    expect(d[0].answers.map((a) => [a.title, a.roles])).toEqual([["Ja", []], ["Nein", []]]);
+    expect(d[0].at_join).toBe(true);
+    expect(draftProblem(d, roles)).toContain("Titel");
+    expect(draftProblem(changeQuestion(d, d[0].key, { title: "Spielst du Star Citizen?" }), roles)).toBeNull();
+  });
+  it("counts the holders of a role", () => {
+    expect(holdersOf(snap(["wow"]), "wow")).toBe(1);
+    expect(holdersOf(snap([]), "wow")).toBe(0);
   });
 });

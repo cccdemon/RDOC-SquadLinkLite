@@ -2,7 +2,7 @@
 // what is sent. The server decides (store.rs, inside the transaction); this
 // mirrors its rules so the UI does not offer what it would refuse.
 
-import { rankOf, rolesByRank } from "./moderation";
+import { PERM_LIST, mayShapeRole, rankOf, rolesByRank } from "./moderation";
 import { PERM, buildTree, cleanName, type Channel, type Consent, type Question, type QuestionDraft, type Role, type RulesAsk, type RulesText, type Snapshot } from "./singularity";
 
 export const MAX_QUESTIONS = 10;
@@ -24,16 +24,59 @@ export function maySelfAssign(role: Role): boolean {
   return !role.builtin && role.rank === 0 && role.perms < 2 ** 31 && (role.perms & ~SELF_ASSIGN_ALLOWED) === 0;
 }
 
-/** The roles an answer may give. */
-export function answerRoles(roles: Role[]): Role[] {
-  return rolesByRank(roles.filter((r) => r.self_assign && maySelfAssign(r)));
+/** Why a role cannot be self-assignable, each reason on its own; empty when
+ *  it can. */
+export function selfAssignReasons(role: Role): string[] {
+  if (role.builtin) return ["eingebaute Rolle"];
+  const out: string[] = [];
+  if (role.rank !== 0) out.push(`Rang ${role.rank} statt 0`);
+  if (role.perms >= 2 ** 31) out.push("unbekannte Rechte");
+  for (const p of PERM_LIST) {
+    if ((role.perms & p.bit) !== 0 && (p.bit & SELF_ASSIGN_ALLOWED) === 0) out.push(`Recht „${p.label}“ ist nicht frei wählbar`);
+  }
+  return out;
 }
 
-/** Those of an answer's roles the server would refuse: gone, not marked any
- *  more, or not harmless. */
+/** The roles an answer may be given in the editor: my custom roles below my
+ *  rank, fitting or not (a role that does not fit says why). */
+export function answerRoleChoices(s: Snapshot, me: string): Role[] {
+  const mine = rankOf(s, me);
+  return rolesByRank(s.roles.filter((r) => !r.builtin && r.rank < mine));
+}
+
+/** Rank and rights of a role made fit to be self-assignable. */
+export function fitRole(role: Role): { rank: 0; perms: number } {
+  return { rank: 0, perms: role.perms & SELF_ASSIGN_ALLOWED };
+}
+
+/** Why I may not make this role fit (`update_role` with `fitRole`), or null. */
+export function fitProblem(role: Role, myRank: number, myPerms: number): string | null {
+  if (role.builtin) return "Eine eingebaute Rolle kann nicht frei wählbar werden.";
+  if ((myPerms & PERM.MANAGE_ROLES) === 0) return "Dafür brauchst du das Recht „Rollen verwalten“.";
+  if (role.rank >= myRank) return "Die Rolle steht nicht unter deinem Rang.";
+  const fit = fitRole(role);
+  // `update_role` refuses to change a right the actor does not hold itself
+  // (the bound first: `&` only sees the low 32 bits).
+  const removedOk = role.perms < 2 ** 31 && (role.perms & ~fit.perms & ~myPerms) === 0;
+  return removedOk && mayShapeRole(myRank, myPerms, fit.rank, fit.perms) ? null : "Die Rolle hat Rechte, die du selbst nicht hast. Ändern kann sie nur, wer sie hat.";
+}
+
+/** Those of an answer's roles the server would refuse: gone, or not
+ *  harmless. A harmless role not marked yet is marked on saving. */
 export function badRoles(ids: string[], roles: Role[]): string[] {
-  const ok = new Set(answerRoles(roles).map((r) => r.id));
+  const ok = new Set(roles.filter(maySelfAssign).map((r) => r.id));
   return ids.filter((id) => !ok.has(id));
+}
+
+/** The roles of the draft's answers to mark self-assignable before the
+ *  questions are saved: harmless and not marked yet, first-seen order. */
+export function rolesToMark(d: EditorQuestion[], roles: Role[]): string[] {
+  const out: string[] = [];
+  for (const id of d.flatMap((q) => q.answers.flatMap((a) => a.roles))) {
+    const r = roles.find((x) => x.id === id);
+    if (r && !r.self_assign && maySelfAssign(r) && !out.includes(id)) out.push(id);
+  }
+  return out;
 }
 
 export interface Markable {
@@ -48,9 +91,14 @@ export function markableRoles(s: Snapshot, me: string): Markable[] {
   return rolesByRank(s.roles.filter((r) => !r.builtin)).map((role) => {
     let why: string | null = null;
     if (role.rank >= mine) why = "Die Rolle steht nicht unter deinem Rang.";
-    else if (!role.self_assign && !maySelfAssign(role)) why = "Dafür braucht die Rolle Rang 0 und nur erlaubte Rechte.";
+    else if (!role.self_assign && !maySelfAssign(role)) why = `Passt nicht: ${selfAssignReasons(role).join(", ")}.`;
     return { role, why };
   });
+}
+
+/** How many members hold the role. */
+export function holdersOf(s: Snapshot, roleId: string): number {
+  return s.members.filter((m) => m.roles.includes(roleId)).length;
 }
 
 // ---------------------------------------------------------------------- editor
@@ -84,6 +132,12 @@ export function draftOfQuestions(questions: Question[]): EditorQuestion[] {
 
 export function addQuestion(d: EditorQuestion[]): EditorQuestion[] {
   return [...d, { key: newKey(), id: null, title: "", hint: "", multi: false, at_join: true, required: false, answers: [] }];
+}
+
+/** A new question with the answers "Ja" and "Nein", no roles yet. */
+export function addYesNoQuestion(d: EditorQuestion[]): EditorQuestion[] {
+  const answer = (title: string): EditorAnswer => ({ key: newKey(), id: null, title, hint: "", roles: [] });
+  return [...d, { key: newKey(), id: null, title: "", hint: "", multi: false, at_join: true, required: false, answers: [answer("Ja"), answer("Nein")] }];
 }
 
 export function changeQuestion(d: EditorQuestion[], key: string, change: Partial<Pick<EditorQuestion, "title" | "hint" | "multi" | "at_join" | "required" | "answers">>): EditorQuestion[] {
@@ -172,7 +226,7 @@ export function draftProblem(d: EditorQuestion[], roles: Role[]): string | null 
       if (cleanName(a.title) === null) return `${at}: Der Titel braucht 1 bis 64 Zeichen.`;
       if (!hintOk(a.hint)) return `${at}: ${badHint}`;
       if (a.roles.length > MAX_ANSWER_ROLES) return `${at}: höchstens ${MAX_ANSWER_ROLES} Rollen.`;
-      if (badRoles(a.roles, roles).length > 0) return `${at}: Eine Rolle ist nicht (mehr) frei wählbar. Entferne sie.`;
+      if (badRoles(a.roles, roles).length > 0) return `${at}: Eine Rolle passt nicht (mehr). Mach sie passend oder entferne sie.`;
     }
   }
   // As the server measures it: new entries get an id of 36 characters.

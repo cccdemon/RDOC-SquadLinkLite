@@ -389,6 +389,15 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 - **Server-Verbindung trotz totem IPv6-Eintrag.** Hat ein Server eine IPv6-Adresse im DNS, die nicht erreichbar ist, probiert die App nach 2 Sekunden die nächste Adresse, statt nach 10 Sekunden mit „no answer“ aufzugeben.
 
 ### Geändert
+- **Server-Modus: Fragen vergeben Rollen, eingerichtet von der Frage aus.**
+  Unter Servereinstellungen → Aufnahme wählt man die Rolle jetzt direkt an
+  der Antwort (etwa „Spielst du Star Citizen?“: Ja → Citizen, Nein → keine
+  Rolle). Passt eine Rolle nicht, steht dort der genaue Grund (zum Beispiel
+  „Rang 100 statt 0“), und „Passend machen“ setzt sie nach einer Rückfrage
+  auf Rang 0 mit den erlaubten Rechten. Eine Rolle an einer Antwort wird beim
+  Speichern von selbst freigegeben. Neu ist der Knopf „Ja/Nein-Frage“, und
+  Fehler erscheinen erst beim Speichern. „Frei wählbare Rollen“ steht jetzt
+  unter den Fragen und heißt „Freigegebene Rollen“.
 - **Deutlichere Linien und Felder in der ganzen App.** Ränder von
   Eingabefeldern, Auswahllisten und Knöpfen sind heller und heben sich klar
   vom Hintergrund ab, Felder haben einen leicht abgesetzten Grund, Trennlinien
