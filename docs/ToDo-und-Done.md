@@ -27,7 +27,7 @@ eine offene Zeile sie mit `prüft` nennt.
 | Ort | Stand |
 | --- | --- |
 | `main` (GitHub) | einziger Zweig; enthält alles unten als erledigt Markierte |
-| Produktion subraum.cc (Signaling, Website) | Tag `prod-init-2026-12-31b`, Mesh-Protokoll 2, passend zur veröffentlichten App 0.4.0 |
+| Produktion subraum.cc (Signaling, Website) | Tag `prod-init-2026-12-31c`, Mesh-Protokoll 2, passend zur veröffentlichten App 0.4.0 |
 | Testserver LXC 115 (Singularity) | **B9 ausgerollt am 2026-12-29** (Image `b9-fb65b61`, Protokoll 14, Schema 15), Daten des Neuaufsatzes vom 2026-12-28 behalten; Sicherung davor in `/root/backups/before-b9-20261229-184527/`. Passende App: `test-build/0.5.0-p14-fb65b61/` |
 | Veröffentlichte App | 0.4.0 (Mesh). Der Server-Modus ist nicht veröffentlicht. |
 
@@ -145,7 +145,7 @@ eine offene Zeile sie mit `prüft` nennt.
 - [ ] **B27 Hörprobe:** Versuch mit echtem Mikrofon in Chrome und Firefox, dazu Safari auf dem Mac <!-- id: P-B27-V | prüft: B27-V | wer: Torsten -->
 - [ ] **B27 Web-App für den Singularity-Server:** Gäste ohne App sprechen und hören im Browser und werden mit der App zum Mitglied. Grundsätze entschieden, Entwurf fehlt <!-- id: B27 | nach: B27-V -->
 - [x] **B28 Beta-Seite und Autoupdate:** `subraum.cc/beta` mit Windows-App und Server zum Herunterladen, die Beta-App aktualisiert sich selbst. Nur Server-Modus, LXC 115 ist der öffentliche Testserver. Entwurf freigegeben 2026-12-31, Plan `plans/2026-12-31-beta-autoupdate.md`; App, Workflow und Seite auf `main`; `subraum.cc/beta` online, aktuell 0.5.0-beta.3 (2026-12-31). Geprüft: unter Windows neben 0.4.0, Update per Klick von beta.2 auf beta.3 mit Neustart (Tresor und Server bleiben, im Funk gesperrt), falsch signierte Installer abgelehnt, Server-Paket, Beitritt zum Testserver <!-- id: B28 -->
-- [ ] **B28 Linkvorschau von `/beta`:** eigene Beschreibung statt „Serverlos … Ende-zu-Ende verschlüsselt“, was für die Beta nicht stimmt; auf `main`, noch nicht auf subraum.cc <!-- id: B28-OG | titel: B28 Linkvorschau der Beta-Seite | nach: B28 -->
+- [x] **B28 Linkvorschau von `/beta`:** eigene Beschreibung statt „Serverlos … Ende-zu-Ende verschlüsselt“, was für die Beta nicht stimmt; auf subraum.cc seit 2026-12-31 <!-- id: B28-OG | titel: B28 Linkvorschau der Beta-Seite | nach: B28 -->
 - [ ] **Testeraufruf veröffentlichen:** Grafiken „Wie sehr hasst du Discord?“ und „WIR SUCHEN DICH!“ liegen fertig in `store-art/tester/` (1080×1080 und 1920×1080, nicht im Git). Erst posten, wenn `subraum.cc/beta` erreichbar ist (seit 2026-12-31 der Fall) <!-- id: TESTERAUFRUF | titel: Testeraufruf veröffentlichen | nach: B28, B28-OG, IMPRESSUM, PRIV-SG | wer: Torsten -->
 - [ ] **Fehler im Discord melden** (Entwurf vom 2026-11-23): kein Plan, kein Code, steht nicht in der Anforderungsliste <!-- id: DISCORD -->
 - [ ] **Singularity-Cloud** (Plan von Codex, 16 Punkte): nicht begonnen, nicht beauftragt <!-- id: CLOUD -->
