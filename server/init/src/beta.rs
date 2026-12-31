@@ -175,6 +175,18 @@ fn text(l: Lang) -> Text {
     }
 }
 
+/// Link preview of the page. The site's general line does not hold here: the
+/// beta has servers, and not everything on them is end-to-end encrypted.
+pub fn desc(l: Lang) -> &'static str {
+    match l {
+        Lang::En => "Help test subraum: Windows app with one-click updates, a server of your own for Linux and a public test server. Voice, text and files for your community.",
+        Lang::De => "Hilf subraum testen: Windows-App mit Updates per Klick, eigener Server für Linux und ein öffentlicher Testserver. Funk, Text und Dateien für deine Community.",
+        Lang::It => "Prova subraum: app per Windows con aggiornamenti in un clic, un server tuo per Linux e un server di prova pubblico. Voce, testo e file per la tua community.",
+        Lang::Es => "Ayuda a probar subraum: app para Windows con actualizaciones en un clic, servidor propio para Linux y un servidor de pruebas público. Voz, texto y archivos para tu comunidad.",
+        Lang::Fr => "Aidez à tester subraum : application Windows avec mises à jour en un clic, votre propre serveur Linux et un serveur de test public. Voix, texte et fichiers pour votre communauté.",
+    }
+}
+
 /// `invite` comes from [`invite`]. Without one the page offers the downloads
 /// and says nothing about a test server.
 pub fn page(l: Lang, invite: Option<&str>) -> (&'static str, String) {
@@ -240,6 +252,19 @@ mod tests {
     use super::*;
 
     const LINK: &str = "subraum://s/voice.example.org/ABCDEFGHJKLMNPQRSTUVWXYZ23";
+
+    #[test]
+    fn the_link_preview_promises_no_serverless_or_encrypted_beta() {
+        for l in Lang::all() {
+            let d = desc(l);
+            assert_ne!(d, crate::i18n::meta_desc(l));
+            assert!(!d.contains(['"', '<', '>', '&']), "{d}");
+            let low = d.to_lowercase();
+            for no in ["serverless", "serverlos", "end-to-end", "ende-zu-ende", "p2p"] {
+                assert!(!low.contains(no), "{no}: {d}");
+            }
+        }
+    }
 
     #[test]
     fn every_language_offers_both_files_under_fixed_addresses() {

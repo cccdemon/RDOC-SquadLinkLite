@@ -920,9 +920,13 @@ fn footer(base: &str, lang: Lang) -> String {
 }
 
 fn shell(lang: Lang, ui: Ui, path: &str, title: &str, body: &str) -> Html<String> {
+    shell_with(lang, ui, path, title, i18n::meta_desc(lang), body)
+}
+
+/// `shell` with a description of its own for search results and link previews.
+fn shell_with(lang: Lang, ui: Ui, path: &str, title: &str, desc: &str, body: &str) -> Html<String> {
     let base = public_base();
     let lc = lang.code();
-    let desc = i18n::meta_desc(lang);
     let og_title = format!("{title} | subraum");
     let og_image = format!("{base}/assets/og-image.png");
     let og_url = format!("{base}{path}");
@@ -1070,7 +1074,7 @@ async fn beta_page(RawQuery(q): RawQuery, headers: HeaderMap) -> Response {
     let (ui, chose) = ui_of(&q, &headers);
     let invite = beta::invite(std::env::var("BETA_INVITE_URL").ok());
     let (title, body) = beta::page(lang, invite.as_deref());
-    page(shell(lang, ui, "/beta", title, &body), chose, ui)
+    page(shell_with(lang, ui, "/beta", title, beta::desc(lang), &body), chose, ui)
 }
 
 fn downloads_dir() -> String {
