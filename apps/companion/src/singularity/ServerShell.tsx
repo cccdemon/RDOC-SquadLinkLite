@@ -55,6 +55,7 @@ import {
   type ServerView as View,
   type Snapshot,
 } from "../lib/singularity";
+import { IconSettings } from "@tabler/icons-react";
 import { AddServerDialog } from "./AddServerDialog";
 import { FunkBar, readPeerVol, storePeerVol } from "./FunkBar";
 import { CommanderKeyDialog, WhisperEditor, type WhisperKeys } from "./WhisperEditor";
@@ -62,6 +63,7 @@ import { keyOf, useFingerprints } from "./MemberActions";
 import { VaultDialog } from "./VaultDialog";
 import { ServerView, readLastRead } from "./ServerView";
 import { ErrorLine, Modal, asCode, isBusy, useAlive } from "./common";
+import { BETA, betaHome } from "../lib/channel";
 import { drafts } from "../lib/sgdrafts";
 import { storedDevices, useSingularity, type MentionEvent } from "./useSingularity";
 import "./singularity.css";
@@ -205,6 +207,8 @@ export function ServerShell(props: {
   settings: ReactNode;
   /** A node inside that panel for this shell's own section. */
   settingsSlot: HTMLElement | null;
+  /** Shown under the tabs, over every one of them (the beta's update). */
+  banner?: ReactNode;
   onSettings(): void;
   onCloseSettings(): void;
 }) {
@@ -296,6 +300,14 @@ export function ServerShell(props: {
     }
   };
 
+  // A dialog left by its "Abbrechen". In the beta the same tab may be the one
+  // to go back to: it starts afresh then (`left` is part of the dialog's key).
+  const [left, setLeft] = useState(0);
+  const leaveDialog = () => {
+    setLeft((n) => n + 1);
+    setTab(MESH);
+  };
+
   // A subraum://s/… deep link: open "+" with the link filled in. The seq
   // remounts the dialog so a second link starts a fresh flow.
   const [prefill, setPrefill] = useState<{ link: ServerLink; seq: number } | null>(null);
@@ -346,6 +358,8 @@ export function ServerShell(props: {
     else if (tab === UNLOCK) shown = locked ? UNLOCK : servers[0]?.server_id ?? MESH;
     else if (views[tab] && vault.unlocked) shown = tab;
   }
+  // The beta has no mesh pane to fall back to.
+  if (BETA && shown === MESH) shown = betaHome({ ready: !failure && !!vault, locked, servers: servers.map((s) => s.server_id) });
   const current = shown !== MESH && shown !== ADD && shown !== UNLOCK ? views[shown] : undefined;
 
   // The Funk bar's "Chat": a channel the server view is asked to open
@@ -660,21 +674,21 @@ export function ServerShell(props: {
       <div className="sg-center">
         {vault.unlocked ? (
           <AddServerDialog
-            key={prefill?.seq ?? 0}
+            key={`${prefill?.seq ?? 0}:${left}`}
             call={call}
             prefill={prefill?.link ?? null}
             onJoined={(id) => setTab(id)}
-            onClose={() => setTab(MESH)}
+            onClose={leaveDialog}
           />
         ) : (
           <VaultDialog
-            key={vault.exists ? `unlock:${autoErr ?? ""}` : "create"}
+            key={`${vault.exists ? `unlock:${autoErr ?? ""}` : "create"}:${left}`}
             mode={vault.exists ? "unlock" : "create"}
             status={vault}
             call={call}
             initialError={vault.exists ? autoErr : null}
             onDone={sg.refreshVault}
-            onCancel={() => setTab(MESH)}
+            onCancel={leaveDialog}
           />
         )}
       </div>
@@ -683,13 +697,13 @@ export function ServerShell(props: {
     body = (
       <div className="sg-center">
         <VaultDialog
-          key={autoErr ?? ""}
+          key={`${autoErr ?? ""}:${left}`}
           mode="unlock"
           status={vault}
           call={call}
           initialError={autoErr}
           onDone={sg.refreshVault}
-          onCancel={() => setTab(MESH)}
+          onCancel={leaveDialog}
         />
       </div>
     );
@@ -729,7 +743,7 @@ export function ServerShell(props: {
           sub<span>raum</span>
         </div>
         <div className="sg-tabs" role="tablist" aria-label="Server">
-          {tabButton(MESH, "Mesh")}
+          {!BETA && tabButton(MESH, "Mesh")}
           {failure ? (
             <span className="sg-unavail" role="status">
               {errorText(failure)}
@@ -761,7 +775,13 @@ export function ServerShell(props: {
             </>
           ) : null}
         </div>
+        {BETA && (
+          <button type="button" className="hbtn" title="Einstellungen" aria-label="Einstellungen" onClick={props.onSettings}>
+            <IconSettings size={17} />
+          </button>
+        )}
       </div>
+      {props.banner}
       {notice && (
         <div className="sg-noticebar" role="status">
           <span>{notice}</span>
@@ -771,9 +791,11 @@ export function ServerShell(props: {
         </div>
       )}
       <div className="sg-body">
-        <div className="sg-pane" hidden={shown !== MESH}>
-          {props.mesh}
-        </div>
+        {!BETA && (
+          <div className="sg-pane" hidden={shown !== MESH}>
+            {props.mesh}
+          </div>
+        )}
         {body}
       </div>
       {funk && (

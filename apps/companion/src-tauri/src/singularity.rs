@@ -156,7 +156,7 @@ pub fn install(app: &AppHandle) {
                 }
                 let _ = handle.emit(EVENT, ev);
             });
-            build_manager(dir, Arc::new(OsKeystore::new()), sink)
+            build_manager(dir, Arc::new(OsKeystore::for_service(crate::channel::KEYSTORE_SERVICE)), sink)
         });
         match built {
             Ok(m) => {

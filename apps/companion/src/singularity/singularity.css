@@ -694,3 +694,13 @@ button.sg-mention-ch:hover { text-decoration: underline; }
   .sg-setnav .sg-chname { overflow: visible; }
   .sg-setinner { padding: 14px 16px 28px; }
 }
+
+/* The beta's update bar, over every tab. */
+.sg-updatebar {
+  display: flex; align-items: center; gap: 12px; flex: none;
+  padding: 8px 14px; border-bottom: 1px solid var(--info); font-size: 12px; color: var(--txt);
+}
+.sg-updatetext { flex: 1; min-width: 0; }
+.sg-updatetext .warn { color: var(--warn); margin-top: 2px; }
+.sg-updatetext summary { cursor: pointer; color: var(--dim); margin-top: 2px; }
+.sg-updatewait { color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
