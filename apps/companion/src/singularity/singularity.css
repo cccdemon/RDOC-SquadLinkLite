@@ -534,6 +534,12 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-a { border-left: 2px solid var(--line); padding-left: 8px; margin: 10px 0; }
 .sg-qhint { display: block; color: var(--dim); font-size: 11px; }
 .sg-qtools { display: flex; gap: 12px; justify-content: flex-end; }
+.sg-arole { margin: 6px 0; }
+.sg-arole-head { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+.sg-arole-name { font-weight: 600; }
+.sg-arole .sg-notice { margin-top: 4px; }
+.sg-arole-pick { margin: 6px 0; max-width: 320px; }
+.sg-qadd { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
 .sg-dlg .hsec { margin: 14px 0 6px; }
 .sg-admission { width: min(640px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
 .sg-admission h4 { margin: 0; font-size: 16px; }
@@ -669,8 +675,6 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-audit td.sg-audit-at { font-family: var(--mono); font-size: 12px; color: var(--dim); white-space: nowrap; width: 1%; }
 /* Questions at a readable width; the roles of an answer side by side. */
 .sg-page-sec .sg-q { max-width: 72ch; }
-.sg-page-sec .sg-a { display: flex; flex-wrap: wrap; column-gap: 16px; }
-.sg-page-sec .sg-a > :not(label.sg-check) { flex-basis: 100%; }
 /* Long lists grow with the page, which scrolls; a list of checks fills
    the width in columns. */
 .sg-page-sec .sg-invlist, .sg-page-sec .sg-checks { max-height: none; overflow: visible; }
