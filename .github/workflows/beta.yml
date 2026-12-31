@@ -112,7 +112,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          docker build -f server/singularity/Dockerfile \
+          # A plain manifest: ghcr.io answered "denied" to the index that an
+          # image with provenance is pushed as (2026-12-31).
+          docker build -f server/singularity/Dockerfile --provenance=false --sbom=false \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$VERSION" \
@@ -175,7 +177,9 @@ jobs:
       - name: Upload, latest.json last
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create -t "$IMAGE:beta" "$IMAGE:$VERSION"
+          docker pull -q "$IMAGE:$VERSION"
+          docker tag "$IMAGE:$VERSION" "$IMAGE:beta"
+          docker push "$IMAGE:beta"
           gh release upload beta out/* --clobber
           gh release edit beta --prerelease --title "subraum beta $VERSION" --notes-file notes.md
           gh release upload beta latest.json --clobber
