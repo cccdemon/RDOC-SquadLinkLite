@@ -46,7 +46,7 @@
 - [x] Buttons "Ja/Nein-Frage" and "Leere Frage".
 - [x] `tried` state: the problem shows only after a save click; the button is enabled when dirty.
 - [x] Save marks `rolesToMark`, then `set_questions`.
-- [x] `FreeRoles` below the questions, heading "Rollen ohne Frage wählbar", jump label updated; the "Markiere zuerst" hint removed.
+- [x] `FreeRoles` below the questions, heading "Freigegebene Rollen", jump label updated; the "Markiere zuerst" hint removed.
 
 ### Task 3: Docs and checks
 

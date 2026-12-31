@@ -395,9 +395,9 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   Rolle). Passt eine Rolle nicht, steht dort der genaue Grund (zum Beispiel
   „Rang 100 statt 0“), und „Passend machen“ setzt sie nach einer Rückfrage
   auf Rang 0 mit den erlaubten Rechten. Eine Rolle an einer Antwort wird beim
-  Speichern von selbst frei wählbar. Neu ist der Knopf „Ja/Nein-Frage“, und
+  Speichern von selbst freigegeben. Neu ist der Knopf „Ja/Nein-Frage“, und
   Fehler erscheinen erst beim Speichern. „Frei wählbare Rollen“ steht jetzt
-  unter den Fragen und heißt „Rollen ohne Frage wählbar“.
+  unter den Fragen und heißt „Freigegebene Rollen“.
 - **Deutlichere Linien und Felder in der ganzen App.** Ränder von
   Eingabefeldern, Auswahllisten und Knöpfen sind heller und heben sich klar
   vom Hintergrund ab, Felder haben einen leicht abgesetzten Grund, Trennlinien

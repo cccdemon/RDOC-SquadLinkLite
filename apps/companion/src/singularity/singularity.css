@@ -538,7 +538,8 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-arole-head { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
 .sg-arole-name { font-weight: 600; }
 .sg-arole .sg-notice { margin-top: 4px; }
-.sg-arole-pick { margin: 6px 0; max-width: 320px; }
+.sg-arole-pick { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
+.sg-arole-pick select { max-width: 320px; }
 .sg-qadd { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
 .sg-dlg .hsec { margin: 14px 0 6px; }
 .sg-admission { width: min(640px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
@@ -673,7 +674,7 @@ button.sg-mention-ch:hover { text-decoration: underline; }
 .sg-audit td { padding: 5px 8px; vertical-align: top; }
 .sg-audit tbody tr:nth-child(even) { background: rgba(255, 255, 255, 0.035); }
 .sg-audit td.sg-audit-at { font-family: var(--mono); font-size: 12px; color: var(--dim); white-space: nowrap; width: 1%; }
-/* Questions at a readable width; the roles of an answer side by side. */
+/* Questions at a readable width. */
 .sg-page-sec .sg-q { max-width: 72ch; }
 /* Long lists grow with the page, which scrolls; a list of checks fills
    the width in columns. */

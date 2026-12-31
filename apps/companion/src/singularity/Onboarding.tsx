@@ -562,15 +562,21 @@ function Opens(props: { snapshot: Snapshot; roleId: string; request: Request; on
 
 /** One role of an answer: fits (and is marked on saving), or why not, with
  *  "Passend machen" where I may change the role. */
-function AnswerRole(props: { snapshot: Snapshot; me: string; request: Request; id: string; onRemove(): void }) {
+function AnswerRole(props: { snapshot: Snapshot; me: string; request: Request; id: string; where: string; onRemove(): void; onShown(id: string): void }) {
   const { snapshot, me, request, id } = props;
   const role = snapshot.roles.find((r) => r.id === id);
   const [confirm, setConfirm] = useState(false);
   const [working, setWorking] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const alive = useAlive();
+  const fitButton = useRef<HTMLButtonElement>(null);
+  const cancel = () => {
+    setConfirm(false);
+    setErr(null);
+    requestAnimationFrame(() => fitButton.current?.focus());
+  };
   const remove = (
-    <button type="button" className="sg-link" onClick={props.onRemove}>
+    <button type="button" className="sg-link" aria-label={`Rolle ${role?.name ?? ""} von ${props.where} entfernen`} onClick={props.onRemove}>
       Entfernen
     </button>
   );
@@ -612,8 +618,8 @@ function AnswerRole(props: { snapshot: Snapshot; me: string; request: Request; i
       </div>
       {reasons.length === 0 && !role.self_assign && (
         <div className="sg-qhint">
-          <Opens snapshot={snapshot} roleId={role.id} request={request} />
-          <div>Wird beim Speichern frei wählbar: Wer diese Antwort wählt, bekommt diesen Zugang.</div>
+          <Opens snapshot={snapshot} roleId={role.id} request={request} onShown={() => props.onShown(role.id)} />
+          <div>Wird beim Speichern freigegeben: Wer diese Antwort wählt, bekommt diesen Zugang.</div>
         </div>
       )}
       {reasons.length > 0 && (
@@ -622,7 +628,7 @@ function AnswerRole(props: { snapshot: Snapshot; me: string; request: Request; i
           {problem !== null && <div>{problem}</div>}
           {problem === null && !confirm && (
             <div className="sg-qtools">
-              <button type="button" className="btn alt sm" onClick={() => setConfirm(true)}>
+              <button type="button" ref={fitButton} className="btn alt sm" aria-label={`${role.name} passend machen`} onClick={() => setConfirm(true)}>
                 Passend machen
               </button>
             </div>
@@ -634,10 +640,10 @@ function AnswerRole(props: { snapshot: Snapshot; me: string; request: Request; i
                 {lost.length > 0 ? ` und verliert: ${lost.join(", ")}` : ""}. {holders === 1 ? "1 Mitglied hat" : `${holders} Mitglieder haben`} diese Rolle.
               </div>
               <div className="sg-qtools">
-                <button type="button" className="sg-link" onClick={() => setConfirm(false)}>
+                <button type="button" className="sg-link" onClick={cancel}>
                   Abbrechen
                 </button>
-                <button type="button" className="btn alt sm" disabled={working} onClick={() => void makeFit()}>
+                <button type="button" className="btn alt sm" autoFocus disabled={working} onClick={() => void makeFit()}>
                   Passend machen
                 </button>
               </div>
@@ -650,33 +656,62 @@ function AnswerRole(props: { snapshot: Snapshot; me: string; request: Request; i
   );
 }
 
-/** The roles of one answer and the choice of another. */
-function AnswerRoles(props: { snapshot: Snapshot; me: string; request: Request; roles: string[]; choices: Role[]; set(ids: string[]): void; label: string }) {
+/** The roles of one answer and the choice of another: picked in the list,
+ *  added with the button (a list that adds on change adds while one browses
+ *  it with the arrow keys). */
+function AnswerRoles(props: {
+  snapshot: Snapshot;
+  me: string;
+  request: Request;
+  roles: string[];
+  choices: Role[];
+  set(ids: string[]): void;
+  where: string;
+  onShown(id: string): void;
+}) {
   const { roles, choices } = props;
   const rest = choices.filter((r) => !roles.includes(r.id));
+  const [picked, setPicked] = useState("");
+  const pick = rest.some((r) => r.id === picked) ? picked : "";
   return (
     <>
+      {roles.length === 0 && <div className="sg-dim">Vergibt keine Rolle.</div>}
       {roles.map((id) => (
-        <AnswerRole key={id} snapshot={props.snapshot} me={props.me} request={props.request} id={id} onRemove={() => props.set(roles.filter((r) => r !== id))} />
+        <AnswerRole
+          key={id}
+          snapshot={props.snapshot}
+          me={props.me}
+          request={props.request}
+          id={id}
+          where={props.where}
+          onShown={props.onShown}
+          onRemove={() => props.set(roles.filter((r) => r !== id))}
+        />
       ))}
-      {roles.length < MAX_ANSWER_ROLES && (rest.length > 0 || roles.length === 0) && (
-        <select
-          aria-label={`Rolle für ${props.label}`}
-          className="sg-arole-pick"
-          value=""
-          disabled={rest.length === 0}
-          onChange={(e) => {
-            if (e.target.value !== "") props.set([...roles, e.target.value]);
-          }}
-        >
-          <option value="">{roles.length === 0 ? (rest.length === 0 ? "Keine eigene Rolle vorhanden" : "Rolle: keine") : "Weitere Rolle vergeben …"}</option>
-          {rest.map((r) => (
-            <option key={r.id} value={r.id}>
-              {r.name}
-              {selfAssignReasons(r).length > 0 ? " (passt noch nicht)" : ""}
-            </option>
-          ))}
-        </select>
+      {roles.length < MAX_ANSWER_ROLES && rest.length > 0 && (
+        <div className="sg-arole-pick">
+          <select aria-label={`Rolle für ${props.where}`} value={pick} onChange={(e) => setPicked(e.target.value)}>
+            <option value="">Rolle wählen …</option>
+            {rest.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
+                {selfAssignReasons(r).length > 0 ? " (passt noch nicht)" : ""}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn alt sm"
+            aria-label={`Rolle zu ${props.where} hinzufügen`}
+            disabled={pick === ""}
+            onClick={() => {
+              props.set([...roles, pick]);
+              setPicked("");
+            }}
+          >
+            Hinzufügen
+          </button>
+        </div>
       )}
     </>
   );
@@ -712,11 +747,12 @@ function FreeRoles(props: { snapshot: Snapshot; me: string; request: Request }) 
   return (
     <>
       <div className="hsec" data-jump="roles">
-        Rollen ohne Frage wählbar
+        Freigegebene Rollen
       </div>
       <div className="sg-dim">
-        Diese Rollen kann jedes Mitglied unter „Kanäle & Rollen“ selbst wählen, auch ohne Frage. Eine Rolle an einer Antwort wird beim Speichern der Fragen
-        von selbst frei wählbar. {SELF_ASSIGN_NOTE}
+        Nur eine freigegebene Rolle kann eine Antwort vergeben. Eine Rolle an einer Antwort wird beim Speichern der Fragen von selbst freigegeben. Ohne
+        Antwort kann ein Mitglied eine Rolle nicht nehmen, nur ablegen. Nimmst du einer Rolle an einer Antwort hier die Freigabe, vergibt die Antwort sie
+        nicht mehr, bis du die Fragen wieder speicherst. {SELF_ASSIGN_NOTE}
       </div>
       {list.length === 0 && <div className="sg-dim">Noch keine eigene Rolle. Lege sie im Dialog „Rollen“ an.</div>}
       <div className="sg-checks">
@@ -867,14 +903,20 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
   const problem = draft ? draftProblem(draft, snapshot.roles) : null;
   // The draft's problem shows after the first try to save, not while typing.
   const [tried, setTried] = useState(false);
+  // Roles whose openings were on screen: saving releases a role only after
+  // the admin saw what it opens.
+  const [shown, setShown] = useState<ReadonlySet<string>>(new Set());
+  const onShown = (id: string) => setShown((s) => (s.has(id) ? s : new Set(s).add(id)));
+  const toMark = draft ? rolesToMark(draft, snapshot.roles) : [];
+  const unseen = toMark.some((id) => !shown.has(id));
   const save = () => {
     if (!draft) return;
     setTried(true);
-    if (problem) return;
+    if (problem || unseen) return;
     void run(async () => {
       // Roles at an answer become self-assignable first; the server refuses
       // questions that give a role not marked.
-      for (const id of rolesToMark(draft, snapshot.roles)) await request({ t: "set_role_self_assign", id, on: true });
+      for (const id of toMark) await request({ t: "set_role_self_assign", id, on: true });
       try {
         await request({ t: "set_questions", rev: rev.current, questions: questionsToSend(draft) });
       } catch (e) {
@@ -980,7 +1022,7 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
                   ["welcome", "Willkommen"],
                   ["start", "Startkanal"],
                   ["questions", "Fragen"],
-                  ["roles", "Rollen ohne Frage"],
+                  ["roles", "Freigegebene Rollen"],
                 ] as const
               ).map(([key, label]) => (
                 <button key={key} type="button" className="sg-link" onClick={() => jump(key)}>
@@ -1146,7 +1188,8 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
                       request={request}
                       roles={a.roles}
                       choices={choices}
-                      label={`Antwort ${j + 1}`}
+                      where={`Frage ${i + 1}, Antwort ${j + 1}`}
+                      onShown={onShown}
                       set={(ids) => edit(changeAnswer(draft, q.key, a.key, { roles: ids }))}
                     />
                     <div className="sg-qtools">
@@ -1195,8 +1238,9 @@ export function OnboardingDialog(props: { snapshot: Snapshot; me: string; reques
             </>
           )}
           {tried && problem && <div className="sg-notice warn">{problem}</div>}
+          {!dirty && toMark.length > 0 && <div className="sg-dim">Eine Rolle an einer Antwort ist nicht freigegeben. Speichern gibt sie wieder frei.</div>}
           <ErrorLine code={err} />
-          <button type="button" className={`btn primary sg-wide${dirty ? " sg-due" : ""}`} disabled={!dirty || working || (tried && problem !== null)} onClick={() => void save()}>
+          <button type="button" className={`btn primary sg-wide${dirty ? " sg-due" : ""}`} disabled={(!dirty && toMark.length === 0) || working || unseen || (tried && problem !== null)} onClick={() => void save()}>
             {working ? "Bitte warten …" : "Fragen speichern"}
           </button>
           <FreeRoles snapshot={snapshot} me={me} request={request} />

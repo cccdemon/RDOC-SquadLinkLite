@@ -32,16 +32,22 @@ Warcrafter, Nein → keine Rolle). Das ging nicht:
 - Knopf **„Ja/Nein-Frage“**: neue Frage mit den Antworten „Ja“ und „Nein“.
 - Fehler des Entwurfs erscheinen **erst nach dem ersten Klick auf
   „Speichern“**, nicht schon beim Anlegen einer leeren Frage.
-- „Frei wählbare Rollen“ steht **unter** den Fragen und heißt **„Rollen ohne
-  Frage wählbar“**; der Grund, warum eine Rolle nicht geht, ist auch dort
-  konkret.
+- „Frei wählbare Rollen“ steht **unter** den Fragen und heißt **„Freigegebene
+  Rollen“**; der Grund, warum eine Rolle nicht geht, ist auch dort konkret.
+  (Korrektur nach dem Review: Eine freigegebene Rolle ohne Antwort kann ein
+  Mitglied nicht nehmen, nur ablegen; das Protokoll hat dafür keinen Befehl.
+  Der erste Name „Rollen ohne Frage wählbar“ war deshalb falsch.)
+- Gespeichert wird eine neue Freigabe erst, wenn an der Antwort zu sehen war,
+  was die Rolle öffnet. Eine Rolle an einer Antwort, der jemand die Freigabe
+  genommen hat, wird beim nächsten Speichern der Fragen wieder freigegeben;
+  das steht beim Abschnitt.
 
 ## Nicht-Ziele
 
 - Keine Änderung an Server, Protokoll oder Datenbank. Der Server prüft wie
   bisher (`may_self_assign`, Rang, `MANAGE_ONBOARDING`, `MANAGE_ROLES`).
 - Das Lösen einer Rolle von allen Antworten nimmt ihr die Freigabe **nicht**
-  (sie kann bewusst „ohne Frage wählbar“ sein).
+  (sie bleibt freigegeben, bis jemand die Freigabe nimmt).
 - Der Standardrang neuer Rollen im Rollen-Editor bleibt 100.
 
 ## Ansätze
