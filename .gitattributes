@@ -1,0 +1,4 @@
+# Shell scripts run in Linux containers, also from a Windows checkout, and
+# some Rust tests read their own source line by line.
+*.sh text eol=lf
+*.rs text eol=lf

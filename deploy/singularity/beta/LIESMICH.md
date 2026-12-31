@@ -33,8 +33,12 @@ Ohne ihn sind die Daten verloren, auch in jeder Sicherung.
    docker compose logs singularity | grep "TLS fingerprint"
    ```
 
-2. In der App auf „+“, Adresse (`deine-adresse:8443`), Einladung und
-   Fingerabdruck eintragen.
+2. Daraus den Einladungslink bauen und in der App unter „+“ einfügen:
+
+   ```
+   subraum://s/<deine-adresse>:8443/<Einladung>?fp=<Fingerabdruck>
+   ```
+
 3. Einmaligen Besitzer-Code holen und in der App eingeben:
 
    ```sh
@@ -74,7 +78,7 @@ festlegen, zum Beispiel `SUBRAUM_VERSION=0.5.0-beta.1`.
 
 ## Mehr
 
-- Alle Einstellungen: Kommentare in `.env.example`
-- Ausführliche Anleitung, auch für den Betrieb hinter einem Reverse-Proxy:
+- Die wichtigsten Einstellungen: Kommentare in `.env.example`
+- Alle Einstellungen und die ausführliche Anleitung, auch für den Betrieb hinter einem Reverse-Proxy:
   <https://github.com/cccdemon/RDOC-SquadLinkLite/blob/main/deploy/singularity/README.md>
 - Fehler melden: <https://github.com/cccdemon/RDOC-SquadLinkLite/issues>

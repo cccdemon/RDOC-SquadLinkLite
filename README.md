@@ -164,6 +164,7 @@ Number"-Stil), erkennt einen Mann-in-der-Mitte, auch wenn der Server feindlich w
 | `TLS_DISABLE` | `1`/`true` = plain ws (nur hinter TLS-terminierendem Proxy). Bindet dann `127.0.0.1`. Andere Werte (auch `0`) lassen TLS an. |
 | `ALLOW_PLAIN_PUBLIC_BIND` | `1` = plain ws auf `0.0.0.0` binden. **In Docker nötig** (Host-Mapping `127.0.0.1:…` schützt). |
 | `PUBLIC_BASE` / `PUBLIC_WS` | Öffentliche URLs für Share-Links + zurückgegebene ws-URL. |
+| `BETA_INVITE_URL` | Einladung zum öffentlichen Testserver auf `/beta`, ein Link `subraum://s/…`. Fehlt sie oder ist sie ungültig, erwähnt die Seite keinen Testserver. |
 | `TURN_SECRET` / `TURN_URLS` | optionale coturn-Creds (NAT-Relay-Fallback; im Client opt-in). |
 | `EXTRA_CORS_ORIGINS` | zusätzliche erlaubte Origins (kommagetrennt). |
 | `TRUSTED_PROXIES` | IPs/CIDRs (kommagetrennt), deren `X-Forwarded-For` geglaubt wird; Loopback gilt immer. **Hinter einem Proxy vor einem Docker-Port nötig** (der Container sieht das Bridge-Gateway): sonst teilen sich alle Nutzer ein IP-Limit. Nur die eine Proxy-Adresse eintragen, kein ganzes privates Netz. Ungültiger Eintrag = Startfehler. |

@@ -283,6 +283,30 @@ transitive deps are pinned there today, `esbuild`, `postcss`, `nanoid` and
 `vite` among them). `cargo audit` runs right after but is
 `|| true` — advisory only.
 
+### Publishing a beta
+`beta.yml` (Actions, "Publish beta", by hand on `main`, needs the German text
+"Was ist neu?") runs the suite, builds the beta app and the server image and
+waits for an approval (environment `beta`). Until then nothing is offered: try
+the installer from the run's artifact `beta-app`, and with a new Singularity
+protocol update LXC 115 first. Then it fills the rolling prerelease `beta`,
+`latest.json` last. Rules:
+
+- The tag stays exactly `beta`: app 0.4.0 reports, and `pull-installer.sh`
+  mirrors, the highest tag that holds x.y.z.
+- The beta app is the same source with the Cargo feature `beta`,
+  `src-tauri/tauri.beta.conf.json` and `vite build --mode beta`
+  (`src-tauri/src/channel.rs`, `src/lib/channel.ts`). It shares a machine with
+  the released app: identifier, program file name (the installer ends a running
+  app by it), credential store and link schemes (none) must stay apart. An
+  overlay replaces arrays whole, so a change to the main window in
+  `tauri.conf.json` belongs in both files (a test compares them).
+- `update.rs` never installs without a click or during voice. Installers are
+  signed with the updater key (secrets `BETA_SIGNING_KEY`,
+  `BETA_SIGNING_PASSWORD`; the owner holds the backup). Lost key = every tester
+  installs again by hand.
+- The page is `server/init/src/beta.rs`; the invite to the public test server
+  comes from `BETA_INVITE_URL` in the site's `.env`.
+
 ### Cutting a release
 Push a `subraum-v*` tag. Before tagging:
 

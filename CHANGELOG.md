@@ -49,6 +49,10 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Beta mit eigenem Updater:** Auf `subraum.cc/beta` gibt es die Windows-App
+  „subraum beta“ und ein fertiges Server-Paket für Linux. Die Beta läuft neben
+  der normalen App, zeigt nur den Server-Modus und meldet neue Versionen; du
+  installierst sie mit einem Klick, nie mitten im Funk.
 - **Server-Modus: Aufnahme neuer Mitglieder.** Unter „Aufnahme“ im
   Server-Menü (Recht „Einstieg verwalten“):
   - **Frei wählbare Rollen und Fragen.** Eine harmlose Rolle (Rang 0, nur
