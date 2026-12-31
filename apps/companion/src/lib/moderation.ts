@@ -188,6 +188,33 @@ export const PERM_LIST: PermInfo[] = [
   { bit: PERM.MANAGE_SERVER, label: "Server verwalten" },
 ];
 
+/** The role editor's groups of rights (B25). Every bit of `PERM_LIST` sits
+ *  in exactly one group; a test holds that, so a new right cannot vanish
+ *  from the editor. */
+export const PERM_GROUPS: { name: string; bits: number[] }[] = [
+  {
+    name: "Grundlagen",
+    bits: [PERM.SEE_CHANNEL, PERM.JOIN, PERM.SPEAK, PERM.WRITE, PERM.MENTION_ROLES, PERM.ATTACH, PERM.OPEN_THREAD],
+  },
+  {
+    name: "Moderation",
+    bits: [PERM.MOVE_MEMBERS, PERM.MUTE_MEMBERS, PERM.MANAGE_MESSAGES, PERM.KICK_MEMBERS, PERM.BAN_MEMBERS, PERM.VIEW_AUDIT],
+  },
+  {
+    name: "Funk",
+    bits: [PERM.WHISPER_CHANNEL, PERM.CHANNEL_COMMANDER, PERM.MANAGE_COMMANDERS, PERM.MANAGE_VOICE_ENCRYPTION],
+  },
+  {
+    name: "Verwaltung",
+    bits: [PERM.MANAGE_INVITES, PERM.MANAGE_CHANNELS, PERM.MANAGE_ONBOARDING, PERM.MANAGE_ROLES, PERM.MANAGE_SERVER],
+  },
+];
+
+/** The groups with their rights, each group in `PERM_LIST` order. */
+export function groupedPerms(): { name: string; perms: PermInfo[] }[] {
+  return PERM_GROUPS.map((g) => ({ name: g.name, perms: PERM_LIST.filter((p) => g.bits.includes(p.bit)) }));
+}
+
 const ACTIONS: Record<string, (e: AuditEntry) => string> = {
   kick: (e) => `hat ${e.target} entfernt${e.detail ? ` (${e.detail})` : ""}`,
   ban: (e) => `hat ${e.target} gebannt${e.detail ? ` (${e.detail})` : ""}`,

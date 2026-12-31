@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { PERM, applyDelta, type Member, type Role, type Snapshot } from "./singularity";
 import { banAddressText, mayDeleteMessage, mayRemoveReaction, passwordProblem } from "./moderation";
-import { PERM_LIST, assignableRoles, auditText, filterAudit, cleanReason, editableRoles, mayShapeRole, memberActions, moveTargets, rankOf, rolesToSet, topRole } from "./moderation";
+import { PERM_GROUPS, PERM_LIST, groupedPerms, assignableRoles, auditText, filterAudit, cleanReason, editableRoles, mayShapeRole, memberActions, moveTargets, rankOf, rolesToSet, topRole } from "./moderation";
 
 const ALL = 2 ** 22 - 1;
 const MOD = 31 | PERM.MUTE_MEMBERS | PERM.KICK_MEMBERS | PERM.BAN_MEMBERS | PERM.MANAGE_INVITES | PERM.MANAGE_MESSAGES | PERM.MOVE_MEMBERS | PERM.VIEW_AUDIT;
@@ -192,6 +192,20 @@ describe("moderation", () => {
     expect(new Set(bits).size).toBe(bits.length);
     expect(bits.reduce((a, b) => a | b, 0)).toBe(ALL);
     expect(Object.values(PERM).sort((a, b) => a - b)).toEqual([...bits].sort((a, b) => a - b));
+  });
+
+  it("puts every right in exactly one group", () => {
+    expect(PERM_GROUPS.map((g) => g.name)).toEqual(["Grundlagen", "Moderation", "Funk", "Verwaltung"]);
+    const grouped = PERM_GROUPS.flatMap((g) => g.bits);
+    expect(new Set(grouped).size).toBe(grouped.length);
+    expect([...grouped].sort((a, b) => a - b)).toEqual(PERM_LIST.map((p) => p.bit).sort((a, b) => a - b));
+  });
+
+  it("keeps the labels and the list order inside a group", () => {
+    const g = groupedPerms();
+    expect(g[0].perms[0]).toEqual({ bit: PERM.SEE_CHANNEL, label: "Kanäle sehen" });
+    expect(g[2].perms.map((p) => p.bit)).toEqual([PERM.WHISPER_CHANNEL, PERM.CHANNEL_COMMANDER, PERM.MANAGE_COMMANDERS, PERM.MANAGE_VOICE_ENCRYPTION]);
+    expect(g.reduce((n, x) => n + x.perms.length, 0)).toBe(PERM_LIST.length);
   });
 
   it("writes the log in words", () => {

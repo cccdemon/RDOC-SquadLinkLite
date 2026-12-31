@@ -389,6 +389,16 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
 - **Server-Verbindung trotz totem IPv6-Eintrag.** Hat ein Server eine IPv6-Adresse im DNS, die nicht erreichbar ist, probiert die App nach 2 Sekunden die nächste Adresse, statt nach 10 Sekunden mit „no answer“ aufzugeben.
 
 ### Geändert
+- **Deutlichere Linien und Felder in der ganzen App.** Ränder von
+  Eingabefeldern, Auswahllisten und Knöpfen sind heller und heben sich klar
+  vom Hintergrund ab, Felder haben einen leicht abgesetzten Grund, Trennlinien
+  sind besser sichtbar, und grauer Hilfstext ist heller und damit auch auf
+  grauen Flächen gut lesbar.
+- **Server-Modus: Servereinstellungen aufgeräumt.** Der Inhalt beginnt
+  direkt neben der Abschnittsliste statt mittig und nutzt mehr Breite. Die
+  Rechte einer Rolle stehen in vier Gruppen (Grundlagen, Moderation, Funk,
+  Verwaltung), je mit der Zahl der gesetzten Rechte, und bei genug Platz
+  nebeneinander.
 - **Server-Modus: Servereinstellungen als eigene Seite über die volle
   Breite.** Servername, Serverpasswort, Aufnahme, Rollen, Einladungen,
   Bannliste und Moderationsprotokoll öffnen sich nicht mehr als kleine

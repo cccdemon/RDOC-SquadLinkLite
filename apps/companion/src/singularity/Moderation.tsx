@@ -17,6 +17,7 @@ import {
   auditText,
   cleanReason,
   filterAudit,
+  groupedPerms,
   editableRoles,
   mayShapeRole,
   moveTargets,
@@ -474,24 +475,33 @@ export function RolesDialog(props: { snapshot: Snapshot; me: string; request: Re
                 Diese Rolle ist frei wählbar: Ihr Rang und die weiteren Rechte sind gesperrt. Nimm zuerst unter „Aufnahme“ die Marke weg.
               </div>
             )}
-            <div className="hsec">Rechte</div>
-            <div className="sg-checks">
-              {PERM_LIST.map((p) => {
-                const mineToo = (myPerms & p.bit) !== 0;
-                const locked = draft.selfAssign && (SELF_ASSIGN_ALLOWED & p.bit) === 0;
-                const why = !mineToo ? "Dieses Recht hast du selbst nicht." : locked ? "Nicht für eine frei wählbare Rolle." : undefined;
-                return (
-                  <label key={p.bit} className={`sg-check${why ? " off" : ""}`} title={why}>
-                    <input
-                      type="checkbox"
-                      checked={(draft.perms & p.bit) !== 0}
-                      disabled={!mineToo || locked}
-                      onChange={(e) => setDraft({ ...draft, perms: e.target.checked ? draft.perms | p.bit : draft.perms & ~p.bit })}
-                    />
-                    {p.label}
-                  </label>
-                );
-              })}
+            <div className="hsec">
+              Rechte <span className="sg-permcount">{PERM_LIST.filter((p) => (draft.perms & p.bit) !== 0).length} von {PERM_LIST.length}</span>
+            </div>
+            <div className="sg-permgrps">
+              {groupedPerms().map((g) => (
+                <fieldset key={g.name} className="sg-permgrp">
+                  <legend>
+                    {g.name} <span className="sg-permcount">{g.perms.filter((p) => (draft.perms & p.bit) !== 0).length}/{g.perms.length}</span>
+                  </legend>
+                  {g.perms.map((p) => {
+                    const mineToo = (myPerms & p.bit) !== 0;
+                    const locked = draft.selfAssign && (SELF_ASSIGN_ALLOWED & p.bit) === 0;
+                    const why = !mineToo ? "Dieses Recht hast du selbst nicht." : locked ? "Nicht für eine frei wählbare Rolle." : undefined;
+                    return (
+                      <label key={p.bit} className={`sg-check${why ? " off" : ""}`} title={why}>
+                        <input
+                          type="checkbox"
+                          checked={(draft.perms & p.bit) !== 0}
+                          disabled={!mineToo || locked}
+                          onChange={(e) => setDraft({ ...draft, perms: e.target.checked ? draft.perms | p.bit : draft.perms & ~p.bit })}
+                        />
+                        {p.label}
+                      </label>
+                    );
+                  })}
+                </fieldset>
+              ))}
             </div>
             <div className="sg-dim">Grau: Rechte, die du selbst nicht hast{draft.selfAssign ? ", oder die eine frei wählbare Rolle nicht haben kann" : ""}.</div>
             {local && <div className="sg-notice warn">{local}</div>}

@@ -63,9 +63,14 @@
   --bg: var(--space);
   --panel: var(--space);
   --fill: var(--graphite);
-  --line: var(--graphite);
+  /* B25: dividers a step lighter than Graphite; --edge is the border of
+     every control (3.1:1 on Space, WCAG 1.4.11); --field the ground of a
+     text field; --dim lighter than Steel so it reads on --fill too (4.6:1). */
+  --line: #3a4247;
+  --edge: #5c666e;
+  --field: #1a1d20;
   --txt: var(--offwhite);
-  --dim: var(--steel);
+  --dim: #8f9aa4;
 
   --sans: "IBM Plex Sans", system-ui, "Segoe UI", sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
@@ -108,8 +113,8 @@ header .brand { font-size: 22px; }
 .connect label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; font-family: var(--mono); color: var(--dim); margin: 12px 0 4px; }
 .connect .opt { color: var(--patina); text-transform: none; letter-spacing: 0; }
 input {
-  background: var(--panel);
-  border: 1px solid var(--line);
+  background: var(--field);
+  border: 1px solid var(--edge);
   color: var(--txt);
   border-radius: 6px;
   padding: 9px 10px;
@@ -123,7 +128,7 @@ input.mono { font-family: var(--mono); font-size: 11px; }
 
 .btn {
   background: var(--fill);
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   color: var(--txt);
   border-radius: 6px;
   padding: 9px 14px;
@@ -147,14 +152,14 @@ input.mono { font-family: var(--mono); font-size: 11px; }
 .btn.sm { padding: 6px 10px; font-size: 11px; margin-top: 4px; }
 .btn.ghost { background: transparent; }
 .tabs { display: flex; gap: 6px; margin-bottom: 14px; }
-.tab { flex: 1; background: var(--panel); border: 1px solid var(--line); color: var(--dim); border-radius: 6px; padding: 8px; cursor: pointer; font-family: var(--sans); font-weight: 600; font-size: 12px; }
+.tab { flex: 1; background: var(--panel); border: 1px solid var(--edge); color: var(--dim); border-radius: 6px; padding: 8px; cursor: pointer; font-family: var(--sans); font-weight: 600; font-size: 12px; }
 .tab.on { color: var(--patina); border-color: var(--patina); background: var(--fill); }
 .sub2 { color: var(--dim); font-size: 11px; margin: 8px 0; line-height: 1.45; }
 .srole { display: flex; gap: 8px; margin-top: 8px; }
 .srole .btn { flex: 1; }
 .serverless { display: flex; flex-direction: column; }
 .serverless label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; font-family: var(--mono); color: var(--dim); margin: 12px 0 4px; }
-textarea.code { background: var(--panel); border: 1px solid var(--line); color: var(--txt); border-radius: 6px; padding: 8px; font-family: var(--mono); font-size: 10px; height: 68px; resize: vertical; outline: none; width: 100%; box-sizing: border-box; }
+textarea.code { background: var(--field); border: 1px solid var(--edge); color: var(--txt); border-radius: 6px; padding: 8px; font-family: var(--mono); font-size: 10px; height: 68px; resize: vertical; outline: none; width: 100%; box-sizing: border-box; }
 textarea.code:focus { border-color: var(--patina); }
 
 .err, .footlog { color: var(--err); font-size: 12px; margin-top: 12px; font-family: var(--mono); }
@@ -399,7 +404,7 @@ section { background: var(--bg); padding: 14px 16px; display: flex; flex-directi
 .hbtn.key { color: var(--dim); }
 .hbtn.done { border-color: var(--ok); color: var(--ok); }
 .settings { margin: .6rem 0; padding: .7rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); display: flex; flex-direction: column; gap: .35rem; }
-.settings select { background: var(--panel); color: var(--txt); border: 1px solid var(--line); border-radius: 6px; padding: .4rem; font-family: var(--sans); }
+.settings select { background: var(--field); color: var(--txt); border: 1px solid var(--edge); border-radius: 6px; padding: .4rem; font-family: var(--sans); }
 .netbar { display: flex; gap: 1rem; align-items: center; padding: .35rem .8rem; font-size: .82rem; color: var(--dim); border-bottom: 1px solid var(--line); font-family: var(--mono); }
 .netbar b { color: var(--patina); font-weight: 400; }
 .netest { opacity: .6; margin-left: auto; }
@@ -492,7 +497,7 @@ section { background: var(--bg); padding: 14px 16px; display: flex; flex-directi
 
 /* Settings tabs (simple / expert) */
 .settabs { display: flex; gap: .4rem; margin: .3rem 0 .6rem; }
-.settabs button { flex: 1; background: var(--bg); color: var(--dim); border: 1px solid var(--line); border-radius: 6px; padding: .35rem; font-size: .85rem; cursor: pointer; font-family: var(--sans); }
+.settabs button { flex: 1; background: var(--bg); color: var(--dim); border: 1px solid var(--edge); border-radius: 6px; padding: .35rem; font-size: .85rem; cursor: pointer; font-family: var(--sans); }
 .settabs button.on { background: var(--bg); color: var(--patina); border-color: var(--patina); }
 
 /* Send/receive activity light (when kbps hidden). Transmit repeats the primary
