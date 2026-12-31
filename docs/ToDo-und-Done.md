@@ -27,7 +27,7 @@ eine offene Zeile sie mit `prüft` nennt.
 | Ort | Stand |
 | --- | --- |
 | `main` (GitHub) | einziger Zweig; enthält alles unten als erledigt Markierte |
-| Produktion subraum.cc (Signaling, Website) | Tag `prod-init-2026-12-25b`, Mesh-Protokoll 2, passend zur veröffentlichten App 0.4.0 |
+| Produktion subraum.cc (Signaling, Website) | Tag `prod-init-2026-12-31b`, Mesh-Protokoll 2, passend zur veröffentlichten App 0.4.0 |
 | Testserver LXC 115 (Singularity) | **B9 ausgerollt am 2026-12-29** (Image `b9-fb65b61`, Protokoll 14, Schema 15), Daten des Neuaufsatzes vom 2026-12-28 behalten; Sicherung davor in `/root/backups/before-b9-20261229-184527/`. Passende App: `test-build/0.5.0-p14-fb65b61/` |
 | Veröffentlichte App | 0.4.0 (Mesh). Der Server-Modus ist nicht veröffentlicht. |
 
@@ -75,6 +75,7 @@ eine offene Zeile sie mit `prüft` nennt.
 - [x] B7: Bedienbarkeits-Prüfung, 68 Befunde (`specs/2026-12-25-bedienbarkeit-review.md`) <!-- id: B7 -->
 - [x] Codex-Dokumente gegengeprüft; daraus der Fehler bei Dateiübertragungen behoben (`4d8f87e`)
 - [x] B12: Projektdoku, erste Fassung in `docs/projekt/` (Pflegeregeln von Torsten nicht bestätigt) <!-- id: B12 -->
+- [x] **UDP 8443 zum Testserver ist offen** (Torsten hat ihn am 2026-12-31 in der Firewall des Hosters freigegeben): Testpakete von außen kommen auf dem Proxmox-Host an und werden an LXC 115 weitergeleitet. Vorher lief Funk dort nur über WebSocket <!-- id: UDP-8443 | nach: T2 -->
 - [x] Aufgabenboard: Kacheln mit Abhängigkeiten, erzeugt aus dieser Datei (`tools/board/`), Pflegeregel in `CLAUDE.md` (2026-12-29) <!-- id: BOARD -->
 - [x] B13, B14: Gestaltungs- und Flüsterfragen entschieden <!-- id: B13 | titel: B13, B14 Gestaltungs- und Flüsterfragen -->
 - [x] B21: Kosten der Mobil-Stores recherchiert (99 USD im Jahr bei Apple, 25 USD einmalig bei Google; `specs/2026-12-25-steam-signatur-stores-design.md`) <!-- id: B21 -->
@@ -105,6 +106,7 @@ eine offene Zeile sie mit `prüft` nennt.
 - [ ] Handprüfung Teil 3 mit drei Personen, mindestens eine unter Windows (elf Punkte im Plan `2026-12-22-singularity-3-fluestern.md`, Schritt 4) <!-- id: P-T3 | prüft: T3 -->
 - [ ] Protokoll 13 am Bildschirm und mit Ton prüfen: Liste „Am Bildschirm zu prüfen“ am Ende des Plans `2026-12-26-singularity-protokoll-13.md` <!-- id: P-P13 | prüft: P13 -->
 - [ ] **Mesh nach der `webrtc`-Umstellung mit echten Geräten:** zwei bis drei Personen, mindestens eine unter Windows, mindestens eine hinter einem anderen Router; hören und gehört werden, Neuverbindung nach WLAN aus und an, serverloser 1:1-Modus. Vor jeder Veröffentlichung nötig. <!-- id: P-MESH | prüft: WEBRTC -->
+- [ ] **Funk über UDP auf dem Testserver:** in der App einem Funkkanal beitreten und prüfen, dass kein Rückfall auf WebSocket angezeigt wird; hören und gehört werden <!-- id: P-UDP | prüft: UDP-8443 -->
 - [ ] Sendesperre nach echter Netzunterbrechung (WLAN länger als 15 s aus)
 - [ ] Dependabot-Seite auf GitHub ansehen: stimmt die Zahl der Meldungen mit unserem Stand überein
 - [ ] Nach den Bibliothekswechseln auf LXC 115: Login, Text, Datei, Funk einmal von Hand <!-- id: P-LIBS | titel: Testserver nach Bibliothekswechsel prüfen | prüft: LIBS, DALEK -->
@@ -130,14 +132,21 @@ eine offene Zeile sie mit `prüft` nennt.
 - [x] **B9 Standard-Startkanal** (Torsten, 2026-12-29: „Es muss einen Default-Startkanal geben – den Startkanal muss man ändern können“): ohne Einstellung der erste Textkanal, den das Mitglied sieht; in „Aufnahme“ änderbar und auf „Standard“ zurücksetzbar (Aufgaben 7 und 9; am Bildschirm ungesehen) <!-- id: B9-START | nach: B9-1 | stand: gemacht -->
 - [x] **B9 Teil 3:** bestehende Mitglieder erneut zustimmen lassen, mit Frist; wer bei Fristablauf im Funk ist, fliegt mit Grund „Regeln“ heraus; Rückkehr mit der Zustimmung allein (Aufgaben 10, 11; am Bildschirm ungesehen) <!-- id: B9-3 | nach: B9-2 | stand: gemacht -->
 - [x] **B9 e2e, Doku, Prüfungen** (Aufgabe 12): `e2e/onboarding.sh` neu (24 Prüfungen), `singularity.sh`, `text.sh`, `whisper.sh` grün; CHANGELOG, Betreiber-README, Datenschutzerklärung <!-- id: B9-DOC | nach: B9-3 -->
-- [ ] **Datenschutzerklärung:** „Kein Benutzerkonto“ und „Keine Aufzeichnung von Nachrichten“ gelten nicht für einen Singularity-Server (Fund aus der B9-Prüfung) <!-- id: PRIV-SG | wer: Torsten -->
-- [ ] **Clippy-Fehler in `companion-core/src/pc.rs`** (`double_must_use`, neueres Rust im Testimage); bestand schon vor B9 <!-- id: CLIPPY-PC -->
+- [x] **Datenschutzerklärung:** Abschnitt „Beta und öffentlicher Testserver“ in fünf Sprachen, auf subraum.cc seit 2026-12-31. Sagt Sicherungen von höchstens 7 Tagen zu <!-- id: PRIV-SG -->
+- [x] **Sicherungen auf LXC 115 begrenzen:** tägliche Sicherung um 04:30 UTC, die nach 7 Tagen von selbst löscht (`deploy/singularity/backup.sh` und Timer), seit 2026-12-31 aktiv; ältere Stände gelöscht <!-- id: BACKUP-115 | nach: PRIV-SG -->
+- [x] **Clippy-Fehler in `companion-core/src/pc.rs`** (`double_must_use`, neueres Rust im Testimage), behoben mit `9a38679` <!-- id: CLIPPY-PC -->
 - [ ] **A2 und B6 Bots:** Entwurf ist umgearbeitet, alle Punkte entschieden (volle Moderation als zweite Lieferung, Übergangszeit bei neuer Schnittstellen-Version). Nächster Schritt: Entwurf an die Entscheidungen angleichen, dann Plan <!-- id: A2 | nach: ENTWURF-BOTS -->
 - [ ] **B11, B15:** die weiteren Schritte nach Schritt 1 <!-- id: B11 | titel: B11, B15 weitere Schritte (Bedienbarkeit, Chat) | nach: B11-1, B15-1 -->
 - [ ] **B20 Herkunftsnachweis der Pakete** (Teil A): Build-Bescheinigungen und cosign für alle Pakete; entschieden und geplant (`plans/2026-12-25-steam-signatur.md`), nichts gebaut. Kann sofort beginnen <!-- id: B20-A | stand: geplant -->
 - [ ] **B20 Windows-Installer signieren** (Teil B): derselbe Plan, nichts gebaut. Wartet auf das Zertifikat <!-- id: B20-B | nach: OV | stand: geplant -->
 - [ ] **B19 Steam** (Teil C): derselbe Plan, nichts gebaut. Wartet auf Konto, Impressum und den veröffentlichten Server-Modus <!-- id: B19 | nach: STEAM-KONTO, IMPRESSUM, REL-SM | stand: geplant -->
 - [ ] **B16 Personalisierbare Einladungslinks:** Entwurf fehlt <!-- id: B16 -->
+- [x] **B27 Wegwerf-Versuch Funk im Browser** (2026-12-31): Rust-Kern läuft in Chrome und Firefox, auch im E2E-Kanal und mit dem nativen Client; Werte in `spikes/web-voice/README.md` <!-- id: B27-V -->
+- [ ] **B27 Hörprobe:** Versuch mit echtem Mikrofon in Chrome und Firefox, dazu Safari auf dem Mac <!-- id: P-B27-V | prüft: B27-V | wer: Torsten -->
+- [ ] **B27 Web-App für den Singularity-Server:** Gäste ohne App sprechen und hören im Browser und werden mit der App zum Mitglied. Grundsätze entschieden, Entwurf fehlt <!-- id: B27 | nach: B27-V -->
+- [x] **B28 Beta-Seite und Autoupdate:** `subraum.cc/beta` mit Windows-App und Server zum Herunterladen, die Beta-App aktualisiert sich selbst. Nur Server-Modus, LXC 115 ist der öffentliche Testserver. Entwurf freigegeben 2026-12-31, Plan `plans/2026-12-31-beta-autoupdate.md`; App, Workflow und Seite auf `main`; `subraum.cc/beta` online, aktuell 0.5.0-beta.3 (2026-12-31). Geprüft: unter Windows neben 0.4.0, Update per Klick von beta.2 auf beta.3 mit Neustart (Tresor und Server bleiben, im Funk gesperrt), falsch signierte Installer abgelehnt, Server-Paket, Beitritt zum Testserver <!-- id: B28 -->
+- [ ] **B28 Linkvorschau von `/beta`:** eigene Beschreibung statt „Serverlos … Ende-zu-Ende verschlüsselt“, was für die Beta nicht stimmt; auf `main`, noch nicht auf subraum.cc <!-- id: B28-OG | titel: B28 Linkvorschau der Beta-Seite | nach: B28 -->
+- [ ] **Testeraufruf veröffentlichen:** Grafiken „Wie sehr hasst du Discord?“ und „WIR SUCHEN DICH!“ liegen fertig in `store-art/tester/` (1080×1080 und 1920×1080, nicht im Git). Erst posten, wenn `subraum.cc/beta` erreichbar ist (seit 2026-12-31 der Fall) <!-- id: TESTERAUFRUF | titel: Testeraufruf veröffentlichen | nach: B28, B28-OG, IMPRESSUM, PRIV-SG | wer: Torsten -->
 - [ ] **Fehler im Discord melden** (Entwurf vom 2026-11-23): kein Plan, kein Code, steht nicht in der Anforderungsliste <!-- id: DISCORD -->
 - [ ] **Singularity-Cloud** (Plan von Codex, 16 Punkte): nicht begonnen, nicht beauftragt <!-- id: CLOUD -->
 - [~] **Teil 6 Rechte, Moderation, Betrieb:** Stummschalten, Kick und Bann sind gebaut; offen sind Rechte je Kanal, Melden, das Kubernetes-Manifest und die Prüfung gegen die Store-Richtlinie. Kein eigener Entwurf. <!-- id: T6 | nach: MOD, A1 -->
@@ -162,6 +171,6 @@ eine offene Zeile sie mit `prüft` nennt.
 - [ ] B10 Doku aufräumen: 28 gesammelte Widersprüche; `docs/projekt/Stand.md` ist veraltet <!-- id: B10 -->
 - [~] Kanalnamen im Baum: mehr Platz geschaffen und Tooltip ergänzt; lange Namen in einer vollen Funkzeile werden weiter gekürzt (mehr braucht eine Gestaltungsentscheidung, etwa ein Symbol statt des Worts „Chat“)
 - [ ] TURN ist nicht in Betrieb; der Schalter in der App bewirkt nichts
-- [ ] Impressum (einziger offener Punkt des Audits) <!-- id: IMPRESSUM -->
+- [x] **Impressum:** Angaben von raumdock.org in fünf Sprachen, auf subraum.cc seit 2026-12-31 <!-- id: IMPRESSUM -->
 - [ ] Messung zum Bündeln von Sprachpaketen (`Enhancements.md`), zurückgestellt
 - [ ] macOS-, Android- und Flatpak-Pakete sind unsigniert (Plan in B20; macOS bei Apple erst mit dem iOS-Build) <!-- id: UNSIGNIERT | nach: B20-A, ANDROID-KEY -->
