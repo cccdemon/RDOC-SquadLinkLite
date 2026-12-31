@@ -34,6 +34,11 @@ describe("updateReducer", () => {
     expect(updateReducer(s, { t: "checked", manual: false, offer }).hidden).toBe(true);
     expect(updateReducer(s, { t: "checked", manual: true, offer }).hidden).toBe(false);
   });
+  it("shows the other version, and why, when the offer changed under the click", () => {
+    const s = updateReducer(updateReducer({ ...NO_UPDATE, offer }, { t: "install" }), { t: "install-failed", code: "changed" });
+    const next = { ...offer, version: "0.5.0-beta.8", needs_proto: 15 };
+    expect(updateReducer(s, { t: "checked", manual: false, offer: next })).toMatchObject({ offer: next, percent: null, note: updateError("changed") });
+  });
   it("does not lose a running download to a check or a second click", () => {
     let s = updateReducer({ ...NO_UPDATE, offer }, { t: "install" });
     s = updateReducer(s, { t: "progress", percent: 40 });

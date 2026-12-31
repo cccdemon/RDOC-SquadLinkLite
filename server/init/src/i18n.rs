@@ -473,7 +473,7 @@ pub fn home(l: Lang, base: &str, shots: usize) -> (&'static str, String) {
         renamed = t.renamed,
         hero_link = r.hero_link,
         status_href = "#status",
-        road = road_sections(&r),
+        road = road_sections(l, &r),
         diagram = topology_svg(&t),
         planes_eyebrow = t.planes_eyebrow,
         p2p_tag = t.p2p_tag,
@@ -821,7 +821,7 @@ fn server_svg(t: &RoadText) -> String {
 
 /// The three sections (status, target picture, installation), ready to place
 /// in the home page.
-fn road_sections(t: &RoadText) -> String {
+fn road_sections(l: Lang, t: &RoadText) -> String {
     let rows: String = t
         .rows
         .iter()
@@ -878,7 +878,7 @@ fn road_sections(t: &RoadText) -> String {
 <h2>{in_h}</h2>
 <p class="prose note">{in_notice}</p>
 <p class="prose">{in_intro}</p>
-<p><a class="dl" href="/beta">{in_beta}</a></p>
+<p><a class="dl" href="/beta?lang={lc}">{in_beta}</a></p>
 <div class="spec road">{notes}</div>
 <p class="prose"><a href="{GITHUB_URL}/blob/main/deploy/singularity/README.md">{in_more}</a></p>
 </section>
@@ -888,6 +888,7 @@ fn road_sections(t: &RoadText) -> String {
         in_h = t.in_h,
         in_notice = t.in_notice,
         in_intro = t.in_intro,
+        lc = l.code(),
         in_beta = t.in_beta,
         in_more = t.in_more,
         st_eyebrow = t.st_eyebrow,
@@ -2069,7 +2070,7 @@ mod tests {
             assert!(body.contains("href=\"#status\"") && body.contains("id=\"status\"") && body.contains("id=\"target\""), "{}", l.code());
             assert_eq!(body.matches("class=\"st\"").count(), ROAD_STATE.len(), "{}: one state per status row", l.code());
             assert_eq!(body.matches("<li>").count(), 3, "{}: three steps to talk", l.code());
-            assert!(body.contains("id=\"server\"") && body.contains("href=\"/beta\""), "{}: the server section points to the beta", l.code());
+            assert!(body.contains("id=\"server\"") && body.contains(&format!("href=\"/beta?lang={}\"", l.code())), "{}: the server section points to the beta", l.code());
             assert!(!body.contains("git clone"), "{}: a server built from main may not fit the beta app", l.code());
             assert_eq!(body.matches("class=\"v yes\"").count(), 3, "{}: three visible spec rows", l.code());
             assert_eq!(body.matches("class=\"v no\"").count(), 3, "{}: three never-seen spec rows", l.code());

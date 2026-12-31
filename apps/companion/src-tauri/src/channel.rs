@@ -46,6 +46,9 @@ mod tests {
         assert_eq!(o["bundle"]["windows"]["nsis"]["installMode"], "currentUser");
         let u = &o["plugins"]["updater"];
         assert!(u["pubkey"].as_str().unwrap().len() > 80);
+        // latest.json is not signed: without this an old, genuine beta could be
+        // offered under a new number.
+        assert_eq!(u["requireSignedVersion"], true);
         for e in u["endpoints"].as_array().unwrap() {
             assert!(e.as_str().unwrap().starts_with("https://"));
         }

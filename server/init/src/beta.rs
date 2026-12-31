@@ -11,6 +11,22 @@ fn asset(file: &str) -> String {
     format!("{GITHUB_URL}/releases/download/beta/{file}")
 }
 
+/// A host name, an IPv4 address or a bracketed IPv6 address, with a port from
+/// 1 to 65535 if any.
+fn host_ok(host: &str) -> bool {
+    let (name, port) = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((ip, tail)) if ip.parse::<std::net::Ipv6Addr>().is_ok() => ("v6", tail),
+            _ => return false,
+        },
+        None => host.split_at(host.find(':').unwrap_or(host.len())),
+    };
+    let label = |l: &str| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let digits = port.strip_prefix(':').filter(|p| p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()));
+    let port_ok = port.is_empty() || digits.and_then(|p| p.parse::<u16>().ok()).is_some_and(|p| p != 0);
+    name.split('.').all(label) && port_ok
+}
+
 /// `BETA_INVITE_URL`: the public invite to the test server, as the page may
 /// show it. Same shape as the app accepts (`parseServerLink`): anything else
 /// is dropped, so nothing from the environment reaches the page unchecked.
@@ -22,10 +38,9 @@ pub fn invite(raw: Option<String>) -> Option<String> {
         Some((c, f)) => (c, Some(f)),
         None => (tail, None),
     };
-    let host_ok = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c));
     let code_ok = (1..=64).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     let fp_ok = fp.is_none_or(|f| f.len() == 64 && f.chars().all(|c| c.is_ascii_hexdigit()));
-    (link.len() <= 300 && host_ok && code_ok && fp_ok).then_some(link)
+    (link.len() <= 300 && host_ok(host) && code_ok && fp_ok).then_some(link)
 }
 
 struct Text {
@@ -259,7 +274,8 @@ mod tests {
         for bad in [
             "", "subraum://s/", "subraum://s/host", "subraum://s//abc", "subraum://s/host/", "squadlink://s/host/abc",
             "https://example.org/abc", "subraum://s/host/<b>x</b>", "subraum://s/ho\"st/abc", "subraum://s/host/abc?fp=12",
-            "subraum://s/host/abc?x=1", "subraum://s/host/a/b",
+            "subraum://s/host:99999/abc", "subraum://s/host:0/abc", "subraum://s/host:/abc", "subraum://s/:::/abc", "subraum://s/a..b/abc",
+            "subraum://s/[zz]/abc", "subraum://s/host/abc?x=1", "subraum://s/host/a/b",
         ] {
             assert_eq!(invite(Some(bad.into())), None, "{bad}");
         }

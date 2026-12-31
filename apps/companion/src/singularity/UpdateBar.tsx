@@ -37,10 +37,17 @@ export function useBetaUpdate(): BetaUpdate {
   }, [ask]);
   const check = useCallback(() => ask(true), [ask]);
   const later = useCallback(() => dispatch({ t: "later" }), []);
+  const version = state.offer?.version;
   const install = useCallback(() => {
+    if (version === undefined) return;
     dispatch({ t: "install" });
-    invoke("beta_install").catch((e: unknown) => dispatch({ t: "install-failed", code: asCode(e) }));
-  }, []);
+    invoke("beta_install", { version }).catch((e: unknown) => {
+      const code = asCode(e);
+      dispatch({ t: "install-failed", code });
+      // The offer is outdated: show what there is now.
+      if (code === "changed" || code === "no-update") ask(false);
+    });
+  }, [version, ask]);
   return { state, check, install, later };
 }
 

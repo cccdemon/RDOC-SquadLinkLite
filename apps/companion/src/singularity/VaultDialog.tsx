@@ -6,6 +6,7 @@
 
 import { useState, type FormEvent, type KeyboardEvent } from "react";
 import { errorText, type VaultStatus } from "../lib/singularity";
+import { BETA } from "../lib/channel";
 import { ErrorLine, asCode, isBusy, type Call } from "./common";
 
 export type VaultMode = "create" | "unlock" | "change";
@@ -108,8 +109,11 @@ export function VaultDialog(props: {
         <>
           <div className="err sg-err" role="alert">{errorText(err!)}</div>
           <div className="sg-s">
-            Die Datei <span className="sg-mono">{VAULT_FILE}</span> im Konfigurationsordner von subraum bleibt unverändert.
-            Sichere sie, bevor du etwas daran änderst. Der Mesh-Reiter funktioniert weiterhin.
+            Die Datei <span className="sg-mono">{VAULT_FILE}</span> im Konfigurationsordner{" "}
+            {BETA ? <span className="sg-mono">org.raumdock.subraum.beta</span> : "von subraum"} bleibt unverändert. Sichere sie, bevor du etwas daran änderst.{" "}
+            {BETA
+              ? "Verschiebst du sie an einen anderen Ort und startest die App neu, legst du neue Identitäten an und trittst den Servern neu bei."
+              : "Der Mesh-Reiter funktioniert weiterhin."}
           </div>
         </>
       ) : (

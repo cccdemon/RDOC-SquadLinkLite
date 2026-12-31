@@ -37,6 +37,7 @@ const ERRORS: Record<string, string> = {
   "in-voice": `${IN_VOICE}, dann aktualisieren.`,
   busy: "Das Update läuft schon.",
   "no-update": "Diese Version gibt es nicht mehr. Bitte noch einmal suchen.",
+  changed: "Inzwischen gibt es eine andere Beta. Schau sie dir an und klick noch einmal.",
   unavailable: "Diese App aktualisiert sich nicht selbst.",
 };
 

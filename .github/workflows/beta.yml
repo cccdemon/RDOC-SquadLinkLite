@@ -158,7 +158,8 @@ jobs:
           cp dl/subraum-server-beta.zip out/
           node tools/beta/latest.mjs json "$VERSION" \
             "https://github.com/$GH_REPO/releases/download/beta/$app" "dl/$app.sig" > latest.json
-          (cd out && sha256sum * | tee SHA256SUMS-beta.txt)
+          (cd out && sha256sum * > ../SHA256SUMS-beta.txt)
+          mv SHA256SUMS-beta.txt out/
           {
             echo "Testversion **$VERSION**, gebaut aus $GITHUB_SHA. Laden und Anleitung: https://subraum.cc/beta"
             echo

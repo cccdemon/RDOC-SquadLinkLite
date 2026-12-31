@@ -43,6 +43,16 @@ mod imp {
         }
     }
 
+    /// The click was for the version the bar showed, with its protocol warning.
+    /// Another one published meanwhile has to be shown first.
+    pub(super) fn same_version(asked: &str, found: &str) -> Result<(), &'static str> {
+        if asked == found {
+            Ok(())
+        } else {
+            Err("changed")
+        }
+    }
+
     pub(super) static RUNNING: AtomicBool = AtomicBool::new(false);
 
     /// One download at a time; released when dropped.
@@ -69,12 +79,13 @@ mod imp {
             .updater_builder()
             .timeout(std::time::Duration::from_secs(600))
             // Windows: runs right before the installer starts and the process
-            // ends, so the audio devices are closed in order.
+            // ends, so the audio devices are closed in order. Nothing that
+            // cannot be undone (`cleanup_before_exit` hides the windows): if
+            // Windows refuses to start the installer, the app lives on.
             .on_before_exit(move || {
                 if let Some(st) = handle.try_state::<crate::AppState>() {
                     end_funk(&st);
                 }
-                handle.cleanup_before_exit();
             })
             .build()
             .map_err(|e| failed("setup", e))?;
@@ -89,11 +100,12 @@ mod imp {
         }))
     }
 
-    pub(super) async fn install(app: &AppHandle) -> Result<(), String> {
+    pub(super) async fn install(app: &AppHandle, version: &str) -> Result<(), String> {
         let _running = Guard::take(&RUNNING)?;
         let st = app.try_state::<crate::AppState>().ok_or("unavailable")?;
         may_install(&busy(&st))?;
         let update = find(app).await?.ok_or("no-update")?;
+        same_version(version, &update.version)?;
         let got = Arc::new(AtomicU32::new(0));
         let shown = Arc::new(AtomicU32::new(u32::MAX));
         let ui = app.clone();
@@ -128,7 +140,7 @@ mod imp {
     pub(super) async fn check(_: &AppHandle) -> Result<Option<Offer>, String> {
         Err("unavailable".into())
     }
-    pub(super) async fn install(_: &AppHandle) -> Result<(), String> {
+    pub(super) async fn install(_: &AppHandle, _: &str) -> Result<(), String> {
         Err("unavailable".into())
     }
 }
@@ -139,12 +151,13 @@ pub async fn beta_check(app: AppHandle) -> Result<Option<Offer>, String> {
     imp::check(&app).await
 }
 
-/// Downloads and installs the newest beta; the app ends and comes back.
+/// Downloads and installs the beta `version` that was offered; the app ends and
+/// comes back. Refused with `changed` if another one is the newest by now.
 /// Refused in voice (`in-voice`), before the download and before the install.
 /// Emits `beta-progress` with whole percents.
 #[tauri::command]
-pub async fn beta_install(app: AppHandle) -> Result<(), String> {
-    imp::install(&app).await
+pub async fn beta_install(app: AppHandle, version: String) -> Result<(), String> {
+    imp::install(&app, &version).await
 }
 
 #[cfg(all(test, desktop, feature = "beta"))]
@@ -168,6 +181,12 @@ mod tests {
         assert_eq!(may_install(&Busy::Free), Ok(()));
         assert_eq!(may_install(&Busy::Funk), Err("in-voice"));
         assert_eq!(may_install(&Busy::Mesh), Err("in-voice"));
+    }
+
+    #[test]
+    fn only_the_offered_version_is_installed() {
+        assert_eq!(same_version("0.5.0-beta.12", "0.5.0-beta.12"), Ok(()));
+        assert_eq!(same_version("0.5.0-beta.12", "0.5.0-beta.13"), Err("changed"));
     }
 
     #[test]
