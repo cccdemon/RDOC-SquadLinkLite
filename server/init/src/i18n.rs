@@ -1668,13 +1668,14 @@ pub fn landing(l: Lang, base: &str, code: &str) -> String {
 
 const PRIVACY_EN: &str = r#"<h1>Privacy</h1>
 <p class="muted">subraum is built for data minimisation.</p>
-<h2>What does NOT happen</h2>
+<p>This page covers the website, conversations without a server of your own (mesh) and the public test server of the beta. The test server stores more than the mesh does: see <a href="/privacy?lang=en#beta">Beta and public test server</a>.</p>
+<h2>Website and mesh: what does NOT happen</h2>
 <ul>
 <li><b>No audio/chat recording.</b> Voice and text are peer-to-peer (DTLS-SRTP / encrypted DataChannel) and are stored nowhere.</li>
 <li><b>No accounts</b>, no login, no tracking, no ads, <b>no tracking cookies</b>.</li>
 <li>The brokering server <b>never sees media</b>. Voice and chat never pass through it.</li>
 </ul>
-<h2>What is processed</h2>
+<h2>Website and mesh: what is processed</h2>
 <ul>
 <li><b>Signaling</b>: to connect, the apps exchange connection data via the server (SDP/ICE candidates, chosen display name, room/session mapping). This lives only <b>in memory</b> and is dropped once the room is empty (within 24&nbsp;h at most).</li>
 <li><b>Session brokering</b>: a random code + 6-digit PIN are held temporarily in memory (max 24&nbsp;h) to let mates join without configuration.</li>
@@ -1683,19 +1684,51 @@ const PRIVACY_EN: &str = r#"<h1>Privacy</h1>
 <li><b>Text size</b>: picking a larger size on this site sets exactly one cookie, <code>subraum_ui</code>, holding nothing but <code>md</code>, <code>lg</code> or <code>xl</code>. It expires after a year, goes to nobody else and identifies no one. Without it the size resets on your next visit; browser zoom (Ctrl&nbsp;+) does the same job with no cookie at all.</li>
 </ul>
 <h2>Third parties</h2>
-<p>Installers are served via GitHub Releases (GitHub's privacy terms apply to the download). STUN/TURN may use public STUN servers for NAT discovery.</p>
+<p>Installers are served via GitHub Releases (GitHub's privacy terms apply to the download). The app asks GitHub for new versions; GitHub sees your IP address when it does. STUN/TURN may use public STUN servers for NAT discovery.</p>
+<h2 id="beta">Beta and public test server</h2>
+<p>The beta app connects to servers that store members, messages and files permanently. We are the controller for the public test server <code>singularity.raumdock.org</code>. For any other server it is that server's operator.</p>
+<h3>What the test server stores</h3>
+<ul>
+<li><b>Membership</b>: display name, your app's public keys, time of joining and of your last visit, roles, your answers to the questions on joining, and settings such as whisper blocks. We do not ask for your real name or email address.</li>
+<li><b>Messages, reactions and files</b>, including earlier versions of edited messages. Storage is encrypted, but not end-to-end: <b>as the operator we can read text and files.</b></li>
+<li><b>Consent to rules</b>: public key, fingerprint, version and time.</li>
+<li><b>Moderation</b>: a log of actions such as kicks, bans and mutes. A ban can also block the IP address, which is then stored. Otherwise the server stores no IP addresses; it only processes them while you are connected.</li>
+</ul>
+<h3>Voice</h3>
+<p>Voice passes through the test server and is <b>not recorded</b>. In standard channels the operator could technically listen in; in end-to-end encrypted channels it cannot.</p>
+<h3>How long</h3>
+<ul>
+<li>Messages and files stay until you or a moderator delete them or we reset the test server. Deleting also removes the earlier versions.</li>
+<li>If you leave the server, your display name, public keys and messages stay stored. Roles and answers are deleted at once. We delete the rest on request.</li>
+<li>The proof of your consent is deleted one year after you leave.</li>
+<li>The moderation log and bans stay as long as the test server exists, or until the ban is lifted.</li>
+<li>Deleted data can remain in backups for up to 7 days.</li>
+</ul>
+<h3>Who else receives data</h3>
+<ul>
+<li>Other members see your name, your roles and what you write in channels they can see.</li>
+<li><b>KLIPY</b> (GIFs): when you search for a GIF or your app shows one, it loads it directly from KLIPY. KLIPY sees your IP address and your search terms.</li>
+<li><b>Link previews</b>: our server fetches the preview, not your app. The linked site does not see your IP address through it.</li>
+<li><b>GitHub</b>: the beta app checks for updates there and downloads them. GitHub sees your IP address.</li>
+<li>The test server runs on a machine at a hosting provider.</li>
+</ul>
+<h3>Legal basis</h3>
+<p>We process the data to provide the test server to you (Art.&nbsp;6(1)(b) GDPR). Moderation, bans, backups and the proof of consent rest on our legitimate interest in running it safely (Art.&nbsp;6(1)(f) GDPR).</p>
+<h2>Your rights</h2>
+<p>You can request access, correction, deletion, restriction and a copy of your data, and object to its processing. Write to <a href="mailto:tower@raumdock.org">tower@raumdock.org</a>. For data on the test server, give your display name and the fingerprint shown in the app so that we can find you. You can also complain to a data protection authority.</p>
 <h2>Contact</h2>
-<p>Controller: see the <a href="/legal?lang=en">legal notice</a>. Requests via <a href="https://raumdock.org">raumdock.org</a>.</p>"#;
+<p>Controller: see the <a href="/legal?lang=en">legal notice</a>. Requests to <a href="mailto:tower@raumdock.org">tower@raumdock.org</a>.</p>"#;
 
-const PRIVACY_DE: &str = r#"<h1>Datenschutzerklärung</h1>
+const PRIVACY_DE: &str = r#"<h1>Datenschutz&shy;erklärung</h1>
 <p class="muted">subraum ist auf Datensparsamkeit ausgelegt.</p>
-<h2>Was NICHT passiert</h2>
+<p>Diese Seite gilt für die Website, für Gespräche ohne eigenen Server (Mesh) und für den öffentlichen Testserver der Beta. Auf dem Testserver wird mehr gespeichert als im Mesh: siehe <a href="/privacy?lang=de#beta">Beta und öffentlicher Testserver</a>.</p>
+<h2>Website und Mesh: was NICHT passiert</h2>
 <ul>
 <li><b>Keine Audio-/Chat-Aufzeichnung.</b> Sprache und Text laufen Peer-to-Peer (DTLS-SRTP bzw. verschlüsselter DataChannel) und werden nirgends gespeichert.</li>
 <li><b>Keine Benutzerkonten</b>, kein Login, kein Tracking, keine Werbung, <b>keine Tracking-Cookies</b>.</li>
 <li>Der Vermittlungsserver <b>sieht den Medieninhalt nicht</b>. Stimme und Chat fließen nie über ihn.</li>
 </ul>
-<h2>Was verarbeitet wird</h2>
+<h2>Website und Mesh: was verarbeitet wird</h2>
 <ul>
 <li><b>Signaling</b>: Beim Verbinden tauschen die Apps über den Server Verbindungsdaten aus (SDP/ICE-Kandidaten, Anzeigename, Raum-/Session-Zuordnung). Diese liegen nur <b>flüchtig im Arbeitsspeicher</b> und werden gelöscht, sobald der Raum leer ist (spätestens nach 24&nbsp;h).</li>
 <li><b>Session-Vermittlung</b>: Ein zufälliger Code + 6-stellige PIN werden temporär im Speicher gehalten (max. 24&nbsp;h).</li>
@@ -1704,19 +1737,51 @@ const PRIVACY_DE: &str = r#"<h1>Datenschutzerklärung</h1>
 <li><b>Schriftgröße</b>: Wer auf dieser Seite eine größere Darstellung wählt, bekommt genau einen Cookie, <code>subraum_ui</code>, mit nichts darin außer <code>md</code>, <code>lg</code> oder <code>xl</code>. Er läuft nach einem Jahr ab, geht an niemanden sonst und identifiziert niemanden. Ohne ihn steht die Größe beim nächsten Besuch wieder auf normal; der Browser-Zoom (Strg&nbsp;+) leistet dasselbe ganz ohne Cookie.</li>
 </ul>
 <h2>Drittanbieter</h2>
-<p>Installer werden über GitHub Releases bereitgestellt (beim Download gelten die Bestimmungen von GitHub). STUN/TURN kann öffentliche STUN-Server zur NAT-Erkennung nutzen.</p>
+<p>Installer werden über GitHub Releases bereitgestellt (beim Download gelten die Bestimmungen von GitHub). Die App fragt bei GitHub nach neuen Versionen; GitHub sieht dabei deine IP-Adresse. STUN/TURN kann öffentliche STUN-Server zur NAT-Erkennung nutzen.</p>
+<h2 id="beta">Beta und öffentlicher Testserver</h2>
+<p>Die Beta-App verbindet sich mit Servern, die Mitglieder, Nachrichten und Dateien dauerhaft speichern. Für den öffentlichen Testserver <code>singularity.raumdock.org</code> sind wir verantwortlich. Für jeden anderen Server ist es dessen Betreiber.</p>
+<h3>Was der Testserver speichert</h3>
+<ul>
+<li><b>Mitgliedschaft</b>: Anzeigename, öffentliche Schlüssel deiner App, Zeit des Beitritts und des letzten Besuchs, Rollen, deine Antworten auf Fragen beim Beitritt und Einstellungen wie Flüstersperren. Klarname und E-Mail-Adresse fragen wir nicht ab.</li>
+<li><b>Nachrichten, Reaktionen und Dateien</b>, auch frühere Fassungen bearbeiteter Nachrichten. Die Speicherung ist verschlüsselt, aber nicht Ende-zu-Ende: <b>Text und Dateien können wir als Betreiber lesen.</b></li>
+<li><b>Zustimmung zu Regeln</b>: öffentlicher Schlüssel, Fingerabdruck, Fassung und Zeit.</li>
+<li><b>Moderation</b>: ein Protokoll über Eingriffe wie Kick, Bann oder Stummschalten. Bei einem Bann kann zusätzlich die IP-Adresse gesperrt und dafür gespeichert werden. Sonst speichert der Server keine IP-Adressen; er verarbeitet sie nur während der Verbindung.</li>
+</ul>
+<h3>Sprache</h3>
+<p>Sprache läuft über den Testserver und wird <b>nicht aufgezeichnet</b>. In Standard-Kanälen könnte der Betreiber technisch mithören, in Ende-zu-Ende-verschlüsselten Kanälen nicht.</p>
+<h3>Wie lange</h3>
+<ul>
+<li>Nachrichten und Dateien bleiben, bis du oder ein Moderator sie löscht oder wir den Testserver zurücksetzen. Beim Löschen werden auch die früheren Fassungen entfernt.</li>
+<li>Verlässt du den Server, bleiben Anzeigename, öffentliche Schlüssel und deine Nachrichten gespeichert. Rollen und Antworten werden sofort gelöscht. Den Rest löschen wir auf Anfrage.</li>
+<li>Der Nachweis deiner Zustimmung wird ein Jahr nach deinem Austritt gelöscht.</li>
+<li>Moderationsprotokoll und Banne bleiben, solange der Testserver besteht oder bis der Bann aufgehoben wird.</li>
+<li>In Sicherungen können gelöschte Daten noch bis zu 7 Tage stehen.</li>
+</ul>
+<h3>Wer noch Daten bekommt</h3>
+<ul>
+<li>Andere Mitglieder sehen deinen Namen, deine Rollen und was du in Kanälen schreibst, die sie sehen dürfen.</li>
+<li><b>KLIPY</b> (GIFs): Suchst du ein GIF oder zeigt deine App eines an, lädt sie es direkt bei KLIPY. KLIPY sieht dabei deine IP-Adresse und deine Suchwörter.</li>
+<li><b>Linkvorschau</b>: Die Vorschau ruft unser Server ab, nicht deine App. Die verlinkte Seite sieht deine IP-Adresse dadurch nicht.</li>
+<li><b>GitHub</b>: Die Beta-App fragt dort nach Updates und lädt sie herunter. GitHub sieht dabei deine IP-Adresse.</li>
+<li>Der Testserver läuft auf einem Server bei einem Hosting-Anbieter.</li>
+</ul>
+<h3>Rechtsgrundlage</h3>
+<p>Wir verarbeiten die Daten, um dir den Testserver bereitzustellen (Art.&nbsp;6 Abs.&nbsp;1 lit.&nbsp;b DSGVO). Moderation, Banne, Sicherungen und der Nachweis der Zustimmung beruhen auf unserem berechtigten Interesse an einem sicheren Betrieb (Art.&nbsp;6 Abs.&nbsp;1 lit.&nbsp;f DSGVO).</p>
+<h2>Deine Rechte</h2>
+<p>Du kannst Auskunft, Berichtigung, Löschung, Einschränkung und Herausgabe deiner Daten verlangen und der Verarbeitung widersprechen. Schreib uns dafür an <a href="mailto:tower@raumdock.org">tower@raumdock.org</a>. Nenne bei Daten auf dem Testserver deinen Anzeigenamen und den Fingerabdruck aus der App, damit wir dich finden. Du kannst dich auch bei einer Datenschutz-Aufsichtsbehörde beschweren.</p>
 <h2>Kontakt</h2>
-<p>Verantwortlich: siehe <a href="/legal?lang=de">Impressum</a>. Anfragen über <a href="https://raumdock.org">raumdock.org</a>.</p>"#;
+<p>Verantwortlich: siehe <a href="/legal?lang=de">Impressum</a>. Anfragen an <a href="mailto:tower@raumdock.org">tower@raumdock.org</a>.</p>"#;
 
 const PRIVACY_IT: &str = r#"<h1>Privacy</h1>
 <p class="muted">subraum è progettato per la minimizzazione dei dati.</p>
-<h2>Cosa NON accade</h2>
+<p>Questa pagina riguarda il sito, le conversazioni senza un proprio server (mesh) e il server di prova pubblico della beta. Il server di prova memorizza più dati del mesh: vedi <a href="/privacy?lang=it#beta">Beta e server di prova pubblico</a>.</p>
+<h2>Sito e mesh: cosa NON accade</h2>
 <ul>
 <li><b>Nessuna registrazione audio/chat.</b> Voce e testo sono peer-to-peer (DTLS-SRTP / DataChannel cifrato) e non vengono memorizzati da nessuna parte.</li>
 <li><b>Nessun account</b>, nessun login, nessun tracciamento, nessuna pubblicità, <b>nessun cookie di tracciamento</b>.</li>
 <li>Il server di intermediazione <b>non vede i contenuti multimediali</b>.</li>
 </ul>
-<h2>Cosa viene trattato</h2>
+<h2>Sito e mesh: cosa viene trattato</h2>
 <ul>
 <li><b>Signaling</b>: per connettersi, le app scambiano dati di connessione tramite il server (candidati SDP/ICE, nome visualizzato, associazione stanza/sessione). Restano solo <b>in memoria</b> e vengono eliminati quando la stanza è vuota (entro 24&nbsp;h).</li>
 <li><b>Intermediazione sessione</b>: un codice casuale + PIN di 6 cifre sono tenuti temporaneamente in memoria (max 24&nbsp;h).</li>
@@ -1725,19 +1790,51 @@ const PRIVACY_IT: &str = r#"<h1>Privacy</h1>
 <li><b>Dimensione del testo</b>: scegliendo una dimensione più grande su questo sito viene impostato esattamente un cookie, <code>subraum_ui</code>, che contiene solo <code>md</code>, <code>lg</code> o <code>xl</code>. Scade dopo un anno, non va a nessun altro e non identifica nessuno. Senza di esso la dimensione torna normale alla visita successiva; lo zoom del browser (Ctrl&nbsp;+) fa lo stesso senza alcun cookie.</li>
 </ul>
 <h2>Terze parti</h2>
-<p>Gli installer sono distribuiti via GitHub Releases. STUN/TURN può usare server STUN pubblici per il rilevamento NAT.</p>
+<p>Gli installer sono distribuiti via GitHub Releases. L'app chiede a GitHub se ci sono nuove versioni; GitHub vede il tuo indirizzo IP. STUN/TURN può usare server STUN pubblici per il rilevamento NAT.</p>
+<h2 id="beta">Beta e server di prova pubblico</h2>
+<p>L'app beta si collega a server che memorizzano in modo permanente membri, messaggi e file. Per il server di prova pubblico <code>singularity.raumdock.org</code> il titolare del trattamento siamo noi. Per ogni altro server lo è il suo gestore.</p>
+<h3>Cosa memorizza il server di prova</h3>
+<ul>
+<li><b>Iscrizione</b>: nome visualizzato, chiavi pubbliche della tua app, data di ingresso e dell'ultima visita, ruoli, le tue risposte alle domande d'ingresso e impostazioni come i blocchi dei sussurri. Non chiediamo il nome reale né l'indirizzo e-mail.</li>
+<li><b>Messaggi, reazioni e file</b>, comprese le versioni precedenti dei messaggi modificati. I dati memorizzati sono cifrati, ma non end-to-end: <b>come gestori possiamo leggere testi e file.</b></li>
+<li><b>Consenso alle regole</b>: chiave pubblica, impronta, versione e ora.</li>
+<li><b>Moderazione</b>: un registro di interventi come espulsioni, ban e silenziamenti. Un ban può bloccare anche l'indirizzo IP, che in quel caso viene memorizzato. Altrimenti il server non memorizza indirizzi IP; li tratta solo durante la connessione.</li>
+</ul>
+<h3>Voce</h3>
+<p>La voce passa per il server di prova e <b>non viene registrata</b>. Nei canali standard il gestore potrebbe tecnicamente ascoltare, nei canali cifrati end-to-end no.</p>
+<h3>Per quanto tempo</h3>
+<ul>
+<li>Messaggi e file restano finché tu o un moderatore li eliminate o finché non azzeriamo il server di prova. L'eliminazione rimuove anche le versioni precedenti.</li>
+<li>Se lasci il server, il nome visualizzato, le chiavi pubbliche e i tuoi messaggi restano memorizzati. Ruoli e risposte vengono eliminati subito. Il resto lo eliminiamo su richiesta.</li>
+<li>La prova del tuo consenso viene eliminata un anno dopo la tua uscita.</li>
+<li>Il registro di moderazione e i ban restano finché esiste il server di prova o finché il ban non viene revocato.</li>
+<li>I dati eliminati possono restare nei backup fino a 7 giorni.</li>
+</ul>
+<h3>Chi altro riceve dati</h3>
+<ul>
+<li>Gli altri membri vedono il tuo nome, i tuoi ruoli e ciò che scrivi nei canali a cui hanno accesso.</li>
+<li><b>KLIPY</b> (GIF): quando cerchi una GIF o la tua app ne mostra una, la carica direttamente da KLIPY. KLIPY vede il tuo indirizzo IP e i termini di ricerca.</li>
+<li><b>Anteprime dei link</b>: le scarica il nostro server, non la tua app. Il sito collegato non vede così il tuo indirizzo IP.</li>
+<li><b>GitHub</b>: l'app beta vi cerca gli aggiornamenti e li scarica. GitHub vede il tuo indirizzo IP.</li>
+<li>Il server di prova gira su una macchina presso un fornitore di hosting.</li>
+</ul>
+<h3>Base giuridica</h3>
+<p>Trattiamo i dati per fornirti il server di prova (art.&nbsp;6, par.&nbsp;1, lett.&nbsp;b GDPR). Moderazione, ban, backup e prova del consenso si basano sul nostro legittimo interesse a un esercizio sicuro (art.&nbsp;6, par.&nbsp;1, lett.&nbsp;f GDPR).</p>
+<h2>I tuoi diritti</h2>
+<p>Puoi chiedere accesso, rettifica, cancellazione, limitazione e una copia dei tuoi dati e opporti al trattamento. Scrivi a <a href="mailto:tower@raumdock.org">tower@raumdock.org</a>. Per i dati sul server di prova indica il nome visualizzato e l'impronta mostrata nell'app, così possiamo trovarti. Puoi anche presentare reclamo a un'autorità per la protezione dei dati.</p>
 <h2>Contatto</h2>
-<p>Titolare: vedi <a href="/legal?lang=it">note legali</a>. Richieste tramite <a href="https://raumdock.org">raumdock.org</a>.</p>"#;
+<p>Titolare: vedi <a href="/legal?lang=it">note legali</a>. Richieste a <a href="mailto:tower@raumdock.org">tower@raumdock.org</a>.</p>"#;
 
 const PRIVACY_ES: &str = r#"<h1>Privacidad</h1>
 <p class="muted">subraum está diseñado para minimizar los datos.</p>
-<h2>Lo que NO ocurre</h2>
+<p>Esta página se aplica al sitio web, a las conversaciones sin servidor propio (mesh) y al servidor de pruebas público de la beta. El servidor de pruebas almacena más datos que el mesh: ver <a href="/privacy?lang=es#beta">Beta y servidor de pruebas público</a>.</p>
+<h2>Sitio web y mesh: lo que NO ocurre</h2>
 <ul>
 <li><b>Sin grabación de audio/chat.</b> La voz y el texto son peer-to-peer (DTLS-SRTP / DataChannel cifrado) y no se almacenan en ningún sitio.</li>
 <li><b>Sin cuentas</b>, sin inicio de sesión, sin seguimiento, sin anuncios, <b>sin cookies de seguimiento</b>.</li>
 <li>El servidor de intermediación <b>nunca ve el contenido multimedia</b>.</li>
 </ul>
-<h2>Qué se procesa</h2>
+<h2>Sitio web y mesh: qué se procesa</h2>
 <ul>
 <li><b>Señalización</b>: para conectar, las apps intercambian datos de conexión a través del servidor (candidatos SDP/ICE, nombre mostrado, asignación de sala/sesión). Solo permanecen <b>en memoria</b> y se eliminan cuando la sala queda vacía (en 24&nbsp;h como máximo).</li>
 <li><b>Intermediación de sesión</b>: un código aleatorio + PIN de 6 dígitos se guardan temporalmente en memoria (máx. 24&nbsp;h).</li>
@@ -1746,19 +1843,51 @@ const PRIVACY_ES: &str = r#"<h1>Privacidad</h1>
 <li><b>Tamaño del texto</b>: elegir un tamaño mayor en este sitio establece exactamente una cookie, <code>subraum_ui</code>, que contiene solo <code>md</code>, <code>lg</code> o <code>xl</code>. Caduca al cabo de un año, no se envía a nadie más y no identifica a nadie. Sin ella el tamaño vuelve a normal en la próxima visita; el zoom del navegador (Ctrl&nbsp;+) hace lo mismo sin ninguna cookie.</li>
 </ul>
 <h2>Terceros</h2>
-<p>Los instaladores se sirven vía GitHub Releases. STUN/TURN puede usar servidores STUN públicos para la detección de NAT.</p>
+<p>Los instaladores se sirven vía GitHub Releases. La app consulta a GitHub si hay versiones nuevas; GitHub ve entonces tu dirección IP. STUN/TURN puede usar servidores STUN públicos para la detección de NAT.</p>
+<h2 id="beta">Beta y servidor de pruebas público</h2>
+<p>La app beta se conecta a servidores que almacenan de forma permanente miembros, mensajes y archivos. Del servidor de pruebas público <code>singularity.raumdock.org</code> somos responsables nosotros. De cualquier otro servidor lo es su operador.</p>
+<h3>Qué almacena el servidor de pruebas</h3>
+<ul>
+<li><b>Membresía</b>: nombre mostrado, claves públicas de tu app, momento de ingreso y de la última visita, roles, tus respuestas a las preguntas de ingreso y ajustes como los bloqueos de susurros. No pedimos tu nombre real ni tu correo electrónico.</li>
+<li><b>Mensajes, reacciones y archivos</b>, también las versiones anteriores de mensajes editados. El almacenamiento está cifrado, pero no de extremo a extremo: <b>como operadores podemos leer textos y archivos.</b></li>
+<li><b>Aceptación de las reglas</b>: clave pública, huella, versión y hora.</li>
+<li><b>Moderación</b>: un registro de acciones como expulsiones, vetos y silenciamientos. Un veto también puede bloquear la dirección IP, que entonces se almacena. Por lo demás, el servidor no almacena direcciones IP; solo las procesa durante la conexión.</li>
+</ul>
+<h3>Voz</h3>
+<p>La voz pasa por el servidor de pruebas y <b>no se graba</b>. En los canales estándar el operador podría técnicamente escuchar; en los canales cifrados de extremo a extremo, no.</p>
+<h3>Durante cuánto tiempo</h3>
+<ul>
+<li>Los mensajes y archivos permanecen hasta que tú o un moderador los borréis o hasta que reiniciemos el servidor de pruebas. Al borrarlos se eliminan también las versiones anteriores.</li>
+<li>Si abandonas el servidor, tu nombre mostrado, tus claves públicas y tus mensajes siguen almacenados. Los roles y las respuestas se borran de inmediato. El resto lo borramos si lo solicitas.</li>
+<li>La prueba de tu aceptación se borra un año después de tu salida.</li>
+<li>El registro de moderación y los vetos permanecen mientras exista el servidor de pruebas o hasta que se levante el veto.</li>
+<li>Los datos borrados pueden permanecer en copias de seguridad hasta 7 días.</li>
+</ul>
+<h3>Quién más recibe datos</h3>
+<ul>
+<li>Los demás miembros ven tu nombre, tus roles y lo que escribes en los canales a los que tienen acceso.</li>
+<li><b>KLIPY</b> (GIF): cuando buscas un GIF o tu app muestra uno, lo carga directamente de KLIPY. KLIPY ve tu dirección IP y tus términos de búsqueda.</li>
+<li><b>Vista previa de enlaces</b>: la obtiene nuestro servidor, no tu app. El sitio enlazado no ve así tu dirección IP.</li>
+<li><b>GitHub</b>: la app beta busca allí actualizaciones y las descarga. GitHub ve tu dirección IP.</li>
+<li>El servidor de pruebas funciona en una máquina de un proveedor de alojamiento.</li>
+</ul>
+<h3>Base jurídica</h3>
+<p>Tratamos los datos para ofrecerte el servidor de pruebas (art.&nbsp;6.1.b RGPD). La moderación, los vetos, las copias de seguridad y la prueba de aceptación se basan en nuestro interés legítimo en un funcionamiento seguro (art.&nbsp;6.1.f RGPD).</p>
+<h2>Tus derechos</h2>
+<p>Puedes solicitar acceso, rectificación, supresión, limitación y una copia de tus datos, y oponerte a su tratamiento. Escribe a <a href="mailto:tower@raumdock.org">tower@raumdock.org</a>. Para los datos del servidor de pruebas, indica tu nombre mostrado y la huella que aparece en la app para que podamos encontrarte. También puedes reclamar ante una autoridad de protección de datos.</p>
 <h2>Contacto</h2>
-<p>Responsable: ver <a href="/legal?lang=es">aviso legal</a>. Solicitudes vía <a href="https://raumdock.org">raumdock.org</a>.</p>"#;
+<p>Responsable: ver <a href="/legal?lang=es">aviso legal</a>. Solicitudes a <a href="mailto:tower@raumdock.org">tower@raumdock.org</a>.</p>"#;
 
 const PRIVACY_FR: &str = r#"<h1>Confidentialité</h1>
 <p class="muted">subraum est conçu pour la minimisation des données.</p>
-<h2>Ce qui n'arrive PAS</h2>
+<p>Cette page concerne le site web, les conversations sans serveur à soi (mesh) et le serveur de test public de la bêta. Le serveur de test conserve plus de données que le mesh : voir <a href="/privacy?lang=fr#beta">Bêta et serveur de test public</a>.</p>
+<h2>Site et mesh : ce qui n'arrive PAS</h2>
 <ul>
 <li><b>Aucun enregistrement audio/chat.</b> La voix et le texte sont pair-à-pair (DTLS-SRTP / DataChannel chiffré) et ne sont stockés nulle part.</li>
 <li><b>Aucun compte</b>, pas de connexion, pas de suivi, pas de publicité, <b>pas de cookies de suivi</b>.</li>
 <li>Le serveur d'intermédiation <b>ne voit jamais le contenu multimédia</b>.</li>
 </ul>
-<h2>Ce qui est traité</h2>
+<h2>Site et mesh : ce qui est traité</h2>
 <ul>
 <li><b>Signalisation</b> : pour se connecter, les apps échangent des données de connexion via le serveur (candidats SDP/ICE, nom affiché, association salle/session). Elles restent uniquement <b>en mémoire</b> et sont supprimées dès que la salle est vide (sous 24&nbsp;h au plus).</li>
 <li><b>Intermédiation de session</b> : un code aléatoire + PIN à 6 chiffres sont conservés temporairement en mémoire (max 24&nbsp;h).</li>
@@ -1767,16 +1896,48 @@ const PRIVACY_FR: &str = r#"<h1>Confidentialité</h1>
 <li><b>Taille du texte</b> : choisir une taille plus grande sur ce site dépose exactement un cookie, <code>subraum_ui</code>, qui ne contient que <code>md</code>, <code>lg</code> ou <code>xl</code>. Il expire au bout d'un an, n'est transmis à personne et n'identifie personne. Sans lui, la taille revient à la normale à la prochaine visite ; le zoom du navigateur (Ctrl&nbsp;+) fait la même chose sans aucun cookie.</li>
 </ul>
 <h2>Tiers</h2>
-<p>Les installeurs sont distribués via GitHub Releases. STUN/TURN peut utiliser des serveurs STUN publics pour la découverte NAT.</p>
+<p>Les installeurs sont distribués via GitHub Releases. L'app demande à GitHub s'il existe de nouvelles versions ; GitHub voit alors ton adresse IP. STUN/TURN peut utiliser des serveurs STUN publics pour la découverte NAT.</p>
+<h2 id="beta">Bêta et serveur de test public</h2>
+<p>L'app bêta se connecte à des serveurs qui conservent durablement les membres, les messages et les fichiers. Nous sommes responsables du serveur de test public <code>singularity.raumdock.org</code>. Pour tout autre serveur, c'est son exploitant.</p>
+<h3>Ce que le serveur de test conserve</h3>
+<ul>
+<li><b>Adhésion</b> : nom affiché, clés publiques de ton app, date d'arrivée et de dernière visite, rôles, tes réponses aux questions d'arrivée et des réglages comme les blocages de chuchotement. Nous ne demandons ni ton vrai nom ni ton adresse e-mail.</li>
+<li><b>Messages, réactions et fichiers</b>, y compris les versions antérieures des messages modifiés. Le stockage est chiffré, mais pas de bout en bout : <b>en tant qu'exploitants, nous pouvons lire les textes et les fichiers.</b></li>
+<li><b>Acceptation des règles</b> : clé publique, empreinte, version et heure.</li>
+<li><b>Modération</b> : un journal des actions comme les expulsions, les bannissements et les mises en sourdine. Un bannissement peut aussi bloquer l'adresse IP, qui est alors conservée. Sinon, le serveur ne conserve pas d'adresses IP ; il ne les traite que pendant la connexion.</li>
+</ul>
+<h3>Voix</h3>
+<p>La voix passe par le serveur de test et <b>n'est pas enregistrée</b>. Dans les canaux standard, l'exploitant pourrait techniquement écouter ; dans les canaux chiffrés de bout en bout, non.</p>
+<h3>Combien de temps</h3>
+<ul>
+<li>Les messages et fichiers restent jusqu'à ce que toi ou un modérateur les supprimiez ou que nous réinitialisions le serveur de test. La suppression efface aussi les versions antérieures.</li>
+<li>Si tu quittes le serveur, ton nom affiché, tes clés publiques et tes messages restent conservés. Les rôles et les réponses sont supprimés immédiatement. Nous supprimons le reste sur demande.</li>
+<li>La preuve de ton acceptation est supprimée un an après ton départ.</li>
+<li>Le journal de modération et les bannissements restent tant que le serveur de test existe ou jusqu'à la levée du bannissement.</li>
+<li>Des données supprimées peuvent rester jusqu'à 7 jours dans les sauvegardes.</li>
+</ul>
+<h3>Qui d'autre reçoit des données</h3>
+<ul>
+<li>Les autres membres voient ton nom, tes rôles et ce que tu écris dans les canaux auxquels ils ont accès.</li>
+<li><b>KLIPY</b> (GIF) : quand tu cherches un GIF ou que ton app en affiche un, elle le charge directement chez KLIPY. KLIPY voit ton adresse IP et tes termes de recherche.</li>
+<li><b>Aperçus de liens</b> : c'est notre serveur qui les récupère, pas ton app. Le site lié ne voit donc pas ton adresse IP.</li>
+<li><b>GitHub</b> : l'app bêta y cherche les mises à jour et les télécharge. GitHub voit ton adresse IP.</li>
+<li>Le serveur de test tourne sur une machine chez un hébergeur.</li>
+</ul>
+<h3>Base juridique</h3>
+<p>Nous traitons ces données pour te fournir le serveur de test (art.&nbsp;6, par.&nbsp;1, point b) du RGPD). La modération, les bannissements, les sauvegardes et la preuve d'acceptation reposent sur notre intérêt légitime à un fonctionnement sûr (art.&nbsp;6, par.&nbsp;1, point f) du RGPD).</p>
+<h2>Tes droits</h2>
+<p>Tu peux demander l'accès, la rectification, l'effacement, la limitation et une copie de tes données, et t'opposer à leur traitement. Écris à <a href="mailto:tower@raumdock.org">tower@raumdock.org</a>. Pour les données du serveur de test, indique ton nom affiché et l'empreinte visible dans l'app afin que nous puissions te retrouver. Tu peux aussi déposer une plainte auprès d'une autorité de protection des données.</p>
 <h2>Contact</h2>
-<p>Responsable : voir les <a href="/legal?lang=fr">mentions légales</a>. Demandes via <a href="https://raumdock.org">raumdock.org</a>.</p>"#;
+<p>Responsable : voir les <a href="/legal?lang=fr">mentions légales</a>. Demandes à <a href="mailto:tower@raumdock.org">tower@raumdock.org</a>.</p>"#;
 
 const LEGAL_EN: &str = r#"<h1>Legal notice</h1>
 <p>subraum is a non-commercial community project (<a href="https://raumdock.org">raumdock.org</a>).</p>
 <h2>Authors</h2>
 <p>head87x &amp; justcallmedeimos</p>
 <h2>Provider</h2>
-<p class="muted">Operator: raumdock.org<br>Contact: via <a href="https://raumdock.org">raumdock.org</a></p>
+<p><b>Responsible for the content:</b><br>JustCallMeDeimos, Torsten Ennenbach<br>c/o Online-Impressum.de #4910<br>Europaring 90<br>53757 Sankt Augustin<br>Germany</p>
+<p>Email: <a href="mailto:tower@raumdock.org">tower@raumdock.org</a></p>
 <h2>Liability</h2>
 <p>The software is provided "as is", without warranty or liability (see the <a href="/license?lang=en">license</a>). The operators of linked external sites are responsible for their content.</p>"#;
 
@@ -1784,8 +1945,9 @@ const LEGAL_DE: &str = r#"<h1>Impressum / Rechtliches</h1>
 <p>subraum ist ein nicht-kommerzielles Community-Projekt (<a href="https://raumdock.org">raumdock.org</a>).</p>
 <h2>Autoren</h2>
 <p>head87x &amp; justcallmedeimos</p>
-<h2>Anbieter</h2>
-<p class="muted"><!-- TODO: vollständige Anbieterkennzeichnung gemäß §5 DDG eintragen -->Verantwortlicher Betreiber: raumdock.org<br>Kontakt: über <a href="https://raumdock.org">raumdock.org</a></p>
+<h2>Angaben gemäß §&nbsp;5 DDG</h2>
+<p><b>Verantwortlich für den Inhalt:</b><br>JustCallMeDeimos, Torsten Ennenbach<br>c/o Online-Impressum.de #4910<br>Europaring 90<br>53757 Sankt Augustin<br>Deutschland</p>
+<p>E-Mail: <a href="mailto:tower@raumdock.org">tower@raumdock.org</a></p>
 <h2>Haftung</h2>
 <p>Die Software wird „wie besehen", ohne Gewähr und ohne Haftung bereitgestellt (siehe <a href="/license?lang=de">Lizenz</a>). Für Inhalte verlinkter externer Seiten sind deren Betreiber verantwortlich.</p>"#;
 
@@ -1794,7 +1956,8 @@ const LEGAL_IT: &str = r#"<h1>Note legali</h1>
 <h2>Autori</h2>
 <p>head87x &amp; justcallmedeimos</p>
 <h2>Fornitore</h2>
-<p class="muted">Operatore: raumdock.org<br>Contatto: tramite <a href="https://raumdock.org">raumdock.org</a></p>
+<p><b>Responsabile dei contenuti:</b><br>JustCallMeDeimos, Torsten Ennenbach<br>c/o Online-Impressum.de #4910<br>Europaring 90<br>53757 Sankt Augustin<br>Germania</p>
+<p>E-mail: <a href="mailto:tower@raumdock.org">tower@raumdock.org</a></p>
 <h2>Responsabilità</h2>
 <p>Il software è fornito "così com'è", senza garanzie né responsabilità (vedi <a href="/license?lang=it">licenza</a>). I gestori dei siti esterni collegati sono responsabili dei loro contenuti.</p>"#;
 
@@ -1803,7 +1966,8 @@ const LEGAL_ES: &str = r#"<h1>Aviso legal</h1>
 <h2>Autores</h2>
 <p>head87x &amp; justcallmedeimos</p>
 <h2>Proveedor</h2>
-<p class="muted">Operador: raumdock.org<br>Contacto: vía <a href="https://raumdock.org">raumdock.org</a></p>
+<p><b>Responsable del contenido:</b><br>JustCallMeDeimos, Torsten Ennenbach<br>c/o Online-Impressum.de #4910<br>Europaring 90<br>53757 Sankt Augustin<br>Alemania</p>
+<p>Correo electrónico: <a href="mailto:tower@raumdock.org">tower@raumdock.org</a></p>
 <h2>Responsabilidad</h2>
 <p>El software se ofrece "tal cual", sin garantía ni responsabilidad (ver <a href="/license?lang=es">licencia</a>). Los operadores de los sitios externos enlazados son responsables de su contenido.</p>"#;
 
@@ -1812,7 +1976,8 @@ const LEGAL_FR: &str = r#"<h1>Mentions légales</h1>
 <h2>Auteurs</h2>
 <p>head87x &amp; justcallmedeimos</p>
 <h2>Fournisseur</h2>
-<p class="muted">Exploitant : raumdock.org<br>Contact : via <a href="https://raumdock.org">raumdock.org</a></p>
+<p><b>Responsable du contenu:</b><br>JustCallMeDeimos, Torsten Ennenbach<br>c/o Online-Impressum.de #4910<br>Europaring 90<br>53757 Sankt Augustin<br>Allemagne</p>
+<p>E-mail: <a href="mailto:tower@raumdock.org">tower@raumdock.org</a></p>
 <h2>Responsabilité</h2>
 <p>Le logiciel est fourni « en l'état », sans garantie ni responsabilité (voir la <a href="/license?lang=fr">licence</a>). Les exploitants des sites externes liés sont responsables de leur contenu.</p>"#;
 
@@ -1821,6 +1986,22 @@ mod tests {
     use super::*;
 
     // ── Language / display-size selection ────────────────────────────────────
+
+    #[test]
+    fn legal_pages_name_the_provider_and_the_test_server_in_every_language() {
+        for l in Lang::all() {
+            let (_, imprint) = legal(l);
+            for part in ["Torsten Ennenbach", "Europaring 90", "53757 Sankt Augustin", "mailto:tower@raumdock.org"] {
+                assert!(imprint.contains(part), "{}: imprint lacks {part}", l.code());
+            }
+            assert!(!imprint.contains("TODO"), "{}", l.code());
+            let (_, policy) = privacy(l);
+            for part in ["id=\"beta\"", "#beta\">", "singularity.raumdock.org", "KLIPY", "mailto:tower@raumdock.org"] {
+                assert!(policy.contains(part), "{}: privacy lacks {part}", l.code());
+            }
+            assert_eq!(policy.matches("<li>").count(), policy.matches("</li>").count(), "{}", l.code());
+        }
+    }
 
     #[test]
     fn lang_codes_round_trip_and_are_distinct() {

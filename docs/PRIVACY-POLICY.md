@@ -1,6 +1,6 @@
 # Datenschutzerklärung — subraum
 
-_Stand: 2026-06-11_
+_Stand: 2026-12-31_
 
 subraum ("die App") ist eine Desktop-Anwendung für verschlüsselte
 Peer-to-Peer-Sprach- und Textkommunikation. Diese Erklärung beschreibt, welche Daten
@@ -8,9 +8,11 @@ die App verarbeitet.
 
 ## Verantwortlicher
 
-Raumdock (RDOC) — Kontakt: <kontakt@raumdock.org>
+JustCallMeDeimos, Torsten Ennenbach, c/o Online-Impressum.de #4910,
+Europaring 90, 53757 Sankt Augustin, Deutschland. E-Mail:
+<tower@raumdock.org>
 
-## Welche Daten verarbeitet werden
+## Welche Daten verarbeitet werden (Mesh, ohne Server-Modus)
 
 - **Anzeigename**: der von dir eingegebene Name. Wird an die Mitspieler deiner
   Sitzung übertragen, damit sie sehen, wer spricht. Nicht serverseitig gespeichert.
@@ -39,14 +41,24 @@ Raumdock (RDOC) — Kontakt: <kontakt@raumdock.org>
   Moderationsprotokoll lesen darf, sowie der Betreiber des Servers (in seiner
   Datenbank).
 - **Update-Prüfung**: die App fragt die öffentliche GitHub-Releases-API ab, um auf
-  neue Versionen hinzuweisen. Dabei werden keine personenbezogenen Daten übertragen.
+  neue Versionen hinzuweisen. GitHub sieht dabei deine IP-Adresse.
+
+## Öffentlicher Testserver der Beta
+
+Für `singularity.raumdock.org` sind wir verantwortlich. Er speichert dauerhaft
+Mitgliedschaft (Anzeigename, öffentliche Schlüssel, Rollen), Nachrichten und
+Dateien; wir als Betreiber können Text und Dateien lesen. Was genau
+gespeichert wird, wie lange, und wer noch Daten bekommt, steht unter
+<https://subraum.cc/privacy#beta>.
 
 ## Was die App NICHT tut
 
-- Kein Benutzerkonto, kein Login.
+- Im Mesh kein Benutzerkonto und kein Login. Im Server-Modus wirst du auf dem
+  jeweiligen Server Mitglied, mit Anzeigename und Schlüssel.
 - Keine Analyse-, Tracking- oder Telemetrie-Dienste.
 - Keine Weitergabe von Daten an Dritte zu Werbezwecken.
-- Keine Aufzeichnung von Gesprächen oder Nachrichten.
+- Keine Aufzeichnung von Gesprächen. Nachrichten werden im Mesh nicht
+  gespeichert, auf einem Singularity-Server schon.
 
 ## Berechtigungen
 
@@ -58,9 +70,12 @@ Raumdock (RDOC) — Kontakt: <kontakt@raumdock.org>
 
 ## Deine Rechte
 
-Da die App keine personenbezogenen Daten dauerhaft speichert, gibt es keine
-gespeicherten Profildaten, die gelöscht oder exportiert werden müssten. Bei Fragen:
-<kontakt@raumdock.org>.
+Im Mesh gibt es keine gespeicherten Profildaten, die gelöscht oder exportiert
+werden müssten. Für Daten auf dem öffentlichen Testserver kannst du Auskunft,
+Berichtigung, Löschung, Einschränkung und Herausgabe verlangen und der
+Verarbeitung widersprechen; für andere Server wende dich an deren Betreiber.
+Du kannst dich auch bei einer Datenschutz-Aufsichtsbehörde beschweren. Kontakt:
+<tower@raumdock.org>.
 
 ## Änderungen
 
