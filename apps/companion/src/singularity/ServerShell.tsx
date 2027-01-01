@@ -17,7 +17,8 @@ import { isPermissionGranted, requestPermission, sendNotification } from "@tauri
 import { namesOf } from "../lib/mentions";
 import type { ViewersRev } from "../lib/members";
 import { NOTIFY_KEY, SOUND_KEY, countAria, countLabel, mentionSignals, notifyText, tabCount } from "../lib/notify";
-import { readMentionPrefs, setMentionSwitch, useMentionSwitches } from "./mentionPrefs";
+import { JOIN_SOUND_KEY, STREAMER_KEY, joinCue, occupantsOf, someoneJoined, type Occupants } from "../lib/joincue";
+import { readJoinPrefs, readMentionPrefs, setMentionSwitch, useMentionSwitches } from "./mentionPrefs";
 import { isFileDrag, unreadChannels, type TextState } from "../lib/sgtext";
 import {
   CMD_KEY_STORAGE,
@@ -252,6 +253,19 @@ export function ServerShell(props: {
   const { vault, vaultError, views, call, failure, funk } = sg;
   // Redraw the tabs when a mention switch flips.
   useMentionSwitches();
+  // Somebody joined the voice channel I am in.
+  const inChannel = useRef<Occupants | null>(null);
+  const lastJoinCue = useRef(-Infinity);
+  const funkHome = funk ? views[funk.serverId] : undefined;
+  useEffect(() => {
+    const now = occupantsOf(funk, funkHome?.snapshot?.voice, funkHome?.user_id);
+    const joined = someoneJoined(inChannel.current, now);
+    inChannel.current = now;
+    const t = performance.now();
+    if (!joinCue(joined, readJoinPrefs(), t - lastJoinCue.current)) return;
+    lastJoinCue.current = t;
+    invoke("join_cue").catch(() => {});
+  }, [funk, funkHome]);
   // A server that left the list takes its unsent drafts with it; the files
   // they held in the shell are released.
   const knownServers = useRef<string[]>([]);
@@ -841,6 +855,15 @@ export function ServerShell(props: {
               Die Benachrichtigung des Systems zeigt, wer dich wo erwähnt hat, und den Anfang der Nachricht (140 Zeichen). Das kann auf dem Sperrbildschirm oder in einer
               Bildschirmübertragung zu sehen sein. Gilt für dieses Gerät. Einzelne Server schaltest du in deren Menü stumm.
             </div>
+            <label>Funk (Server)</label>
+            <label className="ckrow">
+              <input type="checkbox" checked={readJoinPrefs().sound} onChange={(e) => setMentionSwitch(JOIN_SOUND_KEY, e.target.checked ? null : "0")} /> Ton, wenn jemand
+              meinen Funkkanal betritt
+            </label>
+            <label className="ckrow">
+              <input type="checkbox" checked={readJoinPrefs().streamer} onChange={(e) => setMentionSwitch(STREAMER_KEY, e.target.checked ? "1" : "0")} /> Streamer-Modus
+            </label>
+            <div className="sub2">Im Streamer-Modus bleibt der Beitrittston still{BETA ? "" : ", und Link und PIN einer Mesh-Sitzung sind verborgen"}.</div>
             <label>Flüstern und Führungskreis (Server-Funk)</label>
             {!funk || !funkSnapshot ? (
               <div className="sub2">

@@ -226,6 +226,9 @@ impl Funk {
     pub(crate) fn mention_cue(&self, volume: f32) {
         self.earcon.mention_cue(volume);
     }
+    pub(crate) fn join_cue(&self) {
+        self.earcon.join_cue();
+    }
 }
 
 /// Open the audio rig on the blocking pool, split it, and hand the transport
@@ -1155,6 +1158,11 @@ mod tests {
         let cue = |mix: &audio::MixMap| mix.lock().unwrap().get(audio::CUE_KEY).map(|b| b.len()).unwrap_or(0);
         assert_eq!(cue(&mix), audio::mention_cue_samples(1.0).len());
         assert_eq!(earcon_len(&mix), 0, "the click's buffer is left alone");
+        // The join cue goes the same way, into a session only.
+        mix.lock().unwrap().clear();
+        crate::play_join_cue(&state);
+        assert!(cue(&mix) > 0);
+        crate::play_join_cue(&app_state(None));
         // Muted: nothing is queued.
         mix.lock().unwrap().clear();
         crate::route_audio(&state, |_| panic!("no engine"), |f| f.mention_cue(0.0));

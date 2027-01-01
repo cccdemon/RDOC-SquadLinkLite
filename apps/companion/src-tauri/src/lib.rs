@@ -1420,6 +1420,17 @@ fn ptt_latch_cue(state: State<AppState>, on: bool) {
     route_audio(&state, |e| e.ptt_latch_cue(on), |f| f.ptt_latch_cue(on));
 }
 
+/// Somebody joined my voice channel (Singularity). Only mixed into the running
+/// Funk session; without one there is no channel to join and nothing plays.
+#[tauri::command]
+fn join_cue(state: State<AppState>) {
+    play_join_cue(&state);
+}
+
+fn play_join_cue(state: &AppState) {
+    route_audio(state, |_| {}, |f| f.join_cue());
+}
+
 /// Sound for a mention (Singularity). With a session running (mesh or server
 /// voice) the cue is mixed into that session's output: nothing is opened and
 /// nothing is interrupted. Without one, the output device alone is opened for
@@ -1825,6 +1836,7 @@ pub fn run() {
             set_earcon_volume,
             ptt_latch_cue,
             mention_cue,
+            join_cue,
             singularity::sg_supported,
             singularity::sg_vault_status,
             singularity::sg_vault_create,

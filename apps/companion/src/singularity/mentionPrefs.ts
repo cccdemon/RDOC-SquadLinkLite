@@ -4,6 +4,7 @@
 
 import { useSyncExternalStore } from "react";
 import { loadMentionPrefs, type MentionPrefs } from "../lib/notify";
+import { loadJoinPrefs, type JoinPrefs } from "../lib/joincue";
 
 let version = 0;
 const listeners = new Set<() => void>();
@@ -20,6 +21,10 @@ export function useMentionSwitches(): number {
 
 export function readMentionPrefs(serverId: string): MentionPrefs {
   return loadMentionPrefs((k) => localStorage.getItem(k), serverId);
+}
+
+export function readJoinPrefs(): JoinPrefs {
+  return loadJoinPrefs((k) => localStorage.getItem(k));
 }
 
 /** Stores a switch: `value` null removes the key (its default). */

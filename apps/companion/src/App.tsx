@@ -80,6 +80,8 @@ import { Modal } from "./singularity/common";
 import { useServerMode } from "./singularity/useServerMode";
 import { UpdateBar, UpdateSettings, useBetaUpdate } from "./singularity/UpdateBar";
 import { BETA } from "./lib/channel";
+import { STREAMER_KEY } from "./lib/joincue";
+import { readJoinPrefs, setMentionSwitch, useMentionSwitches } from "./singularity/mentionPrefs";
 
 // Fixed binding slots, their storage keys and how the shell is told about them.
 const FIXED_SLOTS: Slot[] = ["ptt", "ptt2", "chanPrev", "chanNext"];
@@ -236,19 +238,10 @@ export default function App() {
   };
   // Streamer mode: blur the shareable link + PIN so they can't be read on stream.
   // Copy buttons still copy the real values.
-  const [streamerMode, setStreamerMode] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("sa.streamer") === "1";
-    } catch {
-      return false;
-    }
-  });
-  const toggleStreamer = () =>
-    setStreamerMode((v) => {
-      const nv = !v;
-      try { localStorage.setItem("sa.streamer", nv ? "1" : "0"); } catch { /* ignore */ }
-      return nv;
-    });
+  // One switch with the server mode's settings (there it silences the join sound).
+  useMentionSwitches();
+  const streamerMode = readJoinPrefs().streamer;
+  const toggleStreamer = () => setMentionSwitch(STREAMER_KEY, streamerMode ? "0" : "1");
   const [chat, setChat] = useState<ChatLine[]>([]);
   const [log, setLog] = useState("");
   const [connecting, setConnecting] = useState(false);

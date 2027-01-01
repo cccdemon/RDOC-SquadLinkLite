@@ -49,6 +49,11 @@ Tags: `subraum-v*` (older releases: `squadlink-lite-v*`).
   keine Übergangsphase.
 
 ### Neu
+- **Server-Modus: Ton, wenn jemand deinen Funkkanal betritt.** Ein kurzer,
+  leiser Ton meldet jeden, der in den Funkkanal kommt, in dem du bist.
+  Abschalten: „Ton, wenn jemand meinen Funkkanal betritt“ in den
+  App-Einstellungen. Im Streamer-Modus bleibt er still; dessen Schalter
+  steht jetzt auch in den App-Einstellungen.
 - **Beta mit eigenem Updater:** Auf `subraum.cc/beta` gibt es die Windows-App
   „subraum beta“ und ein fertiges Server-Paket für Linux. Die Beta läuft neben
   der normalen App, zeigt nur den Server-Modus und meldet neue Versionen; du

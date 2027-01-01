@@ -52,8 +52,8 @@ impl Gains {
 /// bus and tanh limiter like any other source.
 pub const EARCON_KEY: &str = "__earcon__";
 
-/// Mix key of the mention cue: a source of its own, so a cue never cuts a
-/// pending click and a click never cuts the cue.
+/// Mix key of the cues (mention, somebody joined): a source of its own, so a
+/// cue never cuts a pending click and a click never cuts the cue.
 pub const CUE_KEY: &str = "__cue__";
 
 /// A short "radio click" played LOCALLY through the subraum output device at the
@@ -141,15 +141,37 @@ impl Earcon {
         b.clear(); // a second mention replaces an unplayed cue, it does not queue
         b.extend(samples);
     }
+
+    /// Somebody joined my voice channel. Mixed in like the mention cue, but it
+    /// gives way: while any cue is still playing, this one is dropped.
+    pub fn join_cue(&self) {
+        let mut m = self.mix.lock().unwrap();
+        let b = m.entry(CUE_KEY.to_string()).or_default();
+        if b.is_empty() {
+            b.extend(render_join());
+        }
+    }
 }
 
 /// Render the mention cue: two soft bell notes (a fifth apart, the second
 /// ringing out), about 0.3 s at 48 kHz mono i16. Unlike the click and the
 /// latch tones, so it is not taken for someone keying up.
 fn render_mention() -> Vec<i16> {
+    render_bells(&[(0.0, 880.0, 0.11, 0.035), (0.10, 1318.5, 0.20, 0.060)], 0.25)
+}
+
+/// Render the join cue: two low soft notes rising by a fourth, about 0.25 s.
+/// Lower and quieter than the mention cue: it plays while people talk.
+fn render_join() -> Vec<i16> {
+    render_bells(&[(0.0, 392.0, 0.10, 0.040), (0.09, 523.25, 0.16, 0.050)], 0.18)
+}
+
+/// Bell notes `(start s, frequency Hz, length s, decay s)` at `amp` (0..1),
+/// 48 kHz mono i16.
+fn render_bells(notes: &[(f32, f32, f32, f32)], amp: f32) -> Vec<i16> {
     let sr = OPUS_SR as f32;
     let mut out: Vec<i16> = Vec::new();
-    for (start_s, freq, len_s, tau_s) in [(0.0f32, 880.0f32, 0.11f32, 0.035f32), (0.10, 1318.5, 0.20, 0.060)] {
+    for &(start_s, freq, len_s, tau_s) in notes {
         let start = (start_s * sr) as usize;
         let n = (len_s * sr) as usize;
         if out.len() < start + n {
@@ -161,7 +183,7 @@ fn render_mention() -> Vec<i16> {
             // the note ends at zero.
             let tail = ((len_s - t) / 0.010).clamp(0.0, 1.0);
             let env = (1.0 - (-t / 0.005).exp()) * (-t / tau_s).exp() * tail;
-            let v = (2.0 * std::f32::consts::PI * freq * t).sin() * env * 0.25;
+            let v = (2.0 * std::f32::consts::PI * freq * t).sin() * env * amp;
             let mixed = out[start + k] as f32 + v * 32767.0;
             out[start + k] = mixed.clamp(-32768.0, 32767.0) as i16;
         }
@@ -1334,6 +1356,31 @@ mod gains_and_earcon_tests {
         // Muted: nothing is queued and nothing is replaced.
         e.mention_cue(0.0);
         assert_eq!(m.lock().unwrap().get(CUE_KEY).map(|b| b.len()), Some(render_mention().len()));
+    }
+
+    #[test]
+    fn the_join_cue_gives_way_to_a_cue_that_still_plays() {
+        let m = mix();
+        let e = Earcon::new(m.clone(), Arc::new(AtomicBool::new(false)));
+        let cue = || m.lock().unwrap().get(CUE_KEY).map(|b| b.iter().copied().collect::<Vec<i16>>()).unwrap_or_default();
+        e.join_cue();
+        assert_eq!(cue(), render_join());
+        e.join_cue();
+        assert_eq!(cue().len(), render_join().len(), "a second join does not queue");
+        e.mention_cue(1.0);
+        assert_eq!(cue(), render_mention(), "a mention replaces it");
+        e.join_cue();
+        assert_eq!(cue(), render_mention(), "and is not cut by a join");
+        assert!(queued(&m).is_empty(), "the click's buffer is not touched");
+    }
+
+    #[test]
+    fn the_join_cue_is_short_and_quieter_than_the_mention_cue() {
+        let peak = |v: &[i16]| v.iter().map(|s| s.abs() as i32).max().unwrap_or(0);
+        let cue = render_join();
+        assert!(cue.len() > 48000 * 150 / 1000 && cue.len() < 48000 * 350 / 1000, "len {}", cue.len());
+        assert!(peak(&cue) > 1000 && peak(&cue) < peak(&render_mention()));
+        assert!(cue.last().unwrap().abs() < 50 && cue[0].abs() < 50, "no click at either end");
     }
 
     #[test]
